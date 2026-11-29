@@ -25,6 +25,7 @@ import pytest
 import xarray as xr
 import zarr
 from conftest import vars_by_name
+from packaging.version import Version
 
 from rustytree._rustytree import open_datatree
 
@@ -223,15 +224,17 @@ def test_read_subset_still_validates_ranges(ragged_zarr_store: Path) -> None:
 
 
 @pytest.mark.xfail(
-    reason="xarray's _decompose_outer_indexer cannot handle an empty fancy index at "
-    "IndexingSupport.BASIC (indexing.py, `slice(np.min(k), np.max(k) + 1)`); "
+    condition=Version(xr.__version__) < Version("2026.9.0"),
+    reason="xarray < 2026.9.0: _decompose_outer_indexer cannot handle an empty fancy "
+    "index at IndexingSupport.BASIC (indexing.py, `slice(np.min(k), np.max(k) + 1)`); "
     "engine='zarr' escapes it by declaring VECTORIZED",
     raises=ValueError,
 )
 def test_empty_fancy_index_matches_zarr_engine(ragged_zarr_store: Path) -> None:
-    """Tracks a known divergence from `engine="zarr"` for empty *fancy*
-    indexes (`isel(n=[])`, all-False masks) -- a different mechanism from
-    the empty *slices* fixed here, and not fixable in this layer."""
+    """Empty *fancy* indexes (`isel(n=[])`, all-False masks) match
+    `engine="zarr"` -- a different mechanism from the empty *slices* fixed
+    here. Fails on xarray older than 2026.9.0, where the divergence lives in
+    xarray's indexer decomposition and is not fixable in this layer."""
     rusty = xr.open_dataset(str(ragged_zarr_store), engine="rustytree")
     zarr_ds = xr.open_dataset(str(ragged_zarr_store), engine="zarr", consolidated=False)
     sel = {"n": np.array([], dtype=np.intp)}

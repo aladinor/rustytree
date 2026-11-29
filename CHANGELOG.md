@@ -11,6 +11,14 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Changed
+
+- `test_empty_fancy_index_matches_zarr_engine` is expected to fail only on
+  xarray older than 2026.9.0 ([#100]). xarray 2026.9.0 handles an empty fancy
+  index (`isel(n=[])`, all-False masks) at `IndexingSupport.BASIC`, so on that
+  version the test passed unexpectedly; the marker is now conditional on the
+  installed xarray version and the test is a real check on 2026.9.0 and newer.
+
 ## [0.5.3] - 2026-11-16
 
 ### Added
@@ -1039,3 +1047,4 @@ below.
 [#93]: https://github.com/aladinor/rustytree/pull/93
 [#94]: https://github.com/aladinor/rustytree/pull/94
 [#96]: https://github.com/aladinor/rustytree/pull/96
+[#100]: https://github.com/aladinor/rustytree/pull/100
