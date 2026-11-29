@@ -227,9 +227,11 @@ def _to_rust_source(filename_or_obj: Any) -> Any:
 
     Accepts:
       - `icechunk.Session` -> serialise its inner `_session` (a PySession)
-        to msgpack bytes via `as_bytes()`. The bytes round-trip back
-        through `icechunk::session::Session::from_bytes` on the Rust
-        side; both crates link the same `icechunk` version so the format
+        to msgpack bytes via `as_bytes()`. On the Rust side, equal
+        session bytes reuse a cached live session; on a miss, or when
+        the cache is bypassed (`RUSTYTREE_NO_SESSION_CACHE`),
+        `icechunk::session::Session::from_bytes` builds a new one. Both
+        crates link the same `icechunk` version so the format
         matches. Snapshot of the session state at call time, which is
         exactly what a read-side metadata walk needs.
       - `icechunk.IcechunkStore` (what `session.store` returns) ->

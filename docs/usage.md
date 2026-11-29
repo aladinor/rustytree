@@ -106,6 +106,55 @@ exception: 1-D self-named dim coords are **eagerly** fetched during
 the walk (the eager-fetch step) so xarray's `_maybe_create_default_indexes`
 doesn't fan out N serial chunk reads on open.
 
+## Session cache
+
+Opening an icechunk `session.store` (or a `Session`) hands rustytree the
+session's serialized bytes, which carry the snapshot id and storage
+configuration but no fetched snapshot, manifests or connections. To avoid
+fetching the snapshot again on every open, rustytree keeps the live Rust-side
+sessions it builds in a process-wide cache keyed by those exact bytes:
+
+- Opening the same session again in the same process reuses the live session,
+  so the metadata walk skips the snapshot fetch and reuses warm connections and
+  icechunk's asset cache. Reviving a pickled array handle (see below) goes
+  through the same cache.
+- Up to **8** sessions are kept; the least recently used one is dropped when a
+  ninth is opened.
+- Sessions with equal bytes share one live session. Separate
+  `Repository.open` calls of the same snapshot usually serialize identically,
+  but can differ (for example for a repository with several virtual chunk
+  containers); each such session then gets its own entry and gains nothing
+  from the cache, which stays bounded at 8 entries either way. Sessions taken
+  from one already-open `Repository` object serialize identically, so opening
+  the repository once and calling `readonly_session(...)` on it for each open
+  keeps the cache effective, also for such repositories:
+
+  ```python
+  repo = icechunk.Repository.open(storage)  # open the repository once
+  dt1 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
+  # same bytes as dt1's session, so this reuses its live session
+  dt2 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
+  ```
+- A different snapshot, branch tip or credentials configuration is a different
+  entry, so a session opened with new credentials is never served from an old
+  one. Refreshable credentials keep refreshing inside a cached session.
+  rustytree only reads through cached sessions.
+- Set the environment variable `RUSTYTREE_NO_SESSION_CACHE` (to any value) to
+  bypass the cache: every open then builds a fresh session.
+- Call `rustytree.clear_session_cache()` to drop every cached session. Arrays
+  already opened keep their own reference to their session.
+
+```python
+import rustytree
+
+dt1 = xr.open_datatree(session.store, engine="rustytree")  # fetches the snapshot
+dt2 = xr.open_datatree(session.store, engine="rustytree")  # reuses the live session
+rustytree.clear_session_cache()                             # next open starts cold
+```
+
+Like the tokio runtime, cached sessions are not fork-safe: a process forked
+after an open must not reuse them (use the `spawn` start-method, as below).
+
 ## Distributed compute (`dask.distributed` / Coiled)
 
 rustytree-backed arrays are picklable, so they compute under a
