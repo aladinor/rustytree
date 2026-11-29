@@ -11,6 +11,14 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Changed
+
+- The minimum supported xarray is now 2026.9.0, up from 2024.10 ([#100]).
+  xarray 2026.9.0 handles an empty fancy index (`isel(n=[])`, all-False
+  masks) at `IndexingSupport.BASIC`, so `engine="rustytree"` now matches
+  `engine="zarr"` for those selections. `test_empty_fancy_index_matches_zarr_engine`
+  was an expected failure tracking that divergence and is now a normal test.
+
 ## [0.5.3] - 2026-11-16
 
 ### Added
@@ -1039,3 +1047,4 @@ below.
 [#93]: https://github.com/aladinor/rustytree/pull/93
 [#94]: https://github.com/aladinor/rustytree/pull/94
 [#96]: https://github.com/aladinor/rustytree/pull/96
+[#100]: https://github.com/aladinor/rustytree/pull/100
