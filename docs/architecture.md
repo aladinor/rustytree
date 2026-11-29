@@ -147,7 +147,7 @@ RustytreeBackendEntrypoint.open_datatree           [python/rustytree/backend.py]
    │
    ▼  (one PyO3 call, GIL released around `Python::detach` + block_on)
 _rustytree.open_datatree(source, *, group, branch, storage_options,
-                         max_concurrency, recursive, glob)
+                         max_concurrency, recursive, glob, eager_coords)
    │
    ▼  Rust: runtime.block_on(...)
 1. Build WalkSource:
@@ -155,7 +155,8 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
                     else Session::from_bytes)
      • local path → auto-detect icechunk vs vanilla
      • s3:// URL  → vanilla S3 (icechunk-on-S3 requires a Session)
-2. walk::walk_recursive(source, root, max_concurrency, recursive, glob)
+2. walk::walk_recursive(source, root, max_concurrency, recursive, glob,
+                         eager_coords)
      • Icechunk: snapshot walk via Session::list_nodes (fetches the
        snapshot on a new session; in memory on a cached one)
        (one parse per group from `user_data`)
@@ -166,7 +167,10 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
        Array::new_with_metadata)
      • recursive=False short-circuits to a single NodeData
 3. eager_phase: parallel try_join_all over 1-D self-named coords
-     (gated on the same semaphore)
+     (gated on the same semaphore); numeric coords only when
+     eager_coords is true, object-dtype (vlen string) scalars and
+     self-named coords on either setting, both within their element
+     caps; fixed-width <U string coords never
 4. Build PyDict[path → {path, attrs, vars: [{name, dims, dtype,
    shape, attrs, handle, eager_data?}]}]
    │

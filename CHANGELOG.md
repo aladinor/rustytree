@@ -13,6 +13,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Added
 
+- `rustytree._rustytree.open_datatree` takes a keyword-only `eager_coords`
+  argument (default `True`) ([#105]). With `eager_coords=False` the walk no
+  longer pre-fetches numeric 1-D self-named coordinates, so they come back
+  lazy (no `"data"` key) and are read on demand through their handle;
+  `object`-dtype scalars and self-named `object`-dtype coords (vlen `string`)
+  are still pre-fetched, and fixed-width string coords are not pre-fetched on
+  either setting. This is an internal switch for a later lazy-index feature
+  and is not exposed through
+  `xr.open_datatree`. Paired with xarray's default index build it costs one
+  serial read per coordinate, so it must be used with an index strategy that
+  does not read at open. The default behaviour is unchanged.
 - Opens of an icechunk session now reuse one live Rust-side session per
   distinct session ([#106]). A process-wide cache keyed by the exact session
   bytes keeps up to 8 sessions, evicting the least recently used. A repeat
@@ -1061,4 +1072,5 @@ below.
 [#94]: https://github.com/aladinor/rustytree/pull/94
 [#96]: https://github.com/aladinor/rustytree/pull/96
 [#100]: https://github.com/aladinor/rustytree/pull/100
+[#105]: https://github.com/aladinor/rustytree/pull/105
 [#106]: https://github.com/aladinor/rustytree/pull/106
