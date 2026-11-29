@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import icechunk
 import numpy as np
 import pytest
 from conftest import vars_by_name
@@ -163,3 +164,93 @@ def test_engine_rustytree_does_not_trigger_reads_for_eager_vars(
         assert (shape, dtype.name) not in eager_shapes, (
             f"unexpected lazy read on eager-fetched var: shape={shape} dtype={dtype.name}"
         )
+
+
+# --------------------------------------------------------------------------
+# `eager_coords=False` (issue #101): skip the numeric-coord pre-fetch
+# --------------------------------------------------------------------------
+
+
+def _write_object_scalar_layout(root: zarr.Group) -> None:
+    """A self-named numeric coord `x` beside a 0-D `object`-dtype scalar
+    `mode` (vlen `string`, the `sweep_mode` shape)."""
+    root.create_array("x", shape=(4,), dtype="float64", dimension_names=("x",))[:] = np.arange(4.0)
+    root.create_array("mode", shape=(), dtype="string")[()] = "azimuth_surveillance"
+
+
+@pytest.fixture
+def object_scalar_zarr_store(tmp_path: Path) -> Path:
+    """Vanilla v3 store with the `_write_object_scalar_layout` layout."""
+    path = tmp_path / "object_scalar.zarr"
+    _write_object_scalar_layout(zarr.create_group(store=str(path), zarr_format=3))
+    return path
+
+
+@pytest.fixture
+def object_scalar_icechunk_repo(tmp_path: Path) -> Path:
+    """Icechunk repo with the `_write_object_scalar_layout` layout."""
+    path = tmp_path / "object_scalar_repo"
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    _write_object_scalar_layout(zarr.create_group(store=session.store, zarr_format=3))
+    session.commit("init")
+    return path
+
+
+def test_eager_coords_false_leaves_numeric_coord_lazy(time_zarr_store: Path) -> None:
+    """`eager_coords=False` drops the self-named numeric coord's `data`; the
+    default and an explicit `True` keep it."""
+    lazy = vars_by_name(open_datatree(str(time_zarr_store), eager_coords=False))
+    assert "data" not in lazy["x"], "eager_coords=False must leave numeric coords lazy"
+
+    for tree in (
+        open_datatree(str(time_zarr_store)),
+        open_datatree(str(time_zarr_store), eager_coords=True),
+    ):
+        by_name = vars_by_name(tree)
+        assert "data" in by_name["x"], "the default must still pre-fetch numeric coords"
+        np.testing.assert_array_equal(by_name["x"]["data"], np.array([0.0, 1.0, 2.0, 3.0]))
+
+
+def test_eager_coords_default_data_keys_unchanged(time_zarr_store: Path) -> None:
+    """Omitting the keyword and passing `eager_coords=True` produce the
+    same set of eager-fetched vars."""
+    default = open_datatree(str(time_zarr_store))
+    explicit = open_datatree(str(time_zarr_store), eager_coords=True)
+    assert default.keys() == explicit.keys()
+    for group in default:
+        got = {v["name"] for v in default[group]["vars"] if "data" in v}
+        want = {v["name"] for v in explicit[group]["vars"] if "data" in v}
+        assert got == want, group
+
+
+@pytest.mark.parametrize("fixture", ["object_scalar_zarr_store", "object_scalar_icechunk_repo"])
+def test_eager_coords_false_still_fetches_object_scalar(
+    fixture: str, request: pytest.FixtureRequest
+) -> None:
+    """`object`-dtype scalars stay eager under `eager_coords=False` on both
+    walkers, because xarray's CF decode samples them at open anyway."""
+    path = request.getfixturevalue(fixture)
+    by_name = vars_by_name(open_datatree(str(path), eager_coords=False))
+    assert "data" in by_name["mode"], "object-dtype scalar must still be pre-fetched"
+    assert str(np.asarray(by_name["mode"]["data"]).item()) == "azimuth_surveillance"
+    assert "data" not in by_name["x"], "numeric coord must stay lazy"
+
+
+def test_eager_coords_false_icechunk_walker(multilevel_icechunk_repo: Path) -> None:
+    """The icechunk snapshot walker honours the switch the same way."""
+    lazy = vars_by_name(open_datatree(str(multilevel_icechunk_repo), eager_coords=False))
+    assert "data" not in lazy["x"]
+
+    default = vars_by_name(open_datatree(str(multilevel_icechunk_repo)))
+    assert "data" in default["x"]
+    np.testing.assert_array_equal(default["x"]["data"], np.arange(4, dtype=np.float64))
+
+
+def test_eager_coords_false_lazy_read_returns_values(time_zarr_store: Path) -> None:
+    """The un-fetched coord still reads the right values through its handle."""
+    var = vars_by_name(open_datatree(str(time_zarr_store), eager_coords=False))["x"]
+    assert "data" not in var
+    out = var["handle"].read_subset([(0, 4)])
+    np.testing.assert_array_equal(out, np.array([0.0, 1.0, 2.0, 3.0]))
+    np.testing.assert_array_equal(var["handle"].read_subset([(1, 3)]), np.array([1.0, 2.0]))

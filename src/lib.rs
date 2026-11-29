@@ -78,6 +78,20 @@ use crate::url::StoreSpec;
 /// opens so a single-Dataset request doesn't pay for siblings it
 /// discards. Glob `group=` patterns require `recursive=true`.
 ///
+/// `eager_coords` (default `true`) controls whether the walk pre-fetches
+/// the values of numeric 1-D self-named dimension coordinates (e.g. `x`
+/// with `dims == ["x"]`). With `eager_coords=false` those variables are
+/// left lazy: their var dicts carry no `"data"` key and are read on
+/// demand through their `handle`. `object`-dtype scalars and string
+/// coordinates are still pre-fetched either way, because xarray's CF
+/// decode samples every `object`-dtype variable at open.
+///
+/// Warning: with `eager_coords=false`, a caller that lets xarray build
+/// its default indexes triggers one serial read per coordinate (measured
+/// on the 185-node KLOT store: 46 s instead of 4 s). Pass
+/// `eager_coords=false` only together with an index strategy that does
+/// not read coordinate values at open.
+///
 /// The returned dict is keyed by absolute group path:
 ///
 /// ```text
@@ -89,7 +103,7 @@ use crate::url::StoreSpec;
 /// }
 /// ```
 #[pyfunction]
-#[pyo3(signature = (source, *, group = None, branch = None, storage_options = None, max_concurrency = None, recursive = None, glob = None))]
+#[pyo3(signature = (source, *, group = None, branch = None, storage_options = None, max_concurrency = None, recursive = None, glob = None, eager_coords = None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "PyO3 kwargs surface; bundling would change the user-facing signature."
@@ -103,10 +117,12 @@ fn open_datatree<'py>(
     max_concurrency: Option<usize>,
     recursive: Option<bool>,
     glob: Option<&str>,
+    eager_coords: Option<bool>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let group_path = group.unwrap_or("/").to_string();
     let max_concurrency_val = max_concurrency;
     let recursive_val = recursive.unwrap_or(true);
+    let eager_coords_val = eager_coords.unwrap_or(true);
     let glob_predicate = glob.map(crate::glob::GlobPredicate::parse);
 
     // Branch on input type: `bytes` = icechunk session handoff;
@@ -130,6 +146,7 @@ fn open_datatree<'py>(
                     max_concurrency_val,
                     recursive_val,
                     glob_predicate.as_ref(),
+                    eager_coords_val,
                 )
                 .await
             })
@@ -169,6 +186,7 @@ fn open_datatree<'py>(
                 max_concurrency_val,
                 recursive_val,
                 glob_predicate.as_ref(),
+                eager_coords_val,
             )
             .await
         })
