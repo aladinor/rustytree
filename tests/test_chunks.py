@@ -231,3 +231,188 @@ def test_empty_fancy_index_matches_zarr_engine(ragged_zarr_store: Path) -> None:
     zarr_ds = xr.open_dataset(str(ragged_zarr_store), engine="zarr", consolidated=False)
     sel = {"n": np.array([], dtype=np.intp)}
     np.testing.assert_array_equal(rusty.v.isel(**sel).values, zarr_ds.v.isel(**sel).values)
+
+
+# ---- stepped selections (issue #110) ----
+
+#: Shape and chunking of the stepped-selection fixture: both axes ragged and
+#: multi-chunk, so a covering read spans several chunks on either axis.
+_STEP_SHAPE = (7, 5)
+_STEP_CHUNKS = (3, 2)
+_STEP_FLOAT = np.arange(35, dtype=np.float64).reshape(_STEP_SHAPE)
+_STEP_STR = np.array(
+    [[f"r{i}c{j}" for j in range(_STEP_SHAPE[1])] for i in range(_STEP_SHAPE[0])], dtype=object
+)
+
+#: Stepped slices for the acceptance criteria: steps 2, 3, -1, -2 and a step
+#: larger than either dimension, with and without explicit start and stop,
+#: plus a positive-step empty one.
+_STEPPED_SLICES = [
+    slice(None, None, 2),
+    slice(None, None, 3),
+    slice(None, None, -1),
+    slice(None, None, -2),
+    slice(None, None, 10),
+    slice(None, None, -10),
+    slice(1, 6, 2),
+    slice(5, 0, -2),
+    slice(-2, None, -3),
+    slice(1, None, 3),
+    slice(5, 0, 2),  # empty
+]
+
+#: Negative-step empty slices. Only reachable by calling
+#: `_raw_indexing_method` directly or through dask: on a default open,
+#: xarray 2026.9's `_decompose_slice` raises `IndexError` on them for every
+#: engine, `engine="zarr"` included, before any backend is reached.
+_EMPTY_NEGATIVE_SLICES = [slice(0, 5, -2), slice(2, 2, -1)]
+
+
+def _placements(sl: slice) -> list[dict[str, slice | int]]:
+    """`sl` on the first axis, on the later axis, and each combined with an
+    integer indexer on the other axis."""
+    return [{"t": sl}, {"x": sl}, {"t": sl, "x": 1}, {"t": 2, "x": sl}]
+
+
+@pytest.fixture(scope="module")
+def stepped_zarr_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A float and a vlen-`string` variable over the same ragged 2-D grid."""
+    path = tmp_path_factory.mktemp("stepped") / "stepped.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    for name, dtype, values in (("v", "float64", _STEP_FLOAT), ("s", "string", _STEP_STR)):
+        root.create_array(
+            name, shape=_STEP_SHAPE, dtype=dtype, chunks=_STEP_CHUNKS, dimension_names=("t", "x")
+        )[:] = values
+    return path
+
+
+@pytest.mark.parametrize("chunks", [None, {}], ids=["lazy", "chunks={}"])
+@pytest.mark.parametrize("var", ["v", "s"])
+@pytest.mark.parametrize(
+    "sel",
+    [p for sl in _STEPPED_SLICES for p in _placements(sl)],
+    ids=lambda sel: ",".join(f"{k}={v}" for k, v in sel.items()),
+)
+def test_stepped_selection_matches_zarr_engine(
+    stepped_zarr_store: Path, var: str, sel: dict, chunks: dict | None
+) -> None:
+    """`isel` with a non-unit step returns what `engine="zarr"` returns
+    (values, shape and dtype), on a default and on a `chunks={}` open."""
+    if chunks is not None:
+        pytest.importorskip("dask")
+    rusty = xr.open_dataset(str(stepped_zarr_store), engine="rustytree", chunks=chunks)
+    ref = xr.open_dataset(str(stepped_zarr_store), engine="zarr", consolidated=False, chunks=chunks)
+    actual = rusty[var].isel(**sel).values
+    expected = ref[var].isel(**sel).values
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("chunks", [None, {}], ids=["lazy", "chunks={}"])
+def test_issue_110_selections_match_zarr_engine(
+    stepped_zarr_store: Path, chunks: dict | None
+) -> None:
+    """The selections reported in #110: `isel` with step 2 and -1, `thin`,
+    and `[::2]` on the DataArray."""
+    if chunks is not None:
+        pytest.importorskip("dask")
+    rusty = xr.open_dataset(str(stepped_zarr_store), engine="rustytree", chunks=chunks)
+    ref = xr.open_dataset(str(stepped_zarr_store), engine="zarr", consolidated=False, chunks=chunks)
+    for select in (
+        lambda ds: ds["v"].isel(t=slice(None, None, 2)),
+        lambda ds: ds["v"].isel(t=slice(None, None, -1)),
+        lambda ds: ds["v"].thin(t=3),
+        lambda ds: ds["v"][::2],
+    ):
+        np.testing.assert_array_equal(select(rusty).values, select(ref).values)
+
+
+@pytest.mark.parametrize("var", ["v", "s"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        k
+        for sl in _STEPPED_SLICES + _EMPTY_NEGATIVE_SLICES
+        for k in ((sl, slice(None)), (slice(None), sl), (sl, 1), (2, sl))
+    ],
+    ids=str,
+)
+def test_raw_indexing_matches_numpy(stepped_zarr_store: Path, var: str, key: tuple) -> None:
+    """`_raw_indexing_method` itself matches NumPy slicing of the full array,
+    including the negative steps xarray normally rewrites before calling it."""
+    from rustytree._array import RustyBackendArray
+
+    arr = RustyBackendArray(vars_by_name(open_datatree(str(stepped_zarr_store)))[var]["handle"])
+    full = _STEP_FLOAT if var == "v" else _STEP_STR
+    actual = arr._raw_indexing_method(key)
+    expected = full[key]
+    assert actual.shape == expected.shape
+    assert actual.dtype == arr._read_dtype
+    np.testing.assert_array_equal(actual, expected)
+
+
+class _RecordingHandle:
+    """Wrap a `ZarrsArrayHandle`, recording the ranges of each `read_subset`."""
+
+    def __init__(self, handle: object) -> None:
+        self._handle = handle
+        self.reads: list[list[tuple[int, int]]] = []
+
+    def read_subset(self, ranges: list[tuple[int, int]]) -> np.ndarray:
+        self.reads.append(list(ranges))
+        return self._handle.read_subset(ranges)
+
+
+@pytest.mark.parametrize(
+    ("key", "expected_ranges"),
+    [
+        ((slice(1, 6, 2), slice(None)), [(1, 6), (0, 5)]),  # positions 1, 3, 5
+        ((slice(5, 0, -2), slice(None)), [(1, 6), (0, 5)]),  # positions 5, 3, 1
+        ((slice(None, None, 3), 4), [(0, 7), (4, 5)]),  # positions 0, 3, 6
+        ((2, slice(None, None, 10)), [(2, 3), (0, 1)]),  # step past the dim: position 0
+        ((slice(None, None, -10), slice(1, 4)), [(6, 7), (1, 4)]),  # position 6
+        ((slice(5, 0, 2), slice(None)), [(0, 0), (0, 5)]),  # empty
+    ],
+)
+def test_stepped_read_covers_only_the_selected_span(
+    stepped_zarr_store: Path, key: tuple, expected_ranges: list[tuple[int, int]]
+) -> None:
+    """One `read_subset` per selection, over the unit-step range from the
+    first to the last selected position -- never one read per element."""
+    from rustytree._array import RustyBackendArray
+
+    arr = RustyBackendArray(vars_by_name(open_datatree(str(stepped_zarr_store)))["v"]["handle"])
+    recorder = _RecordingHandle(arr._handle)
+    arr._handle = recorder
+    np.testing.assert_array_equal(arr._raw_indexing_method(key), _STEP_FLOAT[key])
+    assert recorder.reads == [expected_ranges]
+
+
+@pytest.mark.parametrize("chunks", [None, {}], ids=["lazy", "chunks={}"])
+def test_empty_stepped_selection_reads_nothing(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], chunks: dict | None
+) -> None:
+    """An empty stepped selection reaches the lazy backend (the
+    `track_raw_indexing_calls` fixture sees it) but fetches no chunk: every
+    chunk on disk is corrupt, so any actual read would raise."""
+    if chunks is not None:
+        pytest.importorskip("dask")
+    path = tmp_path / "corrupt.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    v = root.create_array(
+        "v", shape=(6,), dtype="float64", chunks=(2,), dimension_names=("n",), compressors=None
+    )
+    v[:] = np.arange(6, dtype=np.float64)
+    for chunk in (path / "v" / "c").iterdir():
+        chunk.write_bytes(b"\x00\x00")
+
+    ds = xr.open_dataset(str(path), engine="rustytree", chunks=chunks)
+    out = ds["v"].isel(n=slice(5, 0, 2)).values
+    assert out.shape == (0,)
+    assert out.dtype == np.float64
+    assert track_raw_indexing_calls, "the selection never reached the lazy backend"
+    # Control: a non-empty stepped read of the same store does hit the
+    # corrupt chunks, so the empty one above really fetched nothing.
+    with pytest.raises(ValueError, match="zarrs read failed"):
+        ds["v"].isel(n=slice(None, None, 2)).values

@@ -64,28 +64,49 @@ class RustyBackendArray(BackendArray):
 
     def _raw_indexing_method(self, key: tuple[Any, ...]) -> np.ndarray:
         # `key` is a tuple, one entry per dimension, each one of:
-        #   - int                    (collapse this axis)
-        #   - slice(start, stop, 1)  (xarray uses unit step at this level)
-        # Translate every entry into an inclusive (start, stop) range and
+        #   - int    (collapse this axis)
+        #   - slice  (any step: `explicit_indexing_adapter` passes a
+        #            `BasicIndexer`'s slices through with their step, so
+        #            `isel(t=slice(None, None, 2))`, `thin` and dask's fused
+        #            chunk reads arrive here stepped; a negative step is
+        #            normally rewritten by xarray's `_decompose_slice` into
+        #            a positive-step slice plus an in-memory reversal, but
+        #            a direct caller may still pass one)
+        # Translate every entry into an exclusive (start, stop) range and
         # remember which axes the int entries collapse so we can squeeze
-        # them back out after the read.
+        # them back out after the read. A stepped slice reads the unit-step
+        # range covering its selected positions; the step is applied to the
+        # returned array (`post_key`), so `read_subset` keeps its
+        # `(start, stop)` contract and the gaps inside the range are read.
         ranges: list[tuple[int, int]] = []
+        post_key: list[slice] = []
         squeeze_axes: list[int] = []
         for axis, (entry, dim_size) in enumerate(zip(key, self.shape, strict=True)):
             if isinstance(entry, slice):
                 start, stop, step = entry.indices(dim_size)
-                if step != 1:
-                    msg = (
-                        f"RustyBackendArray: stepped slicing not supported (axis {axis} "
-                        f"has step {step}); xarray's explicit_indexing_adapter is "
-                        "expected to keep us at BASIC support"
-                    )
-                    raise NotImplementedError(msg)
-                # A reversed slice is empty, not an error (`a[5:3] == []`).
-                # Normalised here on purpose: `read_subset` keeps a
-                # stricter `start <= stop` contract so a malformed range
-                # from any other caller still raises.
-                ranges.append((start, max(start, stop)))
+                if step == 1:
+                    # A reversed slice is empty, not an error (`a[5:3] == []`).
+                    # Normalised here on purpose: `read_subset` keeps a
+                    # stricter `start <= stop` contract so a malformed range
+                    # from any other caller still raises.
+                    ranges.append((start, max(start, stop)))
+                    post_key.append(slice(None))
+                    continue
+                selected = range(start, stop, step)
+                if not selected:
+                    # Empty: `read_subset` answers a `start == stop` range
+                    # without fetching a chunk.
+                    ranges.append((0, 0))
+                    post_key.append(slice(None))
+                    continue
+                # `selected[0]` and `selected[-1]` are the first and last
+                # positions (descending for a negative step); the covering
+                # range spans both, and since its length minus one is a
+                # multiple of the step, `[::step]` on it lands exactly on
+                # every selected position in order.
+                low, high = sorted((selected[0], selected[-1]))
+                ranges.append((low, high + 1))
+                post_key.append(slice(None, None, step))
             else:
                 # Integer index — clamp into a single-element slab and
                 # mark the axis for squeezing.
@@ -93,11 +114,16 @@ class RustyBackendArray(BackendArray):
                 if idx < 0:
                     idx += dim_size
                 ranges.append((idx, idx + 1))
+                post_key.append(slice(None))
                 squeeze_axes.append(axis)
 
         flat = self._handle.read_subset(ranges)
         out_shape = tuple(stop - start for start, stop in ranges)
         out = flat.reshape(out_shape)
+        if any(k.step is not None for k in post_key):
+            # Copy rather than keep a strided view, which would pin the whole
+            # covering read (gaps included) in memory for the result's life.
+            out = np.ascontiguousarray(out[tuple(post_key)])
         if squeeze_axes:
             out = out.squeeze(axis=tuple(squeeze_axes))
         # String-like dtypes come back from Rust as an `object` array of Python
