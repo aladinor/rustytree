@@ -59,6 +59,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `engine="zarr"` for those selections. `test_empty_fancy_index_matches_zarr_engine`
   was an expected failure tracking that divergence and is now a normal test.
 
+### Fixed
+
+- A positional selection with a step other than 1 on a lazily read variable
+  now returns data instead of raising `NotImplementedError` ([#111]). This
+  covers `isel(t=slice(None, None, 2))`, `thin` and `ds.v[::2]`, on a default
+  and on a `chunks={}` open, and the values match `engine="zarr"`. The read
+  covers the unit-step range from the first to the last selected position,
+  then the step is applied in memory. An empty stepped selection fetches no
+  chunk.
+
 ## [0.5.3] - 2026-11-16
 
 ### Added
@@ -1091,3 +1101,4 @@ below.
 [#105]: https://github.com/aladinor/rustytree/pull/105
 [#106]: https://github.com/aladinor/rustytree/pull/106
 [#108]: https://github.com/aladinor/rustytree/pull/108
+[#111]: https://github.com/aladinor/rustytree/pull/111
