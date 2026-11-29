@@ -174,6 +174,38 @@ re-roots them at `/` to match xarray's subtree contract. Glob
 results stay rooted at `/` — matched paths can span siblings without
 a common non-root prefix.
 
+## Lazy indexes
+
+`lazy_indexes=True` (on `open_datatree` and `open_dataset`) changes two
+steps of the open path above. The Rust call gets `eager_coords=False`, so
+step 3 skips the numeric 1-D self-named coordinates and they stay lazy
+behind their handles. Step 7 then runs
+`attach_lazy_indexes` (`python/rustytree/_index.py`) on each Dataset: every
+coordinate xarray's default pass would index (`coord.dims == (name,)` and
+not yet in `ds.xindexes`) gets a `LazyIndex`. With them already indexed,
+xarray's `_maybe_create_default_indexes` reads nothing.
+
+`attach_lazy_indexes` wraps each such coordinate's data in
+`MemoryCachedArray(CopyOnWriteArray(...))` and gives that one variable to
+both the Dataset and the index. xarray's backend post-processing adds
+those wrappers only to un-indexed variables, assuming an indexed
+coordinate is already in memory; without them every access would re-read
+the coordinate and alignment would try to deep-copy a backend array.
+
+`LazyIndex` holds the variable and builds `PandasIndex.from_variables`
+on first need (`materialize()`, unlocked so the object stays picklable;
+a race costs a duplicate read, not a wrong answer). `create_variables`,
+`isel` (slices and arrays become a new `LazyIndex` over the sliced
+variable; scalars and re-dimensioning indexers drop it), `rename` that
+leaves the name and dimension alone, `copy` (returns `self`) and `repr`
+never read. `sel`, `equals`, `join`, `reindex_like`, `roll`, `concat` and
+`to_pandas_index` read and delegate. Every method that returns an index
+returns a `LazyIndex`, because xarray keys alignment on the exact index
+type: objects derived from one lazy open must all carry the same type.
+The cost is that a lazily indexed object joins with a `PandasIndex`-
+indexed one only when the labels are equal; `to_pandas_indexes` converts
+a Dataset back. See [`usage.md`](usage.md#lazy-indexes-lazy_indexestrue).
+
 ## Glob `group=` filtering
 
 Glob detection mirrors xarray PR #11302's `_is_glob_pattern`: any of

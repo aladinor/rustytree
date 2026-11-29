@@ -44,6 +44,7 @@ from xarray.core.datatree import DataTree
 from xarray.core.variable import Variable
 
 from rustytree._array import RustyBackendArray, cast_to_read_dtype
+from rustytree._index import attach_lazy_indexes
 
 ROOT = "/"
 
@@ -118,10 +119,14 @@ def _build_rust_kwargs(
     max_concurrency: int | None,
     recursive: bool | None = None,
     glob: str | None = None,
+    eager_coords: bool | None = None,
 ) -> dict[str, Any]:
     """Forward only the kwargs the user actually set, so the Rust side
     sees its own defaults (e.g. `max_concurrency=32`, `recursive=true`)
-    rather than a sea of `None`s."""
+    rather than a sea of `None`s.
+
+    ``eager_coords`` is internal: the entrypoints set it to False only for
+    ``lazy_indexes=True`` and leave it None (not forwarded) otherwise."""
     kwargs: dict[str, Any] = {}
     if group is not None:
         kwargs["group"] = group
@@ -135,6 +140,8 @@ def _build_rust_kwargs(
         kwargs["recursive"] = recursive
     if glob is not None:
         kwargs["glob"] = glob
+    if eager_coords is not None:
+        kwargs["eager_coords"] = eager_coords
     return kwargs
 
 
@@ -401,13 +408,18 @@ def _node_to_dataset(
     drop_variables: str | Iterable[str] | None,
     use_cftime: bool | None,
     decode_timedelta: bool | None,
+    lazy_indexes: bool = False,
 ) -> Dataset:
     """Convert a single ``NodeData`` dict into an ``xr.Dataset`` by
     delegating to xarray's ``StoreBackendEntrypoint`` over a
     ``_RustyDataStore`` shim — inherits CF decode, data/coord promotion,
-    and ``encoding``/``set_close`` wiring instead of reimplementing them."""
+    and ``encoding``/``set_close`` wiring instead of reimplementing them.
+
+    With ``lazy_indexes`` every dimension coordinate gets a
+    :class:`~rustytree._index.LazyIndex`, so xarray's default-index pass
+    finds them already indexed and reads nothing."""
     with _metadata_only_datetime_dtype():
-        return StoreBackendEntrypoint().open_dataset(
+        ds = StoreBackendEntrypoint().open_dataset(
             _RustyDataStore(node),
             mask_and_scale=mask_and_scale,
             decode_times=decode_times,
@@ -417,6 +429,9 @@ def _node_to_dataset(
             use_cftime=use_cftime,
             decode_timedelta=decode_timedelta,
         )
+    if lazy_indexes:
+        ds = attach_lazy_indexes(ds)
+    return ds
 
 
 class RustytreeBackendEntrypoint(BackendEntrypoint):
@@ -448,6 +463,9 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # (see `_check_zarr_v3_only`).
         "zarr_format",
         "consolidated",
+        # Opt-in: index each dimension coordinate with a `LazyIndex` that
+        # reads the coordinate on first use instead of at open.
+        "lazy_indexes",
     )
 
     def open_datatree(
@@ -469,6 +487,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         zarr_format: int | None = None,
         consolidated: bool | None = None,
         include_ancestor_coords: bool = True,
+        lazy_indexes: bool = False,
     ) -> DataTree:
         _check_zarr_v3_only(zarr_format, consolidated)
         _validate_group_filter(group, group_filter)
@@ -508,6 +527,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 storage_options=storage_options_arg,
                 max_concurrency=max_concurrency,
                 glob=group_filter,
+                eager_coords=False if lazy_indexes else None,
             ),
         )
 
@@ -530,6 +550,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 drop_variables=drop_variables,
                 use_cftime=use_cftime,
                 decode_timedelta=decode_timedelta,
+                lazy_indexes=lazy_indexes,
             )
             for path, node in tree.items()
         }
@@ -565,6 +586,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                     decode_timedelta=decode_timedelta,
                     zarr_format=zarr_format,
                     consolidated=consolidated,
+                    lazy_indexes=lazy_indexes,
                 )
                 for ancestor in PurePosixPath(group).parents
             ]
@@ -589,6 +611,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         decode_timedelta: bool | None = None,
         zarr_format: int | None = None,
         consolidated: bool | None = None,
+        lazy_indexes: bool = False,
     ) -> Dataset:
         _check_zarr_v3_only(zarr_format, consolidated)
         _validate_group_filter(group, group_filter)
@@ -627,6 +650,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 storage_options=storage_options_arg,
                 max_concurrency=max_concurrency,
                 recursive=False,
+                eager_coords=False if lazy_indexes else None,
             ),
         )
 
@@ -644,6 +668,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             drop_variables=drop_variables,
             use_cftime=use_cftime,
             decode_timedelta=decode_timedelta,
+            lazy_indexes=lazy_indexes,
         )
 
     @classmethod

@@ -104,7 +104,55 @@ chunks are not fetched until xarray asks for them (e.g.
 `ds.foo.values`, `ds.compute()`, indexing, dask scheduling). The
 exception: 1-D self-named dim coords are **eagerly** fetched during
 the walk (the eager-fetch step) so xarray's `_maybe_create_default_indexes`
-doesn't fan out N serial chunk reads on open.
+doesn't fan out N serial chunk reads on open. With `lazy_indexes=True`
+(below) the numeric coordinates skip that step and none is read at open.
+
+## Lazy indexes (`lazy_indexes=True`)
+
+By default every dimension coordinate is read at open and indexed with a
+`PandasIndex`. On a large tree (hundreds of groups) that is most of the
+open time, although a session usually selects on one or two coordinates.
+`lazy_indexes=True` opens without reading any dimension coordinate:
+
+```python
+import xarray as xr
+import rustytree
+
+dt = xr.open_datatree(session.store, engine="rustytree", lazy_indexes=True)
+ds = xr.open_dataset(session.store, engine="rustytree",
+                     group="/VCP-12/sweep_0", lazy_indexes=True)
+
+ds.xindexes["azimuth"]                   # <LazyIndex 'azimuth' (not loaded)>
+ds.sel(azimuth=90.0, method="nearest")   # reads azimuth, once
+```
+
+Each dimension coordinate gets a `rustytree.LazyIndex`. It reads its
+coordinate the first time an operation needs real index values (`.sel`,
+alignment, `concat`, `ds.indexes`), builds the `PandasIndex` it stands for
+and reuses it from then on. Opening, `repr`, `.isel`, `copy` and renames
+that leave the coordinate alone read nothing. A coordinate inherited
+through the tree is one `LazyIndex` shared by the parent and every child,
+so it is read once. The keyword works on `xr.open_datatree` (including a
+literal `group=` subtree open) and on `xr.open_dataset`. The default
+(`lazy_indexes=False`) is unchanged.
+
+**Limitation.** xarray groups indexes for alignment by their exact type.
+A `LazyIndex`-indexed object aligns with a `PandasIndex`-indexed one (for
+example a default open, or a Dataset built in memory) only when the labels
+are equal; when a join is needed xarray raises
+`AlignmentError: conflicting indexes`. For the same reason
+`Dataset.identical` is `False` against a default open, while
+`Dataset.equals` is `True`. Objects derived from one lazy open (slices,
+selections, arithmetic results) all keep `LazyIndex`, so they align and
+concat with each other. To combine with objects indexed elsewhere, convert
+first:
+
+```python
+ds = rustytree.to_pandas_indexes(ds)  # reads every lazily indexed coordinate
+```
+
+`to_pandas_indexes` replaces every `LazyIndex` of a Dataset with its
+`PandasIndex` and returns the Dataset unchanged when there is none.
 
 ## Distributed compute (`dask.distributed` / Coiled)
 

@@ -80,6 +80,11 @@ same `xr.open_datatree` / `xr.open_dataset` entry points, same
 timings against `engine="zarr"`) is in
 [`notebooks/klot_demo.ipynb`](notebooks/klot_demo.ipynb).
 
+Pass `lazy_indexes=True` to open without reading any dimension coordinate:
+each index then reads its coordinate on first use (see
+[`docs/usage.md`](docs/usage.md#lazy-indexes-lazy_indexestrue) for the
+alignment limitation and `rustytree.to_pandas_indexes`).
+
 ## Quick start
 
 `rustytree` is a Rust extension built via [maturin](https://www.maturin.rs/);

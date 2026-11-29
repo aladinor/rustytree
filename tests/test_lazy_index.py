@@ -1,0 +1,424 @@
+"""`lazy_indexes=True`: indexes that read their coordinate on first use (#103).
+
+The default open pre-fetches every 1-D self-named coordinate and xarray builds
+a `PandasIndex` for each. With `lazy_indexes=True` the open reads no
+coordinate: each dimension coordinate gets a `LazyIndex`, which reads its
+coordinate the first time an operation needs real index values.
+
+The `x` coordinate of `multilevel_zarr_store` (4 float64 values at the root,
+inherited by `volume_a` and its sweeps) shows up in `track_raw_indexing_calls`
+as shape `(4,)`.
+"""
+
+from __future__ import annotations
+
+import copy
+import pickle
+from pathlib import Path
+from typing import Any
+
+import icechunk
+import numpy as np
+import pytest
+import xarray as xr
+import zarr
+from xarray.indexes import PandasIndex
+
+import rustytree
+from rustytree import LazyIndex, to_pandas_indexes
+from rustytree import _rustytree
+from rustytree.backend import RustytreeBackendEntrypoint
+
+X_SHAPE = (4,)
+AZIMUTH_SHAPE = (8,)
+
+
+def _reads(touched: list[tuple], shape: tuple[int, ...]) -> list[tuple]:
+    """Lazy-backend reads of arrays with ``shape``."""
+    return [t for t in touched if t[0] == shape]
+
+
+def _open_lazy(store: Path) -> xr.DataTree:
+    """Open ``store`` with ``lazy_indexes=True``."""
+    return xr.open_datatree(str(store), engine="rustytree", lazy_indexes=True)
+
+
+def _open_default(store: Path) -> xr.DataTree:
+    """Open ``store`` with the default (eager) indexes."""
+    return xr.open_datatree(str(store), engine="rustytree")
+
+
+@pytest.fixture
+def two_coord_store(multilevel_zarr_store: Path) -> Path:
+    """`multilevel_zarr_store` plus an `azimuth` dimension coordinate (8 float64
+    values) on `/volume_a/sweep_0`, so a test can tell which coordinate a
+    `.sel` reads."""
+    sweep = zarr.open_group(str(multilevel_zarr_store), path="volume_a/sweep_0", mode="r+")
+    sweep.create_array(
+        "azimuth",
+        shape=AZIMUTH_SHAPE,
+        dtype="float64",
+        chunks=AZIMUTH_SHAPE,
+        dimension_names=("azimuth",),
+    )[:] = np.arange(0.0, 360.0, 45.0)
+    return multilevel_zarr_store
+
+
+# -- keyword plumbing ----------------------------------------------------------
+
+
+@pytest.fixture
+def rust_open_kwargs(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    """Record the keyword arguments of every Rust `open_datatree` call."""
+    calls: list[dict] = []
+    original = _rustytree.open_datatree
+
+    def spy(source: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(_rustytree, "open_datatree", spy)
+    return calls
+
+
+def test_eager_coords_is_passed_only_for_lazy_indexes(
+    multilevel_zarr_store: Path, rust_open_kwargs: list[dict]
+) -> None:
+    _open_default(multilevel_zarr_store)
+    xr.open_dataset(str(multilevel_zarr_store), engine="rustytree")
+    assert rust_open_kwargs and all("eager_coords" not in kw for kw in rust_open_kwargs)
+
+    rust_open_kwargs.clear()
+    _open_lazy(multilevel_zarr_store)
+    xr.open_dataset(str(multilevel_zarr_store), engine="rustytree", lazy_indexes=True)
+    xr.open_datatree(
+        str(multilevel_zarr_store), engine="rustytree", group="volume_a", lazy_indexes=True
+    )
+    # Subtree open: one walk plus one ancestor open of "/".
+    assert len(rust_open_kwargs) == 4
+    assert all(kw["eager_coords"] is False for kw in rust_open_kwargs)
+
+
+def test_lazy_indexes_is_a_declared_parameter() -> None:
+    assert "lazy_indexes" in RustytreeBackendEntrypoint.open_dataset_parameters
+    assert "eager_coords" not in RustytreeBackendEntrypoint.open_dataset_parameters
+
+
+def test_exports() -> None:
+    assert rustytree.LazyIndex is LazyIndex
+    assert rustytree.to_pandas_indexes is to_pandas_indexes
+    assert {"LazyIndex", "to_pandas_indexes"} <= set(rustytree.__all__)
+
+
+# -- AC 1: the default open is unchanged ----------------------------------------
+
+
+def test_default_open_builds_pandas_indexes(multilevel_zarr_store: Path) -> None:
+    dt = _open_default(multilevel_zarr_store)
+    assert type(dt.to_dataset().xindexes["x"]) is PandasIndex
+    assert type(dt["volume_a"].to_dataset().xindexes["x"]) is PandasIndex
+    ds = xr.open_dataset(str(multilevel_zarr_store), engine="rustytree")
+    assert type(ds.xindexes["x"]) is PandasIndex
+
+
+# -- AC 2: opening, repr and isel read nothing ----------------------------------
+
+
+def test_lazy_open_repr_and_isel_read_no_coordinate(
+    two_coord_store: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    dt = _open_lazy(two_coord_store)
+
+    dim_coords = 0
+    for node in dt.subtree:
+        ds = node.to_dataset()
+        for name, coord in ds.coords.items():
+            if coord.dims == (name,):
+                dim_coords += 1
+                assert isinstance(ds.xindexes[name], LazyIndex)
+                assert not ds.xindexes[name].loaded
+    assert dim_coords == 5  # x at all four nodes, azimuth on sweep_0
+
+    repr(dt)
+    dt._repr_html_()
+    ds = dt["volume_a/sweep_0"].to_dataset()
+    repr(ds)
+    ds.isel(x=slice(1, 3), azimuth=slice(0, 4))
+
+    assert not any(index.loaded for index in ds.xindexes.values())
+    assert track_raw_indexing_calls == []
+
+
+# -- AC 3: sel matches the default open and reads once --------------------------
+
+
+@pytest.mark.parametrize(
+    ("indexers", "kwargs"),
+    [
+        ({"x": 2.0}, {}),
+        ({"x": 2.2}, {"method": "nearest"}),
+        ({"x": slice(1.0, 3.0)}, {}),
+    ],
+    ids=["exact", "nearest", "slice"],
+)
+def test_sel_matches_default_and_reads_only_the_selected_coordinate(
+    two_coord_store: Path,
+    track_raw_indexing_calls: list[tuple],
+    indexers: dict,
+    kwargs: dict,
+) -> None:
+    expected = _open_default(two_coord_store)["volume_a/sweep_0"].to_dataset()
+    track_raw_indexing_calls.clear()
+
+    ds = _open_lazy(two_coord_store)["volume_a/sweep_0"].to_dataset()
+    got = ds.sel(indexers, **kwargs)
+
+    # Checked before the comparison below, which reads every variable.
+    assert ds.xindexes["x"].loaded
+    assert not ds.xindexes["azimuth"].loaded
+    assert track_raw_indexing_calls == [(X_SHAPE, np.dtype("float64"))]
+    xr.testing.assert_equal(got, expected.sel(indexers, **kwargs))
+
+
+def test_repeated_sel_reads_no_further_coordinate(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    dt = _open_lazy(multilevel_zarr_store)
+    ds = dt["volume_a"].to_dataset()
+    ds.sel(x=2.0)
+    reads = len(track_raw_indexing_calls)
+    assert reads == 1
+
+    ds.sel(x=1.0)
+    ds.sel(x=2.2, method="nearest")
+    ds.sel(x=slice(1.0, 3.0))
+    # The parent shares the index, so it does not read again either.
+    dt.to_dataset().sel(x=3.0)
+    # The Dataset's coordinate and the index share one cached read.
+    ds["x"].values
+    ds["x"].values
+    assert len(track_raw_indexing_calls) == reads
+
+
+# -- AC 4: isel slices the labels and keeps or drops the index ------------------
+
+
+def test_isel_slices_labels_without_loading(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    ds = _open_lazy(multilevel_zarr_store).to_dataset()
+
+    sliced = ds.isel(x=slice(1, 3))
+    assert isinstance(sliced.xindexes["x"], LazyIndex)
+    assert not sliced.xindexes["x"].loaded
+    assert track_raw_indexing_calls == []
+    # Regression: returning the pre-selection variables gave all 4 labels.
+    np.testing.assert_array_equal(sliced["x"].values, [1.0, 2.0])
+    assert not sliced.xindexes["x"].loaded
+
+    assert "x" not in ds.isel(x=0).xindexes
+    assert "x" not in ds.isel(x=xr.Variable((), 0)).xindexes
+
+
+def test_isel_with_array_indexers(multilevel_zarr_store: Path) -> None:
+    ds = _open_lazy(multilevel_zarr_store).to_dataset()
+
+    picked = ds.isel(x=[0, 3])
+    assert isinstance(picked.xindexes["x"], LazyIndex)
+    np.testing.assert_array_equal(picked["x"].values, [0.0, 3.0])
+
+    redim = ds.isel(x=xr.Variable("y", [0, 1]))
+    assert "x" not in redim.xindexes
+
+
+def test_isel_after_load_returns_a_loaded_lazy_index(multilevel_zarr_store: Path) -> None:
+    ds = _open_lazy(multilevel_zarr_store).to_dataset()
+    ds.sel(x=1.0)
+    sliced = ds.isel(x=slice(2, 4))
+    assert type(sliced.xindexes["x"]) is LazyIndex
+    assert sliced.xindexes["x"].loaded
+    np.testing.assert_array_equal(sliced["x"].values, [2.0, 3.0])
+
+
+# -- AC 5: an inherited coordinate shares one index -----------------------------
+
+
+def test_inherited_coordinate_is_one_index_object(multilevel_zarr_store: Path) -> None:
+    dt = _open_lazy(multilevel_zarr_store)
+    root_index = dt.to_dataset().xindexes["x"]
+    assert dt["volume_a"].to_dataset().xindexes["x"] is root_index
+    assert dt["volume_a/sweep_0"].to_dataset().xindexes["x"] is root_index
+    assert dt["volume_a/sweep_1"].to_dataset().xindexes["x"] is root_index
+
+
+# -- AC 6: objects derived from one lazy open align and concat ------------------
+
+
+def test_objects_from_one_lazy_open_align_and_concat(multilevel_zarr_store: Path) -> None:
+    lazy = _open_lazy(multilevel_zarr_store)["volume_a"].to_dataset()
+    default = _open_default(multilevel_zarr_store)["volume_a"].to_dataset()
+
+    before = lazy.isel(x=slice(0, 3))  # sliced while x is unread
+    lazy.sel(x=2.0)
+    after = lazy.isel(x=slice(1, 4))  # sliced after x was read
+    assert not before.xindexes["x"].loaded
+    assert after.xindexes["x"].loaded
+
+    left, right = xr.align(before, after, join="inner")
+    assert type(left.xindexes["x"]) is LazyIndex
+    np.testing.assert_array_equal(left["x"].values, [1.0, 2.0])
+    np.testing.assert_array_equal(right["temp"].values, [1.0, 2.0])
+
+    outer, _ = xr.align(before, after, join="outer")
+    np.testing.assert_array_equal(outer["x"].values, default["x"].values)
+
+    stacked = xr.concat([before.isel(x=slice(0, 1)), after], dim="x")
+    assert type(stacked.xindexes["x"]) is LazyIndex
+    xr.testing.assert_equal(stacked, default)
+
+    total = before + after
+    np.testing.assert_array_equal(total["temp"].values, [2.0, 4.0])
+
+
+# -- AC 7: mixing with PandasIndex objects, and the way out ---------------------
+
+
+def test_mixed_alignment_limitation_and_to_pandas_indexes(multilevel_zarr_store: Path) -> None:
+    lazy = _open_lazy(multilevel_zarr_store)["volume_a"].to_dataset()
+    default = _open_default(multilevel_zarr_store)["volume_a"].to_dataset()
+
+    # Equal labels align across index types; a needed join does not.
+    xr.align(lazy, default, join="exact")
+    xr.align(lazy, default, join="inner")
+    with pytest.raises(xr.AlignmentError, match="conflicting indexes"):
+        xr.align(lazy, default.isel(x=slice(1, 4)), join="inner")
+    assert lazy.equals(default)
+    assert not lazy.identical(default)
+
+    converted = to_pandas_indexes(lazy)
+    assert type(converted.xindexes["x"]) is PandasIndex
+    assert converted.identical(default)
+    left, right = xr.align(converted, default.isel(x=slice(1, 4)), join="inner")
+    np.testing.assert_array_equal(left["x"].values, [1.0, 2.0, 3.0])
+    xr.testing.assert_identical(left, right)
+
+
+def test_to_pandas_indexes_keeps_attrs_and_passes_through(multilevel_zarr_store: Path) -> None:
+    lazy = _open_lazy(multilevel_zarr_store).to_dataset()
+    lazy["x"].attrs["units"] = "km"
+    converted = to_pandas_indexes(lazy)
+    assert converted["x"].attrs == {"units": "km"}
+
+    default = _open_default(multilevel_zarr_store).to_dataset()
+    assert to_pandas_indexes(default) is default
+
+
+# -- AC 8: open_dataset and a literal group= subtree open -----------------------
+
+
+def test_open_dataset_with_lazy_indexes(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    ds = xr.open_dataset(str(multilevel_zarr_store), engine="rustytree", lazy_indexes=True)
+    assert isinstance(ds.xindexes["x"], LazyIndex)
+    assert not ds.xindexes["x"].loaded
+    assert track_raw_indexing_calls == []
+    assert float(ds.sel(x=3.0)["x"]) == 3.0
+
+
+def test_group_subtree_open_with_lazy_indexes(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    expected = _open_default(multilevel_zarr_store)["volume_a"].to_dataset(inherit="all_coords")
+    track_raw_indexing_calls.clear()
+
+    dt = xr.open_datatree(
+        str(multilevel_zarr_store), engine="rustytree", group="volume_a", lazy_indexes=True
+    )
+    root = dt.to_dataset()
+    index = root.xindexes["x"]
+    assert isinstance(index, LazyIndex)
+    assert not index.loaded
+    assert dt["sweep_0"].to_dataset().xindexes["x"] is index
+    assert track_raw_indexing_calls == []
+
+    xr.testing.assert_equal(root.sel(x=2.0), expected.sel(x=2.0))
+    assert index.loaded
+
+
+# -- AC 9: pickle --------------------------------------------------------------
+
+
+def test_lazy_dataset_from_icechunk_survives_pickle(multilevel_icechunk_repo: Path) -> None:
+    storage = icechunk.local_filesystem_storage(str(multilevel_icechunk_repo))
+    store = icechunk.Repository.open(storage).readonly_session("main").store
+    ds = xr.open_datatree(store, engine="rustytree", lazy_indexes=True)["volume_a"].to_dataset()
+
+    revived = pickle.loads(pickle.dumps(ds))
+    assert isinstance(revived.xindexes["x"], LazyIndex)
+    assert not revived.xindexes["x"].loaded
+    np.testing.assert_array_equal(revived.sel(x=2.0)["temp"].values, 2.0)
+
+    # A loaded index pickles too.
+    ds.sel(x=1.0)
+    revived = pickle.loads(pickle.dumps(ds))
+    assert revived.xindexes["x"].loaded
+    np.testing.assert_array_equal(revived.sel(x=3.0)["temp"].values, 3.0)
+
+
+# -- rule 6: the index methods themselves ---------------------------------------
+
+
+def _lazy_x_index(store: Path) -> LazyIndex:
+    """The unloaded root `x` index of a fresh lazy open of ``store``."""
+    return _open_lazy(store).to_dataset().xindexes["x"]
+
+
+def test_non_reading_methods(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    index = _lazy_x_index(multilevel_zarr_store)
+
+    assert index.copy() is index
+    assert index.copy(deep=True) is index
+    assert copy.copy(index) is index
+    assert copy.deepcopy(index) is index
+    assert index.rename({}, {}) is index
+    assert index.rename({"other": "y"}, {"other": "y"}) is index
+    assert index.equals(index)
+    assert "not loaded" in repr(index)
+    assert "not loaded" in index._repr_inline_(80)
+    (var,) = index.create_variables().values()
+    assert var.dims == ("x",)
+    assert not index.loaded
+    assert track_raw_indexing_calls == []
+
+
+def test_index_returning_methods_return_lazy_indexes(multilevel_zarr_store: Path) -> None:
+    index = _lazy_x_index(multilevel_zarr_store)
+    other = _lazy_x_index(multilevel_zarr_store)
+    pandas = _open_default(multilevel_zarr_store).to_dataset().xindexes["x"]
+
+    results = {
+        "rename": index.rename({"x": "y"}, {"x": "y"}),
+        "join": index.join(other, how="outer"),
+        "roll": index.roll({"x": 1}),
+        "getitem": index[1:3],
+        "isel": index.isel({"x": slice(0, 2)}),
+        "concat": LazyIndex.concat([index, other], "x"),
+    }
+    for name, result in results.items():
+        assert type(result) is LazyIndex, name
+        assert result.loaded, name
+
+    assert results["rename"].to_pandas_index().name == "y"
+    np.testing.assert_array_equal(results["roll"].to_pandas_index(), [3.0, 0.0, 1.0, 2.0])
+    np.testing.assert_array_equal(results["getitem"].to_pandas_index(), [1.0, 2.0])
+    assert len(results["concat"].to_pandas_index()) == 8
+
+    assert index.equals(other)
+    assert index.equals(pandas)
+    assert index.equals(pandas, exclude=frozenset())
+    assert not index.equals(results["getitem"])
+    assert not index.equals(object())  # type: ignore[arg-type]
+    assert index.reindex_like(pandas)["x"].tolist() == [0, 1, 2, 3]
