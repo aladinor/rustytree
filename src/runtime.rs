@@ -18,6 +18,7 @@
 //! runtime survive fork (rebuild-on-PID-change + route `read_subset` through
 //! `handle()` instead of a cached `Handle`) is tracked as a follow-up.
 
+use std::io::Write;
 use std::sync::OnceLock;
 use std::time::Instant;
 use tokio::runtime::{Builder, Runtime};
@@ -55,9 +56,15 @@ fn timing_enabled() -> bool {
 /// The line reads `[rustytree timing] <label>: <seconds>s`, with the time
 /// elapsed since `start` to three decimals. Opt-in instrumentation for the
 /// open-path work under issue #98; prints nothing when the variable is unset.
+///
+/// A failed write (stderr closed, or a pipe whose reader has gone) is
+/// ignored on purpose: unlike `eprintln!`, which panics on a write error,
+/// a diagnostic line that cannot be written must never fail the open it
+/// measures.
 pub(crate) fn timing(label: &str, start: Instant) {
     if timing_enabled() {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr().lock(),
             "[rustytree timing] {label}: {:.3}s",
             start.elapsed().as_secs_f64()
         );
@@ -82,12 +89,5 @@ mod tests {
     fn handle_runs_a_future() {
         let value = handle().block_on(async { 42_u32 });
         assert_eq!(value, 42);
-    }
-
-    #[test]
-    fn timing_enabled_is_stable_across_calls() {
-        // The flag is read once; later calls must agree with the first.
-        assert_eq!(timing_enabled(), timing_enabled());
-        timing("unit test span", Instant::now());
     }
 }

@@ -16,6 +16,17 @@ from pathlib import Path
 import pytest
 
 PREFIX = "[rustytree timing] "
+BENCHMARK_OPTIONS = (
+    "--bucket",
+    "--prefix",
+    "--region",
+    "--anonymous",
+    "--endpoint-url",
+    "--branch",
+    "--repeats",
+    "--mode",
+    "no-indexes",
+)
 ICECHUNK_SPANS = ["session build", "walk (metadata)", "eager phase", "marshal"]
 VANILLA_SPANS = ["walk (metadata)", "eager phase", "marshal"]
 
@@ -26,6 +37,8 @@ BENCHMARK = REPO_ROOT / "benchmarks" / "open_store.py"
 # `bytes` input) or "vanilla" (open a vanilla Zarr v3 store by path).
 OPEN_SNIPPET = """
 import sys
+
+import numpy as np
 import xarray as xr
 
 kind, path = sys.argv[1], sys.argv[2]
@@ -38,6 +51,20 @@ else:
     source = path
 tree = xr.open_datatree(source, engine="rustytree")
 assert "/" in tree.groups
+np.testing.assert_array_equal(tree["temp"].values, np.arange(12.0).reshape(4, 3))
+print("ok")
+"""
+
+# The variable is unset when the child starts; it is set after the first
+# open, so the cached flag must keep the second open silent.
+READ_ONCE_SNIPPET = """
+import os
+import sys
+import xarray as xr
+
+xr.open_datatree(sys.argv[1], engine="rustytree")
+os.environ["RUSTYTREE_TIMING"] = "1"
+xr.open_datatree(sys.argv[1], engine="rustytree")
 """
 
 
@@ -58,19 +85,36 @@ def _open_in_subprocess(kind: str, path: Path, *, timing: bool) -> str:
     str
         The child's stderr.
     """
-    env = {k: v for k, v in os.environ.items() if k != "RUSTYTREE_TIMING"}
-    if timing:
-        env["RUSTYTREE_TIMING"] = "1"
     result = subprocess.run(
         [sys.executable, "-c", OPEN_SNIPPET, kind, str(path)],
         capture_output=True,
         text=True,
-        env=env,
+        env=_child_env(timing=timing),
         timeout=120,
         check=False,
     )
     assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok", result.stdout
     return result.stderr
+
+
+def _child_env(*, timing: bool) -> dict[str, str]:
+    """Return this process's environment with ``RUSTYTREE_TIMING`` set or removed.
+
+    Parameters
+    ----------
+    timing
+        Whether the child gets ``RUSTYTREE_TIMING=1``.
+
+    Returns
+    -------
+    dict[str, str]
+        The environment for the child process.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "RUSTYTREE_TIMING"}
+    if timing:
+        env["RUSTYTREE_TIMING"] = "1"
+    return env
 
 
 def _span_labels(stderr: str) -> list[str]:
@@ -120,7 +164,42 @@ def test_timing_unset_prints_nothing(
 ) -> None:
     path = request.getfixturevalue(fixture)
     stderr = _open_in_subprocess(kind, path, timing=False)
-    assert "[rustytree timing]" not in stderr
+    assert PREFIX.strip() not in stderr
+
+
+def test_timing_variable_is_read_once(tiny_zarr_store: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", READ_ONCE_SNIPPET, str(tiny_zarr_store)],
+        capture_output=True,
+        text=True,
+        env=_child_env(timing=False),
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert PREFIX.strip() not in result.stderr
+
+
+def test_timing_broken_stderr_does_not_fail_open(tiny_icechunk_repo: Path) -> None:
+    # Point the child's stderr at a pipe whose read end is closed, so every
+    # write to it fails with EPIPE (Python ignores SIGPIPE). The open must
+    # still succeed and return the right data, reported on stdout.
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", OPEN_SNIPPET, "icechunk", str(tiny_icechunk_repo)],
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            text=True,
+            env=_child_env(timing=True),
+            timeout=120,
+            check=False,
+        )
+    finally:
+        os.close(write_fd)
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.strip() == "ok", result.stdout
 
 
 def test_benchmark_help_runs() -> None:
@@ -132,7 +211,5 @@ def test_benchmark_help_runs() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    for option in ("--bucket", "--prefix", "--region", "--anonymous", "--endpoint-url"):
-        assert option in result.stdout
-    for option in ("--branch", "--repeats", "--mode", "no-indexes"):
+    for option in BENCHMARK_OPTIONS:
         assert option in result.stdout
