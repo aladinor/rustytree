@@ -41,14 +41,27 @@ def _reads(touched: list[tuple], shape: tuple[int, ...]) -> list[tuple]:
     return [t for t in touched if t[0] == shape]
 
 
+def _open(store: Path, lazy_indexes: bool, **kwargs: Any) -> xr.DataTree:
+    """Open ``store`` as a DataTree, with or without ``lazy_indexes``."""
+    return xr.open_datatree(str(store), engine="rustytree", lazy_indexes=lazy_indexes, **kwargs)
+
+
 def _open_lazy(store: Path) -> xr.DataTree:
     """Open ``store`` with ``lazy_indexes=True``."""
-    return xr.open_datatree(str(store), engine="rustytree", lazy_indexes=True)
+    return _open(store, True)
 
 
 def _open_default(store: Path) -> xr.DataTree:
     """Open ``store`` with the default (eager) indexes."""
-    return xr.open_datatree(str(store), engine="rustytree")
+    return _open(store, False)
+
+
+def _open_icechunk(repo: Path, lazy_indexes: bool) -> xr.Dataset:
+    """`/volume_a` of a fresh icechunk read-only session of ``repo``."""
+    storage = icechunk.local_filesystem_storage(str(repo))
+    store = icechunk.Repository.open(storage).readonly_session("main").store
+    dt = xr.open_datatree(store, engine="rustytree", lazy_indexes=lazy_indexes)
+    return dt["volume_a"].to_dataset()
 
 
 @pytest.fixture
@@ -264,9 +277,7 @@ def test_stepped_isel_before_the_read_matches_a_default_open(
 ) -> None:
     outcomes = {}
     for lazy_indexes in (False, True):
-        ds = xr.open_datatree(
-            str(multilevel_zarr_store), engine="rustytree", lazy_indexes=lazy_indexes
-        ).to_dataset()
+        ds = _open(multilevel_zarr_store, lazy_indexes).to_dataset()
         sub = ds.isel(x=_STEPS[key])
         first = sub["x"].values[0]
         left, right = xr.align(sub, ds.isel(x=slice(None, None, 2)), join="inner")
@@ -429,9 +440,7 @@ def test_group_subtree_open_with_lazy_indexes(
 
 
 def test_lazy_dataset_from_icechunk_survives_pickle(multilevel_icechunk_repo: Path) -> None:
-    storage = icechunk.local_filesystem_storage(str(multilevel_icechunk_repo))
-    store = icechunk.Repository.open(storage).readonly_session("main").store
-    ds = xr.open_datatree(store, engine="rustytree", lazy_indexes=True)["volume_a"].to_dataset()
+    ds = _open_icechunk(multilevel_icechunk_repo, lazy_indexes=True)
 
     revived = pickle.loads(pickle.dumps(ds))
     assert isinstance(revived.xindexes["x"], LazyIndex)
@@ -577,14 +586,6 @@ def _tree_labels(dt: xr.DataTree) -> dict[str, tuple[list, list]]:
     return {path: _labels(dt[path].to_dataset()) for path in ("/", "volume_a", "volume_a/sweep_1")}
 
 
-def _open_icechunk(repo: Path, lazy_indexes: bool) -> xr.Dataset:
-    """`/volume_a` of a fresh icechunk read-only session of ``repo``."""
-    storage = icechunk.local_filesystem_storage(str(repo))
-    store = icechunk.Repository.open(storage).readonly_session("main").store
-    dt = xr.open_datatree(store, engine="rustytree", lazy_indexes=lazy_indexes)
-    return dt["volume_a"].to_dataset()
-
-
 @pytest.mark.parametrize("write", list(_WRITES))
 @pytest.mark.parametrize("target", list(_WRITE_TARGETS))
 @pytest.mark.parametrize("state", _STATES)
@@ -593,9 +594,7 @@ def test_coordinate_is_read_only_as_on_a_default_open(
 ) -> None:
     outcomes = {}
     for lazy_indexes in (False, True):
-        dt = xr.open_datatree(
-            str(multilevel_zarr_store), engine="rustytree", lazy_indexes=lazy_indexes
-        )
+        dt = _open(multilevel_zarr_store, lazy_indexes)
         ds = dt.to_dataset()
         _prepare(ds, state)
         obj = _WRITE_TARGETS[target](dt, ds)
@@ -643,9 +642,7 @@ def test_write_through_a_derived_selection_matches_a_default_open(
 ) -> None:
     outcomes = {}
     for lazy_indexes in (False, True):
-        ds = xr.open_datatree(
-            str(multilevel_zarr_store), engine="rustytree", lazy_indexes=lazy_indexes
-        ).to_dataset()
+        ds = _open(multilevel_zarr_store, lazy_indexes).to_dataset()
         _prepare(ds, state)
         sub = ds.isel(x=_INDEXERS[indexer])
         raised = _raised(lambda: _WRITES[write](_DERIVED[derived](sub)))
@@ -702,9 +699,7 @@ def test_whole_array_assignment_raises_as_on_a_default_open(
 ) -> None:
     outcomes = {}
     for lazy_indexes in (False, True):
-        dt = xr.open_datatree(
-            str(multilevel_zarr_store), engine="rustytree", lazy_indexes=lazy_indexes
-        )
+        dt = _open(multilevel_zarr_store, lazy_indexes)
         target = dt["volume_a/sweep_0"].to_dataset()
         _prepare(target, state)
         raised = _raised(lambda: _ASSIGNMENTS[assignment](target))
@@ -720,9 +715,7 @@ _CHUNKED = {
     "open_dataset-chunks": lambda store, lazy: xr.open_dataset(
         str(store), engine="rustytree", lazy_indexes=lazy, chunks={}
     ),
-    "Dataset.chunk": lambda store, lazy: (
-        xr.open_datatree(str(store), engine="rustytree", lazy_indexes=lazy).to_dataset().chunk()
-    ),
+    "Dataset.chunk": lambda store, lazy: _open(store, lazy).to_dataset().chunk(),
 }
 
 
@@ -891,12 +884,8 @@ def test_group_open_of_a_child_copy_of_ancestor_coordinate_matches_default(
     path = _dup_coord_store(tmp_path, _CHILD_X[child_x])
 
     def open_child(lazy_indexes: bool) -> xr.Dataset:
-        return xr.open_datatree(
-            str(path),
-            engine="rustytree",
-            group="child",
-            include_ancestor_coords=include_ancestor_coords,
-            lazy_indexes=lazy_indexes,
+        return _open(
+            path, lazy_indexes, group="child", include_ancestor_coords=include_ancestor_coords
         ).to_dataset()
 
     expected = _outcome(lambda: open_child(False))
@@ -925,9 +914,7 @@ def test_dataset_and_tree_opens_of_a_child_copy_of_ancestor_coordinate_match_def
             str(path), engine="rustytree", group="child", lazy_indexes=lazy
         ),
         # DataTree's parent/child check rejects different copies on both opens.
-        "tree": lambda lazy: xr.open_datatree(str(path), engine="rustytree", lazy_indexes=lazy)[
-            "child"
-        ].to_dataset(),
+        "tree": lambda lazy: _open(path, lazy)["child"].to_dataset(),
     }
     for name, open_child in opens.items():
         expected = _outcome(lambda: open_child(False))
@@ -1024,9 +1011,7 @@ def test_dask_indexer_on_a_chunked_open_matches_a_default_open(
 ) -> None:
     outcomes = {}
     for lazy_indexes in (False, True):
-        ds = xr.open_datatree(
-            str(multilevel_zarr_store), engine="rustytree", lazy_indexes=lazy_indexes, chunks={}
-        )["volume_a"].to_dataset()
+        ds = _open(multilevel_zarr_store, lazy_indexes, chunks={})["volume_a"].to_dataset()
         track_raw_indexing_calls.clear()
         try:
             sub = ds.isel(x=_DASK_INDEXERS[indexer]())
