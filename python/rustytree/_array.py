@@ -81,6 +81,7 @@ class RustyBackendArray(BackendArray):
         ranges: list[tuple[int, int]] = []
         post_key: list[slice] = []
         squeeze_axes: list[int] = []
+        stepped = False
         for axis, (entry, dim_size) in enumerate(zip(key, self.shape, strict=True)):
             if isinstance(entry, slice):
                 start, stop, step = entry.indices(dim_size)
@@ -107,6 +108,7 @@ class RustyBackendArray(BackendArray):
                 low, high = sorted((selected[0], selected[-1]))
                 ranges.append((low, high + 1))
                 post_key.append(slice(None, None, step))
+                stepped = True
             else:
                 # Integer index — clamp into a single-element slab and
                 # mark the axis for squeezing.
@@ -120,10 +122,8 @@ class RustyBackendArray(BackendArray):
         flat = self._handle.read_subset(ranges)
         out_shape = tuple(stop - start for start, stop in ranges)
         out = flat.reshape(out_shape)
-        if any(k.step is not None for k in post_key):
-            # Copy rather than keep a strided view, which would pin the whole
-            # covering read (gaps included) in memory for the result's life.
-            out = np.ascontiguousarray(out[tuple(post_key)])
+        if stepped:
+            out = out[tuple(post_key)]
         if squeeze_axes:
             out = out.squeeze(axis=tuple(squeeze_axes))
         # String-like dtypes come back from Rust as an `object` array of Python
@@ -131,4 +131,10 @@ class RustyBackendArray(BackendArray):
         # dtype the read materialises — `StringDType` for `string`, `<U…` for
         # `fixed_length_utf32`. Numeric reads already match `_read_dtype`, so
         # this is a no-op copy-wise for them.
-        return cast_to_read_dtype(out, self._read_dtype)
+        out = cast_to_read_dtype(out, self._read_dtype)
+        if stepped and np.may_share_memory(out, flat):
+            # Still a strided view of the read (every numeric dtype; the string
+            # casts above already built a new buffer): copy it, so the result
+            # does not pin the whole covering read, gaps included, in memory.
+            out = out.copy()
+        return out
