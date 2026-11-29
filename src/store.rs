@@ -24,7 +24,7 @@ use zarrs_storage::AsyncReadableListableStorage;
 
 use crate::error::{Result, RustytreeError};
 use crate::icechunk_store::{
-    IcechunkBundle, bundle_from_session_bytes, looks_like_icechunk_repo, open_local_icechunk,
+    IcechunkBundle, cached_bundle_from_session_bytes, looks_like_icechunk_repo, open_local_icechunk,
 };
 
 /// A serializable recipe for reopening a store on a fresh process — the state
@@ -34,7 +34,8 @@ use crate::icechunk_store::{
 /// v1 covers only the icechunk-session path, and does so as a **pure mirror of
 /// icechunk's own serialization**: we retain the msgpack bytes produced by
 /// `icechunk-python`'s `PySession.as_bytes()` and reopen via
-/// `Session::from_bytes` (through [`bundle_from_session_bytes`]). rustytree adds
+/// `Session::from_bytes` (through
+/// [`crate::icechunk_store::bundle_from_session_bytes`]). rustytree adds
 /// **no** credential handling of its own — icechunk's typed credential enum
 /// rides along inside the bytes exactly as icechunk stores it.
 ///
@@ -65,11 +66,16 @@ pub(crate) enum ReopenSpec {
 /// exactly the same way. Sync today because the only variant
 /// (`bundle_from_session_bytes` → `Session::from_bytes`) is sync; add `async`
 /// back when a variant needs it (e.g. the vanilla-store follow-up).
+///
+/// Icechunk sessions go through the process-wide session cache
+/// ([`cached_bundle_from_session_bytes`]): equal session bytes share one live
+/// session, so a repeat open or a revived array handle skips the snapshot
+/// fetch. `RUSTYTREE_NO_SESSION_CACHE` bypasses the cache.
 pub(crate) fn build_store_from_spec(spec: &ReopenSpec) -> Result<WalkSource> {
     match spec {
-        ReopenSpec::IcechunkSession { bytes } => {
-            Ok(WalkSource::Icechunk(bundle_from_session_bytes(bytes)?))
-        }
+        ReopenSpec::IcechunkSession { bytes } => Ok(WalkSource::Icechunk(
+            cached_bundle_from_session_bytes(bytes)?,
+        )),
     }
 }
 
@@ -217,6 +223,27 @@ mod tests {
             Err(other) => panic!("expected IcechunkSession error, got {other:?}"),
             Ok(_) => panic!("expected error for garbage session bytes"),
         }
+    }
+
+    #[test]
+    fn build_store_from_spec_shares_cached_session_for_equal_bytes() {
+        // The open and the pickle-revive path both go through this seam, so
+        // equal session bytes must yield one live session. The process-wide
+        // cache honours `RUSTYTREE_NO_SESSION_CACHE`; this test never sets it
+        // (the bypass is covered in `icechunk_store`), but follows it if the
+        // environment running the tests does.
+        let (tmp, bytes) = crate::icechunk_store::session_bytes_for_new_repo("store-spec");
+        let spec = ReopenSpec::IcechunkSession { bytes };
+        let session = |spec: &ReopenSpec| match build_store_from_spec(spec) {
+            Ok(WalkSource::Icechunk(bundle)) => bundle.session,
+            Ok(WalkSource::Vanilla(_)) => panic!("expected an icechunk source"),
+            Err(err) => panic!("build_store_from_spec failed: {err:?}"),
+        };
+        let first = session(&spec);
+        let second = session(&spec);
+        let cache_enabled = std::env::var_os("RUSTYTREE_NO_SESSION_CACHE").is_none();
+        assert_eq!(Arc::ptr_eq(&first, &second), cache_enabled);
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]

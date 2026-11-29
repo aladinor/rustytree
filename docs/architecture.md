@@ -121,6 +121,17 @@ plumbing, so there's no separate `_decode.py`.
 - The whole walk is one `runtime.block_on(...)` from the PyO3 boundary;
   the GIL is held only for the final dict marshalling.
 
+- A process-global session cache (`icechunk_store.rs`) keeps up to **8** live
+  icechunk sessions, keyed by the exact session bytes, with least-recently-used
+  eviction. `store::build_store_from_spec` goes through it, so a repeat open of
+  the same `bytes` source and every per-array reopen after unpickling share one
+  `Arc<RwLock<Session>>`: the snapshot is fetched on the first `list_nodes` of a
+  new session and is in memory only for a reused one. The cache is a
+  `std::sync::Mutex` that is never held across `Session::from_bytes` or an
+  `.await`; a poisoned lock is recovered. `RUSTYTREE_NO_SESSION_CACHE` bypasses
+  it and `rustytree.clear_session_cache()` empties it. Like the tokio runtime,
+  cached sessions are not fork-safe.
+
 ## Open path
 
 ```text
@@ -140,11 +151,13 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
    │
    ▼  Rust: runtime.block_on(...)
 1. Build WalkSource:
-     • bytes      → bundle_from_session_bytes (Session::from_bytes)
+     • bytes      → cached_bundle_from_session_bytes (session cache,
+                    else Session::from_bytes)
      • local path → auto-detect icechunk vs vanilla
      • s3:// URL  → vanilla S3 (icechunk-on-S3 requires a Session)
 2. walk::walk_recursive(source, root, max_concurrency, recursive, glob)
-     • Icechunk: in-memory snapshot walk via Session::list_nodes
+     • Icechunk: snapshot walk via Session::list_nodes (fetches the
+       snapshot on a new session; in memory on a cached one)
        (one parse per group from `user_data`)
      • Vanilla: discover_paths (recursive Box::pin + try_join_all),
        gated on a 32-permit semaphore

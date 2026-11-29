@@ -338,9 +338,21 @@ fn json_to_py<'py>(py: Python<'py>, value: &JsonValue) -> PyResult<Bound<'py, Py
     }
 }
 
+/// Drop every live icechunk session held by the process-wide session cache.
+///
+/// Opens of `bytes` sources reuse a cached session for equal session bytes (up
+/// to 8, least recently used evicted first). Call this to release them; the
+/// next open of the same bytes then builds a fresh session. Arrays already
+/// opened keep their own reference to the session alive.
+#[pyfunction]
+fn clear_session_cache() {
+    icechunk_store::clear_session_cache();
+}
+
 #[pymodule(name = "_rustytree")]
 fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open_datatree, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_session_cache, m)?)?;
     // Pickle reconstructor for `ZarrsArrayHandle.__reduce__` (issue #44). Public
     // so `pickle` can import it by name on a dask worker.
     m.add_function(wrap_pyfunction!(array::reopen_array_handle, m)?)?;
