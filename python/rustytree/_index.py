@@ -267,12 +267,10 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
             # Share the labels, and with them the one read (xarray selects
             # the full range internally, in `rolling` for example).
             return self.copy()
-        if func_name == "_oindex_get":
-            selected = array.oindex[indexer]
-        elif func_name == "_vindex_get":
-            selected = array.vindex[indexer]
-        else:
-            selected = array[indexer]
+        # The base pairs `_oindex_get`, `_vindex_get` and `__getitem__` with
+        # outer, vectorized and basic indexers, which is how `apply_indexer`
+        # dispatches; ``func_name`` serves only the base path above.
+        selected = indexing.apply_indexer(array, indexer)
         if len(selected.shape) == 1:
             return type(self)(_LazyLabels(selected, selected.shape), self._dtype)
         # A scalar becomes a plain Variable (`_finalize_indexing_result`):
