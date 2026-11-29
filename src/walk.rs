@@ -183,6 +183,7 @@ pub(crate) async fn walk_recursive(
             walk_via_zarrs(&store, root_path, &semaphore, recursive, glob).await?
         }
     };
+    crate::runtime::timing("walk (metadata)", walk_start);
 
     // Phase C: eager-fetch values for vars that xarray's per-node CF
     // decoders + Index construction will read anyway (1-D self-named
@@ -190,7 +191,6 @@ pub(crate) async fn walk_recursive(
     // hundreds of serialised lazy-backend reads into one bounded
     // `try_join_all` against the same tokio runtime. See
     // `should_eager_fetch` for the predicate.
-    crate::runtime::timing("walk (metadata)", walk_start);
     let eager_start = Instant::now();
     eager_phase(&semaphore, &mut nodes, eager_coords).await?;
     crate::runtime::timing("eager phase", eager_start);
