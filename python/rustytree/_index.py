@@ -148,11 +148,13 @@ class _LazyLabels:
 def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     """Whether selecting ``key`` from unread labels has to read them first.
 
-    Two kinds of key cannot stay lazy. A multi-dimensional (vectorized) key
+    Three kinds of key cannot stay lazy. A multi-dimensional (vectorized) key
     leaves the `IndexVariable`. A slice with a step other than 1 or -1 is one
     the backend cannot read yet (issue #110): xarray hands it a stepped slice,
-    while it turns a step of -1 into a unit-step read reversed in memory.
-    Such a key reads the whole coordinate (the shared read) and slices it in
+    while it turns a step of -1 into a unit-step read reversed in memory. A
+    dask (or other non-numpy) array cannot index the backend array; a
+    default open indexes its in-memory labels with it, which computes it.
+    Such a key reads the whole coordinate (the shared read) and indexes it in
     memory, as a default open does.
 
     Parameters
@@ -165,10 +167,16 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     bool
         True when the selection must read the labels.
     """
-    return any(
-        getattr(k, "ndim", 0) > 1 or (isinstance(k, slice) and k.step not in (None, 1, -1))
-        for k in key
-    )
+    for k in key:
+        if isinstance(k, slice):
+            if k.step not in (None, 1, -1):
+                return True
+        elif isinstance(k, np.ndarray):
+            if k.ndim > 1:
+                return True
+        elif not isinstance(k, (int, np.integer)):
+            return True
+    return False
 
 
 class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):

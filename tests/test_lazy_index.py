@@ -18,6 +18,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import dask.array as da
 import dask.base
 import icechunk
 import numpy as np
@@ -1002,6 +1003,49 @@ def test_chunked_open_reads_no_coordinate(
     repr(ds)
     assert not ds.xindexes["x"].loaded
     assert track_raw_indexing_calls == []
+
+
+# A dask indexer cannot index the backend array: like a default open, which
+# indexes its in-memory labels with it, the lazy open reads the coordinate.
+_DASK_INDEXERS = {
+    "int-dataarray": lambda: xr.DataArray(da.from_array(np.array([0, 2, 3])), dims="x"),
+    "int-variable": lambda: xr.Variable("x", da.from_array(np.array([3, 1]))),
+    "int-array": lambda: da.from_array(np.array([1, 2])),
+    "int-other-dim": lambda: xr.DataArray(da.from_array(np.array([0, 2])), dims="y"),
+    "bool-dataarray": lambda: xr.DataArray(
+        da.from_array(np.array([True, False, True, True])), dims="x"
+    ),
+}
+
+
+@pytest.mark.parametrize("indexer", list(_DASK_INDEXERS))
+def test_dask_indexer_on_a_chunked_open_matches_a_default_open(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple], indexer: str
+) -> None:
+    outcomes = {}
+    for lazy_indexes in (False, True):
+        ds = xr.open_datatree(
+            str(multilevel_zarr_store), engine="rustytree", lazy_indexes=lazy_indexes, chunks={}
+        )["volume_a"].to_dataset()
+        track_raw_indexing_calls.clear()
+        try:
+            sub = ds.isel(x=_DASK_INDEXERS[indexer]())
+        except Exception as exc:  # noqa: BLE001 - the type is compared with a default open
+            outcomes[lazy_indexes] = type(exc)
+            continue
+        if lazy_indexes:
+            # The selection read `x` once; the index, if kept, is built from it.
+            assert _reads(track_raw_indexing_calls, X_SHAPE) == [(X_SHAPE, np.dtype("float64"))]
+            assert "x" not in sub.xindexes or sub.xindexes["x"].loaded
+        outcomes[lazy_indexes] = (
+            sub["x"].values.tolist(),
+            sub["temp"].values.tolist(),
+            "x" in sub.xindexes and sub.sel(x=sub["x"].values[0])["temp"].values.item(),
+        )
+
+    assert outcomes[True] == outcomes[False]
+    # xarray refuses a boolean dask indexer on both opens.
+    assert (outcomes[True] is KeyError) == (indexer == "bool-dataarray")
 
 
 @pytest.mark.parametrize("protocol", [4, 5])
