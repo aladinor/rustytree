@@ -13,11 +13,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
-- `test_empty_fancy_index_matches_zarr_engine` is expected to fail only on
-  xarray older than 2026.9.0 ([#100]). xarray 2026.9.0 handles an empty fancy
-  index (`isel(n=[])`, all-False masks) at `IndexingSupport.BASIC`, so on that
-  version the test passed unexpectedly; the marker is now conditional on the
-  installed xarray version and the test is a real check on 2026.9.0 and newer.
+- The minimum supported xarray is now 2026.9.0, up from 2024.10 ([#100]).
+  xarray 2026.9.0 handles an empty fancy index (`isel(n=[])`, all-False
+  masks) at `IndexingSupport.BASIC`, so `engine="rustytree"` now matches
+  `engine="zarr"` for those selections. `test_empty_fancy_index_matches_zarr_engine`
+  was an expected failure tracking that divergence and is now a normal test.
 
 ## [0.5.3] - 2026-11-16
 
