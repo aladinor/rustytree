@@ -208,16 +208,18 @@ RUSTYTREE_TIMING=1 python my_open_script.py
 
 | Span | What it covers |
 | --- | --- |
-| `session build` | Rebuilding the icechunk session (only for a `session.store` input; no network I/O) |
-| `walk (metadata)` | The metadata walk over every group and array |
-| `eager phase` | The parallel pre-fetch of the coordinate values xarray reads at open |
+| `session build` | Rebuilding the icechunk session (only for an icechunk `Session` or `session.store` input; no network I/O) |
+| `walk (metadata)` | The metadata walk over the groups and arrays being opened |
+| `eager phase` | The parallel pre-fetch of the small values xarray reads at open (self-named 1-D coordinates and `object`-dtype scalars) |
 | `marshal` | Converting the walk result into Python objects |
 
-The variable is read once per process, at the first open; changing it
-later in the same process has no effect. When it is unset nothing is
-printed and opens behave as before. An `open_datatree(group=...)` subtree
-open also opens each ancestor group, and each of those prints its own
-spans. `benchmarks/open_store.py` times repeated opens of a
+The variable is read once per process, the first time an open reaches a
+span, and cached; changing it later in the same process has no effect.
+A line that cannot be written (stderr closed or a broken pipe) is
+dropped and never fails the open. When the variable is unset nothing
+is printed and opens behave as before. An `open_datatree(group=...)` subtree
+open also opens each ancestor group (unless `include_ancestor_coords=False`),
+and each of those prints its own spans. `benchmarks/open_store.py` times repeated opens of a
 store on S3; see `benchmarks/README.md`.
 
 ## Run the test suite

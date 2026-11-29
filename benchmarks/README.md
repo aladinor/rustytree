@@ -31,8 +31,8 @@ With `RUSTYTREE_TIMING=1` each open prints four spans:
 | Span | What it covers |
 | --- | --- |
 | `session build` | Rebuilding the icechunk session from the bytes `session.store` hands over (no network I/O; fetches land in the later spans) |
-| `walk (metadata)` | The metadata walk over every group and array |
-| `eager phase` | The parallel pre-fetch of the coordinate values xarray reads at open |
+| `walk (metadata)` | The metadata walk over the groups and arrays being opened |
+| `eager phase` | The parallel pre-fetch of the small values xarray reads at open (self-named 1-D coordinates and `object`-dtype scalars) |
 | `marshal` | Converting the walk result into Python objects |
 
 The rest of an open time (open time minus the four spans) is xarray building
@@ -43,5 +43,7 @@ the `DataTree`: decoding, index construction, and the backend's Python code.
 Results depend on the network path to the bucket. A VPN or a home link can
 dominate every span that touches S3, so compare runs made from the same
 machine and network, and say which one you used when you report numbers.
-The first open of a run is cold; later opens in the same process reuse
-connections and caches.
+The first open of a process is the cold one: it also pays one-off process
+costs such as starting rustytree's runtime. Whether later opens in the same
+process are warmer depends on the rustytree version and its session cache,
+so report every open time rather than only the first or only the later ones.
