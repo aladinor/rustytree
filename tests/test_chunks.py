@@ -101,13 +101,20 @@ def test_chunks_empty_round_trips_values(chunked_zarr_store: Path) -> None:
 
 # ---- empty selections (issue #65) ----
 
+#: Values of the 2-D ragged arrays `g` (float64) and `s` (vlen `string`) in
+#: `ragged_zarr_store`: shape (7, 5) over chunks (3, 2), so both axes are
+#: ragged and multi-chunk.
+_RAGGED_G = np.arange(35, dtype=np.float64).reshape(7, 5)
+_RAGGED_S = np.array([[f"r{i}c{j}" for j in range(5)] for i in range(7)], dtype=object)
+
 
 @pytest.fixture(scope="module")
 def ragged_zarr_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Store whose shape is NOT a multiple of its chunk shape.
 
     The ragged final chunk is what made an empty read at the very end of
-    the array panic rather than merely return the wrong length.
+    the array panic rather than merely return the wrong length. The
+    stepped-selection tests (issue #110) use `g` and `s`.
     """
     path = tmp_path_factory.mktemp("ragged") / "ragged.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
@@ -123,10 +130,10 @@ def ragged_zarr_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "c", shape=(5, 4, 3), dtype="float32", chunks=(2, 3, 2), dimension_names=("z", "cy", "cx")
     )
     c[:] = np.arange(60, dtype=np.float32).reshape(5, 4, 3)
-    g = root.create_array(
-        "g", shape=(7, 5), dtype="float64", chunks=(3, 2), dimension_names=("y", "x")
-    )
-    g[:] = np.arange(35, dtype=np.float64).reshape(7, 5)
+    for name, dtype, values in (("g", "float64", _RAGGED_G), ("s", "string", _RAGGED_S)):
+        root.create_array(
+            name, shape=(7, 5), dtype=dtype, chunks=(3, 2), dimension_names=("y", "x")
+        )[:] = values
     return path
 
 
@@ -235,18 +242,12 @@ def test_empty_fancy_index_matches_zarr_engine(ragged_zarr_store: Path) -> None:
 
 # ---- stepped selections (issue #110) ----
 
-#: Shape and chunking of the stepped-selection fixture: both axes ragged and
-#: multi-chunk, so a covering read spans several chunks on either axis.
-_STEP_SHAPE = (7, 5)
-_STEP_CHUNKS = (3, 2)
-_STEP_FLOAT = np.arange(35, dtype=np.float64).reshape(_STEP_SHAPE)
-_STEP_STR = np.array(
-    [[f"r{i}c{j}" for j in range(_STEP_SHAPE[1])] for i in range(_STEP_SHAPE[0])], dtype=object
-)
-
 #: Stepped slices for the acceptance criteria: steps 2, 3, -1, -2 and a step
 #: larger than either dimension, with and without explicit start and stop,
-#: plus a positive-step empty one.
+#: plus a positive-step empty one. The empty one starts inside a chunk on
+#: both axes so that it reaches the backend on a `chunks={}` open too: there
+#: an empty slice starting on a chunk boundary or at the end of the axis is
+#: answered by dask without a backend call.
 _STEPPED_SLICES = [
     slice(None, None, 2),
     slice(None, None, 3),
@@ -258,7 +259,7 @@ _STEPPED_SLICES = [
     slice(5, 0, -2),
     slice(-2, None, -3),
     slice(1, None, 3),
-    slice(5, 0, 2),  # empty
+    slice(1, 0, 2),  # empty
 ]
 
 #: Negative-step empty slices. Only reachable by calling
@@ -271,37 +272,25 @@ _EMPTY_NEGATIVE_SLICES = [slice(0, 5, -2), slice(2, 2, -1)]
 def _placements(sl: slice) -> list[dict[str, slice | int]]:
     """`sl` on the first axis, on the later axis, and each combined with an
     integer indexer on the other axis."""
-    return [{"t": sl}, {"x": sl}, {"t": sl, "x": 1}, {"t": 2, "x": sl}]
-
-
-@pytest.fixture(scope="module")
-def stepped_zarr_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A float and a vlen-`string` variable over the same ragged 2-D grid."""
-    path = tmp_path_factory.mktemp("stepped") / "stepped.zarr"
-    root = zarr.create_group(store=str(path), zarr_format=3)
-    for name, dtype, values in (("v", "float64", _STEP_FLOAT), ("s", "string", _STEP_STR)):
-        root.create_array(
-            name, shape=_STEP_SHAPE, dtype=dtype, chunks=_STEP_CHUNKS, dimension_names=("t", "x")
-        )[:] = values
-    return path
+    return [{"y": sl}, {"x": sl}, {"y": sl, "x": 1}, {"y": 2, "x": sl}]
 
 
 @pytest.mark.parametrize("chunks", [None, {}], ids=["lazy", "chunks={}"])
-@pytest.mark.parametrize("var", ["v", "s"])
+@pytest.mark.parametrize("var", ["g", "s"])
 @pytest.mark.parametrize(
     "sel",
     [p for sl in _STEPPED_SLICES for p in _placements(sl)],
     ids=lambda sel: ",".join(f"{k}={v}" for k, v in sel.items()),
 )
 def test_stepped_selection_matches_zarr_engine(
-    stepped_zarr_store: Path, var: str, sel: dict, chunks: dict | None
+    ragged_zarr_store: Path, var: str, sel: dict, chunks: dict | None
 ) -> None:
     """`isel` with a non-unit step returns what `engine="zarr"` returns
     (values, shape and dtype), on a default and on a `chunks={}` open."""
     if chunks is not None:
         pytest.importorskip("dask")
-    rusty = xr.open_dataset(str(stepped_zarr_store), engine="rustytree", chunks=chunks)
-    ref = xr.open_dataset(str(stepped_zarr_store), engine="zarr", consolidated=False, chunks=chunks)
+    rusty = xr.open_dataset(str(ragged_zarr_store), engine="rustytree", chunks=chunks)
+    ref = xr.open_dataset(str(ragged_zarr_store), engine="zarr", consolidated=False, chunks=chunks)
     actual = rusty[var].isel(**sel).values
     expected = ref[var].isel(**sel).values
     assert actual.shape == expected.shape
@@ -311,24 +300,24 @@ def test_stepped_selection_matches_zarr_engine(
 
 @pytest.mark.parametrize("chunks", [None, {}], ids=["lazy", "chunks={}"])
 def test_issue_110_selections_match_zarr_engine(
-    stepped_zarr_store: Path, chunks: dict | None
+    ragged_zarr_store: Path, chunks: dict | None
 ) -> None:
     """The selections reported in #110: `isel` with step 2 and -1, `thin`,
     and `[::2]` on the DataArray."""
     if chunks is not None:
         pytest.importorskip("dask")
-    rusty = xr.open_dataset(str(stepped_zarr_store), engine="rustytree", chunks=chunks)
-    ref = xr.open_dataset(str(stepped_zarr_store), engine="zarr", consolidated=False, chunks=chunks)
+    rusty = xr.open_dataset(str(ragged_zarr_store), engine="rustytree", chunks=chunks)
+    ref = xr.open_dataset(str(ragged_zarr_store), engine="zarr", consolidated=False, chunks=chunks)
     for select in (
-        lambda ds: ds["v"].isel(t=slice(None, None, 2)),
-        lambda ds: ds["v"].isel(t=slice(None, None, -1)),
-        lambda ds: ds["v"].thin(t=3),
-        lambda ds: ds["v"][::2],
+        lambda ds: ds["g"].isel(y=slice(None, None, 2)),
+        lambda ds: ds["g"].isel(y=slice(None, None, -1)),
+        lambda ds: ds["g"].thin(y=3),
+        lambda ds: ds["g"][::2],
     ):
         np.testing.assert_array_equal(select(rusty).values, select(ref).values)
 
 
-@pytest.mark.parametrize("var", ["v", "s"])
+@pytest.mark.parametrize("var", ["g", "s"])
 @pytest.mark.parametrize(
     "key",
     [
@@ -338,13 +327,13 @@ def test_issue_110_selections_match_zarr_engine(
     ],
     ids=str,
 )
-def test_raw_indexing_matches_numpy(stepped_zarr_store: Path, var: str, key: tuple) -> None:
+def test_raw_indexing_matches_numpy(ragged_zarr_store: Path, var: str, key: tuple) -> None:
     """`_raw_indexing_method` itself matches NumPy slicing of the full array,
     including the negative steps xarray normally rewrites before calling it."""
     from rustytree._array import RustyBackendArray
 
-    arr = RustyBackendArray(vars_by_name(open_datatree(str(stepped_zarr_store)))[var]["handle"])
-    full = _STEP_FLOAT if var == "v" else _STEP_STR
+    arr = RustyBackendArray(vars_by_name(open_datatree(str(ragged_zarr_store)))[var]["handle"])
+    full = _RAGGED_G if var == "g" else _RAGGED_S
     actual = arr._raw_indexing_method(key)
     expected = full[key]
     assert actual.shape == expected.shape
@@ -353,15 +342,19 @@ def test_raw_indexing_matches_numpy(stepped_zarr_store: Path, var: str, key: tup
 
 
 class _RecordingHandle:
-    """Wrap a `ZarrsArrayHandle`, recording the ranges of each `read_subset`."""
+    """Wrap a `ZarrsArrayHandle`, recording the ranges and the returned
+    array of each `read_subset`."""
 
     def __init__(self, handle: object) -> None:
         self._handle = handle
         self.reads: list[list[tuple[int, int]]] = []
+        self.results: list[np.ndarray] = []
 
     def read_subset(self, ranges: list[tuple[int, int]]) -> np.ndarray:
         self.reads.append(list(ranges))
-        return self._handle.read_subset(ranges)
+        out = self._handle.read_subset(ranges)
+        self.results.append(out)
+        return out
 
 
 @pytest.mark.parametrize(
@@ -376,17 +369,44 @@ class _RecordingHandle:
     ],
 )
 def test_stepped_read_covers_only_the_selected_span(
-    stepped_zarr_store: Path, key: tuple, expected_ranges: list[tuple[int, int]]
+    ragged_zarr_store: Path, key: tuple, expected_ranges: list[tuple[int, int]]
 ) -> None:
     """One `read_subset` per selection, over the unit-step range from the
     first to the last selected position -- never one read per element."""
     from rustytree._array import RustyBackendArray
 
-    arr = RustyBackendArray(vars_by_name(open_datatree(str(stepped_zarr_store)))["v"]["handle"])
+    arr = RustyBackendArray(vars_by_name(open_datatree(str(ragged_zarr_store)))["g"]["handle"])
     recorder = _RecordingHandle(arr._handle)
     arr._handle = recorder
-    np.testing.assert_array_equal(arr._raw_indexing_method(key), _STEP_FLOAT[key])
+    np.testing.assert_array_equal(arr._raw_indexing_method(key), _RAGGED_G[key])
     assert recorder.reads == [expected_ranges]
+
+
+@pytest.mark.parametrize("var", ["g", "s"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        (slice(None, None, 2), slice(None)),
+        (slice(None), slice(None, None, -2)),
+        (slice(1, 6, 2), 1),
+        (2, slice(None, None, 3)),
+    ],
+    ids=str,
+)
+def test_stepped_result_does_not_keep_the_read_alive(
+    ragged_zarr_store: Path, var: str, key: tuple
+) -> None:
+    """A stepped result shares no memory with the covering read. A strided
+    view of it would keep the whole read, gaps included, alive for as long
+    as the result lives."""
+    from rustytree._array import RustyBackendArray
+
+    arr = RustyBackendArray(vars_by_name(open_datatree(str(ragged_zarr_store)))[var]["handle"])
+    recorder = _RecordingHandle(arr._handle)
+    arr._handle = recorder
+    out = arr._raw_indexing_method(key)
+    (read,) = recorder.results
+    assert not np.shares_memory(out, read)
 
 
 @pytest.mark.parametrize("chunks", [None, {}], ids=["lazy", "chunks={}"])
