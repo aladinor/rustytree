@@ -17,8 +17,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   argument (default `True`) ([#105]). With `eager_coords=False` the walk no
   longer pre-fetches numeric 1-D self-named coordinates, so they come back
   lazy (no `"data"` key) and are read on demand through their handle;
-  `object`-dtype scalars and string coords are still pre-fetched. This is an
-  internal switch for a later lazy-index feature and is not exposed through
+  `object`-dtype scalars and self-named `object`-dtype coords (vlen `string`)
+  are still pre-fetched, and fixed-width string coords are not pre-fetched on
+  either setting. This is an internal switch for a later lazy-index feature
+  and is not exposed through
   `xr.open_datatree`. Paired with xarray's default index build it costs one
   serial read per coordinate, so it must be used with an index strategy that
   does not read at open. The default behaviour is unchanged.
