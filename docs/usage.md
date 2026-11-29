@@ -106,7 +106,8 @@ exception: 1-D self-named dim coords are **eagerly** fetched during
 the walk (the eager-fetch step) so xarray's `_maybe_create_default_indexes`
 doesn't fan out N serial chunk reads on open. With `lazy_indexes=True`
 (below) the numeric coordinates skip that step and are not read at open
-(except a child group's own copy of an ancestor's coordinate, see below).
+(except, on a tree open, a child group's own copy of an ancestor's
+coordinate, see below).
 
 ## Lazy indexes (`lazy_indexes=True`)
 
@@ -142,7 +143,23 @@ alignment, `concat`, `ds.indexes`, `ds["x"].values`), builds the
 coordinate alone read nothing. The coordinate read once is shared by the
 Dataset, its copies, the index and every node that inherits it: a
 coordinate inherited through the tree is one `LazyIndex` shared by the
-parent and every child, so it is read once. The keyword works on
+parent and every child, so it is read once. A slice taken before the read
+reads only its own labels when they are needed; a slice that keeps every
+label (which xarray takes internally in `rolling` and `cumulative`) shares
+the parent's read. Two kinds of positional selection taken before the read
+read the whole coordinate (the shared read, once) and select from it in
+memory, as a default open does:
+
+- a slice with a step other than 1 or -1, such as
+  `ds.isel(x=slice(None, None, 2))`, `ds.thin(x=2)` or `ds["x"][::2]`,
+  because the backend cannot read a stepped slice yet
+  ([#110](https://github.com/aladinor/rustytree/issues/110)); a step of -1
+  stays lazy;
+- a dask (or other non-numpy) array indexer, for example on an
+  `open_dataset(chunks={})` open; a default open computes it against its
+  in-memory labels.
+
+The keyword works on
 `xr.open_datatree` (including a literal `group=` subtree open) and on
 `xr.open_dataset`. The default (`lazy_indexes=False`) is unchanged.
 
@@ -152,18 +169,19 @@ A few operations need the labels themselves and so read the coordinate
 `ds.load()`, `ds.compute()` and `xr.load_dataset(...)` read them, so the
 loaded result no longer depends on the store.
 
-Only coordinates stored once, at the level the children inherit from, stay
-unread at open. A child group that stores its own copy of an ancestor's
-dimension coordinate (for example a store written group by group with
-`ds.to_zarr(group=...)` from Datasets that each carry it) has both copies
-read at open, because two different `LazyIndex` objects have to be compared
-by value. Two checks do that: on a tree open, `DataTree` checks that the
-child's coordinate matches its parent's; on a literal `group=` subtree open,
-the merge that brings the ancestors' coordinates onto the subtree root
-(`include_ancestor_coords=True`, the default) compares them. Passing
-`include_ancestor_coords=False` skips the second. Those reads go one at a
-time through the lazy backend, where the default open pre-fetches the
-coordinates during the walk.
+On a tree open, only coordinates stored once, at the level the children
+inherit from, stay unread at open. A child group that stores its own copy of
+an ancestor's dimension coordinate (for example a store written group by
+group with `ds.to_zarr(group=...)` from Datasets that each carry it) has
+both copies read at open, because `DataTree` checks that the child's
+coordinate matches its parent's, which compares two different `LazyIndex`
+objects by value. Those reads go one at a time through the lazy backend,
+where the default open pre-fetches the coordinates during the walk. A
+literal `group=` subtree open rooted at such a child does not read them: the
+merge that brings the ancestors' coordinates onto the subtree root
+(`include_ancestor_coords=True`, the default) runs before the lazy indexes
+are attached, as on a default open, so it compares nothing and the child's
+own coordinate wins.
 
 **Read-only coordinates.** A lazily indexed coordinate is a real
 `xarray.IndexVariable`, as on a default open, so it is read-only by

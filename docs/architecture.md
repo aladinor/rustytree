@@ -209,19 +209,28 @@ coordinate xarray's default pass would index (`coord.dims == (name,)` and
 not yet in `ds.xindexes`) gets a `LazyIndex`. With them already indexed,
 xarray's `_maybe_create_default_indexes` reads nothing.
 
-Reads can remain at open from two places that compare coordinates by
-value: DataTree's parent/child alignment check in `DataTree.from_dict`,
-and, on a literal `group=` subtree open with `include_ancestor_coords=True`,
-the `merge` of the ancestors' Datasets onto the subtree root in
-`open_datatree` (`python/rustytree/backend.py`). Each node gets its own
-`LazyIndex`, so when a child group stores its own copy of an ancestor's
-dimension coordinate, either step calls `LazyIndex.equals` on two different
-objects and both coordinates are read. Only coordinates stored once, at the
-level the children inherit from, stay unread at open. Vlen string
-(`object`-dtype) dimension coordinates are pre-fetched by the walk on either
-setting (see the `eager_coords` doc comment in `src/lib.rs`), so their
-`LazyIndex` builds from data already in memory; fixed-width (`<U`) string
-coordinates are not pre-fetched and stay lazy like numeric ones.
+On a literal `group=` subtree open with `include_ancestor_coords=True`,
+`open_datatree` (`python/rustytree/backend.py`) merges the ancestors'
+Datasets onto the subtree root. That merge runs on un-indexed Datasets
+(the ancestors come from `_open_unindexed_dataset`, which skips the
+pre-fetch but attaches no index, and the subtree root is built without
+one), exactly as on a default open, and `attach_lazy_indexes` runs on the
+merged root afterwards. Merging Datasets that already carried a `LazyIndex`
+would align them, and outer-join a child's own copy of an ancestor's
+coordinate with the ancestor's, where the default open lets the child's
+copy win.
+
+Reads can remain at open from one place that compares coordinates by
+value: DataTree's parent/child alignment check in `DataTree.from_dict`.
+Each node gets its own `LazyIndex`, so when a child group stores its own
+copy of an ancestor's dimension coordinate, the check calls
+`LazyIndex.equals` on two different objects and both coordinates are read.
+Only coordinates stored once, at the level the children inherit from, stay
+unread at a tree open. Vlen string (`object`-dtype) dimension coordinates
+are pre-fetched by the walk on either setting (see the `eager_coords` doc
+comment in `src/lib.rs`), so their `LazyIndex` builds from data already in
+memory; fixed-width (`<U`) string coordinates are not pre-fetched and stay
+lazy like numeric ones.
 
 `attach_lazy_indexes` replaces each such coordinate with a real
 `xarray.IndexVariable`, as on a default open, and puts the laziness inside
@@ -238,9 +247,13 @@ its data object. Three small classes in `_index.py` do this:
   reprs (answered from metadata while unread, for sizes, `repr`, HTML and
   `open_dataset(chunks=...)`), positional selection (indexes the backend
   array lazily while unread, so a slice taken before the read has its own
-  `_LazyLabels` and reads only its own labels), `transpose` (the identity in
-  1-D), and `copy`, `__deepcopy__` and `__reduce__` (every copy and every
-  pickle shares the `_LazyLabels`, since a `pandas.Index` is immutable).
+  `_LazyLabels` and reads only its own labels; a slice that keeps every
+  label shares the parent's `_LazyLabels`; a key the backend cannot take,
+  a slice with a step other than 1 or -1 (issue #110) or a dask array,
+  reads the shared labels and selects in memory, as the base class does),
+  `transpose` (the identity in 1-D), and `copy`, `__deepcopy__` and
+  `__reduce__` (every copy and every pickle shares the `_LazyLabels`, since
+  a `pandas.Index` is immutable).
 - `_LazyIndexVariable` is an `IndexVariable` whose `load` and `load_async`
   perform the shared read. `IndexVariable.load` is a no-op, because an
   `IndexVariable`'s data is normally in memory; without the override
@@ -272,22 +285,21 @@ a race costs a duplicate read, not a wrong answer). `create_variables`
 owning its attrs and encoding as `PandasIndex`'s result does, so a copied
 Dataset does not alias the original's attrs and encoding),
 `isel` (slices and arrays become a new `LazyIndex` over the sliced
-variable; scalars and re-dimensioning indexers drop it), `rename` that
-leaves the name and dimension alone, `copy` (returns `self`) and `repr`
-never read. `sel`, `equals`, `join`, `reindex_like`, `roll`, `concat` and
-`to_pandas_index` read and delegate. Every method that returns an index
+variable; a slice that keeps every label returns `self`; scalars and
+re-dimensioning indexers drop it), `rename` that leaves the name and
+dimension alone, `copy` (returns `self`) and `repr` never read. The
+exception is an `isel` key that makes the coordinate read (above): it builds
+the index from that read, as `PandasIndex.isel` would. `sel`, `equals`,
+`join`, `reindex_like`, `roll`, `concat` and `to_pandas_index` read and
+delegate. Every method that returns an index
 returns a `LazyIndex`, because xarray keys alignment on the exact index
 type: objects derived from one lazy open must all carry the same type.
-The cost is that a lazily indexed object joins with a `PandasIndex`-
-indexed one only when the labels are equal, and that `Dataset.identical`
-is `False` against a default open (`equals` is `True`). The same rule makes
-`Dataset.reindex`/`DataArray.reindex` to new labels (and `reindex_like`
-against a `PandasIndex`-indexed object) raise `AlignmentError`, because
-xarray wraps the new labels in a `PandasIndex`, and makes `xr.concat`
-along the dimension raise `AttributeError` when a `PandasIndex`-indexed
-object comes first (`PandasIndex.concat` reads `.dim` from every index).
-`to_pandas_indexes` converts a Dataset back. See
-[`usage.md`](usage.md#lazy-indexes-lazy_indexestrue).
+The cost follows from the same rule: xarray does not join indexes of
+different types, so a lazily indexed object cannot be combined with a
+`PandasIndex`-indexed one where labels have to be joined (and new labels
+passed to `reindex` get a `PandasIndex`).
+[`usage.md`](usage.md#lazy-indexes-lazy_indexestrue) lists the operations
+this affects and the way out (`to_pandas_indexes`).
 
 ## Glob `group=` filtering
 

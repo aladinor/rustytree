@@ -10,16 +10,19 @@ dimension coordinate instead. The first operation that needs real labels
 (`.sel`, alignment, concat, `ds.indexes`, ``.values``) reads the coordinate
 once and builds the `PandasIndex` it stands for, which serves every later
 call. Positional selection (`.isel`), `copy`, `chunk`, pickling and `repr`
-never read.
+never read, except a selection the backend cannot make lazily: a slice with
+a step other than 1 or -1 (until issue #110) or a dask array indexer reads
+the coordinate (the shared read) and selects in memory, as a default open
+does.
 
 A coordinate inherited through a DataTree shares one `LazyIndex`, so a
-parent's coordinate is read once for all its children. Only a coordinate
-stored once, at the level the children inherit from, stays unread at open: a
-child group that stores its own copy of an ancestor's dimension coordinate has
-both copies read at open, because two different `LazyIndex` objects are
-compared by value, by DataTree's parent/child alignment check on a tree open
-and by the merge of the ancestors' Datasets (``include_ancestor_coords``) on a
-literal ``group=`` subtree open.
+parent's coordinate is read once for all its children. On a tree open, only a
+coordinate stored once, at the level the children inherit from, stays unread
+at open: a child group that stores its own copy of an ancestor's dimension
+coordinate has both copies read at open, because DataTree's parent/child
+alignment check compares two different `LazyIndex` objects by value. A
+literal ``group=`` subtree open merges the ancestors' Datasets before the
+indexes are attached, as a default open merges them, and reads neither.
 
 Mechanism
 ---------
@@ -30,13 +33,14 @@ laziness lives inside its data object. That data object is a
 `_LazyLabels` holder shared by the Dataset's coordinate, its copies, the
 `LazyIndex` and every DataTree node that inherits the coordinate, so all of
 them see one read. A slice taken after the read slices the read labels; one
-taken before it keeps its own holder and reads only its own labels, once.
-Because the coordinate
-is an `IndexVariable`, xarray's own rules apply to it: its values cannot be
-written (``ds["x"][0] = v`` raises `TypeError`, ``ds["x"].values = v``
-raises `ValueError`, the array ``.values`` returns is read-only), it is never
-turned into a dask array (`Dataset.chunk`, ``open_dataset(chunks=...)``), and
-copies share the immutable index. New labels go in with `assign_coords`.
+taken before it keeps its own holder and reads only its own labels, once,
+unless it keeps every label, in which case it shares the parent's holder.
+Because the coordinate is an `IndexVariable`, xarray's own rules apply to
+it: its values cannot be written (``ds["x"][0] = v`` raises `TypeError`,
+``ds["x"].values = v`` raises `ValueError`, the array ``.values`` returns is
+read-only), it is never turned into a dask array (`Dataset.chunk`,
+``open_dataset(chunks=...)``), and copies share the immutable index. New
+labels go in with `assign_coords`.
 
 A few xarray operations need the labels themselves and so read the
 coordinate (once, like every other read): `Dataset.equals` and
@@ -50,25 +54,13 @@ xarray 2026.9.0.
 
 Limitation
 ----------
-xarray groups indexes for alignment by their exact type. An object indexed by
-a `LazyIndex` therefore aligns with one indexed by a `PandasIndex` on the same
-coordinate only when the labels are equal; when a join is needed, xarray
-raises ``AlignmentError: conflicting indexes``. Every operation here returns a
-`LazyIndex`, which keeps all objects derived from one lazy open mutually
-compatible. For the same reason `Dataset.identical` is False against a default
-open while `Dataset.equals` is True.
-
-The same rule catches two more operations. `Dataset.reindex` and
-`DataArray.reindex` to labels other than the current ones (a subset, new
-labels, ``method="nearest"``, ``fill_value``) raise ``AlignmentError:
-conflicting indexes`` even on one lazily indexed object, because xarray wraps
-the new labels in a `PandasIndex`; so does `reindex_like` against a
-`PandasIndex`-indexed object. `xr.concat` along the indexed dimension works
-with a lazily indexed object first, but raises ``AttributeError: 'LazyIndex'
-object has no attribute 'dim'`` with a `PandasIndex`-indexed object first.
-
-Convert first with :func:`to_pandas_indexes` to combine with objects indexed
-elsewhere or to reindex to new labels.
+xarray aligns indexes by their exact type, and every operation here returns a
+`LazyIndex` so that objects from one lazy open stay compatible; in exchange,
+a join with a `PandasIndex`-indexed object, `reindex` to new labels and a
+concat that starts from a `PandasIndex`-indexed object fail, and
+`Dataset.identical` is False against a default open. :func:`to_pandas_indexes`
+converts back. ``docs/usage.md`` (section *Lazy indexes*) is the full
+statement.
 """
 
 from __future__ import annotations

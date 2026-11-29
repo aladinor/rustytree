@@ -56,17 +56,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `rustytree.LazyIndex` that reads its coordinate the first time an
   operation needs real labels (`.sel`, alignment, `concat`, `.values`), so
   `.sel` keeps working; opening, `repr`, `.isel`, `copy`, `chunk()` and
-  pickling read nothing, and the one read is shared by the Dataset, its
-  copies, the index and every DataTree node that inherits the coordinate.
-  The coordinate is a real `xarray.IndexVariable` whose data object reads
-  its labels on first access, so it is read-only and never chunked by
-  xarray's own rules, as on a default open; `assign_coords` replaces it.
-  `equals`, `dask.base.tokenize`, `load`, `compute` and `xr.load_dataset`
-  read it. Vlen (`object`-dtype) string dimension coordinates are still
-  pre-fetched by the walk, and a child group that stores its own copy of an
-  ancestor's dimension coordinate still has both copies read at open (by
-  DataTree's parent/child alignment check, or on a `group=` subtree open by
-  the merge of the ancestors' coordinates). Known limitation: xarray keys
+  pickling read nothing (except an `.isel` with a step other than 1 or -1,
+  until issue #110, or with a dask indexer, which reads the coordinate
+  once), and the one read is shared by the Dataset, its copies, the index
+  and every DataTree node that inherits the coordinate. The coordinate is a
+  real `xarray.IndexVariable` whose data object reads its labels on first
+  access, so it is read-only and never chunked by xarray's own rules, as on
+  a default open; `assign_coords` replaces it. `equals`,
+  `dask.base.tokenize`, `load`, `compute` and `xr.load_dataset` read it.
+  Vlen (`object`-dtype) string dimension coordinates are still pre-fetched
+  by the walk, and on a tree open a child group that stores its own copy of
+  an ancestor's dimension coordinate still has both copies read at open (by
+  DataTree's parent/child alignment check). Known limitation: xarray keys
   alignment on the index type, so a lazily indexed object joins with a
   `PandasIndex`-indexed one only when the labels are equal (otherwise
   `AlignmentError: conflicting indexes`), `reindex` to new labels raises the

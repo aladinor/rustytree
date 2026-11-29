@@ -82,8 +82,9 @@ timings against `engine="zarr"`) is in
 
 Pass `lazy_indexes=True` to open without reading the dimension coordinates
 (vlen `object`-dtype string ones are still pre-fetched, fixed-width `<U` ones
-are not, and a child group's own copy of an ancestor's coordinate is read at
-open): each index then reads its coordinate on first use (see
+are not, and on a tree open a child group's own copy of an ancestor's
+coordinate is read at open): each index then reads its coordinate on first
+use (see
 [`docs/usage.md`](docs/usage.md#lazy-indexes-lazy_indexestrue) for the
 alignment and `reindex` limitations, read-only coordinates and
 `rustytree.to_pandas_indexes`).
