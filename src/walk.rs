@@ -148,8 +148,10 @@ pub(crate) async fn open_single(
 ///
 /// `eager_coords` (default `true` at the Python boundary) controls
 /// whether Phase C pre-fetches numeric 1-D self-named dim coords. With
-/// `false` they stay lazy; `object`-dtype scalars and string coords are
-/// pre-fetched regardless. See [`should_eager_fetch`].
+/// `false` they stay lazy; `object`-dtype scalars and self-named
+/// `object`-dtype coords (vlen `string`) are pre-fetched regardless.
+/// Fixed-width string coords (`<U`) are not pre-fetched on either
+/// setting. See [`should_eager_fetch`].
 pub(crate) async fn walk_recursive(
     source: WalkSource,
     root_path: &str,
@@ -633,7 +635,10 @@ async fn open_array_meta(
 /// `eager_coords=false` drops only the first trigger for numeric vars:
 /// numeric self-named 1-D coords stay lazy, while the `object`-dtype
 /// trigger is unaffected (xarray's CF decode would sample those at open
-/// anyway).
+/// anyway). A fixed-width string coord (`<U`) is not `object`, so it
+/// takes the numeric path: with `true` the fetch is attempted, but
+/// `fetch_all_elements` has no fixed-width string arm, so it stays lazy
+/// on either setting.
 fn should_eager_fetch(var: &VarMeta, eager_coords: bool) -> bool {
     // `shape` is empty for 0-D scalars; `iter().product()` gives 1.
     let n_elements: u64 = if var.shape.is_empty() {

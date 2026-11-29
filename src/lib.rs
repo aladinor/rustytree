@@ -82,9 +82,11 @@ use crate::url::StoreSpec;
 /// the values of numeric 1-D self-named dimension coordinates (e.g. `x`
 /// with `dims == ["x"]`). With `eager_coords=false` those variables are
 /// left lazy: their var dicts carry no `"data"` key and are read on
-/// demand through their `handle`. `object`-dtype scalars and string
-/// coordinates are still pre-fetched either way, because xarray's CF
-/// decode samples every `object`-dtype variable at open.
+/// demand through their `handle`. `object`-dtype scalars and self-named
+/// `object`-dtype coords (vlen `string`) are still pre-fetched either
+/// way, because xarray's CF decode samples every `object`-dtype variable
+/// at open. Fixed-width string coords (`<U`) are not pre-fetched on
+/// either setting.
 ///
 /// Warning: with `eager_coords=false`, a caller that lets xarray build
 /// its default indexes triggers one serial read per coordinate (measured
