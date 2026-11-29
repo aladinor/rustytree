@@ -6,11 +6,11 @@ store with hundreds of groups is most of the open time, although a session
 usually selects on one or two coordinates.
 
 With ``lazy_indexes=True`` the backend attaches a `LazyIndex` to each
-dimension coordinate instead. It holds only the lazy coordinate variable. The
-first operation that needs real index values (`.sel`, alignment, concat,
-`ds.indexes`) reads the coordinate once, builds the `PandasIndex` it stands
-for and delegates to it from then on. Positional selection (`.isel`), `copy`
-and `repr` never read.
+dimension coordinate instead. The first operation that needs real labels
+(`.sel`, alignment, concat, `ds.indexes`, ``.values``) reads the coordinate
+once and builds the `PandasIndex` it stands for, which serves every later
+call. Positional selection (`.isel`), `copy`, `chunk`, pickling and `repr`
+never read.
 
 A coordinate inherited through a DataTree shares one `LazyIndex`, so a
 parent's coordinate is read once for all its children. Only a coordinate
@@ -21,12 +21,32 @@ compared by value, by DataTree's parent/child alignment check on a tree open
 and by the merge of the ancestors' Datasets (``include_ancestor_coords``) on a
 literal ``group=`` subtree open.
 
-The coordinate's one cached read is shared by the Dataset, its copies, the
-index and every DataTree node that inherits it, so it is read-only, as an
-indexed coordinate is on a default open: `_ReadOnlyCachedArray` and
-`_ReadOnlyArray`, read-only versions of xarray's `MemoryCachedArray` and
-`CopyOnWriteArray`, refuse writes and hand out non-writeable arrays. New
-labels go in with `assign_coords`.
+Mechanism
+---------
+The coordinate is a real `xarray.IndexVariable`, as on a default open, and the
+laziness lives inside its data object. That data object is a
+`PandasIndexingAdapter` subclass (`_LazyIndexingAdapter`) whose
+``pandas.Index`` is read from the store on first access, through a
+`_LazyLabels` holder shared by the Dataset's coordinate, its copies, the
+`LazyIndex` and every DataTree node that inherits the coordinate, so all of
+them see one read. A slice taken after the read slices the read labels; one
+taken before it keeps its own holder and reads only its own labels, once.
+Because the coordinate
+is an `IndexVariable`, xarray's own rules apply to it: its values cannot be
+written (``ds["x"][0] = v`` raises `TypeError`, ``ds["x"].values = v``
+raises `ValueError`, the array ``.values`` returns is read-only), it is never
+turned into a dask array (`Dataset.chunk`, ``open_dataset(chunks=...)``), and
+copies share the immutable index. New labels go in with `assign_coords`.
+
+A few xarray operations need the labels themselves and so read the
+coordinate (once, like every other read): `Dataset.equals` and
+`Variable.equals` compare the indexes, `dask.base.tokenize` hashes them, and
+`load`, `compute` and `xr.load_dataset` read them so the result no longer
+depends on the store.
+
+The design relies on two xarray internals, `PandasIndexingAdapter` (the data
+object of every `IndexVariable`) and `IndexVariable` itself; it is tested with
+xarray 2026.9.0.
 
 Limitation
 ----------
@@ -57,115 +77,203 @@ from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
-from xarray import Coordinates, Dataset, Variable
+import pandas as pd
+from xarray import Coordinates, Dataset, IndexVariable, Variable
 from xarray.core import indexing
+from xarray.core.indexes import safe_cast_to_index
 from xarray.indexes import Index, PandasIndex
 
 __all__ = ["LazyIndex", "attach_lazy_indexes", "to_pandas_indexes"]
 
 
-_READ_ONLY_MESSAGE = (
-    "lazily indexed coordinate values cannot be modified; assign new labels with assign_coords"
-)
+class _LazyLabels:
+    """The one, shared read of a 1-D coordinate into a `pandas.Index`.
 
-
-def _read_only(data: Any) -> Any:
-    """Mark a numpy array non-writeable and return it.
-
-    Parameters
-    ----------
-    data : Any
-        A duck array read from a lazily indexed coordinate.
-
-    Returns
-    -------
-    Any
-        ``data``, made non-writeable when it is a numpy array.
-    """
-    if isinstance(data, np.ndarray):
-        data.flags.writeable = False
-    return data
-
-
-class _RefuseWrites:
-    """Make an xarray array wrapper refuse every write, without reading.
-
-    `TypeError`, as `IndexVariable.__setitem__` raises on a default open.
-    """
-
-    __slots__ = ()
-
-    def __setitem__(self, indexer: indexing.ExplicitIndexer, value: Any) -> None:
-        raise TypeError(_READ_ONLY_MESSAGE)
-
-    def _oindex_set(self, indexer: indexing.OuterIndexer, value: Any) -> None:
-        raise TypeError(_READ_ONLY_MESSAGE)
-
-    def _vindex_set(self, indexer: indexing.VectorizedIndexer, value: Any) -> None:
-        raise TypeError(_READ_ONLY_MESSAGE)
-
-
-class _ReadOnlyArray(_RefuseWrites, indexing.ExplicitlyIndexedNDArrayMixin):
-    """Read-only wrapper around a lazily indexed coordinate's backend array.
-
-    It stands where xarray puts `CopyOnWriteArray`, under the cache: every
-    read comes back non-writeable, selections stay wrapped, and a deep copy
-    shares the backend array instead of copying it. It also guards the
-    copies `Variable.copy` makes, which re-wrap this array in a plain
-    `MemoryCachedArray`.
+    Every `_LazyIndexingAdapter` that stands for the same labels holds the
+    same instance, so the coordinate, its copies, the `LazyIndex` and every
+    DataTree node that inherits it see one read. There is no lock: two
+    threads racing in `read` both build an equal index and one wins, which
+    costs a duplicate read, not a wrong answer, and keeps the object
+    picklable.
 
     Parameters
     ----------
     array : Any
-        The backend array of the coordinate variable.
+        The unread backend array (explicitly indexed), or None when ``index``
+        is given.
+    shape : tuple of int
+        The shape of the labels, known from metadata.
+    index : pandas.Index, optional
+        Labels that are already in memory.
     """
 
-    __slots__ = ("array",)
+    __slots__ = ("_array", "_index", "shape")
 
-    def __init__(self, array: Any) -> None:
-        self.array = indexing.as_indexable(array)
+    def __init__(self, array: Any, shape: tuple[int, ...], index: pd.Index | None = None) -> None:
+        self._array = array
+        self._index = index
+        self.shape = shape
 
-    def get_duck_array(self) -> Any:
-        return _read_only(self.array.get_duck_array())
+    @property
+    def loaded(self) -> bool:
+        """Whether the labels have been read."""
+        return self._index is not None
 
-    async def async_get_duck_array(self) -> Any:
-        return _read_only(await self.array.async_get_duck_array())
+    @property
+    def unread_array(self) -> Any:
+        """The backend array while the labels are unread, else None."""
+        return self._array if self._index is None else None
 
-    def _oindex_get(self, indexer: indexing.OuterIndexer) -> _ReadOnlyArray:
-        return type(self)(indexing._wrap_numpy_scalars(self.array.oindex[indexer]))
+    def read(self) -> pd.Index:
+        """Read the backend array once and return the labels.
 
-    def _vindex_get(self, indexer: indexing.VectorizedIndexer) -> _ReadOnlyArray:
-        return type(self)(indexing._wrap_numpy_scalars(self.array.vindex[indexer]))
+        Returns
+        -------
+        pandas.Index
+            The labels, kept for every later call.
+        """
+        index = self._index
+        if index is None:
+            array = self._array
+            if array is None:  # another thread finished the read meanwhile
+                return self._index
+            index = safe_cast_to_index(np.asarray(array.get_duck_array()))
+            self._index = index
+            # Drop the store handle: pickles and copies carry the labels from
+            # now on, and the labels no longer depend on the store.
+            self._array = None
+        return index
 
-    def __getitem__(self, indexer: indexing.ExplicitIndexer) -> _ReadOnlyArray:
-        self._check_and_raise_if_non_basic_indexer(indexer)
-        return type(self)(indexing._wrap_numpy_scalars(self.array[indexer]))
 
-    def transpose(self, order: Any) -> _ReadOnlyArray:
-        return type(self)(self.array.transpose(order))
+class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
+    """`PandasIndexingAdapter` whose `pandas.Index` is read on first access.
 
-    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> _ReadOnlyArray:
-        return type(self)(self.array)
+    It is the data object of a real `IndexVariable`, so immutability,
+    no-chunking and copy semantics are xarray's own. It overrides only what
+    would otherwise read the labels: the ``array`` attribute itself (the
+    read), the metadata xarray asks for while formatting or checking
+    (``shape``, ``nbytes``, ``_in_memory``, the reprs), selection (stays lazy
+    while unread) and copying and pickling (share the one read).
+
+    Parameters
+    ----------
+    labels : _LazyLabels or pandas.Index or array-like
+        The shared labels. Anything else is taken as labels already in memory,
+        which is how the base `_index_get` re-wraps a selected `pandas.Index`.
+    dtype : numpy.dtype, optional
+        The coordinate dtype; inferred from in-memory labels when omitted.
+    """
+
+    __slots__ = ("_labels",)
+
+    def __init__(self, labels: _LazyLabels | Any, dtype: Any = None) -> None:
+        # The base `__init__` would read: it casts its argument to an index.
+        if not isinstance(labels, _LazyLabels):
+            in_memory = indexing.PandasIndexingAdapter(labels, dtype)
+            labels = _LazyLabels(None, in_memory.shape, in_memory.array)
+            dtype = in_memory.dtype
+        self._labels = labels
+        self._dtype = dtype
+
+    # The base class keeps the index in an ``array`` slot; this property
+    # shadows it, so every base method that touches ``self.array`` triggers
+    # (or reuses) the one shared read.
+    @property  # type: ignore[override]
+    def array(self) -> pd.Index:
+        return self._labels.read()
+
+    @property
+    def _in_memory(self) -> bool:
+        # `Variable._in_memory` delegates here; formatting and
+        # ``open_dataset(chunks=...)`` check it, and the base reads.
+        return self._labels.loaded and super()._in_memory
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        # Base: ``(len(self.array),)``, which would read. Every size, dims
+        # and repr check asks for it.
+        return self._labels.shape
+
+    @property
+    def nbytes(self) -> int:
+        # Base: ``len(self.array)`` again (``Dataset.nbytes``, the HTML repr).
+        if not self._labels.loaded and isinstance(self._dtype, np.dtype):
+            return self._dtype.itemsize * self.shape[0]
+        return super().nbytes
+
+    def _index_get(self, indexer: indexing.ExplicitIndexer, func_name: str) -> Any:
+        # Base: indexes ``self.array``. While unread, index the backend array
+        # lazily instead (`LazyIndex.isel`, `Dataset.isel`), so a slice reads
+        # only its own labels when it needs them. A multi-dimensional
+        # (vectorized) key leaves the IndexVariable, so it reads as the base.
+        array = self._labels.unread_array
+        if array is None or any(getattr(k, "ndim", 0) > 1 for k in indexer.tuple):
+            return super()._index_get(indexer, func_name)
+        if func_name == "_oindex_get":
+            selected = array.oindex[indexer]
+        elif func_name == "_vindex_get":
+            selected = array.vindex[indexer]
+        else:
+            selected = array[indexer]
+        if len(selected.shape) == 1:
+            return type(self)(_LazyLabels(selected, selected.shape), self._dtype)
+        # A scalar becomes a plain Variable (`_finalize_indexing_result`):
+        # keep it lazy, read at most once and copy-on-write, as xarray wraps
+        # every other lazy backend variable.
+        return indexing.MemoryCachedArray(indexing.CopyOnWriteArray(selected))
+
+    def transpose(self, order: Any) -> Any:
+        # Base: returns ``self.array``. A 1-D transpose is the identity.
+        return self if not self._labels.loaded else super().transpose(order)
+
+    def copy(self, deep: bool = True) -> _LazyIndexingAdapter:
+        # Base: ``self.array.copy(deep=True)``. A pandas.Index is immutable,
+        # so copies share the one read instead (`IndexVariable.copy` makes a
+        # deep copy through ``copy.deepcopy``, which routes here too).
+        return type(self)(self._labels, self._dtype)
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> _LazyIndexingAdapter:
+        # Without it ``copy.deepcopy`` would deep-copy the shared labels, and
+        # with them the backend array, and read them a second time.
+        return self.copy()
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # The default slot pickling would ``getattr`` the ``array`` slot and
+        # so read. ``copy.copy`` routes here as well.
+        return (type(self), (self._labels, self._dtype))
+
+    def _repr_inline_(self, max_width: int) -> str:
+        # Base: formats the labels. "..." is how xarray shows a lazy array.
+        return super()._repr_inline_(max_width) if self._labels.loaded else "..."
+
+    def __repr__(self) -> str:
+        # Base: ``repr(self.array)``.
+        if self._labels.loaded:
+            return super().__repr__()
+        return (
+            f"{type(self).__name__}(array=<not loaded>, shape={self.shape}, dtype={self.dtype!r})"
+        )
 
 
-class _ReadOnlyCachedArray(_RefuseWrites, indexing.MemoryCachedArray):
-    """`MemoryCachedArray` whose one cached read can never be written.
+class _LazyIndexVariable(IndexVariable):
+    """`IndexVariable` whose ``load`` reads its lazy labels.
 
-    That read is shared by the Dataset, its copies, the index and every
-    DataTree node that inherits the coordinate. Writes raise, and the cached
-    array is marked non-writeable again on every access, which also covers a
-    cache revived by a pickle protocol that drops numpy's writeable flag.
-    Selections keep this type (`MemoryCachedArray` builds them with
-    ``type(self)``).
+    `IndexVariable.load` is a no-op, because an `IndexVariable`'s data is
+    normally in memory already. Without this override `Dataset.load`,
+    `compute` and `xr.load_dataset` would leave the coordinate backed by the
+    store, and a later first read would see whatever the store then holds.
+    Nothing else is overridden.
     """
 
     __slots__ = ()
 
-    def get_duck_array(self) -> Any:
-        return _read_only(super().get_duck_array())
+    def load(self, **kwargs: Any) -> _LazyIndexVariable:
+        _ = self._data.array  # the one shared read
+        return self
 
-    async def async_get_duck_array(self) -> Any:
-        return _read_only(await super().async_get_duck_array())
+    async def load_async(self, **kwargs: Any) -> _LazyIndexVariable:
+        # The backend has no async read; read synchronously, as `load`.
+        return self.load()
 
 
 def _resolve(index: Index) -> Index:
@@ -209,14 +317,14 @@ class LazyIndex(Index):
 
     Parameters
     ----------
-    variable : Variable or None
-        The 1-D coordinate variable, normally still lazy. None only for an
-        instance that wraps an index that is already built.
+    variable : IndexVariable or None
+        The 1-D coordinate variable, whose data is a `_LazyIndexingAdapter`.
+        None only for an instance that wraps an index that is already built.
     name : Hashable
         The coordinate name, which is also its dimension name.
     """
 
-    def __init__(self, variable: Variable | None, name: Hashable) -> None:
+    def __init__(self, variable: IndexVariable | None, name: Hashable) -> None:
         self._variable = variable
         self._name = name
         self._real: PandasIndex | None = None
@@ -229,9 +337,11 @@ class LazyIndex(Index):
     def materialize(self) -> PandasIndex:
         """Read the coordinate once and return the `PandasIndex` it stands for.
 
-        Not locked: two threads racing here both build an equal index and one
-        result wins. That costs a duplicate read, not a wrong answer, and keeps
-        the object picklable.
+        The read is the one the coordinate variable shares, so a coordinate
+        whose values were already read is not read again. Not locked: two
+        threads racing here both build an equal index and one result wins.
+        That costs a duplicate build, not a wrong answer, and keeps the object
+        picklable.
 
         Returns
         -------
@@ -256,14 +366,18 @@ class LazyIndex(Index):
         """
         if self._real is not None:
             return self._real.create_variables(variables)
-        # A new Variable on each call, as `PandasIndex` does: it shares the
-        # cached, read-only data (and with it the one read) but owns its attrs
-        # and encoding, so a copied Dataset does not alias the original's.
+        # A new IndexVariable on each call, as `PandasIndex` does: it shares
+        # the one read but owns its attrs and encoding, so a copied Dataset
+        # does not alias the original's.
         var = self._variable
         source = variables.get(self._name, var) if variables else var
         return {
-            self._name: Variable(
-                var.dims, var._data, attrs=source.attrs, encoding=source.encoding, fastpath=True
+            self._name: _LazyIndexVariable(
+                var.dims,
+                var._data.copy(),
+                attrs=source.attrs,
+                encoding=source.encoding,
+                fastpath=True,
             )
         }
 
@@ -376,26 +490,25 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     }
     if not variables:
         return ds
-    # xarray's backend post-processing adds its in-memory cache only to
-    # un-indexed variables, on the assumption that an indexed coordinate is
-    # already in memory. These are not, so add a cache here: the coordinate
-    # is then read once and the Dataset and the index share that read. Both
-    # wrappers are read-only versions of xarray's `MemoryCachedArray` and
-    # `CopyOnWriteArray`: the shared read must not be writable (an indexed
-    # coordinate is not on a default open either), and alignment must not
-    # deep-copy a backend array.
-    cached = {
-        name: Variable(
+    # Each coordinate becomes a real IndexVariable over a lazy
+    # `PandasIndexingAdapter`, so xarray itself keeps it immutable and
+    # unchunked. xarray's backend post-processing adds its in-memory cache
+    # only to un-indexed variables; `_LazyLabels` is that cache here, shared
+    # by the Dataset and the index.
+    lazy = {
+        name: _LazyIndexVariable(
             var.dims,
-            _ReadOnlyCachedArray(_ReadOnlyArray(var._data)),
+            _LazyIndexingAdapter(
+                _LazyLabels(indexing.as_indexable(var._data), var.shape), var.dtype
+            ),
             attrs=var.attrs,
             encoding=var.encoding,
             fastpath=True,
         )
         for name, var in variables.items()
     }
-    indexes = {name: LazyIndex(var, name) for name, var in cached.items()}
-    return ds.assign_coords(Coordinates(coords=cached, indexes=indexes))
+    indexes = {name: LazyIndex(var, name) for name, var in lazy.items()}
+    return ds.assign_coords(Coordinates(coords=lazy, indexes=indexes))
 
 
 def to_pandas_indexes(ds: Dataset) -> Dataset:
