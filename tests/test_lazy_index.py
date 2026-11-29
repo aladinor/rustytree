@@ -242,6 +242,82 @@ def test_isel_after_load_returns_a_loaded_lazy_index(multilevel_zarr_store: Path
     np.testing.assert_array_equal(sliced["x"].values, [2.0, 3.0])
 
 
+# -- a stepped positional selection taken before the read -----------------------
+#
+# The backend cannot read a stepped slice yet (issue #110), so a step other
+# than 1 or -1 reads the whole coordinate (the shared read) and slices it in
+# memory. Only the root is compared: it holds no data variable, and a stepped
+# read of a data variable fails on a default open too (#110).
+
+_STEPS = {
+    "every-2nd": slice(None, None, 2),
+    "reversed": slice(None, None, -1),
+    "reversed-every-2nd": slice(None, None, -2),
+    "bounded-step": slice(0, 3, 2),
+}
+
+
+@pytest.mark.parametrize("key", list(_STEPS))
+def test_stepped_isel_before_the_read_matches_a_default_open(
+    multilevel_zarr_store: Path, key: str
+) -> None:
+    outcomes = {}
+    for lazy_indexes in (False, True):
+        ds = xr.open_datatree(
+            str(multilevel_zarr_store), engine="rustytree", lazy_indexes=lazy_indexes
+        ).to_dataset()
+        sub = ds.isel(x=_STEPS[key])
+        first = sub["x"].values[0]
+        left, right = xr.align(sub, ds.isel(x=slice(None, None, 2)), join="inner")
+        outcomes[lazy_indexes] = (
+            type(sub.xindexes["x"]) is (LazyIndex if lazy_indexes else PandasIndex),
+            sub["x"].values.tolist(),
+            sub.sel(x=first)["x"].item(),
+            left["x"].values.tolist(),
+            right["x"].values.tolist(),
+            sub.load()["x"].values.tolist(),
+            ds["x"][_STEPS[key]].values.tolist(),
+            ds.variables["x"][_STEPS[key]].values.tolist(),
+        )
+
+    assert outcomes[True] == outcomes[False]
+    assert outcomes[True][0]
+
+
+def test_stepped_isel_reads_the_coordinate_once(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    ds = _open_lazy(multilevel_zarr_store).to_dataset()
+
+    # A step of -1 stays lazy: xarray reads it as a unit-step slice, reversed.
+    reversed_ = ds.isel(x=slice(None, None, -1))
+    assert not reversed_.xindexes["x"].loaded
+    assert track_raw_indexing_calls == []
+
+    # Any other step reads the coordinate once, and the read is shared.
+    stepped = ds.isel(x=slice(None, None, 2))
+    assert stepped.xindexes["x"].loaded
+    assert ds.xindexes["x"].loaded
+    stepped.sel(x=2.0)
+    ds["x"][::2].values
+    ds.isel(x=slice(1, None, 2))["x"].values
+    assert track_raw_indexing_calls == [(X_SHAPE, np.dtype("float64"))]
+
+
+def test_thin_and_stepped_tree_isel_match_a_default_open(multilevel_zarr_store: Path) -> None:
+    lazy = _open_lazy(multilevel_zarr_store)
+    default = _open_default(multilevel_zarr_store)
+
+    xr.testing.assert_equal(lazy.to_dataset().thin(x=2), default.to_dataset().thin(x=2))
+    # DataTree has no `thin`; its stepped `isel` is the same selection.
+    thinned = lazy.isel(x=slice(None, None, 2))
+    expected = default.isel(x=slice(None, None, 2))
+    for path in ("/", "volume_a", "volume_a/sweep_0"):
+        assert thinned[path]["x"].values.tolist() == expected[path]["x"].values.tolist() == [0, 2]
+    assert type(thinned["volume_a"].to_dataset().xindexes["x"]) is LazyIndex
+    assert thinned["volume_a"].to_dataset().sel(x=2.0)["x"].item() == 2.0
+
+
 # -- AC 5: an inherited coordinate shares one index -----------------------------
 
 

@@ -145,6 +145,32 @@ class _LazyLabels:
         return index
 
 
+def _must_read_to_select(key: tuple[Any, ...]) -> bool:
+    """Whether selecting ``key`` from unread labels has to read them first.
+
+    Two kinds of key cannot stay lazy. A multi-dimensional (vectorized) key
+    leaves the `IndexVariable`. A slice with a step other than 1 or -1 is one
+    the backend cannot read yet (issue #110): xarray hands it a stepped slice,
+    while it turns a step of -1 into a unit-step read reversed in memory.
+    Such a key reads the whole coordinate (the shared read) and slices it in
+    memory, as a default open does.
+
+    Parameters
+    ----------
+    key : tuple
+        The entries of an explicit indexer, one per dimension.
+
+    Returns
+    -------
+    bool
+        True when the selection must read the labels.
+    """
+    return any(
+        getattr(k, "ndim", 0) > 1 or (isinstance(k, slice) and k.step not in (None, 1, -1))
+        for k in key
+    )
+
+
 class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
     """`PandasIndexingAdapter` whose `pandas.Index` is read on first access.
 
@@ -204,10 +230,10 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
     def _index_get(self, indexer: indexing.ExplicitIndexer, func_name: str) -> Any:
         # Base: indexes ``self.array``. While unread, index the backend array
         # lazily instead (`LazyIndex.isel`, `Dataset.isel`), so a slice reads
-        # only its own labels when it needs them. A multi-dimensional
-        # (vectorized) key leaves the IndexVariable, so it reads as the base.
+        # only its own labels when it needs them. A key the lazy path cannot
+        # take (`_must_read_to_select`) reads as the base.
         array = self._labels.unread_array
-        if array is None or any(getattr(k, "ndim", 0) > 1 for k in indexer.tuple):
+        if array is None or _must_read_to_select(indexer.tuple):
             return super()._index_get(indexer, func_name)
         if func_name == "_oindex_get":
             selected = array.oindex[indexer]
@@ -395,6 +421,10 @@ class LazyIndex(Index):
         if not isinstance(indexer, slice) and np.ndim(indexer) == 0:
             # A scalar selection drops the dimension and with it the index.
             return None
+        if _must_read_to_select((indexer,)):
+            # The coordinate variable reads for this key too; build the index
+            # from that one shared read.
+            return _wrap(self.materialize().isel(indexers))
         return LazyIndex(self._variable[indexer], self._name)
 
     def rename(self, name_dict: Mapping[Any, Hashable], dims_dict: Mapping[Any, Hashable]) -> Index:
