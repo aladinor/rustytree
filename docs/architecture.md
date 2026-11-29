@@ -217,37 +217,58 @@ the `merge` of the ancestors' Datasets onto the subtree root in
 `LazyIndex`, so when a child group stores its own copy of an ancestor's
 dimension coordinate, either step calls `LazyIndex.equals` on two different
 objects and both coordinates are read. Only coordinates stored once, at the
-level the children inherit from, stay unread at open. String (`object`-dtype)
-dimension coordinates are pre-fetched by the walk on either setting (see the
-`eager_coords` doc comment in `src/lib.rs`), so their `LazyIndex` builds
-from data already in memory.
+level the children inherit from, stay unread at open. Vlen string
+(`object`-dtype) dimension coordinates are pre-fetched by the walk on either
+setting (see the `eager_coords` doc comment in `src/lib.rs`), so their
+`LazyIndex` builds from data already in memory; fixed-width (`<U`) string
+coordinates are not pre-fetched and stay lazy like numeric ones.
 
-`attach_lazy_indexes` wraps each such coordinate's data in
-`_ReadOnlyCachedArray(_ReadOnlyArray(...))` and gives that one variable to
-both the Dataset and the index. xarray's backend post-processing adds its
-`MemoryCachedArray(CopyOnWriteArray(...))` only to un-indexed variables,
-assuming an indexed coordinate is already in memory; without a cache every
-access would re-read the coordinate, and without the inner wrapper
-alignment would try to deep-copy a backend array. The two wrappers are
-read-only versions of xarray's. The one cached read is shared by the
-Dataset, its copies (`create_variables` hands each a new `Variable` over the
-same data), the index and every DataTree node that inherits the coordinate,
-so it must not be writable, as an indexed coordinate is not on a default
-open (`IndexVariable` refuses writes and its pandas values are read-only).
-`_ReadOnlyCachedArray` is a `MemoryCachedArray` that refuses writes with
-`TypeError` without reading and marks the cached numpy array non-writeable
-on every access (which also covers a cache revived by pickle protocol 4,
-which drops the flag). `_ReadOnlyArray` stands where `CopyOnWriteArray`
-would: it refuses writes, returns its reads non-writeable, keeps selections
-wrapped, and shares the backend array on a deep copy. It is needed because
-`Variable.copy` re-wraps a `MemoryCachedArray`'s inner array in a plain
-`MemoryCachedArray`; with a `CopyOnWriteArray` there, a write into such a
-copy would replace the array that the original reads too.
+`attach_lazy_indexes` replaces each such coordinate with a real
+`xarray.IndexVariable`, as on a default open, and puts the laziness inside
+its data object. Three small classes in `_index.py` do this:
+
+- `_LazyLabels` is the one read of one coordinate: it holds the backend
+  array until the first access, then the `pandas.Index` built from it, and
+  drops the backend array. It is not locked (a race costs a duplicate read,
+  not a wrong answer) and pickles with whichever of the two it holds.
+- `_LazyIndexingAdapter` is a `PandasIndexingAdapter`, the data object of
+  every `IndexVariable`, whose `pandas.Index` comes from a shared
+  `_LazyLabels`. It overrides only what would otherwise read: the `array`
+  attribute itself (the read), `shape`, `nbytes`, `_in_memory` and the
+  reprs (answered from metadata while unread, for sizes, `repr`, HTML and
+  `open_dataset(chunks=...)`), positional selection (indexes the backend
+  array lazily while unread, so a slice taken before the read has its own
+  `_LazyLabels` and reads only its own labels), `transpose` (the identity in
+  1-D), and `copy`, `__deepcopy__` and `__reduce__` (every copy and every
+  pickle shares the `_LazyLabels`, since a `pandas.Index` is immutable).
+- `_LazyIndexVariable` is an `IndexVariable` whose `load` and `load_async`
+  perform the shared read. `IndexVariable.load` is a no-op, because an
+  `IndexVariable`'s data is normally in memory; without the override
+  `Dataset.load`, `compute` and `xr.load_dataset` would leave the
+  coordinate backed by the store.
+
+Because the coordinate is an `IndexVariable`, xarray's own code makes it
+read-only (element writes raise `TypeError`, `.values =` and `.data =`
+raise `ValueError`, and `.values` returns a read-only array), keeps it out
+of dask (`IndexVariable.chunk` returns a shallow copy, so `Dataset.chunk`
+and `open_dataset(chunks=...)` leave it unchunked), and makes copies share
+the immutable index. The one read is shared by the Dataset, its copies
+(`create_variables` hands each a new `_LazyIndexVariable` over the same
+`_LazyLabels`), the `LazyIndex` and every DataTree node that inherits the
+coordinate. xarray's backend post-processing adds its in-memory cache only
+to un-indexed variables; `_LazyLabels` is that cache here.
+
+A few operations need the labels themselves and so read the coordinate
+(once, like every other read): `Dataset.equals` and `Variable.equals`
+compare them, `dask.base.tokenize` hashes them, and `load` and `compute`
+read them. The design relies on two xarray internals,
+`PandasIndexingAdapter` and `IndexVariable`, and is tested with xarray
+2026.9.0.
 
 `LazyIndex` holds the variable and builds `PandasIndex.from_variables`
 on first need (`materialize()`, unlocked so the object stays picklable;
 a race costs a duplicate read, not a wrong answer). `create_variables`
-(a new `Variable` over the same read-only cached data on each call,
+(a new `_LazyIndexVariable` over the same `_LazyLabels` on each call,
 owning its attrs and encoding as `PandasIndex`'s result does, so a copied
 Dataset does not alias the original's attrs and encoding),
 `isel` (slices and arrays become a new `LazyIndex` over the sliced
@@ -258,7 +279,8 @@ never read. `sel`, `equals`, `join`, `reindex_like`, `roll`, `concat` and
 returns a `LazyIndex`, because xarray keys alignment on the exact index
 type: objects derived from one lazy open must all carry the same type.
 The cost is that a lazily indexed object joins with a `PandasIndex`-
-indexed one only when the labels are equal. The same rule makes
+indexed one only when the labels are equal, and that `Dataset.identical`
+is `False` against a default open (`equals` is `True`). The same rule makes
 `Dataset.reindex`/`DataArray.reindex` to new labels (and `reindex_like`
 against a `PandasIndex`-indexed object) raise `AlignmentError`, because
 xarray wraps the new labels in a `PandasIndex`, and makes `xr.concat`

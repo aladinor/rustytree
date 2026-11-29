@@ -113,12 +113,13 @@ doesn't fan out N serial chunk reads on open. With `lazy_indexes=True`
 By default every dimension coordinate is read at open and indexed with a
 `PandasIndex`. On a large tree (hundreds of groups) that is most of the
 open time, although a session usually selects on one or two coordinates.
-`lazy_indexes=True` opens without reading the numeric dimension
-coordinates (with one exception, below). String (vlen `object`-dtype)
-dimension coordinates (up to 4096 values and 8 MiB) are still pre-fetched
-during the walk, as on a default open, because xarray's CF decode samples every
-`object`-dtype variable at open; they too get a `LazyIndex`, which then
-builds from the values already in memory.
+`lazy_indexes=True` opens without reading the dimension coordinates (with
+one exception, below). Vlen string (`object`-dtype) dimension coordinates
+(up to 4096 values and 8 MiB) are still pre-fetched during the walk, as on a
+default open, because xarray's CF decode samples every `object`-dtype
+variable at open; they too get a `LazyIndex`, which then builds from the
+values already in memory. Fixed-width (`<U`) string coordinates are not
+pre-fetched on either setting and stay lazy like numeric ones.
 
 ```python
 import xarray as xr
@@ -133,14 +134,23 @@ ds.sel(azimuth=90.0, method="nearest")   # reads azimuth, once
 ```
 
 Each dimension coordinate gets a `rustytree.LazyIndex`. It reads its
-coordinate the first time an operation needs real index values (`.sel`,
-alignment, `concat`, `ds.indexes`), builds the `PandasIndex` it stands for
-and reuses it from then on. Opening, `repr`, `.isel`, `copy` and renames
-that leave the coordinate alone read nothing. A coordinate inherited
-through the tree is one `LazyIndex` shared by the parent and every child,
-so it is read once. The keyword works on `xr.open_datatree` (including a
-literal `group=` subtree open) and on `xr.open_dataset`. The default
-(`lazy_indexes=False`) is unchanged.
+coordinate the first time an operation needs real labels (`.sel`,
+alignment, `concat`, `ds.indexes`, `ds["x"].values`), builds the
+`PandasIndex` it stands for and reuses it from then on. Opening, `repr`
+(text and HTML), `sizes`, `nbytes`, `.isel`, `copy` (shallow and deep),
+`chunk()`, `open_dataset(chunks={})`, pickling and renames that leave the
+coordinate alone read nothing. The coordinate read once is shared by the
+Dataset, its copies, the index and every node that inherits it: a
+coordinate inherited through the tree is one `LazyIndex` shared by the
+parent and every child, so it is read once. The keyword works on
+`xr.open_datatree` (including a literal `group=` subtree open) and on
+`xr.open_dataset`. The default (`lazy_indexes=False`) is unchanged.
+
+A few operations need the labels themselves and so read the coordinate
+(once; later operations reuse that read): `ds.equals(other)` and
+`Variable.equals` compare them, `dask.base.tokenize(ds)` hashes them, and
+`ds.load()`, `ds.compute()` and `xr.load_dataset(...)` read them, so the
+loaded result no longer depends on the store.
 
 Only coordinates stored once, at the level the children inherit from, stay
 unread at open. A child group that stores its own copy of an ancestor's
@@ -155,13 +165,14 @@ the merge that brings the ancestors' coordinates onto the subtree root
 time through the lazy backend, where the default open pre-fetches the
 coordinates during the walk.
 
-**Read-only coordinates.** A lazily indexed coordinate is read-only, like
-an indexed coordinate on a default open: `ds["x"][0] = v` raises
-`TypeError` and `ds["x"].values[0] = v` raises `ValueError`, before and
-after the index loads, on the Dataset, its copies, a slice of it and every
-node that inherits the coordinate. The Dataset, its copies and the
-inheriting nodes share the coordinate's one read, so a write would change
-all of them. To change the labels, assign new ones with `assign_coords`,
+**Read-only coordinates.** A lazily indexed coordinate is a real
+`xarray.IndexVariable`, as on a default open, so it is read-only by
+xarray's own rules: `ds["x"][0] = v` raises `TypeError`, and
+`ds["x"].values[0] = v`, `ds["x"].values = new` and `ds["x"].data = new`
+raise `ValueError`, before and after the read, on the Dataset, its copies,
+a slice of it and every node that inherits the coordinate. It is never
+turned into a dask array (`Dataset.chunk`, `open_dataset(chunks=...)`).
+To change the labels, assign new ones with `assign_coords`,
 for example `ds.assign_coords(x=ds["x"].values * 2)` (the new coordinate
 gets a `PandasIndex`), or convert with
 `rustytree.to_pandas_indexes(ds)`, after which the coordinates behave
@@ -200,6 +211,11 @@ ds = rustytree.to_pandas_indexes(ds)  # reads every lazily indexed coordinate
 
 `to_pandas_indexes` replaces every `LazyIndex` of a Dataset with its
 `PandasIndex` and returns the Dataset unchanged when there is none.
+
+The laziness lives in the coordinate's data object, a subclass of xarray's
+internal `PandasIndexingAdapter`, under a subclass of `IndexVariable` (see
+[`architecture.md`](architecture.md#lazy-indexes)). Both are xarray
+internals; the feature is tested with xarray 2026.9.0.
 
 ## Session cache
 

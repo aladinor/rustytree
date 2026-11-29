@@ -51,20 +51,24 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `default` and a `no-indexes` mode ([#108]). See `benchmarks/README.md`. It
   is not run by CI or `pytest`.
 - `lazy_indexes=True` on `xr.open_datatree(engine="rustytree")` and
-  `xr.open_dataset(engine="rustytree")` opens without reading the numeric
-  dimension coordinates ([#107]). Each dimension coordinate gets a
-  `rustytree.LazyIndex` that reads its coordinate the first time an operation
-  needs real labels (`.sel`, alignment, `concat`), so `.sel` keeps working;
-  opening, `repr` and `.isel` read nothing, and a coordinate inherited through
-  the tree is one shared index read once. String dimension coordinates are
-  still pre-fetched by the walk, and a child group that stores its own copy of
-  an ancestor's dimension coordinate still has both copies read at open (by
+  `xr.open_dataset(engine="rustytree")` opens without reading the dimension
+  coordinates ([#107]). Each dimension coordinate gets a
+  `rustytree.LazyIndex` that reads its coordinate the first time an
+  operation needs real labels (`.sel`, alignment, `concat`, `.values`), so
+  `.sel` keeps working; opening, `repr`, `.isel`, `copy`, `chunk()` and
+  pickling read nothing, and the one read is shared by the Dataset, its
+  copies, the index and every DataTree node that inherits the coordinate.
+  The coordinate is a real `xarray.IndexVariable` whose data object reads
+  its labels on first access, so it is read-only and never chunked by
+  xarray's own rules, as on a default open; `assign_coords` replaces it.
+  `equals`, `dask.base.tokenize`, `load`, `compute` and `xr.load_dataset`
+  read it. Vlen (`object`-dtype) string dimension coordinates are still
+  pre-fetched by the walk, and a child group that stores its own copy of an
+  ancestor's dimension coordinate still has both copies read at open (by
   DataTree's parent/child alignment check, or on a `group=` subtree open by
-  the merge of the ancestors' coordinates). A lazily indexed coordinate is
-  read-only, as on a default open; `assign_coords` replaces it. Known
-  limitation: xarray keys alignment on the index type, so a lazily indexed
-  object joins with a `PandasIndex`-indexed one only when the labels are
-  equal (otherwise
+  the merge of the ancestors' coordinates). Known limitation: xarray keys
+  alignment on the index type, so a lazily indexed object joins with a
+  `PandasIndex`-indexed one only when the labels are equal (otherwise
   `AlignmentError: conflicting indexes`), `reindex` to new labels raises the
   same error, `xr.concat` with a `PandasIndex`-indexed object first raises
   `AttributeError`, and `Dataset.identical` is `False` against a default
