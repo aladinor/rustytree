@@ -196,6 +196,30 @@ The win profile depends on backend and workload:
 A formal benchmark suite (with reproducible methodology, p95 timings,
 and side-by-side `engine="zarr"` baselines) is planned as a follow-up.
 
+### Timing an open (`RUSTYTREE_TIMING`)
+
+Set the environment variable `RUSTYTREE_TIMING` (to any value) to have
+each open print where its time went to stderr, one line per span in the
+form `[rustytree timing] <span>: <seconds>s`:
+
+```bash
+RUSTYTREE_TIMING=1 python my_open_script.py
+```
+
+| Span | What it covers |
+| --- | --- |
+| `session build` | Rebuilding the icechunk session (only for a `session.store` input; no network I/O) |
+| `walk (metadata)` | The metadata walk over every group and array |
+| `eager phase` | The parallel pre-fetch of the coordinate values xarray reads at open |
+| `marshal` | Converting the walk result into Python objects |
+
+The variable is read once per process, at the first open; changing it
+later in the same process has no effect. When it is unset nothing is
+printed and opens behave as before. An `open_datatree(group=...)` subtree
+open also opens each ancestor group, and each of those prints its own
+spans. `benchmarks/open_store.py` times repeated opens of a
+store on S3; see `benchmarks/README.md`.
+
 ## Run the test suite
 
 ```bash

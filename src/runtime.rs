@@ -19,6 +19,7 @@
 //! `handle()` instead of a cached `Handle`) is tracked as a follow-up.
 
 use std::sync::OnceLock;
+use std::time::Instant;
 use tokio::runtime::{Builder, Runtime};
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -40,6 +41,29 @@ pub(crate) fn handle() -> &'static Runtime {
     })
 }
 
+/// Whether `RUSTYTREE_TIMING` was set (to any value) when first checked.
+///
+/// Read once per process and cached, so a span costs one boolean load when
+/// timing is off. Changing the variable after the first open has no effect.
+fn timing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTYTREE_TIMING").is_some())
+}
+
+/// Print one open-path timing span to stderr when `RUSTYTREE_TIMING` is set.
+///
+/// The line reads `[rustytree timing] <label>: <seconds>s`, with the time
+/// elapsed since `start` to three decimals. Opt-in instrumentation for the
+/// open-path work under issue #98; prints nothing when the variable is unset.
+pub(crate) fn timing(label: &str, start: Instant) {
+    if timing_enabled() {
+        eprintln!(
+            "[rustytree timing] {label}: {:.3}s",
+            start.elapsed().as_secs_f64()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +82,12 @@ mod tests {
     fn handle_runs_a_future() {
         let value = handle().block_on(async { 42_u32 });
         assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn timing_enabled_is_stable_across_calls() {
+        // The flag is read once; later calls must agree with the first.
+        assert_eq!(timing_enabled(), timing_enabled());
+        timing("unit test span", Instant::now());
     }
 }

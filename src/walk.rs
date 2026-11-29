@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::future::try_join_all;
 use icechunk::format::Path as IcePath;
@@ -150,6 +151,9 @@ pub(crate) async fn open_single(
 /// whether Phase C pre-fetches numeric 1-D self-named dim coords. With
 /// `false` they stay lazy; `object`-dtype scalars and string coords are
 /// pre-fetched regardless. See [`should_eager_fetch`].
+///
+/// With `RUSTYTREE_TIMING` set, prints the `walk (metadata)` and
+/// `eager phase` spans (see [`crate::runtime::timing`]).
 pub(crate) async fn walk_recursive(
     source: WalkSource,
     root_path: &str,
@@ -159,6 +163,7 @@ pub(crate) async fn walk_recursive(
     eager_coords: bool,
 ) -> Result<Vec<NodeData>> {
     let semaphore = Arc::new(Semaphore::new(max_concurrency.unwrap_or(32).max(1)));
+    let walk_start = Instant::now();
     let mut nodes = match source {
         WalkSource::Icechunk(bundle) => {
             // Snapshot fast-path: read group + array metadata directly
@@ -185,7 +190,10 @@ pub(crate) async fn walk_recursive(
     // hundreds of serialised lazy-backend reads into one bounded
     // `try_join_all` against the same tokio runtime. See
     // `should_eager_fetch` for the predicate.
+    crate::runtime::timing("walk (metadata)", walk_start);
+    let eager_start = Instant::now();
     eager_phase(&semaphore, &mut nodes, eager_coords).await?;
+    crate::runtime::timing("eager phase", eager_start);
 
     Ok(nodes)
 }
