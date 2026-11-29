@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::future::try_join_all;
 use icechunk::format::Path as IcePath;
@@ -152,6 +153,9 @@ pub(crate) async fn open_single(
 /// `object`-dtype coords (vlen `string`) are pre-fetched regardless,
 /// within their element caps. Fixed-width string coords (`<U`) are not
 /// pre-fetched on either setting. See [`should_eager_fetch`].
+///
+/// With `RUSTYTREE_TIMING` set, prints the `walk (metadata)` and
+/// `eager phase` spans (see [`crate::runtime::timing`]).
 pub(crate) async fn walk_recursive(
     source: WalkSource,
     root_path: &str,
@@ -161,12 +165,14 @@ pub(crate) async fn walk_recursive(
     eager_coords: bool,
 ) -> Result<Vec<NodeData>> {
     let semaphore = Arc::new(Semaphore::new(max_concurrency.unwrap_or(32).max(1)));
+    let walk_start = Instant::now();
     let mut nodes = match source {
         WalkSource::Icechunk(bundle) => {
             // Snapshot fast-path: read group + array metadata directly
-            // from icechunk's already-fetched in-memory snapshot tree
-            // instead of issuing per-node `Group::async_open` /
-            // `Array::async_open` round-trips through the session.
+            // from the session's snapshot (fetched on a new session's
+            // first `list_nodes`, in memory on a cached one) instead of
+            // issuing per-node `Group::async_open` / `Array::async_open`
+            // round-trips through the session.
             walk_icechunk_session_snapshot(
                 &bundle.session,
                 &bundle.store,
@@ -180,6 +186,7 @@ pub(crate) async fn walk_recursive(
             walk_via_zarrs(&store, root_path, &semaphore, recursive, glob).await?
         }
     };
+    crate::runtime::timing("walk (metadata)", walk_start);
 
     // Phase C: eager-fetch values for vars that xarray's per-node CF
     // decoders + Index construction will read anyway (1-D self-named
@@ -187,7 +194,9 @@ pub(crate) async fn walk_recursive(
     // hundreds of serialised lazy-backend reads into one bounded
     // `try_join_all` against the same tokio runtime. See
     // `should_eager_fetch` for the predicate.
+    let eager_start = Instant::now();
     eager_phase(&semaphore, &mut nodes, eager_coords).await?;
+    crate::runtime::timing("eager phase", eager_start);
 
     Ok(nodes)
 }
@@ -221,7 +230,7 @@ async fn walk_via_zarrs(
 /// Snapshot-fast-path walker for icechunk sessions.
 ///
 /// `Session::list_nodes(parent)` enumerates every descendant group +
-/// array inline from the already-fetched snapshot manifest. Each
+/// array inline from the session's snapshot manifest. Each
 /// `NodeSnapshot` carries `user_data: Bytes` — the on-disk `zarr.json`
 /// payload — which we deserialise into zarrs's `ArrayMetadata` /
 /// `GroupMetadata` types and then construct an `Arc<Array>` /
@@ -230,9 +239,13 @@ async fn walk_via_zarrs(
 /// This bypasses zarrs's `Group::async_open` + `Array::async_open`
 /// round-trips through the session for every node. On
 /// `s3://nexrad-arco/KLOT` (107 groups + 1300 arrays) the generic
-/// walker pays ~1.6 s wall on this work; the snapshot walker reduces
-/// it to <100 ms wall (the snapshot is fully in-memory after
-/// `Repository::open` user-side).
+/// walker pays ~1.6 s wall on this work.
+///
+/// The snapshot is not in memory on a new session: a session rebuilt
+/// from bytes (`Session::from_bytes`) carries only the snapshot id, so
+/// its first `list_nodes` fetches the snapshot (0.8 to 1.0 s on KLOT).
+/// Only a reused session, served by the session cache in
+/// `icechunk_store`, already holds it; the walk then takes ~16 ms.
 async fn walk_icechunk_session_snapshot(
     session: &Arc<RwLock<Session>>,
     store: &AsyncReadableListableStorage,

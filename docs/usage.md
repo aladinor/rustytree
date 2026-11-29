@@ -201,6 +201,55 @@ ds = rustytree.to_pandas_indexes(ds)  # reads every lazily indexed coordinate
 `to_pandas_indexes` replaces every `LazyIndex` of a Dataset with its
 `PandasIndex` and returns the Dataset unchanged when there is none.
 
+## Session cache
+
+Opening an icechunk `session.store` (or a `Session`) hands rustytree the
+session's serialized bytes, which carry the snapshot id and storage
+configuration but no fetched snapshot, manifests or connections. To avoid
+fetching the snapshot again on every open, rustytree keeps the live Rust-side
+sessions it builds in a process-wide cache keyed by those exact bytes:
+
+- Opening the same session again in the same process reuses the live session,
+  so the metadata walk skips the snapshot fetch and reuses warm connections and
+  icechunk's asset cache. Reviving a pickled array handle (see below) goes
+  through the same cache.
+- Up to **8** sessions are kept; the least recently used one is dropped when a
+  ninth is opened.
+- Sessions with equal bytes share one live session. Separate
+  `Repository.open` calls of the same snapshot usually serialize identically,
+  but can differ (for example for a repository with several virtual chunk
+  containers); each such session then gets its own entry and gains nothing
+  from the cache, which stays bounded at 8 entries either way. Sessions taken
+  from one already-open `Repository` object serialize identically, so opening
+  the repository once and calling `readonly_session(...)` on it for each open
+  keeps the cache effective, also for such repositories:
+
+  ```python
+  repo = icechunk.Repository.open(storage)  # open the repository once
+  dt1 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
+  # same bytes as dt1's session, so this reuses its live session
+  dt2 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
+  ```
+- A different snapshot, branch tip or credentials configuration is a different
+  entry, so a session opened with new credentials is never served from an old
+  one. Refreshable credentials keep refreshing inside a cached session.
+  rustytree only reads through cached sessions.
+- Set the environment variable `RUSTYTREE_NO_SESSION_CACHE` (to any value) to
+  bypass the cache: every open then builds a fresh session.
+- Call `rustytree.clear_session_cache()` to drop every cached session. Arrays
+  already opened keep their own reference to their session.
+
+```python
+import rustytree
+
+dt1 = xr.open_datatree(session.store, engine="rustytree")  # fetches the snapshot
+dt2 = xr.open_datatree(session.store, engine="rustytree")  # reuses the live session
+rustytree.clear_session_cache()                             # next open starts cold
+```
+
+Like the tokio runtime, cached sessions are not fork-safe: a process forked
+after an open must not reuse them (use the `spawn` start-method, as below).
+
 ## Distributed compute (`dask.distributed` / Coiled)
 
 rustytree-backed arrays are picklable, so they compute under a
@@ -290,6 +339,32 @@ The win profile depends on backend and workload:
 
 A formal benchmark suite (with reproducible methodology, p95 timings,
 and side-by-side `engine="zarr"` baselines) is planned as a follow-up.
+
+### Timing an open (`RUSTYTREE_TIMING`)
+
+Set the environment variable `RUSTYTREE_TIMING` (to any value) to have
+each open print where its time went to stderr, one line per span in the
+form `[rustytree timing] <span>: <seconds>s`:
+
+```bash
+RUSTYTREE_TIMING=1 python my_open_script.py
+```
+
+| Span | What it covers |
+| --- | --- |
+| `session build` | Looking up the session in rustytree's session cache and, on a miss (or with `RUSTYTREE_NO_SESSION_CACHE` set), building a new one with `Session::from_bytes` (only for an icechunk `Session` or `session.store` input; no network I/O) |
+| `walk (metadata)` | The metadata walk over the groups and arrays being opened; on a new session it includes fetching the snapshot (see [Session cache](#session-cache)) |
+| `eager phase` | The parallel pre-fetch of the small values xarray reads at open (self-named 1-D coordinates and `object`-dtype scalars) |
+| `marshal` | Converting the walk result into Python objects |
+
+The variable is read once per process, the first time an open reaches a
+span, and cached; changing it later in the same process has no effect.
+A line that cannot be written (stderr closed or a broken pipe) is
+dropped and never fails the open. When the variable is unset nothing
+is printed and opens behave as before. An `open_datatree(group=...)` subtree
+open also opens each ancestor group (unless `include_ancestor_coords=False`),
+and each of those prints its own spans. `benchmarks/open_store.py` times repeated opens of a
+store on S3; see `benchmarks/README.md`.
 
 ## Run the test suite
 

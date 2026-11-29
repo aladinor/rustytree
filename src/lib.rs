@@ -34,6 +34,7 @@ mod url;
 mod walk;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::array::{ZarrsArrayHandle, strings_to_pyobject_array};
 use crate::error::Result;
@@ -133,7 +134,8 @@ fn open_datatree<'py>(
     // `str`/`Path` = local path or vanilla Zarr v3 URL.
     if let Ok(bytes) = source.cast::<PyBytes>() {
         // Reopen spec = a pure mirror of icechunk's own serialization: retain the
-        // `PySession.as_bytes()` msgpack and reopen via `Session::from_bytes`.
+        // `PySession.as_bytes()` msgpack and reopen through the session cache
+        // (a cached live session for equal bytes, else `Session::from_bytes`).
         // One `Arc`, shared: the walk borrows it and every array's handle clones
         // the `Arc` (not the bytes), so the session bytes are copied once.
         let spec = Arc::new(store::ReopenSpec::IcechunkSession {
@@ -143,7 +145,9 @@ fn open_datatree<'py>(
         let spec_for_walk = Arc::clone(&spec);
         let nodes = py.detach(move || -> Result<Vec<NodeData>> {
             runtime::handle().block_on(async {
+                let session_start = Instant::now();
                 let walk_source = store::build_store_from_spec(&spec_for_walk)?;
+                runtime::timing("session build", session_start);
                 walk::walk_recursive(
                     walk_source,
                     &group_path,
@@ -225,15 +229,20 @@ fn parse_storage_options(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, S
 /// cloned onto every array's `ZarrsArrayHandle` so it can pickle onto a dask
 /// worker, all sharing one copy of the (possibly large) session bytes. `None`
 /// for store types not yet picklable — those handles refuse to pickle.
+///
+/// Called once per `open_datatree`; with `RUSTYTREE_TIMING` set it prints the
+/// `marshal` span covering the whole conversion.
 fn nodes_to_pydict<'py>(
     py: Python<'py>,
     nodes: &[NodeData],
     spec: Option<&Arc<ReopenSpec>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let start = Instant::now();
     let dict = PyDict::new(py);
     for node in nodes {
         dict.set_item(&node.path, node_to_pydict(py, node, spec)?)?;
     }
+    runtime::timing("marshal", start);
     Ok(dict)
 }
 
@@ -360,9 +369,21 @@ fn json_to_py<'py>(py: Python<'py>, value: &JsonValue) -> PyResult<Bound<'py, Py
     }
 }
 
+/// Drop every live icechunk session held by the process-wide session cache.
+///
+/// Opens of `bytes` sources reuse a cached session for equal session bytes (up
+/// to 8, least recently used evicted first). Call this to release them; the
+/// next open of the same bytes then builds a fresh session. Arrays already
+/// opened keep their own reference to the session alive.
+#[pyfunction]
+fn clear_session_cache() {
+    icechunk_store::clear_session_cache();
+}
+
 #[pymodule(name = "_rustytree")]
 fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open_datatree, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_session_cache, m)?)?;
     // Pickle reconstructor for `ZarrsArrayHandle.__reduce__` (issue #44). Public
     // so `pickle` can import it by name on a dask worker.
     m.add_function(wrap_pyfunction!(array::reopen_array_handle, m)?)?;
