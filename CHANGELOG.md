@@ -22,6 +22,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `xr.open_datatree`. Paired with xarray's default index build it costs one
   serial read per coordinate, so it must be used with an index strategy that
   does not read at open. The default behaviour is unchanged.
+- Opt-in open-path timing ([#108]). With the environment variable
+  `RUSTYTREE_TIMING` set (any value; read once per process), each open prints
+  `[rustytree timing] <span>: <seconds>s` lines to stderr for the spans
+  `session build` (icechunk `session.store` input only), `walk (metadata)`,
+  `eager phase` and `marshal`. Unset, nothing is printed and opens behave as
+  before.
+- `benchmarks/open_store.py`, a standalone read-only script that times
+  repeated `xr.open_datatree(session.store, engine="rustytree")` opens of an
+  icechunk store on S3 (default: the public `s3://nexrad-arco/KLOT`), with a
+  `default` and a `no-indexes` mode ([#108]). See `benchmarks/README.md`. It
+  is not run by CI or `pytest`.
 
 ### Changed
 
@@ -1061,3 +1072,4 @@ below.
 [#96]: https://github.com/aladinor/rustytree/pull/96
 [#100]: https://github.com/aladinor/rustytree/pull/100
 [#105]: https://github.com/aladinor/rustytree/pull/105
+[#108]: https://github.com/aladinor/rustytree/pull/108
