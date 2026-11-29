@@ -225,8 +225,9 @@ key lookup.
 Headline measurements against `s3://nexrad-arco/KLOT` (anonymous,
 107-node radar DataTree) via the public-API entrypoint
 `xr.open_datatree(session.store, engine="rustytree", ...)`. Cold-
-cache from a US-East home connection unless noted. The benchmark
-suite (`benchmarks/`) is a planned follow-up.
+cache from a US-East home connection unless noted. To reproduce an
+open timing, run `benchmarks/open_store.py` (see `benchmarks/README.md`);
+set `RUSTYTREE_TIMING=1` for the per-span breakdown.
 
 | Workload | `engine="rustytree"` | `engine="zarr"` | Speedup |
 | --- | --- | --- | --- |

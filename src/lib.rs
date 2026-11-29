@@ -34,6 +34,7 @@ mod url;
 mod walk;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::array::{ZarrsArrayHandle, strings_to_pyobject_array};
 use crate::error::Result;
@@ -144,7 +145,9 @@ fn open_datatree<'py>(
         let spec_for_walk = Arc::clone(&spec);
         let nodes = py.detach(move || -> Result<Vec<NodeData>> {
             runtime::handle().block_on(async {
+                let session_start = Instant::now();
                 let walk_source = store::build_store_from_spec(&spec_for_walk)?;
+                runtime::timing("session build", session_start);
                 walk::walk_recursive(
                     walk_source,
                     &group_path,
@@ -226,15 +229,20 @@ fn parse_storage_options(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, S
 /// cloned onto every array's `ZarrsArrayHandle` so it can pickle onto a dask
 /// worker, all sharing one copy of the (possibly large) session bytes. `None`
 /// for store types not yet picklable — those handles refuse to pickle.
+///
+/// Called once per `open_datatree`; with `RUSTYTREE_TIMING` set it prints the
+/// `marshal` span covering the whole conversion.
 fn nodes_to_pydict<'py>(
     py: Python<'py>,
     nodes: &[NodeData],
     spec: Option<&Arc<ReopenSpec>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let start = Instant::now();
     let dict = PyDict::new(py);
     for node in nodes {
         dict.set_item(&node.path, node_to_pydict(py, node, spec)?)?;
     }
+    runtime::timing("marshal", start);
     Ok(dict)
 }
 

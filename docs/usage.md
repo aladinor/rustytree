@@ -245,6 +245,32 @@ The win profile depends on backend and workload:
 A formal benchmark suite (with reproducible methodology, p95 timings,
 and side-by-side `engine="zarr"` baselines) is planned as a follow-up.
 
+### Timing an open (`RUSTYTREE_TIMING`)
+
+Set the environment variable `RUSTYTREE_TIMING` (to any value) to have
+each open print where its time went to stderr, one line per span in the
+form `[rustytree timing] <span>: <seconds>s`:
+
+```bash
+RUSTYTREE_TIMING=1 python my_open_script.py
+```
+
+| Span | What it covers |
+| --- | --- |
+| `session build` | Looking up the session in rustytree's session cache and, on a miss (or with `RUSTYTREE_NO_SESSION_CACHE` set), building a new one with `Session::from_bytes` (only for an icechunk `Session` or `session.store` input; no network I/O) |
+| `walk (metadata)` | The metadata walk over the groups and arrays being opened; on a new session it includes fetching the snapshot (see [Session cache](#session-cache)) |
+| `eager phase` | The parallel pre-fetch of the small values xarray reads at open (self-named 1-D coordinates and `object`-dtype scalars) |
+| `marshal` | Converting the walk result into Python objects |
+
+The variable is read once per process, the first time an open reaches a
+span, and cached; changing it later in the same process has no effect.
+A line that cannot be written (stderr closed or a broken pipe) is
+dropped and never fails the open. When the variable is unset nothing
+is printed and opens behave as before. An `open_datatree(group=...)` subtree
+open also opens each ancestor group (unless `include_ancestor_coords=False`),
+and each of those prints its own spans. `benchmarks/open_store.py` times repeated opens of a
+store on S3; see `benchmarks/README.md`.
+
 ## Run the test suite
 
 ```bash

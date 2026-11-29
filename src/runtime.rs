@@ -18,7 +18,9 @@
 //! runtime survive fork (rebuild-on-PID-change + route `read_subset` through
 //! `handle()` instead of a cached `Handle`) is tracked as a follow-up.
 
+use std::io::Write;
 use std::sync::OnceLock;
+use std::time::Instant;
 use tokio::runtime::{Builder, Runtime};
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -38,6 +40,35 @@ pub(crate) fn handle() -> &'static Runtime {
             .build()
             .expect("rustytree: failed to start Tokio runtime")
     })
+}
+
+/// Whether `RUSTYTREE_TIMING` was set (to any value) when first checked.
+///
+/// Read once per process and cached, so a span costs one boolean load when
+/// timing is off. Changing the variable after the first open has no effect.
+fn timing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTYTREE_TIMING").is_some())
+}
+
+/// Print one open-path timing span to stderr when `RUSTYTREE_TIMING` is set.
+///
+/// The line reads `[rustytree timing] <label>: <seconds>s`, with the time
+/// elapsed since `start` to three decimals. Opt-in instrumentation for the
+/// open-path work under issue #98; prints nothing when the variable is unset.
+///
+/// A failed write (stderr closed, or a pipe whose reader has gone) is
+/// ignored on purpose: unlike `eprintln!`, which panics on a write error,
+/// a diagnostic line that cannot be written must never fail the open it
+/// measures.
+pub(crate) fn timing(label: &str, start: Instant) {
+    if timing_enabled() {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[rustytree timing] {label}: {:.3}s",
+            start.elapsed().as_secs_f64()
+        );
+    }
 }
 
 #[cfg(test)]

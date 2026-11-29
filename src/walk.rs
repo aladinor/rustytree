@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::future::try_join_all;
 use icechunk::format::Path as IcePath;
@@ -152,6 +153,9 @@ pub(crate) async fn open_single(
 /// `object`-dtype coords (vlen `string`) are pre-fetched regardless,
 /// within their element caps. Fixed-width string coords (`<U`) are not
 /// pre-fetched on either setting. See [`should_eager_fetch`].
+///
+/// With `RUSTYTREE_TIMING` set, prints the `walk (metadata)` and
+/// `eager phase` spans (see [`crate::runtime::timing`]).
 pub(crate) async fn walk_recursive(
     source: WalkSource,
     root_path: &str,
@@ -161,6 +165,7 @@ pub(crate) async fn walk_recursive(
     eager_coords: bool,
 ) -> Result<Vec<NodeData>> {
     let semaphore = Arc::new(Semaphore::new(max_concurrency.unwrap_or(32).max(1)));
+    let walk_start = Instant::now();
     let mut nodes = match source {
         WalkSource::Icechunk(bundle) => {
             // Snapshot fast-path: read group + array metadata directly
@@ -181,6 +186,7 @@ pub(crate) async fn walk_recursive(
             walk_via_zarrs(&store, root_path, &semaphore, recursive, glob).await?
         }
     };
+    crate::runtime::timing("walk (metadata)", walk_start);
 
     // Phase C: eager-fetch values for vars that xarray's per-node CF
     // decoders + Index construction will read anyway (1-D self-named
@@ -188,7 +194,9 @@ pub(crate) async fn walk_recursive(
     // hundreds of serialised lazy-backend reads into one bounded
     // `try_join_all` against the same tokio runtime. See
     // `should_eager_fetch` for the predicate.
+    let eager_start = Instant::now();
     eager_phase(&semaphore, &mut nodes, eager_coords).await?;
+    crate::runtime::timing("eager phase", eager_start);
 
     Ok(nodes)
 }

@@ -38,6 +38,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `RUSTYTREE_NO_SESSION_CACHE` (any value) to bypass the cache, and call
   `rustytree.clear_session_cache()` to drop every cached session. Like the
   tokio runtime, cached sessions are not fork-safe.
+- Opt-in open-path timing ([#108]). With the environment variable
+  `RUSTYTREE_TIMING` set (any value; read once per process), each open prints
+  `[rustytree timing] <span>: <seconds>s` lines to stderr for the spans
+  `session build` (icechunk `Session` or `session.store` input only),
+  `walk (metadata)`, `eager phase` and `marshal`. A line that cannot be
+  written (closed or broken stderr) is dropped, so timing never fails an open.
+  Unset, nothing is printed and opens behave as before.
+- `benchmarks/open_store.py`, a standalone read-only script that times
+  repeated `xr.open_datatree(session.store, engine="rustytree")` opens of an
+  icechunk store on S3 (default: the public `s3://nexrad-arco/KLOT`), with a
+  `default` and a `no-indexes` mode ([#108]). See `benchmarks/README.md`. It
+  is not run by CI or `pytest`.
 
 ### Changed
 
@@ -1078,3 +1090,4 @@ below.
 [#100]: https://github.com/aladinor/rustytree/pull/100
 [#105]: https://github.com/aladinor/rustytree/pull/105
 [#106]: https://github.com/aladinor/rustytree/pull/106
+[#108]: https://github.com/aladinor/rustytree/pull/108
