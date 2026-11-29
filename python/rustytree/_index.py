@@ -81,6 +81,7 @@ import pandas as pd
 from xarray import Coordinates, Dataset, IndexVariable, Variable
 from xarray.core import indexing
 from xarray.core.indexes import safe_cast_to_index
+from xarray.core.utils import is_duck_array
 from xarray.indexes import Index, PandasIndex
 
 __all__ = ["LazyIndex", "attach_lazy_indexes", "to_pandas_indexes"]
@@ -160,7 +161,8 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     Parameters
     ----------
     key : tuple
-        The entries of an explicit indexer, one per dimension.
+        The entries of an explicit indexer, one per dimension, or the one
+        indexer `LazyIndex.isel` is given.
 
     Returns
     -------
@@ -174,7 +176,7 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
         elif isinstance(k, np.ndarray):
             if k.ndim > 1:
                 return True
-        elif not isinstance(k, (int, np.integer)):
+        elif is_duck_array(k) and not isinstance(k, np.generic):
             return True
     return False
 
