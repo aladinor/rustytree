@@ -212,16 +212,76 @@ def test_eager_coords_false_leaves_numeric_coord_lazy(time_zarr_store: Path) -> 
         np.testing.assert_array_equal(by_name["x"]["data"], np.array([0.0, 1.0, 2.0, 3.0]))
 
 
-def test_eager_coords_default_data_keys_unchanged(time_zarr_store: Path) -> None:
-    """Omitting the keyword and passing `eager_coords=True` produce the
-    same set of eager-fetched vars."""
-    default = open_datatree(str(time_zarr_store))
-    explicit = open_datatree(str(time_zarr_store), eager_coords=True)
-    assert default.keys() == explicit.keys()
-    for group in default:
-        got = {v["name"] for v in default[group]["vars"] if "data" in v}
-        want = {v["name"] for v in explicit[group]["vars"] if "data" in v}
-        assert got == want, group
+def _write_mixed_layout(root: zarr.Group) -> None:
+    """Two groups mixing every var kind the eager predicate tells apart.
+
+    Layout::
+
+        /           x (x=4) float64 coord, mode () vlen string,
+                    temp (x=4) float64 data var, n () int64 scalar
+        /sweep_0    azimuth (azimuth=8) float32 coord, range (range=16) int32
+                    coord, label (label=3) vlen string coord, lab (lab=3) <U4
+                    coord, dbz (azimuth=8, range=16) float32 data var
+    """
+    root.create_array("x", shape=(4,), dtype="float64", dimension_names=("x",))[:] = np.arange(4.0)
+    root.create_array("mode", shape=(), dtype="string")[()] = "azimuth_surveillance"
+    root.create_array("temp", shape=(4,), dtype="float64", dimension_names=("x",))[:] = 1.0
+    root.create_array("n", shape=(), dtype="int64")[()] = 7
+    sweep = root.create_group("sweep_0")
+    sweep.create_array("azimuth", shape=(8,), dtype="float32", dimension_names=("azimuth",))[:] = (
+        np.arange(8, dtype=np.float32)
+    )
+    sweep.create_array("range", shape=(16,), dtype="int32", dimension_names=("range",))[:] = (
+        np.arange(16, dtype=np.int32)
+    )
+    sweep.create_array("label", shape=(3,), dtype="string", dimension_names=("label",))[:] = (
+        np.array(["a", "bb", "ccc"], dtype=object)
+    )
+    sweep.create_array("lab", shape=(3,), dtype="<U4", dimension_names=("lab",))[:] = np.array(
+        ["a", "bb", "ccc"]
+    )
+    dbz = sweep.create_array(
+        "dbz", shape=(8, 16), dtype="float32", dimension_names=("azimuth", "range")
+    )
+    dbz[:] = 0.0
+
+
+# Vars that carry `"data"` per group, pinned to the behaviour before #101:
+# numeric and vlen-string self-named coords plus the vlen-string scalar.
+# Fixed-width `<U` coords, plain data vars and numeric scalars stay lazy.
+_EAGER_BY_DEFAULT = {"/": {"x", "mode"}, "/sweep_0": {"azimuth", "range", "label"}}
+_EAGER_WITHOUT_COORDS = {"/": {"mode"}, "/sweep_0": {"label"}}
+
+
+@pytest.mark.parametrize("walker", ["zarr", "icechunk"])
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({}, _EAGER_BY_DEFAULT),
+        ({"eager_coords": True}, _EAGER_BY_DEFAULT),
+        ({"eager_coords": False}, _EAGER_WITHOUT_COORDS),
+    ],
+    ids=["default", "true", "false"],
+)
+def test_eager_coords_data_keys_per_group(
+    tmp_path: Path, walker: str, kwargs: dict[str, bool], expected: dict[str, set[str]]
+) -> None:
+    """The default and `eager_coords=True` keep the pinned set of
+    eager-fetched vars in every group; `False` drops only the numeric
+    self-named coords. Checked on both walkers."""
+    if walker == "zarr":
+        path = tmp_path / "mixed.zarr"
+        _write_mixed_layout(zarr.create_group(store=str(path), zarr_format=3))
+    else:
+        path = tmp_path / "mixed_repo"
+        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+        session = repo.writable_session("main")
+        _write_mixed_layout(zarr.create_group(store=session.store, zarr_format=3))
+        session.commit("init")
+
+    tree = open_datatree(str(path), **kwargs)
+    got = {group: {v["name"] for v in node["vars"] if "data" in v} for group, node in tree.items()}
+    assert got == expected
 
 
 @pytest.mark.parametrize("fixture", ["object_scalar_zarr_store", "object_scalar_icechunk_repo"])
