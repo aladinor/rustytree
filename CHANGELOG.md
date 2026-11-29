@@ -22,6 +22,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `xr.open_datatree`. Paired with xarray's default index build it costs one
   serial read per coordinate, so it must be used with an index strategy that
   does not read at open. The default behaviour is unchanged.
+- `lazy_indexes=True` on `xr.open_datatree(engine="rustytree")` and
+  `xr.open_dataset(engine="rustytree")` opens without reading any dimension
+  coordinate ([#107]). Each dimension coordinate gets a `rustytree.LazyIndex`
+  that reads its coordinate the first time an operation needs real labels
+  (`.sel`, alignment, `concat`), so `.sel` keeps working; opening, `repr` and
+  `.isel` read nothing, and a coordinate inherited through the tree is one
+  shared index read once. Known limitation: xarray keys alignment on the
+  index type, so a lazily indexed object joins with a `PandasIndex`-indexed
+  one only when the labels are equal (otherwise `AlignmentError: conflicting
+  indexes`), and `Dataset.identical` is `False` against a default open;
+  `rustytree.to_pandas_indexes` converts back. The default
+  (`lazy_indexes=False`) is unchanged.
 
 ### Changed
 
@@ -1061,3 +1073,4 @@ below.
 [#96]: https://github.com/aladinor/rustytree/pull/96
 [#100]: https://github.com/aladinor/rustytree/pull/100
 [#105]: https://github.com/aladinor/rustytree/pull/105
+[#107]: https://github.com/aladinor/rustytree/pull/107
