@@ -145,6 +145,69 @@ def test_garbage_session_bytes_rejected() -> None:
         open_datatree(b"\x00\x01not msgpack\x02\x03")
 
 
+def test_repeat_open_through_session_cache_reads_correct_data(
+    multilevel_icechunk_repo: Path,
+) -> None:
+    """Issue #102: the second open of the same session is served by the
+    process-wide session cache. Both trees, and a tree opened after
+    `clear_session_cache()`, must still read correct data."""
+    import numpy as np
+    import xarray as xr
+
+    import rustytree
+
+    storage = icechunk.local_filesystem_storage(str(multilevel_icechunk_repo))
+    session = icechunk.Repository.open(storage).readonly_session("main")
+
+    def read(tree: xr.DataTree) -> None:
+        np.testing.assert_array_equal(
+            tree["volume_a"]["temp"].values, np.arange(4, dtype="float64")
+        )
+        np.testing.assert_array_equal(
+            tree["volume_a/sweep_1"]["dbz"].values, np.zeros((8, 16), dtype="float32")
+        )
+
+    first = xr.open_datatree(session.store, engine="rustytree")
+    second = xr.open_datatree(session.store, engine="rustytree")
+    read(first)
+    read(second)
+
+    rustytree.clear_session_cache()
+    third = xr.open_datatree(session.store, engine="rustytree")
+    read(third)
+    # Trees opened before the clear keep their own session alive.
+    read(first)
+
+
+def test_clear_session_cache_is_exported() -> None:
+    import rustytree
+
+    assert "clear_session_cache" in rustytree.__all__
+    assert rustytree.clear_session_cache() is None
+
+
+def test_session_cache_opt_out_reads_correct_data(
+    tiny_icechunk_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `RUSTYTREE_NO_SESSION_CACHE` set every open builds a fresh
+    session; the result must be the same as through the cache."""
+    import numpy as np
+
+    storage = icechunk.local_filesystem_storage(str(tiny_icechunk_repo))
+    session_bytes = bytes(
+        icechunk.Repository.open(storage).readonly_session("main")._session.as_bytes()
+    )
+    cached = open_datatree(session_bytes)
+    monkeypatch.setenv("RUSTYTREE_NO_SESSION_CACHE", "1")
+    fresh = open_datatree(session_bytes)
+
+    def temp(tree: dict) -> np.ndarray:
+        (var,) = [v for v in tree["/"]["vars"] if v["name"] == "temp"]
+        return var["handle"].read_subset([(0, 4), (0, 3)])
+
+    np.testing.assert_array_equal(temp(cached), temp(fresh))
+
+
 @pytest.mark.skipif(
     os.environ.get("RUSTYTREE_S3_SMOKE") != "1",
     reason="Network-gated S3 smoke test (set RUSTYTREE_S3_SMOKE=1 to run)",

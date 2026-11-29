@@ -24,6 +24,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `xr.open_datatree`. Paired with xarray's default index build it costs one
   serial read per coordinate, so it must be used with an index strategy that
   does not read at open. The default behaviour is unchanged.
+- Opens of an icechunk session now reuse one live Rust-side session per
+  distinct session ([#106]). A process-wide cache keyed by the exact session
+  bytes keeps up to 8 sessions, evicting the least recently used. A repeat
+  `xr.open_datatree(session.store, engine="rustytree")` and the per-array
+  reopen after unpickling a handle then skip the snapshot fetch and reuse warm
+  connections and icechunk's asset cache. Sessions with equal bytes share one
+  live session; separate `Repository.open` calls of the same snapshot usually
+  serialize identically but can differ (for example for a repository with
+  several virtual chunk containers), and then each gets its own entry and gains
+  nothing; the cache stays bounded at 8 either way. On `s3://nexrad-arco/KLOT`
+  a lazy whole-tree reopen drops from 1.4 to 1.7 s to about 0.3 s. Set
+  `RUSTYTREE_NO_SESSION_CACHE` (any value) to bypass the cache, and call
+  `rustytree.clear_session_cache()` to drop every cached session. Like the
+  tokio runtime, cached sessions are not fork-safe.
 - Opt-in open-path timing ([#108]). With the environment variable
   `RUSTYTREE_TIMING` set (any value; read once per process), each open prints
   `[rustytree timing] <span>: <seconds>s` lines to stderr for the spans
@@ -1075,4 +1089,5 @@ below.
 [#96]: https://github.com/aladinor/rustytree/pull/96
 [#100]: https://github.com/aladinor/rustytree/pull/100
 [#105]: https://github.com/aladinor/rustytree/pull/105
+[#106]: https://github.com/aladinor/rustytree/pull/106
 [#108]: https://github.com/aladinor/rustytree/pull/108

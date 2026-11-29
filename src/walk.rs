@@ -169,9 +169,10 @@ pub(crate) async fn walk_recursive(
     let mut nodes = match source {
         WalkSource::Icechunk(bundle) => {
             // Snapshot fast-path: read group + array metadata directly
-            // from icechunk's already-fetched in-memory snapshot tree
-            // instead of issuing per-node `Group::async_open` /
-            // `Array::async_open` round-trips through the session.
+            // from the session's snapshot (fetched on a new session's
+            // first `list_nodes`, in memory on a cached one) instead of
+            // issuing per-node `Group::async_open` / `Array::async_open`
+            // round-trips through the session.
             walk_icechunk_session_snapshot(
                 &bundle.session,
                 &bundle.store,
@@ -229,7 +230,7 @@ async fn walk_via_zarrs(
 /// Snapshot-fast-path walker for icechunk sessions.
 ///
 /// `Session::list_nodes(parent)` enumerates every descendant group +
-/// array inline from the already-fetched snapshot manifest. Each
+/// array inline from the session's snapshot manifest. Each
 /// `NodeSnapshot` carries `user_data: Bytes` — the on-disk `zarr.json`
 /// payload — which we deserialise into zarrs's `ArrayMetadata` /
 /// `GroupMetadata` types and then construct an `Arc<Array>` /
@@ -238,9 +239,13 @@ async fn walk_via_zarrs(
 /// This bypasses zarrs's `Group::async_open` + `Array::async_open`
 /// round-trips through the session for every node. On
 /// `s3://nexrad-arco/KLOT` (107 groups + 1300 arrays) the generic
-/// walker pays ~1.6 s wall on this work; the snapshot walker reduces
-/// it to <100 ms wall (the snapshot is fully in-memory after
-/// `Repository::open` user-side).
+/// walker pays ~1.6 s wall on this work.
+///
+/// The snapshot is not in memory on a new session: a session rebuilt
+/// from bytes (`Session::from_bytes`) carries only the snapshot id, so
+/// its first `list_nodes` fetches the snapshot (0.8 to 1.0 s on KLOT).
+/// Only a reused session, served by the session cache in
+/// `icechunk_store`, already holds it; the walk then takes ~16 ms.
 async fn walk_icechunk_session_snapshot(
     session: &Arc<RwLock<Session>>,
     store: &AsyncReadableListableStorage,
