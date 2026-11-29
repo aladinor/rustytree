@@ -257,8 +257,8 @@ RUSTYTREE_TIMING=1 python my_open_script.py
 
 | Span | What it covers |
 | --- | --- |
-| `session build` | Rebuilding the icechunk session (only for an icechunk `Session` or `session.store` input; no network I/O) |
-| `walk (metadata)` | The metadata walk over the groups and arrays being opened |
+| `session build` | Looking up the session in rustytree's session cache and, on a miss (or with `RUSTYTREE_NO_SESSION_CACHE` set), building a new one with `Session::from_bytes` (only for an icechunk `Session` or `session.store` input; no network I/O) |
+| `walk (metadata)` | The metadata walk over the groups and arrays being opened; on a new session it includes fetching the snapshot (see [Session cache](#session-cache)) |
 | `eager phase` | The parallel pre-fetch of the small values xarray reads at open (self-named 1-D coordinates and `object`-dtype scalars) |
 | `marshal` | Converting the walk result into Python objects |
 

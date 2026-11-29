@@ -30,8 +30,8 @@ With `RUSTYTREE_TIMING=1` each open prints four spans:
 
 | Span | What it covers |
 | --- | --- |
-| `session build` | Rebuilding the icechunk session from the bytes `session.store` hands over (no network I/O; fetches land in the later spans) |
-| `walk (metadata)` | The metadata walk over the groups and arrays being opened |
+| `session build` | Looking up the session bytes `session.store` hands over in rustytree's session cache and, on a miss (or with `RUSTYTREE_NO_SESSION_CACHE` set), building a new session from them with `Session::from_bytes` (no network I/O; fetches land in the later spans) |
+| `walk (metadata)` | The metadata walk over the groups and arrays being opened; on a new session it includes fetching the snapshot, on a cached one the snapshot is already in memory |
 | `eager phase` | The parallel pre-fetch of the small values xarray reads at open (self-named 1-D coordinates and `object`-dtype scalars) |
 | `marshal` | Converting the walk result into Python objects |
 
@@ -43,7 +43,14 @@ the `DataTree`: decoding, index construction, and the backend's Python code.
 Results depend on the network path to the bucket. A VPN or a home link can
 dominate every span that touches S3, so compare runs made from the same
 machine and network, and say which one you used when you report numbers.
-The first open of a process is the cold one: it also pays one-off process
-costs such as starting rustytree's runtime. Whether later opens in the same
-process are warmer depends on the rustytree version and its session cache,
-so report every open time rather than only the first or only the later ones.
+The first open of a process is cold: rustytree has no live session for the
+session bytes yet, so `session build` creates one, `walk (metadata)` fetches
+the snapshot, and the open also pays one-off process costs such as starting
+rustytree's runtime. The script takes one read-only session before the loop
+and passes its `session.store` to every open, so opens 2 to N hand rustytree
+equal session bytes and reuse the cached live session (see "Session cache" in
+`docs/usage.md`): they are warm, with no snapshot fetch and the session's
+connections already open. To make every open cold, set
+`RUSTYTREE_NO_SESSION_CACHE=1`: each open then builds a new session and
+fetches the snapshot again, though the one-off process costs are still paid
+only by the first. Report every open time, and say whether the cache was on.
