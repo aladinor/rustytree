@@ -124,7 +124,17 @@ sessions it builds in a process-wide cache keyed by those exact bytes:
   `Repository.open` calls of the same snapshot usually serialize identically,
   but can differ (for example for a repository with several virtual chunk
   containers); each such session then gets its own entry and gains nothing
-  from the cache, which stays bounded at 8 entries either way.
+  from the cache, which stays bounded at 8 entries either way. Sessions taken
+  from one already-open `Repository` object serialize identically, so opening
+  the repository once and calling `readonly_session(...)` on it for each open
+  keeps the cache effective, also for such repositories:
+
+  ```python
+  repo = icechunk.Repository.open(storage)  # open the repository once
+  dt1 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
+  # same bytes as dt1's session, so this reuses its live session
+  dt2 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
+  ```
 - A different snapshot, branch tip or credentials configuration is a different
   entry, so a session opened with new credentials is never served from an old
   one. Refreshable credentials keep refreshing inside a cached session.
