@@ -145,12 +145,20 @@ pub(crate) async fn open_single(
 /// vanilla and `Array::new_with_metadata` work on icechunk. The
 /// Python `_filter_by_glob` post-filter is the source of truth for
 /// matching, so this predicate is purely an optimisation.
+///
+/// `eager_coords` (default `true` at the Python boundary) controls
+/// whether Phase C pre-fetches numeric 1-D self-named dim coords. With
+/// `false` they stay lazy; `object`-dtype scalars and self-named
+/// `object`-dtype coords (vlen `string`) are pre-fetched regardless,
+/// within their element caps. Fixed-width string coords (`<U`) are not
+/// pre-fetched on either setting. See [`should_eager_fetch`].
 pub(crate) async fn walk_recursive(
     source: WalkSource,
     root_path: &str,
     max_concurrency: Option<usize>,
     recursive: bool,
     glob: Option<&GlobPredicate>,
+    eager_coords: bool,
 ) -> Result<Vec<NodeData>> {
     let semaphore = Arc::new(Semaphore::new(max_concurrency.unwrap_or(32).max(1)));
     let mut nodes = match source {
@@ -179,7 +187,7 @@ pub(crate) async fn walk_recursive(
     // hundreds of serialised lazy-backend reads into one bounded
     // `try_join_all` against the same tokio runtime. See
     // `should_eager_fetch` for the predicate.
-    eager_phase(&semaphore, &mut nodes).await?;
+    eager_phase(&semaphore, &mut nodes, eager_coords).await?;
 
     Ok(nodes)
 }
@@ -623,14 +631,15 @@ async fn open_array_meta(
 /// happens to match the heuristic. The object-dtype cap is coarse (count
 /// only); the real byte-size bound is enforced post-retrieval in
 /// `fetch_all_elements`.
-/// A var is a self-named 1-D dim coord when its only dimension shares its
-/// name (e.g. `x` with `dims == ["x"]`) — the shape xarray's
-/// `_maybe_create_default_indexes` promotes into an `Index`.
-fn is_self_named_1d(var: &VarMeta) -> bool {
-    var.dims.len() == 1 && var.dims[0] == var.name
-}
-
-fn should_eager_fetch(var: &VarMeta) -> bool {
+///
+/// `eager_coords=false` drops only the first trigger for numeric vars:
+/// numeric self-named 1-D coords stay lazy, while the `object`-dtype
+/// trigger is unaffected (xarray's CF decode would sample those at open
+/// anyway). A fixed-width string coord (`<U`) is not `object`, so it
+/// takes the numeric path: with `true` the fetch is attempted, but
+/// `fetch_all_elements` has no fixed-width string arm, so it stays lazy
+/// on either setting.
+fn should_eager_fetch(var: &VarMeta, eager_coords: bool) -> bool {
     // `shape` is empty for 0-D scalars; `iter().product()` gives 1.
     let n_elements: u64 = if var.shape.is_empty() {
         1
@@ -652,7 +661,14 @@ fn should_eager_fetch(var: &VarMeta) -> bool {
     // against the same tokio runtime. CF time-likes are NOT pre-fetched
     // anymore — the metadata-only patch in `backend.py` handles them
     // without reading any chunks.
-    is_self_named_1d(var)
+    eager_coords && is_self_named_1d(var)
+}
+
+/// A var is a self-named 1-D dim coord when its only dimension shares its
+/// name (e.g. `x` with `dims == ["x"]`) — the shape xarray's
+/// `_maybe_create_default_indexes` promotes into an `Index`.
+fn is_self_named_1d(var: &VarMeta) -> bool {
+    var.dims.len() == 1 && var.dims[0] == var.name
 }
 
 /// Read the entire array's elements eagerly. Used by Phase C to
@@ -715,14 +731,18 @@ type EagerTask = (
 
 /// Run the eager fetch over every eligible (node, var) pair, in
 /// parallel, and assign the results back into `nodes` in place.
-async fn eager_phase(semaphore: &Arc<Semaphore>, nodes: &mut [NodeData]) -> Result<()> {
+async fn eager_phase(
+    semaphore: &Arc<Semaphore>,
+    nodes: &mut [NodeData],
+    eager_coords: bool,
+) -> Result<()> {
     // Build the work list while still holding `&nodes` immutably; we
     // assign results via (node_idx, var_idx) so the borrow doesn't
     // need to outlive the await points.
     let mut work: Vec<EagerTask> = Vec::new();
     for (ni, node) in nodes.iter().enumerate() {
         for (vi, var) in node.vars.iter().enumerate() {
-            if should_eager_fetch(var) {
+            if should_eager_fetch(var, eager_coords) {
                 work.push((ni, vi, var.array.clone()));
             }
         }
@@ -797,10 +817,70 @@ impl_eager_element!(f64, F64);
 
 #[cfg(test)]
 mod tests {
-    use super::{map_group_open_err, normalize_path, parent_of};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::{map_group_open_err, normalize_path, parent_of, should_eager_fetch};
     use crate::error::RustytreeError;
+    use crate::node::VarMeta;
+    use zarrs::array::{Array, ArrayMetadata};
     use zarrs::group::GroupCreateError;
-    use zarrs_storage::StorageError;
+    use zarrs_object_store::AsyncObjectStore;
+    use zarrs_object_store::object_store::memory::InMemory;
+    use zarrs_storage::{AsyncReadableListableStorage, StorageError};
+
+    /// Build a `VarMeta` without I/O. `should_eager_fetch` reads only
+    /// `name` / `dims` / `dtype` / `shape`, so the backing array is a
+    /// throwaway 1-element float64 array over an empty in-memory store.
+    fn var_meta(name: &str, dims: &[&str], dtype: &str, shape: &[u64]) -> VarMeta {
+        let store: AsyncReadableListableStorage = Arc::new(AsyncObjectStore::new(InMemory::new()));
+        let metadata: ArrayMetadata = serde_json::from_str(
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [1],
+                "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+                "chunk_key_encoding": {"name": "default"},
+                "fill_value": 0.0,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+        )
+        .expect("valid array metadata");
+        let array = Array::new_with_metadata(store, "/a", metadata).expect("array builds");
+        VarMeta {
+            name: name.to_string(),
+            dims: dims.iter().map(|d| (*d).to_string()).collect(),
+            dtype: dtype.to_string(),
+            shape: shape.to_vec(),
+            attrs: BTreeMap::new(),
+            array: Arc::new(array),
+            eager: None,
+        }
+    }
+
+    #[test]
+    fn numeric_self_named_coord_follows_eager_coords() {
+        let x = var_meta("x", &["x"], "float64", &[10]);
+        assert!(should_eager_fetch(&x, true));
+        assert!(!should_eager_fetch(&x, false));
+    }
+
+    #[test]
+    fn object_vars_are_fetched_regardless_of_eager_coords() {
+        let scalar = var_meta("sweep_mode", &[], "object", &[]);
+        let coord = var_meta("label", &["label"], "object", &[4]);
+        for eager_coords in [true, false] {
+            assert!(should_eager_fetch(&scalar, eager_coords));
+            assert!(should_eager_fetch(&coord, eager_coords));
+        }
+    }
+
+    #[test]
+    fn non_coord_numeric_vars_are_never_fetched() {
+        let data = var_meta("temp", &["x"], "float64", &[10]);
+        let scalar = var_meta("n", &[], "int64", &[]);
+        for eager_coords in [true, false] {
+            assert!(!should_eager_fetch(&data, eager_coords));
+            assert!(!should_eager_fetch(&scalar, eager_coords));
+        }
+    }
 
     #[test]
     fn missing_metadata_maps_to_not_found() {

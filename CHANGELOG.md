@@ -11,6 +11,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Added
+
+- `rustytree._rustytree.open_datatree` takes a keyword-only `eager_coords`
+  argument (default `True`) ([#105]). With `eager_coords=False` the walk no
+  longer pre-fetches numeric 1-D self-named coordinates, so they come back
+  lazy (no `"data"` key) and are read on demand through their handle;
+  `object`-dtype scalars and self-named `object`-dtype coords (vlen `string`)
+  are still pre-fetched, and fixed-width string coords are not pre-fetched on
+  either setting. This is an internal switch for a later lazy-index feature
+  and is not exposed through
+  `xr.open_datatree`. Paired with xarray's default index build it costs one
+  serial read per coordinate, so it must be used with an index strategy that
+  does not read at open. The default behaviour is unchanged.
+
 ### Changed
 
 - The minimum supported xarray is now 2026.9.0, up from 2024.10 ([#100]).
@@ -1048,3 +1062,4 @@ below.
 [#94]: https://github.com/aladinor/rustytree/pull/94
 [#96]: https://github.com/aladinor/rustytree/pull/96
 [#100]: https://github.com/aladinor/rustytree/pull/100
+[#105]: https://github.com/aladinor/rustytree/pull/105
