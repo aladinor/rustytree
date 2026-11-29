@@ -155,7 +155,9 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
      • recursive=False short-circuits to a single NodeData
 3. eager_phase: parallel try_join_all over 1-D self-named coords
      (gated on the same semaphore); numeric coords only when
-     eager_coords is true, object-dtype scalars and coords always
+     eager_coords is true, object-dtype (vlen string) scalars and
+     self-named coords on either setting, both within their element
+     caps; fixed-width <U string coords never
 4. Build PyDict[path → {path, attrs, vars: [{name, dims, dtype,
    shape, attrs, handle, eager_data?}]}]
    │

@@ -149,9 +149,9 @@ pub(crate) async fn open_single(
 /// `eager_coords` (default `true` at the Python boundary) controls
 /// whether Phase C pre-fetches numeric 1-D self-named dim coords. With
 /// `false` they stay lazy; `object`-dtype scalars and self-named
-/// `object`-dtype coords (vlen `string`) are pre-fetched regardless.
-/// Fixed-width string coords (`<U`) are not pre-fetched on either
-/// setting. See [`should_eager_fetch`].
+/// `object`-dtype coords (vlen `string`) are pre-fetched regardless,
+/// within their element caps. Fixed-width string coords (`<U`) are not
+/// pre-fetched on either setting. See [`should_eager_fetch`].
 pub(crate) async fn walk_recursive(
     source: WalkSource,
     root_path: &str,

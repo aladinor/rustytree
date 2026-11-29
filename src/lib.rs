@@ -85,8 +85,10 @@ use crate::url::StoreSpec;
 /// demand through their `handle`. `object`-dtype scalars and self-named
 /// `object`-dtype coords (vlen `string`) are still pre-fetched either
 /// way, because xarray's CF decode samples every `object`-dtype variable
-/// at open. Fixed-width string coords (`<U`) are not pre-fetched on
-/// either setting.
+/// at open. Both pre-fetches are capped (1 Mi elements numeric; 4096
+/// elements and 8 MiB for `object`): a variable over its cap stays lazy,
+/// as does a vlen `bytes` variable. Fixed-width string coords (`<U`) are
+/// not pre-fetched on either setting.
 ///
 /// Warning: with `eager_coords=false`, a caller that lets xarray build
 /// its default indexes triggers one serial read per coordinate (measured
