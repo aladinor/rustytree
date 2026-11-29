@@ -11,6 +11,19 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Added
+
+- Opens of an icechunk session now reuse one live Rust-side session per
+  distinct session ([#106]). A process-wide cache keyed by the exact session
+  bytes keeps up to 8 sessions, evicting the least recently used. A repeat
+  `xr.open_datatree(session.store, engine="rustytree")` and the per-array
+  reopen after unpickling a handle then skip the snapshot fetch and reuse warm
+  connections and icechunk's asset cache. On `s3://nexrad-arco/KLOT` a lazy
+  whole-tree reopen drops from 1.4 to 1.7 s to about 0.3 s. Set
+  `RUSTYTREE_NO_SESSION_CACHE` (any value) to bypass the cache, and call
+  `rustytree.clear_session_cache()` to drop every cached session. Like the
+  tokio runtime, cached sessions are not fork-safe.
+
 ### Changed
 
 - The minimum supported xarray is now 2026.9.0, up from 2024.10 ([#100]).
@@ -1048,3 +1061,4 @@ below.
 [#94]: https://github.com/aladinor/rustytree/pull/94
 [#96]: https://github.com/aladinor/rustytree/pull/96
 [#100]: https://github.com/aladinor/rustytree/pull/100
+[#106]: https://github.com/aladinor/rustytree/pull/106
