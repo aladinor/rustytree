@@ -842,22 +842,103 @@ def test_mixed_concat_along_the_index_depends_on_order(multilevel_zarr_store: Pa
     xr.testing.assert_identical(stacked, default)
 
 
-# -- a child's own copy of an ancestor's coordinate is read at open -------------
+# -- a child that stores its own copy of an ancestor's coordinate ---------------
+
+_CHILD_X = {
+    "equal": [0.0, 1.0, 2.0, 3.0],
+    "different-labels": [5.0, 6.0, 7.0, 8.0],
+    "different-length": [5.0, 6.0, 7.0],
+}
 
 
-def test_child_copy_of_ancestor_coordinate_is_read_at_open(
-    tmp_path: Path, track_raw_indexing_calls: list[tuple]
-) -> None:
+def _dup_coord_store(tmp_path: Path, child_x: list[float]) -> Path:
+    """A root `x` of 4 float64 labels and a group `child` that stores its own
+    `x` (``child_x``) with a data variable `w` along it."""
     path = tmp_path / "dup.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     child = root.create_group("child")
-    for group in (root, child):
-        group.create_array(
-            "x", shape=X_SHAPE, dtype="float64", chunks=X_SHAPE, dimension_names=("x",)
-        )[:] = np.arange(4.0)
-    child.create_array("w", shape=X_SHAPE, dtype="float64", chunks=X_SHAPE, dimension_names=("x",))[
-        :
-    ] = 1.0
+    for group, labels in ((root, ORIGINAL_X), (child, child_x)):
+        group.create_array("x", shape=(len(labels),), dtype="float64", dimension_names=("x",))[
+            :
+        ] = labels
+    child.create_array("w", shape=(len(child_x),), dtype="float64", dimension_names=("x",))[:] = (
+        np.arange(len(child_x)) + 1.0
+    )
+    return path
+
+
+def _outcome(open_child: Any) -> Any:
+    """The child's `x` labels, index labels and `w` values, or the exception
+    type ``open_child()`` raises."""
+    try:
+        ds = open_child()
+    except Exception as exc:  # noqa: BLE001 - the type is compared with a default open
+        return type(exc)
+    return _labels(ds), ds["w"].values.tolist()
+
+
+@pytest.mark.parametrize(
+    "include_ancestor_coords", [True, False], ids=["ancestors", "no-ancestors"]
+)
+@pytest.mark.parametrize("child_x", list(_CHILD_X))
+def test_group_open_of_a_child_copy_of_ancestor_coordinate_matches_default(
+    tmp_path: Path,
+    track_raw_indexing_calls: list[tuple],
+    child_x: str,
+    include_ancestor_coords: bool,
+) -> None:
+    path = _dup_coord_store(tmp_path, _CHILD_X[child_x])
+
+    def open_child(lazy_indexes: bool) -> xr.Dataset:
+        return xr.open_datatree(
+            str(path),
+            engine="rustytree",
+            group="child",
+            include_ancestor_coords=include_ancestor_coords,
+            lazy_indexes=lazy_indexes,
+        ).to_dataset()
+
+    expected = _outcome(lambda: open_child(False))
+    if child_x == "different-length" and include_ancestor_coords:
+        assert expected is xr.AlignmentError
+    else:
+        assert expected[0] == (_CHILD_X[child_x], _CHILD_X[child_x])
+    assert _outcome(lambda: open_child(True)) == expected
+
+    # The ancestors merge un-indexed, as on a default open, so no copy is read.
+    if expected is not xr.AlignmentError:
+        track_raw_indexing_calls.clear()
+        ds = open_child(True)
+        assert isinstance(ds.xindexes["x"], LazyIndex)
+        assert not ds.xindexes["x"].loaded
+        assert track_raw_indexing_calls == []
+
+
+@pytest.mark.parametrize("child_x", list(_CHILD_X))
+def test_dataset_and_tree_opens_of_a_child_copy_of_ancestor_coordinate_match_default(
+    tmp_path: Path, child_x: str
+) -> None:
+    path = _dup_coord_store(tmp_path, _CHILD_X[child_x])
+    opens = {
+        "open_dataset": lambda lazy: xr.open_dataset(
+            str(path), engine="rustytree", group="child", lazy_indexes=lazy
+        ),
+        # DataTree's parent/child check rejects different copies on both opens.
+        "tree": lambda lazy: xr.open_datatree(str(path), engine="rustytree", lazy_indexes=lazy)[
+            "child"
+        ].to_dataset(),
+    }
+    for name, open_child in opens.items():
+        expected = _outcome(lambda: open_child(False))
+        assert _outcome(lambda: open_child(True)) == expected, name
+        if name == "tree" and child_x != "equal":
+            assert expected is ValueError
+
+
+def test_child_copy_of_ancestor_coordinate_is_read_at_a_tree_open(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    path = _dup_coord_store(tmp_path, ORIGINAL_X)
     track_raw_indexing_calls.clear()
 
     dt = _open_lazy(path)
@@ -866,35 +947,6 @@ def test_child_copy_of_ancestor_coordinate_is_read_at_open(
     # two different LazyIndex objects and so reads both copies.
     assert track_raw_indexing_calls == [(X_SHAPE, np.dtype("float64"))] * 2
     assert dt.to_dataset().xindexes["x"].loaded
-
-
-def test_child_copy_of_ancestor_coordinate_in_a_group_open(
-    tmp_path: Path, track_raw_indexing_calls: list[tuple]
-) -> None:
-    path = tmp_path / "dup.zarr"
-    root = zarr.create_group(store=str(path), zarr_format=3)
-    child = root.create_group("child")
-    for group in (root, child):
-        group.create_array(
-            "x", shape=X_SHAPE, dtype="float64", chunks=X_SHAPE, dimension_names=("x",)
-        )[:] = np.arange(4.0)
-    track_raw_indexing_calls.clear()
-
-    # A one-node subtree has no parent/child check; the reads come from the
-    # merge of the ancestor's Dataset, which `include_ancestor_coords=False`
-    # skips.
-    xr.open_datatree(str(path), engine="rustytree", group="child", lazy_indexes=True)
-    assert track_raw_indexing_calls == [(X_SHAPE, np.dtype("float64"))] * 2
-
-    track_raw_indexing_calls.clear()
-    xr.open_datatree(
-        str(path),
-        engine="rustytree",
-        group="child",
-        lazy_indexes=True,
-        include_ancestor_coords=False,
-    )
-    assert track_raw_indexing_calls == []
 
 
 # -- operations that read no coordinate ------------------------------------------
