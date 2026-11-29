@@ -185,6 +185,13 @@ coordinate xarray's default pass would index (`coord.dims == (name,)` and
 not yet in `ds.xindexes`) gets a `LazyIndex`. With them already indexed,
 xarray's `_maybe_create_default_indexes` reads nothing.
 
+One read can remain at open, from DataTree's parent/child alignment
+check in `DataTree.from_dict`. Each node gets its own `LazyIndex`, so when a child
+group stores its own copy of an ancestor's dimension coordinate, the check
+calls `LazyIndex.equals` on two different objects and both coordinates
+are read. Only coordinates stored once, at the level the children inherit
+from, stay unread at open.
+
 `attach_lazy_indexes` wraps each such coordinate's data in
 `MemoryCachedArray(CopyOnWriteArray(...))` and gives that one variable to
 both the Dataset and the index. xarray's backend post-processing adds
@@ -194,7 +201,10 @@ the coordinate and alignment would try to deep-copy a backend array.
 
 `LazyIndex` holds the variable and builds `PandasIndex.from_variables`
 on first need (`materialize()`, unlocked so the object stays picklable;
-a race costs a duplicate read, not a wrong answer). `create_variables`,
+a race costs a duplicate read, not a wrong answer). `create_variables`
+(a new `Variable` over the same cached data on each call, owning its attrs
+and encoding as `PandasIndex`'s result does, so a copied Dataset does not
+alias the original's),
 `isel` (slices and arrays become a new `LazyIndex` over the sliced
 variable; scalars and re-dimensioning indexers drop it), `rename` that
 leaves the name and dimension alone, `copy` (returns `self`) and `repr`
@@ -203,8 +213,14 @@ never read. `sel`, `equals`, `join`, `reindex_like`, `roll`, `concat` and
 returns a `LazyIndex`, because xarray keys alignment on the exact index
 type: objects derived from one lazy open must all carry the same type.
 The cost is that a lazily indexed object joins with a `PandasIndex`-
-indexed one only when the labels are equal; `to_pandas_indexes` converts
-a Dataset back. See [`usage.md`](usage.md#lazy-indexes-lazy_indexestrue).
+indexed one only when the labels are equal. The same rule makes
+`Dataset.reindex`/`DataArray.reindex` to new labels (and `reindex_like`
+against a `PandasIndex`-indexed object) raise `AlignmentError`, because
+xarray wraps the new labels in a `PandasIndex`, and makes `xr.concat`
+along the dimension raise `AttributeError` when a `PandasIndex`-indexed
+object comes first (`PandasIndex.concat` reads `.dim` from every index).
+`to_pandas_indexes` converts a Dataset back. See
+[`usage.md`](usage.md#lazy-indexes-lazy_indexestrue).
 
 ## Glob `group=` filtering
 

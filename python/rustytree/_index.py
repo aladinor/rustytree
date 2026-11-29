@@ -13,7 +13,11 @@ for and delegates to it from then on. Positional selection (`.isel`), `copy`
 and `repr` never read.
 
 A coordinate inherited through a DataTree shares one `LazyIndex`, so a
-parent's coordinate is read once for all its children.
+parent's coordinate is read once for all its children. Only a coordinate
+stored once, at the level the children inherit from, stays unread at open: a
+child group that stores its own copy of an ancestor's dimension coordinate has
+both copies read at open, because DataTree's parent/child alignment check
+compares two different `LazyIndex` objects.
 
 Limitation
 ----------
@@ -23,8 +27,19 @@ coordinate only when the labels are equal; when a join is needed, xarray
 raises ``AlignmentError: conflicting indexes``. Every operation here returns a
 `LazyIndex`, which keeps all objects derived from one lazy open mutually
 compatible. For the same reason `Dataset.identical` is False against a default
-open while `Dataset.equals` is True. Convert first with
-:func:`to_pandas_indexes` to combine with objects indexed elsewhere.
+open while `Dataset.equals` is True.
+
+The same rule catches two more operations. `Dataset.reindex` and
+`DataArray.reindex` to labels other than the current ones (a subset, new
+labels, ``method="nearest"``, ``fill_value``) raise ``AlignmentError:
+conflicting indexes`` even on one lazily indexed object, because xarray wraps
+the new labels in a `PandasIndex`; so does `reindex_like` against a
+`PandasIndex`-indexed object. `xr.concat` along the indexed dimension works
+with a lazily indexed object first, but raises ``AttributeError: 'LazyIndex'
+object has no attribute 'dim'`` with a `PandasIndex`-indexed object first.
+
+Convert first with :func:`to_pandas_indexes` to combine with objects indexed
+elsewhere or to reindex to new labels.
 """
 
 from __future__ import annotations

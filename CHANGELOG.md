@@ -23,16 +23,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   serial read per coordinate, so it must be used with an index strategy that
   does not read at open. The default behaviour is unchanged.
 - `lazy_indexes=True` on `xr.open_datatree(engine="rustytree")` and
-  `xr.open_dataset(engine="rustytree")` opens without reading any dimension
-  coordinate ([#107]). Each dimension coordinate gets a `rustytree.LazyIndex`
+  `xr.open_dataset(engine="rustytree")` opens without reading the dimension
+  coordinates ([#107]). Each dimension coordinate gets a `rustytree.LazyIndex`
   that reads its coordinate the first time an operation needs real labels
   (`.sel`, alignment, `concat`), so `.sel` keeps working; opening, `repr` and
   `.isel` read nothing, and a coordinate inherited through the tree is one
-  shared index read once. Known limitation: xarray keys alignment on the
-  index type, so a lazily indexed object joins with a `PandasIndex`-indexed
-  one only when the labels are equal (otherwise `AlignmentError: conflicting
-  indexes`), and `Dataset.identical` is `False` against a default open;
-  `rustytree.to_pandas_indexes` converts back. The default
+  shared index read once. A child group that stores its own copy of an
+  ancestor's dimension coordinate still has both copies read at open, by
+  DataTree's parent/child alignment check. Known limitation: xarray keys
+  alignment on the index type, so a lazily indexed object joins with a
+  `PandasIndex`-indexed one only when the labels are equal (otherwise
+  `AlignmentError: conflicting indexes`), `reindex` to new labels raises the
+  same error, `xr.concat` with a `PandasIndex`-indexed object first raises
+  `AttributeError`, and `Dataset.identical` is `False` against a default
+  open; `rustytree.to_pandas_indexes` converts back. The default
   (`lazy_indexes=False`) is unchanged.
 
 ### Changed

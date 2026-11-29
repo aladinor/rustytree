@@ -463,3 +463,82 @@ def test_rename_vars_then_rename_dims_matches_default(
     assert type(got.xindexes["z"]) is LazyIndex
     assert got.xindexes["z"].materialize().dim == expected.xindexes["z"].dim == "w"
     xr.testing.assert_equal(got.sel(z=2.0), expected.sel(z=2.0))
+
+
+# -- limitation: reindex to new labels and a PandasIndex-first concat -----------
+
+
+@pytest.mark.parametrize(
+    "reindex",
+    [
+        lambda ds: ds.reindex(x=[1.0, 2.0]),
+        lambda ds: ds.reindex(x=[0.0, 7.0], fill_value=-1.0),
+        lambda ds: ds.reindex(x=[1.2], method="nearest"),
+        lambda ds: ds["temp"].reindex(x=[1.0, 2.0]),
+        lambda ds: ds.reindex_like(xr.Dataset(coords={"x": [1.0, 2.0]})),
+    ],
+    ids=["subset", "new-labels", "nearest", "dataarray", "reindex_like"],
+)
+def test_reindex_to_new_labels_raises_until_to_pandas_indexes(
+    multilevel_zarr_store: Path, reindex: Any
+) -> None:
+    lazy = _open_lazy(multilevel_zarr_store)["volume_a"].to_dataset()
+    default = _open_default(multilevel_zarr_store)["volume_a"].to_dataset()
+
+    # xarray builds a PandasIndex from the new labels, which then conflicts.
+    with pytest.raises(xr.AlignmentError, match="conflicting indexes"):
+        reindex(lazy)
+    xr.testing.assert_identical(reindex(to_pandas_indexes(lazy)), reindex(default))
+
+
+def test_reindex_within_one_lazy_open_works(multilevel_zarr_store: Path) -> None:
+    lazy = _open_lazy(multilevel_zarr_store)["volume_a"].to_dataset()
+    default = _open_default(multilevel_zarr_store)["volume_a"].to_dataset()
+
+    xr.testing.assert_equal(lazy.reindex(x=[0.0, 1.0, 2.0, 3.0]), default)
+    xr.testing.assert_equal(
+        lazy.reindex_like(lazy.isel(x=slice(1, 3))), default.isel(x=slice(1, 3))
+    )
+
+
+def test_mixed_concat_along_the_index_depends_on_order(multilevel_zarr_store: Path) -> None:
+    lazy = _open_lazy(multilevel_zarr_store)["volume_a"].to_dataset()
+    default = _open_default(multilevel_zarr_store)["volume_a"].to_dataset()
+    head, tail = slice(0, 2), slice(2, 4)
+
+    # LazyIndex.concat resolves both kinds of index when a lazy object is first.
+    stacked = xr.concat([lazy.isel(x=head), default.isel(x=tail)], dim="x")
+    assert type(stacked.xindexes["x"]) is LazyIndex
+    xr.testing.assert_equal(stacked, default)
+
+    # PandasIndex.concat, used when a PandasIndex-indexed object is first, does not.
+    with pytest.raises(AttributeError, match="'LazyIndex' object has no attribute 'dim'"):
+        xr.concat([default.isel(x=head), lazy.isel(x=tail)], dim="x")
+    stacked = xr.concat([default.isel(x=head), to_pandas_indexes(lazy.isel(x=tail))], dim="x")
+    xr.testing.assert_identical(stacked, default)
+
+
+# -- a child's own copy of an ancestor's coordinate is read at open -------------
+
+
+def test_child_copy_of_ancestor_coordinate_is_read_at_open(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    path = tmp_path / "dup.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    child = root.create_group("child")
+    for group in (root, child):
+        group.create_array(
+            "x", shape=X_SHAPE, dtype="float64", chunks=X_SHAPE, dimension_names=("x",)
+        )[:] = np.arange(4.0)
+    child.create_array("w", shape=X_SHAPE, dtype="float64", chunks=X_SHAPE, dimension_names=("x",))[
+        :
+    ] = 1.0
+    track_raw_indexing_calls.clear()
+
+    dt = _open_lazy(path)
+
+    # DataTree checks that the child's `x` matches the parent's, which compares
+    # two different LazyIndex objects and so reads both copies.
+    assert track_raw_indexing_calls == [(X_SHAPE, np.dtype("float64"))] * 2
+    assert dt.to_dataset().xindexes["x"].loaded
