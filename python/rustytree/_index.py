@@ -123,11 +123,21 @@ class LazyIndex(Index):
 
         ``variables`` is not passed through while unloaded: xarray hands the
         pre-selection variables here (for example from `Dataset.isel`), and
-        the result must hold this index's own, possibly sliced, labels.
+        the result must hold this index's own, possibly sliced, labels. Only
+        their attrs and encoding are taken.
         """
         if self._real is not None:
             return self._real.create_variables(variables)
-        return {self._name: self._variable}
+        # A new Variable on each call, as `PandasIndex` does: it shares the
+        # cached data (and with it the one read) but owns its attrs and
+        # encoding, so a copied Dataset does not alias the original's.
+        var = self._variable
+        source = variables.get(self._name, var) if variables else var
+        return {
+            self._name: Variable(
+                var.dims, var._data, attrs=source.attrs, encoding=source.encoding, fastpath=True
+            )
+        }
 
     def isel(self, indexers: Mapping[Any, int | slice | np.ndarray | Variable]) -> Index | None:
         """Select positionally; reads nothing while unloaded."""
@@ -147,6 +157,11 @@ class LazyIndex(Index):
 
     def rename(self, name_dict: Mapping[Any, Hashable], dims_dict: Mapping[Any, Hashable]) -> Index:
         """Rename; reads only when the coordinate name or dimension changes."""
+        if self._real is not None:
+            # Once loaded the name may differ from the dimension (after
+            # `rename_vars`), so only the real index can tell what changes.
+            return _wrap(self._real.rename(name_dict, dims_dict))
+        # Unloaded, the coordinate name is also the dimension name.
         if self._name not in name_dict and self._name not in dims_dict:
             return self
         return _wrap(self.materialize().rename(name_dict, dims_dict))

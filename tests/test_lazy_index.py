@@ -422,3 +422,44 @@ def test_index_returning_methods_return_lazy_indexes(multilevel_zarr_store: Path
     assert not index.equals(results["getitem"])
     assert not index.equals(object())  # type: ignore[arg-type]
     assert index.reindex_like(pandas)["x"].tolist() == [0, 1, 2, 3]
+
+
+# -- copies and renames behave as on a default open -----------------------------
+
+
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
+def test_deep_copy_owns_its_coordinate_attrs_and_encoding(
+    multilevel_zarr_store: Path, lazy_indexes: bool
+) -> None:
+    ds = xr.open_dataset(str(multilevel_zarr_store), engine="rustytree", lazy_indexes=lazy_indexes)
+    ds["x"].attrs["units"] = "m"
+
+    cp = ds.copy(deep=True)
+    assert cp.variables["x"] is not ds.variables["x"]
+    cp["x"].attrs["units"] = "km"
+    cp["x"].encoding["marker"] = 1
+    assert ds["x"].attrs == {"units": "m"}
+    assert "marker" not in ds["x"].encoding
+
+    # The copy's own attrs carry on to what is derived from it.
+    assert cp.copy(deep=True)["x"].attrs == {"units": "km"}
+    assert cp.isel(x=slice(1, 3))["x"].attrs == {"units": "km"}
+    if lazy_indexes:
+        assert not ds.xindexes["x"].loaded
+
+
+@pytest.mark.parametrize("load_first", [False, True], ids=["unloaded", "loaded"])
+def test_rename_vars_then_rename_dims_matches_default(
+    multilevel_zarr_store: Path, load_first: bool
+) -> None:
+    def chain(ds: xr.Dataset) -> xr.Dataset:
+        if load_first:
+            ds.sel(x=1.0)
+        return ds.rename_vars(x="z").rename_dims(x="w")
+
+    expected = chain(_open_default(multilevel_zarr_store)["volume_a"].to_dataset())
+    got = chain(_open_lazy(multilevel_zarr_store)["volume_a"].to_dataset())
+
+    assert type(got.xindexes["z"]) is LazyIndex
+    assert got.xindexes["z"].materialize().dim == expected.xindexes["z"].dim == "w"
+    xr.testing.assert_equal(got.sel(z=2.0), expected.sel(z=2.0))
