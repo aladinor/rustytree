@@ -1167,3 +1167,39 @@ def test_coordinate_dtype_matches_a_default_open(
     label = default[name].values[1]
     xr.testing.assert_equal(lazy.sel({name: label}), default.sel({name: label}))
     xr.testing.assert_identical(to_pandas_indexes(lazy), default)
+
+
+# -- a full-range selection shares the one read ----------------------------------
+#
+# xarray selects the whole coordinate internally (`isel(dim=slice(None, None,
+# 1))` in `rolling` and `cumulative`); the selection keeps the parent's
+# labels, so the coordinate is read once, not once per selection.
+
+_FULL_RANGE = {
+    "rolling": lambda ds: ds["data_float64"].rolling(float64=2).mean(),
+    "cumulative": lambda ds: ds["data_float64"].cumulative("float64").sum(),
+    "align-with-full-slice": lambda ds: xr.align(ds, ds.isel(float64=slice(None)))[1],
+    "arithmetic-with-full-slice": lambda ds: ds + ds.isel(float64=slice(0, 3, 1)),
+    "variable-full-slice": lambda ds: ds.variables["float64"][:],
+}
+
+
+@pytest.mark.parametrize("operation", list(_FULL_RANGE))
+def test_full_range_selection_shares_the_one_read(
+    dtype_store: Path, track_raw_indexing_calls: list[tuple], operation: str
+) -> None:
+    def coordinate_reads() -> list[tuple]:
+        return [t for t in track_raw_indexing_calls if t == ((3,), np.dtype("float64"))]
+
+    expected = _FULL_RANGE[operation](xr.open_dataset(str(dtype_store), engine="rustytree"))
+    ds = xr.open_dataset(str(dtype_store), engine="rustytree", lazy_indexes=True)
+    track_raw_indexing_calls.clear()
+
+    got = _FULL_RANGE[operation](ds)
+    assert coordinate_reads() == []
+    assert not ds.xindexes["float64"].loaded
+
+    # `equals`, not `assert_equal`, which also requires the exact Variable type.
+    assert got.equals(expected)
+    ds["float64"].values
+    assert len(coordinate_reads()) == 1

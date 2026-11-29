@@ -181,6 +181,24 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     return False
 
 
+def _selects_everything(indexer: Any, size: int) -> bool:
+    """Whether ``indexer`` is a slice that keeps all ``size`` labels in order.
+
+    Parameters
+    ----------
+    indexer : Any
+        One indexer along the coordinate's dimension.
+    size : int
+        The length of the coordinate.
+
+    Returns
+    -------
+    bool
+        True for a slice that normalises to ``(0, size, 1)``.
+    """
+    return isinstance(indexer, slice) and indexer.indices(size) == (0, size, 1)
+
+
 class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
     """`PandasIndexingAdapter` whose `pandas.Index` is read on first access.
 
@@ -245,6 +263,10 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
         array = self._labels.unread_array
         if array is None or _must_read_to_select(indexer.tuple):
             return super()._index_get(indexer, func_name)
+        if len(indexer.tuple) == 1 and _selects_everything(indexer.tuple[0], self.shape[0]):
+            # Share the labels, and with them the one read (xarray selects
+            # the full range internally, in `rolling` for example).
+            return self.copy()
         if func_name == "_oindex_get":
             selected = array.oindex[indexer]
         elif func_name == "_vindex_get":
@@ -431,6 +453,10 @@ class LazyIndex(Index):
         if not isinstance(indexer, slice) and np.ndim(indexer) == 0:
             # A scalar selection drops the dimension and with it the index.
             return None
+        if _selects_everything(indexer, self._variable.shape[0]):
+            # As `PandasIndex.isel` does for ``slice(None)``: keep this index,
+            # so the selection shares its one read.
+            return self
         if _must_read_to_select((indexer,)):
             # The coordinate variable reads for this key too; build the index
             # from that one shared read.
