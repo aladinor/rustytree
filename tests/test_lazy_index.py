@@ -448,6 +448,128 @@ def test_deep_copy_owns_its_coordinate_attrs_and_encoding(
         assert not ds.xindexes["x"].loaded
 
 
+# -- a lazily indexed coordinate is read-only, as on a default open (rule 11) ---
+
+_WRITES = {
+    "setitem": lambda ds: ds["x"].__setitem__(0, 99.0),
+    "values": lambda ds: ds["x"].values.__setitem__(0, 99.0),
+}
+_WRITE_TARGETS = {
+    "original": lambda dt, ds: ds,
+    "deep-copy": lambda dt, ds: ds.copy(deep=True),
+    "copy.deepcopy": lambda dt, ds: copy.deepcopy(ds),
+    "inheriting-node": lambda dt, ds: dt["volume_a/sweep_0"].to_dataset(),
+    "isel": lambda dt, ds: ds.isel(x=slice(0, 3)),
+}
+_STATES = ["unread", "values-read", "index-loaded"]
+
+
+def _prepare(ds: xr.Dataset, state: str) -> None:
+    """Read nothing, read the coordinate through ``.values``, or load the index."""
+    if state == "values-read":
+        ds["x"].values
+    elif state == "index-loaded":
+        ds.sel(x=1.0)
+
+
+def _write_raises(write: Any, target: xr.Dataset) -> type[Exception] | None:
+    """The exception type ``write(target)`` raises, or None if it succeeds."""
+    try:
+        write(target)
+    except (TypeError, ValueError) as exc:
+        return type(exc)
+    return None
+
+
+def _labels(dt: xr.DataTree, ds: xr.Dataset, target: xr.Dataset) -> dict[str, list[float]]:
+    """The `x` labels every object of one open shows, and the original's index."""
+    return {
+        "original": ds["x"].values.tolist(),
+        "original index": ds.xindexes["x"].to_pandas_index().tolist(),
+        "root": dt.to_dataset()["x"].values.tolist(),
+        "child": dt["volume_a"].to_dataset()["x"].values.tolist(),
+        "target": target["x"].values.tolist(),
+        "target index": target.xindexes["x"].to_pandas_index().tolist(),
+    }
+
+
+@pytest.mark.parametrize("write", list(_WRITES))
+@pytest.mark.parametrize("target", list(_WRITE_TARGETS))
+@pytest.mark.parametrize("state", _STATES)
+def test_coordinate_is_read_only_as_on_a_default_open(
+    multilevel_zarr_store: Path, state: str, target: str, write: str
+) -> None:
+    outcomes = {}
+    for lazy_indexes in (False, True):
+        dt = xr.open_datatree(
+            str(multilevel_zarr_store), engine="rustytree", lazy_indexes=lazy_indexes
+        )
+        ds = dt.to_dataset()
+        _prepare(ds, state)
+        obj = _WRITE_TARGETS[target](dt, ds)
+        outcomes[lazy_indexes] = (_write_raises(_WRITES[write], obj), _labels(dt, ds, obj))
+
+    raised, labels = outcomes[True]
+    assert raised is not None
+    assert outcomes[True] == outcomes[False]
+    assert labels["original"] == labels["original index"] == [0.0, 1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize("target", list(_WRITE_TARGETS))
+def test_refused_write_reads_nothing(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple], target: str
+) -> None:
+    dt = _open_lazy(multilevel_zarr_store)
+    obj = _WRITE_TARGETS[target](dt, dt.to_dataset())
+    with pytest.raises(TypeError, match="cannot be modified"):
+        obj["x"][0] = 99.0
+    assert not obj.xindexes["x"].loaded
+    assert track_raw_indexing_calls == []
+
+
+@pytest.mark.parametrize("state", _STATES)
+def test_shallow_variable_copy_is_read_only(multilevel_zarr_store: Path, state: str) -> None:
+    # `Variable.copy` re-wraps the cache in a plain `MemoryCachedArray`, so the
+    # array under it must refuse the write too.
+    dt = _open_lazy(multilevel_zarr_store)
+    ds = dt.to_dataset()
+    _prepare(ds, state)
+    for write in (lambda da: da.__setitem__(0, 99.0), lambda da: da.values.__setitem__(0, 99.0)):
+        with pytest.raises((TypeError, ValueError)):
+            write(ds["x"].copy(deep=False))
+    assert ds["x"].values.tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert ds.xindexes["x"].to_pandas_index().tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize("protocol", [4, 5])
+def test_revived_coordinate_stays_read_only(multilevel_icechunk_repo: Path, protocol: int) -> None:
+    # Pickle protocol 4 drops numpy's writeable flag from the cached read.
+    storage = icechunk.local_filesystem_storage(str(multilevel_icechunk_repo))
+    store = icechunk.Repository.open(storage).readonly_session("main").store
+    ds = xr.open_datatree(store, engine="rustytree", lazy_indexes=True)["volume_a"].to_dataset()
+    ds["x"].values
+
+    revived = pickle.loads(pickle.dumps(ds, protocol=protocol))
+    assert not revived.xindexes["x"].loaded
+    with pytest.raises(TypeError, match="cannot be modified"):
+        revived["x"][0] = 99.0
+    with pytest.raises(ValueError, match="read-only"):
+        revived["x"].values[0] = 99.0
+    assert revived.xindexes["x"].to_pandas_index().tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_assign_coords_replaces_a_lazily_indexed_coordinate(multilevel_zarr_store: Path) -> None:
+    lazy = _open_lazy(multilevel_zarr_store)["volume_a"].to_dataset()
+    default = _open_default(multilevel_zarr_store)["volume_a"].to_dataset()
+
+    def edit(ds: xr.Dataset) -> xr.Dataset:
+        return ds.assign_coords(x=ds["x"].values + 10.0)
+
+    xr.testing.assert_identical(edit(lazy), edit(default))
+    xr.testing.assert_identical(edit(to_pandas_indexes(lazy)), edit(default))
+    assert lazy["x"].values.tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
 @pytest.mark.parametrize("load_first", [False, True], ids=["unloaded", "loaded"])
 def test_rename_vars_then_rename_dims_matches_default(
     multilevel_zarr_store: Path, load_first: bool
@@ -542,3 +664,32 @@ def test_child_copy_of_ancestor_coordinate_is_read_at_open(
     # two different LazyIndex objects and so reads both copies.
     assert track_raw_indexing_calls == [(X_SHAPE, np.dtype("float64"))] * 2
     assert dt.to_dataset().xindexes["x"].loaded
+
+
+def test_child_copy_of_ancestor_coordinate_in_a_group_open(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    path = tmp_path / "dup.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    child = root.create_group("child")
+    for group in (root, child):
+        group.create_array(
+            "x", shape=X_SHAPE, dtype="float64", chunks=X_SHAPE, dimension_names=("x",)
+        )[:] = np.arange(4.0)
+    track_raw_indexing_calls.clear()
+
+    # A one-node subtree has no parent/child check; the reads come from the
+    # merge of the ancestor's Dataset, which `include_ancestor_coords=False`
+    # skips.
+    xr.open_datatree(str(path), engine="rustytree", group="child", lazy_indexes=True)
+    assert track_raw_indexing_calls == [(X_SHAPE, np.dtype("float64"))] * 2
+
+    track_raw_indexing_calls.clear()
+    xr.open_datatree(
+        str(path),
+        engine="rustytree",
+        group="child",
+        lazy_indexes=True,
+        include_ancestor_coords=False,
+    )
+    assert track_raw_indexing_calls == []

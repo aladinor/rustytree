@@ -189,26 +189,47 @@ coordinate xarray's default pass would index (`coord.dims == (name,)` and
 not yet in `ds.xindexes`) gets a `LazyIndex`. With them already indexed,
 xarray's `_maybe_create_default_indexes` reads nothing.
 
-One read can remain at open, from DataTree's parent/child alignment
-check in `DataTree.from_dict`. Each node gets its own `LazyIndex`, so when a child
-group stores its own copy of an ancestor's dimension coordinate, the check
-calls `LazyIndex.equals` on two different objects and both coordinates
-are read. Only coordinates stored once, at the level the children inherit
-from, stay unread at open.
+Reads can remain at open from two places that compare coordinates by
+value: DataTree's parent/child alignment check in `DataTree.from_dict`,
+and, on a literal `group=` subtree open with `include_ancestor_coords=True`,
+the `merge` of the ancestors' Datasets onto the subtree root in
+`open_datatree` (`python/rustytree/backend.py`). Each node gets its own
+`LazyIndex`, so when a child group stores its own copy of an ancestor's
+dimension coordinate, either step calls `LazyIndex.equals` on two different
+objects and both coordinates are read. Only coordinates stored once, at the
+level the children inherit from, stay unread at open. String (`object`-dtype)
+dimension coordinates are pre-fetched by the walk on either setting (see the
+`eager_coords` doc comment in `src/lib.rs`), so their `LazyIndex` builds
+from data already in memory.
 
 `attach_lazy_indexes` wraps each such coordinate's data in
-`MemoryCachedArray(CopyOnWriteArray(...))` and gives that one variable to
-both the Dataset and the index. xarray's backend post-processing adds
-those wrappers only to un-indexed variables, assuming an indexed
-coordinate is already in memory; without them every access would re-read
-the coordinate and alignment would try to deep-copy a backend array.
+`_ReadOnlyCachedArray(_ReadOnlyArray(...))` and gives that one variable to
+both the Dataset and the index. xarray's backend post-processing adds its
+`MemoryCachedArray(CopyOnWriteArray(...))` only to un-indexed variables,
+assuming an indexed coordinate is already in memory; without a cache every
+access would re-read the coordinate, and without the inner wrapper
+alignment would try to deep-copy a backend array. The two wrappers are
+read-only versions of xarray's. The one cached read is shared by the
+Dataset, its copies (`create_variables` hands each a new `Variable` over the
+same data), the index and every DataTree node that inherits the coordinate,
+so it must not be writable, as an indexed coordinate is not on a default
+open (`IndexVariable` refuses writes and its pandas values are read-only).
+`_ReadOnlyCachedArray` is a `MemoryCachedArray` that refuses writes with
+`TypeError` without reading and marks the cached numpy array non-writeable
+on every access (which also covers a cache revived by pickle protocol 4,
+which drops the flag). `_ReadOnlyArray` stands where `CopyOnWriteArray`
+would: it refuses writes, returns its reads non-writeable, keeps selections
+wrapped, and shares the backend array on a deep copy. It is needed because
+`Variable.copy` re-wraps a `MemoryCachedArray`'s inner array in a plain
+`MemoryCachedArray`; with a `CopyOnWriteArray` there, a write into such a
+copy would replace the array that the original reads too.
 
 `LazyIndex` holds the variable and builds `PandasIndex.from_variables`
 on first need (`materialize()`, unlocked so the object stays picklable;
 a race costs a duplicate read, not a wrong answer). `create_variables`
-(a new `Variable` over the same cached data on each call, owning its attrs
-and encoding as `PandasIndex`'s result does, so a copied Dataset does not
-alias the original's),
+(a new `Variable` over the same read-only cached data on each call,
+owning its attrs and encoding as `PandasIndex`'s result does, so a copied
+Dataset does not alias the original's attrs and encoding),
 `isel` (slices and arrays become a new `LazyIndex` over the sliced
 variable; scalars and re-dimensioning indexers drop it), `rename` that
 leaves the name and dimension alone, `copy` (returns `self`) and `repr`

@@ -80,11 +80,13 @@ same `xr.open_datatree` / `xr.open_dataset` entry points, same
 timings against `engine="zarr"`) is in
 [`notebooks/klot_demo.ipynb`](notebooks/klot_demo.ipynb).
 
-Pass `lazy_indexes=True` to open without reading the dimension coordinates
-(except where a child group stores its own copy of an ancestor's
-coordinate): each index then reads its coordinate on first use (see
+Pass `lazy_indexes=True` to open without reading the numeric dimension
+coordinates (string ones are still pre-fetched, and a child group's own copy
+of an ancestor's coordinate is read at open): each index then reads its
+coordinate on first use (see
 [`docs/usage.md`](docs/usage.md#lazy-indexes-lazy_indexestrue) for the
-alignment and `reindex` limitations and `rustytree.to_pandas_indexes`).
+alignment and `reindex` limitations, read-only coordinates and
+`rustytree.to_pandas_indexes`).
 
 ## Quick start
 
