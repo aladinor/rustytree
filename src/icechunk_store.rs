@@ -160,11 +160,16 @@ type SessionCacheEntry = (Vec<u8>, IcechunkBundle);
 ///
 /// `Session::from_bytes` yields a cold session: the bytes carry the snapshot
 /// id and storage config but no fetched snapshot, manifests or connections, so
-/// the first `list_nodes` on a new session fetches the snapshot. Two read-only
-/// sessions of the same snapshot serialize to identical bytes, so the bytes are
-/// a sufficient key. Reusing the bundle keeps the fetched snapshot, icechunk's
-/// asset cache and the HTTP connection pool warm across repeat opens and across
-/// the per-array reopen used after unpickling a handle.
+/// the first `list_nodes` on a new session fetches the snapshot. Sessions with
+/// equal bytes share one live session. Separate `Repository.open` calls of the
+/// same snapshot usually serialize identically, but can differ: for a
+/// repository with several virtual chunk containers, icechunk serializes the
+/// containers and their credentials from `HashMap`s, whose order can change
+/// between opens. Such sessions each get their own entry and gain nothing, and
+/// the cache stays bounded at [`SESSION_CACHE_CAPACITY`] entries either way.
+/// Reusing the bundle keeps the fetched snapshot, icechunk's asset cache and
+/// the HTTP connection pool warm across repeat opens and across the per-array
+/// reopen used after unpickling a handle.
 ///
 /// The key includes the session's credentials configuration, so a session
 /// opened with different credentials is a different entry; refreshable
@@ -177,14 +182,22 @@ type SessionCacheEntry = (Vec<u8>, IcechunkBundle);
 /// lock is never held across `Session::from_bytes` or an `.await`.
 struct SessionCache {
     entries: Mutex<Vec<SessionCacheEntry>>,
-    capacity: usize,
+}
+
+/// Return the bundle for `key` from the locked entries and move its entry to
+/// the back (most recently used).
+fn touch(entries: &mut Vec<SessionCacheEntry>, key: &[u8]) -> Option<IcechunkBundle> {
+    let index = entries.iter().position(|(k, _)| k == key)?;
+    let entry = entries.remove(index);
+    let bundle = entry.1.clone();
+    entries.push(entry);
+    Some(bundle)
 }
 
 impl SessionCache {
-    const fn new(capacity: usize) -> Self {
+    const fn new() -> Self {
         Self {
             entries: Mutex::new(Vec::new()),
-            capacity,
         }
     }
 
@@ -196,12 +209,7 @@ impl SessionCache {
 
     /// Return the cached bundle for `key` and mark it most recently used.
     fn get(&self, key: &[u8]) -> Option<IcechunkBundle> {
-        let mut entries = self.lock();
-        let index = entries.iter().position(|(k, _)| k == key)?;
-        let entry = entries.remove(index);
-        let bundle = entry.1.clone();
-        entries.push(entry);
-        Some(bundle)
+        touch(&mut self.lock(), key)
     }
 
     /// Insert `bundle` under `key` as the most recently used entry and return
@@ -213,17 +221,10 @@ impl SessionCache {
     /// released.
     fn insert(&self, key: &[u8], bundle: IcechunkBundle) -> IcechunkBundle {
         let mut entries = self.lock();
-        if let Some(index) = entries.iter().position(|(k, _)| k == key) {
-            let entry = entries.remove(index);
-            let existing = entry.1.clone();
-            entries.push(entry);
+        if let Some(existing) = touch(&mut entries, key) {
             return existing;
         }
-        let evicted = if entries.len() >= self.capacity && !entries.is_empty() {
-            Some(entries.remove(0))
-        } else {
-            None
-        };
+        let evicted = (entries.len() >= SESSION_CACHE_CAPACITY).then(|| entries.remove(0));
         entries.push((key.to_vec(), bundle.clone()));
         drop(entries);
         drop(evicted);
@@ -259,16 +260,22 @@ impl SessionCache {
 
 /// The process-wide session cache. Like the tokio runtime (`crate::runtime`),
 /// its live sessions are not fork-safe: a forked child must not reuse them.
-static SESSION_CACHE: SessionCache = SessionCache::new(SESSION_CACHE_CAPACITY);
+static SESSION_CACHE: SessionCache = SessionCache::new();
+
+/// Whether the session cache is in use: true unless the
+/// `RUSTYTREE_NO_SESSION_CACHE` environment variable is set (to any value).
+/// Read on every call, so it can be toggled at runtime.
+pub(crate) fn session_cache_enabled() -> bool {
+    std::env::var_os(NO_SESSION_CACHE_ENV).is_none()
+}
 
 /// [`bundle_from_session_bytes`] through the process-wide session cache.
 ///
-/// Equal session bytes return bundles sharing one live session. Setting the
-/// `RUSTYTREE_NO_SESSION_CACHE` environment variable (any value) bypasses the
-/// cache; it is read on every call, so it can be toggled at runtime.
+/// Equal session bytes return bundles sharing one live session; on a miss, or
+/// when [`session_cache_enabled`] is false, `Session::from_bytes` builds a new
+/// one.
 pub(crate) fn cached_bundle_from_session_bytes(bytes: &[u8]) -> Result<IcechunkBundle> {
-    let enabled = std::env::var_os(NO_SESSION_CACHE_ENV).is_none();
-    SESSION_CACHE.get_or_open(bytes, enabled)
+    SESSION_CACHE.get_or_open(bytes, session_cache_enabled())
 }
 
 /// Drop every session held by the process-wide session cache. Bundles already
@@ -397,7 +404,7 @@ mod tests {
     #[test]
     fn session_cache_shares_one_session_for_equal_bytes() {
         let (tmp, bytes) = session_bytes_for_new_repo("share");
-        let cache = SessionCache::new(SESSION_CACHE_CAPACITY);
+        let cache = SessionCache::new();
         let first = open(&cache, &bytes, true);
         let second = open(&cache, &bytes, true);
         assert!(Arc::ptr_eq(&first.session, &second.session));
@@ -409,7 +416,7 @@ mod tests {
     #[test]
     fn session_cache_disabled_builds_fresh_sessions() {
         let (tmp, bytes) = session_bytes_for_new_repo("disabled");
-        let cache = SessionCache::new(SESSION_CACHE_CAPACITY);
+        let cache = SessionCache::new();
         let first = open(&cache, &bytes, false);
         let second = open(&cache, &bytes, false);
         assert!(!Arc::ptr_eq(&first.session, &second.session));
@@ -423,7 +430,7 @@ mod tests {
 
     #[test]
     fn session_cache_does_not_cache_failed_opens() {
-        let cache = SessionCache::new(SESSION_CACHE_CAPACITY);
+        let cache = SessionCache::new();
         assert!(cache.get_or_open(b"not msgpack", true).is_err());
         assert_eq!(cache.len(), 0);
     }
@@ -431,7 +438,7 @@ mod tests {
     #[test]
     fn session_cache_evicts_least_recently_used() {
         let (tmp, bytes) = session_bytes_for_new_repo("evict");
-        let cache = SessionCache::new(SESSION_CACHE_CAPACITY);
+        let cache = SessionCache::new();
         let bundle = open(&cache, &bytes, false);
         // The eviction logic only compares keys, so synthetic keys sharing one
         // bundle exercise it without opening eight more repositories.
@@ -456,7 +463,7 @@ mod tests {
         // Two threads that both miss on the same key each build a bundle; the
         // second insert must hand back the first so both share one session.
         let (tmp, bytes) = session_bytes_for_new_repo("race");
-        let cache = SessionCache::new(SESSION_CACHE_CAPACITY);
+        let cache = SessionCache::new();
         let first = open(&cache, &bytes, false);
         let second = open(&cache, &bytes, false);
         let kept = cache.insert(&bytes, first.clone());
@@ -470,7 +477,7 @@ mod tests {
     #[test]
     fn session_cache_clear_drops_every_entry() {
         let (tmp, bytes) = session_bytes_for_new_repo("clear");
-        let cache = SessionCache::new(SESSION_CACHE_CAPACITY);
+        let cache = SessionCache::new();
         let before = open(&cache, &bytes, true);
         assert_eq!(cache.len(), 1);
         cache.clear();
@@ -482,7 +489,7 @@ mod tests {
 
     #[test]
     fn session_cache_recovers_from_poisoned_lock() {
-        let cache = SessionCache::new(SESSION_CACHE_CAPACITY);
+        let cache = SessionCache::new();
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = cache.lock();
             panic!("poison the session cache lock");

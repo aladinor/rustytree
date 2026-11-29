@@ -33,9 +33,10 @@ use crate::icechunk_store::{
 ///
 /// v1 covers only the icechunk-session path, and does so as a **pure mirror of
 /// icechunk's own serialization**: we retain the msgpack bytes produced by
-/// `icechunk-python`'s `PySession.as_bytes()` and reopen via
-/// `Session::from_bytes` (through
-/// [`crate::icechunk_store::bundle_from_session_bytes`]). rustytree adds
+/// `icechunk-python`'s `PySession.as_bytes()` and reopen through the session
+/// cache ([`crate::icechunk_store::cached_bundle_from_session_bytes`]), which
+/// reuses a cached live session for equal bytes and runs `Session::from_bytes`
+/// on a miss or when the cache is bypassed. rustytree adds
 /// **no** credential handling of its own — icechunk's typed credential enum
 /// rides along inside the bytes exactly as icechunk stores it.
 ///
@@ -64,7 +65,7 @@ pub(crate) enum ReopenSpec {
 /// Build a [`WalkSource`] from a [`ReopenSpec`]. The single entry point shared
 /// by the initial open and the per-worker reopen, so both reconstruct the store
 /// exactly the same way. Sync today because the only variant
-/// (`bundle_from_session_bytes` → `Session::from_bytes`) is sync; add `async`
+/// (session cache, else `Session::from_bytes`) is sync; add `async`
 /// back when a variant needs it (e.g. the vanilla-store follow-up).
 ///
 /// Icechunk sessions go through the process-wide session cache
@@ -241,7 +242,7 @@ mod tests {
         };
         let first = session(&spec);
         let second = session(&spec);
-        let cache_enabled = std::env::var_os("RUSTYTREE_NO_SESSION_CACHE").is_none();
+        let cache_enabled = crate::icechunk_store::session_cache_enabled();
         assert_eq!(Arc::ptr_eq(&first, &second), cache_enabled);
         std::fs::remove_dir_all(&tmp).expect("cleanup");
     }

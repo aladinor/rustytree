@@ -29,8 +29,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   bytes keeps up to 8 sessions, evicting the least recently used. A repeat
   `xr.open_datatree(session.store, engine="rustytree")` and the per-array
   reopen after unpickling a handle then skip the snapshot fetch and reuse warm
-  connections and icechunk's asset cache. On `s3://nexrad-arco/KLOT` a lazy
-  whole-tree reopen drops from 1.4 to 1.7 s to about 0.3 s. Set
+  connections and icechunk's asset cache. Sessions with equal bytes share one
+  live session; separate `Repository.open` calls of the same snapshot usually
+  serialize identically but can differ (for example for a repository with
+  several virtual chunk containers), and then each gets its own entry and gains
+  nothing; the cache stays bounded at 8 either way. On `s3://nexrad-arco/KLOT`
+  a lazy whole-tree reopen drops from 1.4 to 1.7 s to about 0.3 s. Set
   `RUSTYTREE_NO_SESSION_CACHE` (any value) to bypass the cache, and call
   `rustytree.clear_session_cache()` to drop every cached session. Like the
   tokio runtime, cached sessions are not fork-safe.

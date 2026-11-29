@@ -58,7 +58,7 @@ branch / credentials / cache via the icechunk Python API.
 
 | `filename_or_obj` | Rust store impl |
 | --- | --- |
-| `icechunk.IcechunkStore` (i.e. `session.store`) | `PySession.as_bytes()` → `Session::from_bytes` → `AsyncIcechunkStore` |
+| `icechunk.IcechunkStore` (i.e. `session.store`) | `PySession.as_bytes()` → session cache (equal bytes reuse a live session; `Session::from_bytes` on a miss or when bypassed) → `AsyncIcechunkStore` |
 | `icechunk.Session` directly | same path; `session._session.as_bytes()` |
 | Local path to an icechunk repo (auto-detected) | `Repository::open` → `readonly_session` → `AsyncIcechunkStore` |
 | Local path / `s3://` URL to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` |
@@ -70,7 +70,8 @@ Detection cues:
 - **GCS / Azure / HTTP**: not yet supported.
 
 The cross-extension Session unwrap goes through `PySession.as_bytes()`
-(msgpack-serde) and `icechunk::session::Session::from_bytes()`. Both
+(msgpack-serde) and, on a session-cache miss or with the cache bypassed,
+`icechunk::session::Session::from_bytes()`. Both
 crates link the same icechunk minor so the format matches. PyO3 type
 extraction can't reach across cdylibs, so the bytes path is the only
 way to hand a live Session from icechunk-python to rustytree without
@@ -125,8 +126,14 @@ plumbing, so there's no separate `_decode.py`.
   icechunk sessions, keyed by the exact session bytes, with least-recently-used
   eviction. `store::build_store_from_spec` goes through it, so a repeat open of
   the same `bytes` source and every per-array reopen after unpickling share one
-  `Arc<RwLock<Session>>`: the snapshot is fetched on the first `list_nodes` of a
-  new session and is in memory only for a reused one. The cache is a
+  `Arc<RwLock<Session>>`: a new session (`Session::from_bytes` on a miss or
+  when the cache is bypassed) fetches the snapshot on its first `list_nodes`,
+  and a reused one already holds it. Sessions with equal bytes share one live
+  session. Separate `Repository.open` calls of the same snapshot usually
+  serialize to equal bytes, but can differ (for example for a repository with
+  several virtual chunk containers, whose containers and credentials icechunk
+  serializes from `HashMap`s); such sessions each get their own entry and gain
+  nothing, and the cache stays bounded at 8 either way. The cache is a
   `std::sync::Mutex` that is never held across `Session::from_bytes` or an
   `.await`; a poisoned lock is recovered. `RUSTYTREE_NO_SESSION_CACHE` bypasses
   it and `rustytree.clear_session_cache()` empties it. Like the tokio runtime,
@@ -253,7 +260,8 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
   `arr[0]` and `arr[-1]`. Mirrors xarray PR #11304's idea;
   removable once that lands upstream.
 - **icechunk snapshot fast path** ([#19]): for icechunk inputs,
-  metadata is read from the in-memory snapshot rather than via
+  metadata is read from the session's snapshot (fetched on a new
+  session's first `list_nodes`, in memory on a cached one) rather than via
   per-node `Group::async_open` / `Array::async_open` round-trips —
   ~1.5 s → ~350 ms on KLOT.
 - **Non-recursive walk for `open_dataset(group=literal)`** ([#22]):

@@ -133,7 +133,8 @@ fn open_datatree<'py>(
     // `str`/`Path` = local path or vanilla Zarr v3 URL.
     if let Ok(bytes) = source.cast::<PyBytes>() {
         // Reopen spec = a pure mirror of icechunk's own serialization: retain the
-        // `PySession.as_bytes()` msgpack and reopen via `Session::from_bytes`.
+        // `PySession.as_bytes()` msgpack and reopen through the session cache
+        // (a cached live session for equal bytes, else `Session::from_bytes`).
         // One `Arc`, shared: the walk borrows it and every array's handle clones
         // the `Arc` (not the bytes), so the session bytes are copied once.
         let spec = Arc::new(store::ReopenSpec::IcechunkSession {

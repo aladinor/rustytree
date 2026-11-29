@@ -120,11 +120,15 @@ sessions it builds in a process-wide cache keyed by those exact bytes:
   through the same cache.
 - Up to **8** sessions are kept; the least recently used one is dropped when a
   ninth is opened.
-- Two read-only sessions of the same snapshot serialize to identical bytes and
-  share one entry. A different snapshot, branch tip or credentials
-  configuration is a different entry, so a session opened with new credentials
-  is never served from an old one. Refreshable credentials keep refreshing
-  inside a cached session. rustytree only reads through cached sessions.
+- Sessions with equal bytes share one live session. Separate
+  `Repository.open` calls of the same snapshot usually serialize identically,
+  but can differ (for example for a repository with several virtual chunk
+  containers); each such session then gets its own entry and gains nothing
+  from the cache, which stays bounded at 8 entries either way.
+- A different snapshot, branch tip or credentials configuration is a different
+  entry, so a session opened with new credentials is never served from an old
+  one. Refreshable credentials keep refreshing inside a cached session.
+  rustytree only reads through cached sessions.
 - Set the environment variable `RUSTYTREE_NO_SESSION_CACHE` (to any value) to
   bypass the cache: every open then builds a fresh session.
 - Call `rustytree.clear_session_cache()` to drop every cached session. Arrays

@@ -475,10 +475,12 @@ pub(crate) fn strings_to_pyobject_array<'py>(
 
 /// Reconstruct a `ZarrsArrayHandle` from its pickled state (see
 /// [`ZarrsArrayHandle::__reduce__`]). Called on a `dask.distributed` worker to
-/// revive a handle: rebuild the store from the reopen spec (icechunk
-/// `Session::from_bytes`, via `build_store_from_spec`) and re-open the single
-/// array by path. This mirrors the initial open — reusing icechunk's own serde,
-/// with no rustytree-side credential handling.
+/// revive a handle: rebuild the store from the reopen spec through
+/// `build_store_from_spec`, which reuses a cached live session for equal
+/// session bytes and runs icechunk's `Session::from_bytes` on a miss or when
+/// the cache is bypassed, and re-open the single array by path. This mirrors
+/// the initial open — reusing icechunk's own serde, with no rustytree-side
+/// credential handling.
 #[pyfunction(name = "_reopen_array_handle")]
 pub(crate) fn reopen_array_handle(py: Python<'_>, state: &[u8]) -> PyResult<ZarrsArrayHandle> {
     let (spec, path): (ReopenSpec, String) = rmp_serde::from_slice(state).map_err(|err| {

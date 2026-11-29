@@ -164,9 +164,10 @@ pub(crate) async fn walk_recursive(
     let mut nodes = match source {
         WalkSource::Icechunk(bundle) => {
             // Snapshot fast-path: read group + array metadata directly
-            // from icechunk's already-fetched in-memory snapshot tree
-            // instead of issuing per-node `Group::async_open` /
-            // `Array::async_open` round-trips through the session.
+            // from the session's snapshot (fetched on a new session's
+            // first `list_nodes`, in memory on a cached one) instead of
+            // issuing per-node `Group::async_open` / `Array::async_open`
+            // round-trips through the session.
             walk_icechunk_session_snapshot(
                 &bundle.session,
                 &bundle.store,
