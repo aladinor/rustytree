@@ -203,6 +203,21 @@ def test_empty_entries_are_skipped(
         assert not FMT_LINE.search(stderr), stderr
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["de\nbug", "icechunk=de\x07bug", "x" * 5000, "icechunk=debug," + "y" * 5000 + "-=info"],
+    ids=["newline", "control-character", "long-word", "long-target"],
+)
+def test_error_line_stays_one_short_line(value: str, tiny_icechunk_repo: Path) -> None:
+    stderr = _open("path-no-icechunk-python", tiny_icechunk_repo, _child_env(RUSTYTREE_LOG=value))
+    lines = stderr.splitlines()
+    assert len(lines) == 1, stderr
+    assert lines[0].startswith(f"{PARSE_ERROR} RUSTYTREE_LOG ("), lines[0]
+    assert lines[0].endswith("); logging stays off"), lines[0]
+    assert len(lines[0]) < 250, len(lines[0])
+    assert "\x07" not in lines[0]
+
+
 def test_vanilla_store_opens_with_logging_on(tiny_zarr_store: Path) -> None:
     stderr = _open("path", tiny_zarr_store, _child_env(RUSTYTREE_LOG="icechunk=debug"))
     assert PARSE_ERROR not in stderr
@@ -313,6 +328,8 @@ class _S3StandIn(BaseHTTPRequestHandler):
     """
 
     root: Path
+    # Every request path received, in order (one list per fixture).
+    requests: list[str]
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args: object) -> None:
@@ -322,6 +339,7 @@ class _S3StandIn(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self) -> None:
+        self.requests.append(self.path)
         bucket, _, key = self.path.split("?", 1)[0].lstrip("/").partition("/")
         path = self.root / key
         if bucket != "bkt" or not key or not path.is_file():
@@ -361,7 +379,7 @@ def s3_server(
     """
     for name in PROXY_VARIABLES:
         monkeypatch.delenv(name, raising=False)
-    handler = type("Handler", (_S3StandIn,), {"root": tiny_icechunk_repo.parent})
+    handler = type("Handler", (_S3StandIn,), {"root": tiny_icechunk_repo.parent, "requests": []})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -540,15 +558,25 @@ def test_s3_secrets_never_printed(variables: dict[str, str], s3_session_bytes: P
 
 @pytest.mark.parametrize("variables", LEAK_CASES, ids=_case_id)
 def test_s3_container_token_never_printed(
-    variables: dict[str, str], s3_from_env_session: tuple[Path, dict[str, str]]
+    variables: dict[str, str],
+    s3_from_env_session: tuple[Path, dict[str, str]],
+    s3_server: ThreadingHTTPServer,
 ) -> None:
-    # The container provider rejects the token, so no credentials load and
-    # the open fails; only the log lines matter here.
     session_bytes, env = s3_from_env_session
     for name in VARIABLES:
         env.pop(name, None)
+    requests = s3_server.RequestHandlerClass.requests
+    before = len(requests)
     result = _run_s3(session_bytes, {**env, **variables})
+    # The child must fail in credential resolution, not anywhere else: the
+    # container provider rejects the token, so the SDK reports a dispatch
+    # failure (the request was never sent) and the stand-in receives no
+    # request from the child at all, neither for credentials nor for S3.
+    # The exception text names no credentials, so these two facts are the
+    # recognisable signature.
     assert result.returncode != 0, result.stdout
+    assert "dispatch failure" in result.stderr, result.stderr
+    assert requests[before:] == [], requests[before:]
     assert CONTAINER_TOKEN not in result.stderr
 
 
@@ -590,3 +618,36 @@ def test_naming_a_crate_prints_its_events(s3_session_bytes: Path) -> None:
     stderr = _open_s3(s3_session_bytes, _child_env(RUSTYTREE_LOG="aws_sigv4=trace"))
     assert f"x-amz-security-token:{SESSION_TOKEN}" in stderr, stderr
     assert set(_line_targets(stderr)) == {"aws_sigv4::http_request::sign"}
+
+
+# Positive controls. The leak tests above only check that a marker is
+# absent, so on their own they would stay green if a dependency bump or a
+# fixture change stopped a secret from reaching any event at all (newer
+# aws-config versions no longer log the raw container token, for example).
+# These controls name the crate that prints each secret and check that it
+# does, which is what tells us the leak tests still test something after a
+# dependency change. `test_naming_a_crate_prints_its_events` is the control
+# for the session token.
+
+
+def test_naming_aws_config_prints_the_container_token(
+    s3_from_env_session: tuple[Path, dict[str, str]],
+) -> None:
+    session_bytes, env = s3_from_env_session
+    for name in VARIABLES:
+        env.pop(name, None)
+    result = _run_s3(session_bytes, {**env, "RUSTYTREE_LOG": "aws_config=warn"})
+    assert result.returncode != 0, result.stdout
+    assert CONTAINER_TOKEN in result.stderr, result.stderr
+
+
+def test_naming_aws_smithy_runtime_prints_header_values(s3_session_bytes: Path) -> None:
+    stderr = _open_s3(
+        s3_session_bytes,
+        _child_env(RUSTYTREE_LOG="icechunk=trace,aws_smithy_runtime=trace"),
+    )
+    # The values are recorded by Icechunk's `icechunk_s3::mk_client` span and
+    # printed in the span context of the SDK's events.
+    span_lines = [line for line in stderr.splitlines() if "mk_client{" in line]
+    for value in (HEADER_VALUE, READ_HEADER_VALUE):
+        assert any(value in line for line in span_lines), value

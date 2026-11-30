@@ -203,12 +203,12 @@ fn parse_directives(value: &OsStr) -> Result<PathFilter, String> {
             return Err("an entry has an empty target".to_string());
         }
         if !is_path(target) {
-            return Err(format!("`{target}` is not a target path"));
+            return Err(format!("`{}` is not a target path", echo(target)));
         }
         let level = parse_level(level)?;
         let target = resolve_alias(target);
         if rules.iter().any(|rule| rule.target == target) {
-            return Err(format!("`{target}` is named more than once"));
+            return Err(format!("`{}` is named more than once", echo(&target)));
         }
         rules.push(Rule { target, level });
     }
@@ -234,7 +234,29 @@ fn parse_level(word: &str) -> Result<LevelFilter, String> {
         .into_iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(word))
         .map(|(_, level)| level)
-        .ok_or_else(|| format!("`{word}` is not a level (off, error, warn, info, debug or trace)"))
+        .ok_or_else(|| {
+            format!(
+                "`{}` is not a level (off, error, warn, info, debug or trace)",
+                echo(word)
+            )
+        })
+}
+
+/// The longest echo of the user's value in an error line, in characters.
+const MAX_ECHO: usize = 64;
+
+/// Quote part of the user's value for the one-line error.
+///
+/// Control characters, newlines and quotes are escaped (`escape_debug`) and
+/// the result is cut to [`MAX_ECHO`] characters, so the error stays one
+/// short line whatever the value holds.
+fn echo(text: &str) -> String {
+    let mut escaped: String = text.escape_debug().collect();
+    if let Some((cut, _)) = escaped.char_indices().nth(MAX_ECHO) {
+        escaped.truncate(cut);
+        escaped.push_str("...");
+    }
+    escaped
 }
 
 /// Whether `target` is one or more identifiers joined by `::`.
@@ -460,6 +482,30 @@ mod tests {
         ] {
             let err = parse(value).expect_err(value);
             assert!(err.starts_with(reason), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_error_echo_is_escaped_and_short() {
+        let err = parse("de\nbug").expect_err("a newline is not a level");
+        assert!(err.starts_with("`de\\nbug` is not a level"), "{err}");
+        let err = parse("icechunk=\u{1b}[31mdebug").expect_err("control bytes");
+        assert!(!err.contains('\u{1b}'), "{err}");
+        let long = "x".repeat(10_000);
+        let err = parse(&long).expect_err("not a level");
+        assert!(
+            err.contains(&format!("`{}...`", "x".repeat(MAX_ECHO))),
+            "{err}"
+        );
+        assert!(err.len() < 200, "{}", err.len());
+        for err in [
+            parse("de\nbug"),
+            parse(&format!("{long}-=debug")),
+            parse("a b=debug"),
+        ]
+        .map(|r| r.expect_err("invalid"))
+        {
+            assert!(!err.contains(['\n', '\r']), "{err}");
         }
     }
 

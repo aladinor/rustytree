@@ -640,7 +640,12 @@ Chunk fetches are logged at TRACE, so seeing them needs `icechunk=trace`.
 When `RUSTYTREE_LOG` is unset or empty, `ICECHUNK_LOG` is used instead, so
 `ICECHUNK_LOG=icechunk=debug` alone shows the requests of both packages. To
 keep `ICECHUNK_LOG` for the Icechunk Python package but silence rustytree,
-set `RUSTYTREE_LOG=off`.
+set `RUSTYTREE_LOG=off`. The rules below govern rustytree's output only: the
+Icechunk Python package reads `ICECHUNK_LOG` through its own filter, which
+applies a bare level to every crate, so on the usual `session.store` path
+`ICECHUNK_LOG=debug` or `ICECHUNK_LOG=trace` makes that package print AWS
+SDK lines, including the session token and custom header values. When the
+output may be shared, prefer `RUSTYTREE_LOG`, or `ICECHUNK_LOG=icechunk=<level>`.
 
 **Accepted values.** The value is a comma-separated list of entries; each
 entry is trimmed, and an empty entry (a trailing or doubled comma) is
@@ -676,7 +681,11 @@ names are special:
 
 A bare level applies only to those two: `RUSTYTREE_LOG=trace` means
 `icechunk=trace,rustytree=trace` and nothing else, and the same holds for a
-bare level in `ICECHUNK_LOG`. A level written for one of them by name wins
+bare level in `ICECHUNK_LOG` as far as rustytree's output goes. The Icechunk
+Python package applies a bare `ICECHUNK_LOG` level to every crate, so its
+own lines can include the session token and custom header values; prefer
+`RUSTYTREE_LOG`, or `ICECHUNK_LOG=icechunk=<level>`, when the output may be
+shared. A level written for one of them by name wins
 over the bare level (`debug,icechunk=trace` logs Icechunk at `trace`). When
 several entries apply to an event, the one with the longest target decides,
 so `trace,icechunk::asset_manager=info` or `icechunk=debug,icechunk_s3=off`
