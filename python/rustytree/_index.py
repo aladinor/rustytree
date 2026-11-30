@@ -13,7 +13,10 @@ call. Positional selection (`.isel`), `copy`, `chunk`, pickling and `repr`
 never read, except a selection the backend cannot make lazily: a slice with
 a step other than 1 or -1 (until issue #110) or a dask array indexer reads
 the coordinate (the shared read) and selects in memory, as a default open
-does.
+does. A selection that keeps no label never reads. A coordinate whose values
+are in memory at open (a vlen string coordinate, which the walk pre-fetches
+on either setting) is never read again: its `LazyIndex` builds from those
+values.
 
 A coordinate inherited through a DataTree shares one `LazyIndex`, so a
 parent's coordinate is read once for all its children. On a tree open, only a
@@ -29,7 +32,8 @@ Mechanism
 The coordinate is a real `xarray.IndexVariable`, as on a default open, and the
 laziness lives inside its data object. That data object is a
 `PandasIndexingAdapter` subclass (`_LazyIndexingAdapter`) whose
-``pandas.Index`` is read from the store on first access, through a
+``pandas.Index`` is read from the store on first access (or taken as it is
+when the values are already in memory), through a
 `_LazyLabels` holder shared by the Dataset's coordinate, its copies, the
 `LazyIndex` and every DataTree node that inherits the coordinate, so all of
 them see one read. A slice taken after the read slices the read labels; one
@@ -141,7 +145,7 @@ class _LazyLabels:
 
     @property
     def loaded(self) -> bool:
-        """Whether the labels have been read."""
+        """Whether the labels are in memory: read, or in memory from the start."""
         return self._index is not None
 
     @property
@@ -180,7 +184,8 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     dask (or other non-numpy) array cannot index the backend array; a
     default open indexes its in-memory labels with it, which computes it.
     Such a key reads the whole coordinate (the shared read) and indexes it in
-    memory, as a default open does.
+    memory, as a default open does. Callers check `_selects_nothing` first:
+    a key that keeps no label reads nothing, whatever its kind.
 
     Parameters
     ----------
@@ -257,13 +262,15 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
     would otherwise read the labels: the ``array`` attribute itself (the
     read), the metadata xarray asks for while formatting or checking
     (``shape``, ``nbytes``, ``_in_memory``, the reprs), selection (stays lazy
-    while unread) and copying and pickling (share the one read).
+    while unread, except for the keys `_must_read_to_select` names) and
+    copying and pickling (share the one read).
 
     Parameters
     ----------
     labels : _LazyLabels or pandas.Index or array-like
         The shared labels. Anything else is taken as labels already in memory,
-        which is how the base `_index_get` re-wraps a selected `pandas.Index`.
+        which is how the base `_index_get` re-wraps a selected `pandas.Index`
+        and how an empty selection gets its labels.
     dtype : numpy.dtype, optional
         The coordinate dtype; inferred from in-memory labels when omitted.
     """
@@ -308,8 +315,10 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
     def _index_get(self, indexer: indexing.ExplicitIndexer, func_name: str) -> Any:
         # Base: indexes ``self.array``. While unread, index the backend array
         # lazily instead (`LazyIndex.isel`, `Dataset.isel`), so a slice reads
-        # only its own labels when it needs them. A key the lazy path cannot
-        # take (`_must_read_to_select`) reads as the base.
+        # only its own labels when it needs them. A key that keeps no label
+        # reads nothing; any other key the lazy path cannot take
+        # (`_must_read_to_select`) reads as the base. Labels already in
+        # memory (read, pre-fetched or empty) always take the base path.
         array = self._labels.unread_array
         if array is None:
             return super()._index_get(indexer, func_name)
@@ -444,14 +453,22 @@ class LazyIndex(Index):
 
     @property
     def loaded(self) -> bool:
-        """Whether the coordinate has been read and the real index built."""
+        """Whether the real index has been built.
+
+        Building it reads the coordinate unless its labels are in memory
+        already: read before, or in memory from the open, as a vlen string
+        coordinate the walk pre-fetched is. Such a coordinate reports False
+        until an operation builds the index, while its variable is in memory
+        and its repr shows the values.
+        """
         return self._real is not None
 
     def materialize(self) -> PandasIndex:
         """Read the coordinate once and return the `PandasIndex` it stands for.
 
         The read is the one the coordinate variable shares, so a coordinate
-        whose values were already read is not read again. Not locked: two
+        whose values were already read, or were in memory from the open, is
+        not read again. Not locked: two
         threads racing here both build an equal index and one result wins.
         That costs a duplicate build, not a wrong answer, and keeps the object
         picklable.
@@ -465,7 +482,7 @@ class LazyIndex(Index):
             self._real = PandasIndex.from_variables({self._name: self._variable}, options={})
         return self._real
 
-    # -- operations that do not read the coordinate ------------------------
+    # -- operations that do not read the coordinate (but see `isel`, `rename`) --
 
     def create_variables(
         self, variables: Mapping[Any, Variable] | None = None
@@ -495,7 +512,15 @@ class LazyIndex(Index):
         }
 
     def isel(self, indexers: Mapping[Any, int | slice | np.ndarray | Variable]) -> Index | None:
-        """Select positionally; reads nothing while unloaded."""
+        """Select positionally.
+
+        While unloaded it reads nothing, except for a key the backend cannot
+        select lazily: a slice whose step is not None, 1 or -1, or a dask (or
+        other non-numpy) array indexer. Such a key reads the shared labels,
+        unless they are in memory already, and builds the index from them, as
+        the coordinate variable does for the same key. A key that keeps no
+        label never reads.
+        """
         if self._real is not None:
             return _wrap(self._real.isel(indexers))
         indexer = indexers[self._name]
@@ -517,7 +542,8 @@ class LazyIndex(Index):
             # The coordinate variable reads for this key too; build the index
             # from that one shared read.
             return _wrap(self.materialize().isel(indexers))
-        # An empty selection reads nothing: the variable's labels are empty.
+        # A new index over the selected variable, whose labels stay unread (or
+        # are empty and in memory, for a key that keeps no label).
         return LazyIndex(self._variable[indexer], self._name)
 
     def rename(self, name_dict: Mapping[Any, Hashable], dims_dict: Mapping[Any, Hashable]) -> Index:
@@ -598,7 +624,8 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     Parameters
     ----------
     ds : Dataset
-        A Dataset fresh from the backend, its coordinates still lazy.
+        A Dataset fresh from the backend, its dimension coordinates still
+        lazy, or in memory where the walk pre-fetched them (vlen strings).
 
     Returns
     -------

@@ -238,8 +238,11 @@ its data object. Three small classes in `_index.py` do this:
 
 - `_LazyLabels` is the one read of one coordinate: it holds the backend
   array until the first access, then the `pandas.Index` built from it, and
-  drops the backend array. It is not locked (a race costs a duplicate read,
-  not a wrong answer) and pickles with whichever of the two it holds.
+  drops the backend array. Data already in memory (a pre-fetched vlen string
+  coordinate) and a length-0 array are taken as read when the holder is
+  made, so the backend is never called for them. It is not locked (a race
+  costs a duplicate read, not a wrong answer) and pickles with whichever of
+  the two it holds.
 - `_LazyIndexingAdapter` is a `PandasIndexingAdapter`, the data object of
   every `IndexVariable`, whose `pandas.Index` comes from a shared
   `_LazyLabels`. It overrides only what would otherwise read: the `array`
@@ -248,9 +251,11 @@ its data object. Three small classes in `_index.py` do this:
   `open_dataset(chunks=...)`), positional selection (indexes the backend
   array lazily while unread, so a slice taken before the read has its own
   `_LazyLabels` and reads only its own labels; a slice that keeps every
-  label shares the parent's `_LazyLabels`; a key the backend cannot take,
-  a slice with a step other than 1 or -1 (issue #110) or a dask array,
-  reads the shared labels and selects in memory, as the base class does),
+  label shares the parent's `_LazyLabels`; a key that keeps no label gets
+  empty in-memory labels without a backend call, since xarray cannot read
+  an empty negative-step slice; any other key the backend cannot take, a
+  slice with a step other than 1 or -1 (issue #110) or a dask array, reads
+  the shared labels and selects in memory, as the base class does),
   `transpose` (the identity in 1-D), and `copy`, `__deepcopy__` and
   `__reduce__` (every copy and every pickle shares the `_LazyLabels`, since
   a `pandas.Index` is immutable).
@@ -288,8 +293,9 @@ Dataset does not alias the original's attrs and encoding),
 variable; a slice that keeps every label returns `self`; scalars and
 re-dimensioning indexers drop it), `rename` that leaves the name and
 dimension alone, `copy` (returns `self`) and `repr` never read. The
-exception is an `isel` key that makes the coordinate read (above): it builds
-the index from that read, as `PandasIndex.isel` would. `sel`, `equals`,
+exception is an `isel` key that makes the coordinate read (above, and not
+one that keeps no label): it builds the index from that read, as
+`PandasIndex.isel` would. `sel`, `equals`,
 `join`, `reindex_like`, `roll`, `concat` and `to_pandas_index` read and
 delegate. Every method that returns an index
 returns a `LazyIndex`, because xarray keys alignment on the exact index
