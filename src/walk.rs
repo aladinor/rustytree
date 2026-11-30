@@ -631,8 +631,8 @@ async fn open_array_meta(
 ///     promotes these into `Index` objects; index construction reads
 ///     the values, which would otherwise hit our lazy backend
 ///     once-per-coord-per-node. (CF time-likes are a related, formerly
-///     eager-fetched case — see the note below, they're handled
-///     differently today.)
+///     eager-fetched case — see the comment in the function body, they
+///     stay lazy today.)
 ///   - **`object`-dtype scalar or self-named 1-D coord** (vlen `string`,
 ///     and incidentally `Bytes`): xarray's `_contains_datetime_like_objects`
 ///     samples one element of *every* `object`-dtype variable at decode
@@ -688,7 +688,7 @@ fn is_self_named_1d(var: &VarMeta) -> bool {
 }
 
 /// Read the entire array's elements eagerly. Used by Phase C to
-/// materialise small coord/time/string arrays so xarray's CF decoders and
+/// materialise small coord and string arrays so xarray's CF decoders and
 /// `_contains_datetime_like_objects` sniff see resident numpy data instead
 /// of triggering chunk reads through our lazy backend. Bounded by the same
 /// semaphore the walk uses, so this can't stampede the underlying

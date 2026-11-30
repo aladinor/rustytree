@@ -9,9 +9,11 @@
 //!
 //! `VarMeta::eager` carries already-materialised element values for vars
 //! that the walk pre-fetched in parallel during Phase C (1-D self-named
-//! dim coords + CF time-like vars). The Python entrypoint uses this to
-//! build `xr.Variable`s with resident numpy data, bypassing xarray's
-//! per-node serial decoder calls back through our lazy backend.
+//! numeric dim coords, unless `eager_coords` is false, and `object`-dtype
+//! scalars and self-named coords; CF time-likes stay lazy). The Python
+//! entrypoint uses this to build `xr.Variable`s with resident numpy data,
+//! bypassing xarray's per-node serial decoder calls back through our lazy
+//! backend.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -367,8 +367,10 @@ class _RustyDataStore(AbstractDataStore):
         for var in self._node["vars"]:
             dims = tuple(var["dims"])
             # Phase C may have pre-fetched the variable's full contents
-            # (1-D self-named dim coords + CF time-likes); other vars
-            # stay lazy through `RustyBackendArray`.
+            # (1-D self-named numeric dim coords, unless `eager_coords` is
+            # false, and `object`-dtype scalars and self-named coords); other
+            # vars, CF time-likes included, stay lazy through
+            # `RustyBackendArray`.
             handle = var["handle"]
             if "data" in var:
                 # Eager path (Phase C): eager vars bypass `RustyBackendArray`
