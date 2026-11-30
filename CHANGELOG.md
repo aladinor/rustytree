@@ -13,6 +13,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Added
 
+- Opt-in logging of the requests made by rustytree's own copy of Icechunk
+  ([#121], part of #119). Set `RUSTYTREE_LOG` (or, when it is unset or empty,
+  `ICECHUNK_LOG`) to a comma-separated list of `target=level` entries and bare
+  levels, for example `icechunk=debug`, and Icechunk's `tracing` events
+  (repository file, snapshot and manifest fetches) are printed to stderr. The
+  variable is read once per process, when the compiled extension is first
+  loaded. `EnvFilter`'s span and field directives are not supported. A value
+  that cannot be parsed prints one line naming the variable and leaves logging
+  off; the open still succeeds. With neither variable set nothing is installed
+  or printed and opens behave as before. `tracing-subscriber` (already in
+  `Cargo.lock`) becomes a direct dependency with its `fmt` feature only; no
+  package is added to the lock.
 - `rustytree._rustytree.open_datatree` takes a keyword-only `eager_coords`
   argument (default `True`) ([#105]). With `eager_coords=False` the walk no
   longer pre-fetches numeric 1-D self-named coordinates, so they come back
@@ -1202,3 +1214,4 @@ below.
 [#115]: https://github.com/aladinor/rustytree/pull/115
 [#116]: https://github.com/aladinor/rustytree/pull/116
 [#117]: https://github.com/aladinor/rustytree/pull/117
+[#121]: https://github.com/aladinor/rustytree/pull/121
