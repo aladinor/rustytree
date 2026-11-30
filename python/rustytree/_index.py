@@ -117,7 +117,8 @@ class _LazyLabels:
         The unread backend array (explicitly indexed), or None when ``index``
         is given. An array that is already in memory (a numpy array, or a
         `NumpyIndexingAdapter` over one) is taken as read: it becomes the
-        labels at once, so `read` never treats it as a backend array.
+        labels at once, so `read` never treats it as a backend array. So is
+        an array of shape ``(0,)``, which has no labels to read.
     shape : tuple of int
         The shape of the labels, known from metadata.
     index : pandas.Index, optional
@@ -129,6 +130,10 @@ class _LazyLabels:
     def __init__(self, array: Any, shape: tuple[int, ...], index: pd.Index | None = None) -> None:
         if index is None and _is_in_memory(array):
             index = safe_cast_to_index(np.asarray(array))
+            array = None
+        elif index is None and shape == (0,):
+            # No labels, so nothing to read: the backend is never called.
+            index = safe_cast_to_index(np.empty(0, dtype=array.dtype))
             array = None
         self._array = array
         self._index = index
@@ -198,6 +203,32 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
         elif is_duck_array(k) and not isinstance(k, np.generic):
             return True
     return False
+
+
+def _selects_nothing(key: tuple[Any, ...], size: int) -> bool:
+    """Whether ``key`` selects no label of a 1-D coordinate of ``size`` labels.
+
+    Parameters
+    ----------
+    key : tuple
+        The entries of an explicit indexer, or the one indexer `LazyIndex.isel`
+        is given.
+    size : int
+        The length of the coordinate.
+
+    Returns
+    -------
+    bool
+        True for one slice (of any step) or one 1-D numpy array that selects
+        nothing; False for anything else, including a dask array, whose
+        length may be unknown.
+    """
+    if len(key) != 1:
+        return False
+    (k,) = key
+    if isinstance(k, slice):
+        return len(range(*k.indices(size))) == 0
+    return isinstance(k, np.ndarray) and k.ndim == 1 and k.size == 0
 
 
 def _selects_everything(indexer: Any, size: int) -> bool:
@@ -280,7 +311,14 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
         # only its own labels when it needs them. A key the lazy path cannot
         # take (`_must_read_to_select`) reads as the base.
         array = self._labels.unread_array
-        if array is None or _must_read_to_select(indexer.tuple):
+        if array is None:
+            return super()._index_get(indexer, func_name)
+        if _selects_nothing(indexer.tuple, self.shape[0]):
+            # No labels to read. Never hand an empty selection to the backend:
+            # xarray cannot read an empty negative-step slice, which is also
+            # what an empty slice of a lazy reversal composes to.
+            return type(self)(np.empty(0, dtype=self._dtype), self._dtype)
+        if _must_read_to_select(indexer.tuple):
             return super()._index_get(indexer, func_name)
         if len(indexer.tuple) == 1 and _selects_everything(indexer.tuple[0], self.shape[0]):
             # Share the labels, and with them the one read (xarray selects
@@ -470,14 +508,16 @@ class LazyIndex(Index):
         if not isinstance(indexer, slice) and np.ndim(indexer) == 0:
             # A scalar selection drops the dimension and with it the index.
             return None
-        if _selects_everything(indexer, self._variable.shape[0]):
+        size = self._variable.shape[0]
+        if _selects_everything(indexer, size):
             # As `PandasIndex.isel` does for ``slice(None)``: keep this index,
             # so the selection shares its one read.
             return self
-        if _must_read_to_select((indexer,)):
+        if _must_read_to_select((indexer,)) and not _selects_nothing((indexer,), size):
             # The coordinate variable reads for this key too; build the index
             # from that one shared read.
             return _wrap(self.materialize().isel(indexers))
+        # An empty selection reads nothing: the variable's labels are empty.
         return LazyIndex(self._variable[indexer], self._name)
 
     def rename(self, name_dict: Mapping[Any, Hashable], dims_dict: Mapping[Any, Hashable]) -> Index:

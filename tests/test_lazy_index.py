@@ -500,6 +500,59 @@ def test_in_memory_labels_are_taken_as_read(wrap: Any) -> None:
         assert np.asarray(adapter[key]).tolist() == values[key.tuple].tolist(), name
 
 
+# -- an empty selection reads nothing ---------------------------------------------
+#
+# Regression (review round 2): xarray cannot read an empty negative-step slice
+# (`_decompose_slice` indexes an empty range), and an empty slice of a lazy
+# reversal composes to one. An empty selection taken before the read now never
+# reaches the backend. On the root, which holds only the coordinate: a data
+# variable hits the same xarray limit on every engine.
+
+_EMPTY = {
+    "negative-step": lambda ds: ds.isel(x=slice(1, 3, -1)),
+    "reversed": lambda ds: ds.isel(x=slice(None, None, -1)),  # empty on length-0
+    "empty-after-reversal": lambda ds: ds.isel(x=slice(None, None, -1)).isel(x=slice(2, 2)),
+    "unit-step": lambda ds: ds.isel(x=slice(2, 2)),
+    "stepped": lambda ds: ds.isel(x=slice(3, 1, 2)),
+    "getitem-negative-step": lambda ds: ds["x"][1:3:-1],
+    "variable-negative-step": lambda ds: xr.Dataset(coords={"x": ds.variables["x"][1:3:-1]}),
+}
+_EMPTY_KINDS = [*_POSITIONAL_KINDS, "length-0"]
+
+
+def _empty_cases() -> list[Any]:
+    """`_EMPTY` on every kind of `_EMPTY_KINDS` where the selection is empty."""
+    return [
+        pytest.param(kind, case, id=f"{kind}-{case}")
+        for kind in _EMPTY_KINDS
+        for case in _EMPTY
+        if case != "reversed" or kind == "length-0"
+    ]
+
+
+@pytest.mark.parametrize(("kind", "case"), _empty_cases())
+def test_empty_selection_matches_a_default_open_and_reads_nothing(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], kind: str, case: str
+) -> None:
+    store = _kind_store(tmp_path, kind)
+    outcomes = {}
+    for lazy_indexes in (False, True):
+        ds = _open(store, lazy_indexes).to_dataset()  # the root: `x` only
+        track_raw_indexing_calls.clear()
+        sub = _EMPTY[case](ds)
+        outcomes[lazy_indexes] = (
+            _try(lambda: sub["x"].values.tolist()),
+            _try(lambda: str(sub["x"].values.dtype)),
+            _try(lambda: sub.sel(x=slice(None))["x"].values.tolist()),
+            _try(lambda: sub.load()["x"].values.tolist()),
+        )
+        if lazy_indexes:
+            assert track_raw_indexing_calls == []
+
+    assert outcomes[True] == outcomes[False]
+    assert outcomes[True][0] == []
+
+
 # -- AC 5: an inherited coordinate shares one index -----------------------------
 
 
