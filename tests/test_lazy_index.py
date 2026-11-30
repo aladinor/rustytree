@@ -342,8 +342,9 @@ def test_isel_after_load_returns_a_loaded_lazy_index(tmp_path: Path, kind: str) 
 # -- a stepped positional selection taken before the read -----------------------
 #
 # The backend reads a stepped slice (#111), so a selection with any step stays
-# lazy: it reads nothing at the selection, then reads only its own labels, once,
-# when they are used. Compared on `child`, which holds a data variable along `x`.
+# lazy: it reads nothing at the selection, then makes one backend read, of the
+# range that covers its labels (gaps included for a step other than 1), when
+# they are used. Compared on `child`, which holds a data variable along `x`.
 
 _STEPS = {
     "every-2nd": slice(None, None, 2),
@@ -404,9 +405,9 @@ def test_stepped_isel_reads_nothing_until_its_labels_are_used(
         assert not sub.xindexes["x"].loaded
     assert track_raw_indexing_calls == []
 
-    # Each selection reads its own labels, once, when they are used; the parent
-    # stays unread. The walk pre-fetched the small vlen string coordinate at
-    # open, so it is never read here.
+    # Each selection makes one read, of the range covering its labels, when they
+    # are used; the parent stays unread. The walk pre-fetched the small vlen
+    # string coordinate at open, so it is never read here.
     reads_per_use = 0 if kind == "vlen-str" else 1
     for uses, sub in enumerate(selections, start=1):
         sub.sel(x=sub["x"].values[0])

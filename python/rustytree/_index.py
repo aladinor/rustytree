@@ -41,8 +41,12 @@ when the values are already in memory), through a
 `_LazyLabels` holder shared by the Dataset's coordinate, its copies, the
 `LazyIndex` and every DataTree node that inherits the coordinate, so all of
 them see one read. A slice taken after the read slices the read labels; one
-taken before it keeps its own holder and reads only its own labels, once,
-unless it keeps every label, in which case it shares the parent's holder.
+taken before it keeps its own holder, reads nothing until its labels are
+used and then makes one backend read, of the range that covers them (only
+those labels for a step of 1; from the first selected position to the last,
+gaps included, for any other step, since the backend applies the step in
+memory), unless it keeps every label, in which case it shares the parent's
+holder.
 Because the coordinate is an `IndexVariable`, xarray's own rules apply to
 it: its values cannot be written (``ds["x"][0] = v`` raises `TypeError`,
 ``ds["x"].values = v`` raises `ValueError`, the array ``.values`` returns is
@@ -459,9 +463,9 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
 
     def _index_get(self, indexer: indexing.ExplicitIndexer, func_name: str) -> Any:
         # Base: indexes ``self.array``. While unread, index the backend array
-        # lazily instead (`LazyIndex.isel`, `Dataset.isel`), so a slice reads
-        # only its own labels when it needs them. A key that selects nothing
-        # (`_selects_nothing`) reads nothing,
+        # lazily instead (`LazyIndex.isel`, `Dataset.isel`), so a slice makes
+        # one backend read, of the range covering its labels, when it needs
+        # them. A key that selects nothing (`_selects_nothing`) reads nothing,
         # with empty labels of the index type a read gives (`_no_labels`);
         # any other key the lazy path cannot take (`_must_read_to_select`)
         # reads as the base. Labels already in memory (read, pre-fetched or

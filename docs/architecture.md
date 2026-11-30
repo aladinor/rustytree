@@ -261,7 +261,10 @@ its data object. Three small classes in `_index.py` do this:
   reprs (answered from metadata while unread, for sizes, `repr`, HTML and
   `open_dataset(chunks=...)`), positional selection (indexes the backend
   array lazily while unread, so a slice taken before the read has its own
-  `_LazyLabels` and reads only its own labels; a slice that keeps every
+  `_LazyLabels` and, when its labels are used, makes one backend read of
+  the range that covers them (only those labels for a step of 1; from the
+  first selected position to the last, gaps included, for any other step,
+  since the backend applies the step in memory); a slice that keeps every
   label shares the parent's `_LazyLabels`; an out-of-range integer raises
   `IndexError` at the selection, as on a default open, from a check of the
   key alone (the lazy backend would raise only at the read, or wrap a

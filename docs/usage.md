@@ -155,11 +155,14 @@ pickling and renames that leave the coordinate alone read nothing. The coordinat
 Dataset, its copies, the index and every node that inherits it: a
 coordinate inherited through the tree is one `LazyIndex` shared by the
 parent and every child, so it is read once. A slice taken before the read
-reads only its own labels when they are needed, whatever its step (so
-`ds.isel(x=slice(None, None, 2))`, `ds.thin(x=2)` and `ds["x"][::2]` read
-nothing at the selection, then read only the selected labels, once, through
-the backend's stepped read); a slice that keeps every label (which xarray
-takes internally in `rolling` and `cumulative`) shares the parent's read.
+reads nothing at the selection, whatever its step, and then makes one
+backend read when its labels are used, of the range that covers the
+selected labels: only those labels for a step of 1, and for any other step
+(`ds.isel(x=slice(None, None, 2))`, `ds.thin(x=2)`, `ds["x"][::2]`) the
+whole range from the first selected position to the last, gaps included,
+since the backend's stepped read applies the step in memory. A slice that
+keeps every label (which xarray takes internally in `rolling` and
+`cumulative`) shares the parent's read.
 Two kinds of positional selection taken before the read read the whole
 coordinate (the shared read, once) and select from it in memory, as a
 default open does, and the index they keep, if any, is built from that
