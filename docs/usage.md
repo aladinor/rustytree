@@ -149,33 +149,40 @@ Each dimension coordinate gets a `rustytree.LazyIndex`. It reads its
 coordinate the first time an operation needs real labels (`.sel`,
 alignment, `concat`, `ds.indexes`, `ds["x"].values`), builds the
 `PandasIndex` it stands for and reuses it from then on. Opening, `repr`
-(text and HTML), `sizes`, `nbytes`, `.isel` (except the two kinds of key
-below), `copy` (shallow and deep), `chunk()`, `open_dataset(chunks={})`,
-pickling and renames that leave the coordinate alone read nothing. The coordinate read once is shared by the
-Dataset, its copies, the index and every node that inherits it: a
-coordinate inherited through the tree is one `LazyIndex` shared by the
-parent and every child, so it is read once. A slice taken before the read
-reads nothing at the selection, whatever its step, and then makes one
-backend read when its labels are used, of the range that covers the
-selected labels: only those labels for a step of 1, and for any other step
-(`ds.isel(x=slice(None, None, 2))`, `ds.thin(x=2)`, `ds["x"][::2]`) the
-whole range from the first selected position to the last, gaps included,
-since the backend's stepped read applies the step in memory. A slice that
-keeps every label (which xarray takes internally in `rolling` and
-`cumulative`) shares the parent's read. The exception is a CF time
-coordinate in a standard calendar (below), whose selections take their
-labels from the whole coordinate's read (the shared one, once).
-Two kinds of positional selection taken before the read read the whole
-coordinate (the shared read, once) and select from it in memory, as a
-default open does, and the index they keep, if any, is built from that
-read:
+(text and HTML), `sizes`, `nbytes`, `.isel` (except a dask indexer, below),
+`copy` (shallow and deep), `chunk()`, `open_dataset(chunks={})`, pickling
+and renames that leave the coordinate alone read nothing. The coordinate
+read once is shared by the Dataset, its copies, the index, every node that
+inherits it and every selection of it: a coordinate inherited through the
+tree is one `LazyIndex` shared by the parent and every child, so it is read
+once.
 
-- a multi-dimensional (vectorized) key, such as
-  `ds.isel(x=xr.Variable(("a", "b"), [[0, 1], [2, 3]]))`, whose result
-  leaves the `IndexVariable` (as on a default open, it has no index);
-- a dask (or other non-numpy) array indexer, for example on an
-  `open_dataset(chunks={})` open; a default open computes it against its
-  in-memory labels.
+**Selections follow one rule.** A positional selection taken before the
+read (`ds.isel(x=slice(1, 3))`, `ds.isel(x=[3, 0])`, `ds.isel(x=2)`,
+`ds.thin(x=2)`, `ds["x"][::-1]`, a multi-dimensional key, and a selection
+of a selection) reads nothing at the selection. It never reads its own
+range: it remembers the coordinate and the positions it selects, and when
+its labels are first needed the whole coordinate is read, once (the same
+read the coordinate and every other selection of it share), and the
+selection is taken from those labels in memory, as a default open selects
+from its in-memory index. Using the coordinate or another selection
+afterwards reads nothing more, in either order. So after the read the
+values, dtype, index type and `.sel` results of the coordinate and of every
+selection of it are a default open's, for every dtype and decoding option.
+A slice that keeps every label (which xarray takes internally in `rolling`
+and `cumulative`) is the coordinate itself. The cost: the first use of a
+slice of an unread coordinate reads the whole coordinate (once), not only
+the selected range; coordinates are 1-D, and a default open reads every one
+of them at open.
+
+The one key that reads the coordinate at the selection is a dask (or other
+non-numpy) array indexer, for example on an `open_dataset(chunks={})`
+open: the positions it selects are known only by computing it, and a
+default open computes it against its in-memory labels. It reads the whole
+coordinate (the shared read) and selects in memory, and the index it keeps,
+if any, is built from that read. Every other key reads nothing at the
+selection. An out-of-range integer raises `IndexError` at the selection, as
+on a default open, without a read.
 
 A selection that keeps no label reads nothing, whatever its kind: an empty
 slice of any step (such as `ds.isel(x=slice(1, 3, -1))`), an empty list, an
@@ -183,63 +190,50 @@ all-`False` mask, or any other array of size 0 of any number of dimensions
 (such as `xr.Variable(("a", "b"), np.zeros((0, 2), int))`), including a
 dask array whose shape is known. A dask indexer of unknown (NaN) length,
 such as the result of boolean indexing a dask array, still reads, since
-whether it is empty is known only by computing it. Every other key
-(slices of any step, integers, lists, numpy arrays and masks, and a 1-D key
-along another dimension) reads nothing at the selection.
+whether it is empty is known only by computing it.
 
-An empty selection taken before the read has the index a default open gives
-it: an empty `CFTimeIndex` for a CF time coordinate that decodes to cftime
-dates (a non-standard calendar such as `noleap` or `360_day`,
-`use_cftime=True`, or dates `datetime64` cannot hold), an empty
-`DatetimeIndex` for one that decodes to `datetime64`. For a CF time in a
-standard calendar that type is predicted, as described next.
+**The dtype before the read.** Until the coordinate is read, it and its
+selections report a dtype predicted from metadata, and an empty selection
+used before the read is built from that prediction: an empty `CFTimeIndex`
+for a coordinate predicted to decode to cftime dates (a non-standard
+calendar such as `noleap` or `360_day`, `use_cftime=True`, or a reference
+date `datetime64` cannot hold), an empty `DatetimeIndex` for one predicted to
+decode to `datetime64`. Once the coordinate is read, everything reports the
+read labels, an empty selection taken before the read (and its index)
+included. For most coordinates the prediction is a default open's dtype. It
+differs where xarray decides the decoded dtype from the stored values, which
+a lazy open has not read:
 
-**CF times in a standard calendar.** Whether a CF time coordinate in a
-standard calendar (`standard`, `gregorian`, `proleptic_gregorian`, or no
-`calendar` attribute) decodes to `datetime64` or to cftime dates depends on
-every stored date: xarray decodes them all to `datetime64` when it can, and
-otherwise all to cftime dates. A default open reads the coordinate at open
-and reports what the decode gave. A lazy open reads nothing at open, and this
-backend decides the dtype it declares at open from the reference date of the
-units alone (it decodes the reference date, not the stored values), so until
-the read the lazy coordinate reports a prediction, which differs from a
-default open's in two cases:
+- A CF time in a standard calendar (`standard`, `gregorian`,
+  `proleptic_gregorian`, or no `calendar` attribute), decoded without
+  `use_cftime`, decodes to `datetime64` when every stored date fits and
+  otherwise to cftime dates, while this backend predicts from the reference
+  date of the units alone. `units="days since 0001-01-01"` (a common
+  convention in climate data) with dates in 2000 reports `object` before the
+  read, where a default open reports `datetime64[ns]`; `units="days since
+  2000-01-01"` with a value of 400000 (a date in 3095) reports
+  `datetime64[ns]`, where a default open reports `object` (cftime dates).
+- A CF time decoded with a `time_unit` coarser than its values need: xarray
+  moves to a finer resolution when a value needs it. Float values
+  `[0, 1, 2, 3.5]` with `units="seconds since 2000-01-01"` and
+  `decode_times=xr.coders.CFDatetimeCoder(time_unit="s")` report
+  `datetime64[s]` before the read, where a default open reports
+  `datetime64[ms]`; the same holds for a timedelta (`units="seconds"`,
+  `decode_timedelta=xr.coders.CFTimedeltaCoder(time_unit="s")` with
+  `decode_via_units=True` or a `dtype` attribute such as `timedelta64[s]`),
+  which reports `timedelta64[s]` before the read and `timedelta64[ms]`
+  after it.
 
-- the reference date alone decodes to cftime dates and the stored dates to
-  `datetime64`: `units="days since 0001-01-01"` (a common convention in
-  climate data) with dates in 2000 reports `object` before the read, where a
-  default open reports `datetime64[ns]`;
-- the reference date decodes to `datetime64` and a stored date does not:
-  `units="days since 2000-01-01"` with a value of 400000 (a date in 3095)
-  reports `datetime64[ns]` before the read, where a default open reports
-  `object` (cftime dates).
-
-Before the read, the coordinate's dtype, the dtype of a selection taken
-then, and the dtype and empty index type of an empty selection taken then
-are that prediction. The first operation that reads the coordinate
-(`.values`, `.sel`, `load`, `to_index`, `ds.indexes`, or using the labels of
-a selection of it) decides: from then on the coordinate's dtype, `.values`,
-index type and `.sel` results are a default open's, and so are those of
-every non-empty selection of it, one taken before the read included. An
-empty selection taken before the read holds no label to read and keeps the
-predicted dtype and index type; one taken after the read follows the read.
-In every other case (another calendar, `use_cftime=True`, or a reference
-date and stored dates that decode alike) the prediction is a default open's
-dtype.
-
-Because a part of such a coordinate can decode to another kind than the
-whole (in the second example, the dates before the one in 3095 decode to
-`datetime64` by themselves), a selection of a standard-calendar CF time
-taken before the read does not read the range that covers its labels: when
-its labels are used, it reads the whole coordinate (the shared read, which
-every later operation reuses) and selects from it, as a default open does.
-
-Without cftime installed, a coordinate whose dates need cftime fails on a
-default open at open. The lazy open of the second example opens (the
-prediction is `datetime64`) and raises the same exception, `ImportError`, at
-the first operation that reads the coordinate, the use of a selection of its
-in-range dates included; the other cases that need cftime fail at open on
-both, as on `engine="zarr"`.
+**Decoding that fails.** A coordinate whose decode fails on a default open
+at open (dates that need cftime where cftime is not installed, or with
+`use_cftime=False`) opens lazily wherever the prediction does not fail, as
+in the 3095 example: the lazy open then raises the default open's exception
+(`ImportError` without cftime, `OutOfBoundsTimedelta` with
+`use_cftime=False`) at the first operation that reads the coordinate, the
+use of any selection of it included. In the other cases that need cftime
+where it is not installed (a non-standard calendar such as `noleap`, or a
+reference date `datetime64` cannot hold), the prediction itself needs
+cftime, so the lazy open fails at open with the default open's exception.
 
 The keyword works on
 `xr.open_datatree` (including a literal `group=` subtree open) and on
@@ -314,8 +308,32 @@ ds = rustytree.to_pandas_indexes(ds)  # reads every lazily indexed coordinate
 
 The laziness lives in the coordinate's data object, a subclass of xarray's
 internal `PandasIndexingAdapter`, under a subclass of `IndexVariable` (see
-[`architecture.md`](architecture.md#lazy-indexes)). Both are xarray
-internals; the feature is tested with xarray 2026.9.0.
+[`architecture.md`](architecture.md#lazy-indexes)). The feature is tested
+with xarray 2026.9.0 and uses these non-public parts of xarray, all from
+`xarray.core.indexing` unless named otherwise, so an xarray upgrade can
+break it:
+
+- `PandasIndexingAdapter`: subclassed, with its `array` slot and its
+  `dtype`, `shape`, `nbytes`, `_in_memory`, `_index_get`, `__array__`,
+  `transpose`, `copy`, `_repr_inline_` and `__repr__` overridden, its
+  `_dtype` slot set, and its base `_index_get` (with `_convert_scalar`) used
+  to select from read labels; its constructor builds every in-memory index;
+- `xarray.IndexVariable` (subclassed), its `fastpath=True` constructor, and
+  `Variable._data` and `Variable._in_memory`;
+- `LazilyIndexedArray` (looked through to find the backend array's read
+  dtype);
+- `ExplicitlyIndexedNDArrayMixin` (with its `vindex`), `NumpyIndexingAdapter`,
+  `MemoryCachedArray` and `CopyOnWriteArray` (the data of a scalar or
+  multi-dimensional selection), and the `ExplicitIndexer`, `BasicIndexer`
+  and `VectorizedIndexer` classes;
+- the `Index` hooks `_copy` and `_repr_inline_`;
+- the CF time decoding's move of a decoded coordinate's `units` into its
+  `encoding` (read to predict cftime dates for an empty selection; if it
+  changes, such a selection used before the read is a plain `pandas.Index`
+  until the read, and nothing fails).
+
+The selections do not depend on how xarray decodes CF times, since they
+always take their labels from a decode of the whole coordinate.
 
 ## Session cache
 

@@ -56,11 +56,19 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `rustytree.LazyIndex` that reads its coordinate the first time an
   operation needs real labels (`.sel`, alignment, `concat`, `.values`), so
   `.sel` keeps working; opening, `repr`, `.isel`, `copy`, `chunk()` and
-  pickling read nothing (except an `.isel` with a multi-dimensional key or
-  a dask indexer, which reads the coordinate once; a selection that keeps
-  nothing reads nothing unless it is a dask indexer of unknown length), and
-  the one read is shared by the Dataset, its copies, the index
-  and every DataTree node that inherits the coordinate. The coordinate is a
+  pickling read nothing (except an `.isel` with a dask indexer, which reads
+  the coordinate once; a selection that keeps nothing reads nothing unless
+  it is a dask indexer of unknown length). A positional selection taken
+  before the read takes its labels, when first used, from one read of the
+  whole coordinate, never from a read of its own range, so after the read
+  it has a default open's values, dtype and index type for every dtype and
+  decoding option; the cost is that the first use of a slice reads the whole
+  coordinate (once). That one read is shared by the Dataset, its copies, the
+  index, every selection and every DataTree node that inherits the
+  coordinate. Before the read the coordinate reports a dtype predicted from
+  metadata, which differs from a default open's where xarray picks the
+  decoded dtype from the values (some standard-calendar CF times, and a
+  `time_unit` coarser than the values need). The coordinate is a
   real `xarray.IndexVariable` whose data object reads its labels on first
   access, so it is read-only and never chunked by xarray's own rules, as on
   a default open; `assign_coords` replaces it. `equals`,

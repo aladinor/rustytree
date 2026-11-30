@@ -230,85 +230,93 @@ unread at a tree open. Vlen string (`object`-dtype) dimension coordinates
 are pre-fetched by the walk on either setting (see the `eager_coords` doc
 comment in `src/lib.rs`), so their `LazyIndex` builds from data already in
 memory; one too large for that pre-fetch, and fixed-width (`<U`) string
-coordinates, are not pre-fetched and stay lazy like numeric ones. The lazy
-coordinate takes the dtype its read produces, not the declared one: for an
+coordinates, are not pre-fetched and stay lazy like numeric ones. Before
+its read the lazy coordinate reports the dtype its read is predicted to
+produce, not the declared one: for an
 unread vlen string coordinate `RustyBackendArray` declares `object` but
 reads `StringDType` (its `_read_dtype`), which `attach_lazy_indexes` finds
 through the `LazilyIndexedArray` around the backend array, so the
 coordinate, its selections and its index report the dtype of
 `engine="zarr"` and of a default open without `chunks`, without a read. A
-selection that keeps no label builds its empty `pandas.Index` from one
-placeholder value of that dtype (`_no_labels`), so it keeps the pandas
-dtype (`str` for strings) that a selection of read labels keeps, and a
-scalar selection of an unread vlen string coordinate declares the read
-dtype too.
+selection that keeps no label, used before the read, builds its empty
+`pandas.Index` from one placeholder value of that dtype (`_no_labels`), so
+it keeps the pandas dtype (`str` for strings) that a selection of read
+labels keeps, and it is an empty `CFTimeIndex` where the coordinate is
+predicted to decode to cftime dates (`_reads_cftime`: declared `object`,
+with CF `units` in its `encoding`).
 
 That dtype is a prediction from metadata, and the read decides: once the
-labels are read, the coordinate reports the dtype of the values the read
-gave (`_LazyLabels.read_dtype`), which is what a default open, built from
-those values, reports. The two differ only for a CF time in a standard
-calendar, where xarray decodes every date to `datetime64` or, when one does
-not fit, every date to cftime, while this backend declares the dtype from
-the reference date alone (`backend._metadata_only_datetime_dtype`): a
-reference date out of range with dates in range is declared `object`, a
-reference date in range with a date out of range `datetime64[ns]`. Because a
-part of such a coordinate can decode to another kind than the whole, its
-selections take their labels from the whole coordinate's shared read
-(`_kind_depends_on_values`, `_SharedLabelsArray`) instead of reading their
-own range.
+coordinate is read, it and every selection of it report the dtype of the
+values the read gave (`_LazyLabels.read_dtype`), which is what a default
+open, built from those values, reports. The two differ where xarray picks
+the decoded dtype from the values: a CF time in a standard calendar, where
+xarray decodes every date to `datetime64` or, when one does not fit, every
+date to cftime, while this backend declares the dtype from the reference
+date alone (`backend._metadata_only_datetime_dtype`); and a CF datetime or
+timedelta decoded with a `time_unit` coarser than its values need, which
+xarray decodes to a finer resolution.
+
+**One rule for selections.** A positional selection taken before the read
+never reads its own range. Its `_LazyLabels` holds a reference to the
+coordinate's `_LazyLabels` and the positions it selects in the coordinate
+(a `range` for slices of slices, an integer array once an array key is
+involved; a selection of a selection composes its key onto those positions,
+`_LazyLabels.select`). When its labels are first needed, it reads the whole
+coordinate through the coordinate's holder (the one shared read) and takes
+`index[positions]` from the read `pandas.Index`, in memory, as a default
+open selects from its index; then it drops the reference. Because xarray
+then always decodes the whole coordinate, the values, dtype, index type and
+`.sel` results of every selection after the read are a default open's by
+construction, whatever the dtype and the decoding options, with no case
+that depends on how xarray decodes. The cost is that the first use of a
+slice of an unread coordinate reads the whole coordinate (once), not only
+the covering range.
 
 `attach_lazy_indexes` replaces each such coordinate with a real
 `xarray.IndexVariable`, as on a default open, and puts the laziness inside
 its data object. Four small classes in `_index.py` do this:
 
-- `_LazyLabels` is the one read of one coordinate: it holds the backend
-  array until the first access, then the `pandas.Index` built from it, and
-  drops the backend array. Data already in memory (a pre-fetched vlen string
-  coordinate) and a length-0 array are taken as read when the holder is
-  made, so the backend is never called for them. It is not locked (a race
-  costs a duplicate read, not a wrong answer) and pickles with whichever of
-  the two it holds. It records the dtype of the values its read gave
+- `_LazyLabels` holds the labels of a coordinate or of a selection of it.
+  A coordinate's holder (`_LazyLabels.of`) keeps the backend variable until
+  the first access, then the `pandas.Index` built from it, and drops the
+  variable. Data already in memory (a pre-fetched vlen string coordinate)
+  and a length-0 array are taken as read when the holder is made, so the
+  backend is never called for them. A selection's holder keeps the
+  coordinate's holder and its positions, as above. It is not locked (a race
+  costs a duplicate read, not a wrong answer) and pickles with whatever it
+  holds, so objects pickled before the read read once per unpickled
+  process. It records the dtype of the values the coordinate's read gave
   (`read_dtype`).
 - `_LazyIndexingAdapter` is a `PandasIndexingAdapter`, the data object of
   every `IndexVariable`, whose `pandas.Index` comes from a shared
   `_LazyLabels`. It overrides only what would otherwise read or would cast
   the read labels to the predicted dtype: the `array` attribute itself (the
-  read), `dtype` (the prediction until the read, then the read's, or, for a
-  selection of a standard-calendar CF time, the whole coordinate's read's as
-  soon as that is made), `__array__` (reads before it takes the dtype, which
-  the base takes first), `shape`, `nbytes`, `_in_memory` and the
+  read; for an empty selection of an unread coordinate, the predicted empty
+  labels, with no read), `dtype` (the prediction until the coordinate's
+  read, then the read's), `__array__` (reads before it takes the dtype,
+  which the base takes first), `shape`, `nbytes`, `_in_memory` and the
   reprs (answered from metadata while unread, for sizes, `repr`, HTML and
-  `open_dataset(chunks=...)`), positional selection (indexes the backend
-  array lazily while unread, so a slice taken before the read has its own
-  `_LazyLabels` and, when its labels are used, makes one backend read of
-  the range that covers them (only those labels for a step of 1; from the
-  first selected position to the last, gaps included, for any other step,
-  since the backend applies the step in memory); a slice that keeps every
-  label shares the parent's `_LazyLabels`; an out-of-range integer raises
-  `IndexError` at the selection, as on a default open, from a check of the
-  key alone (the lazy backend would raise only at the read, or wrap a
-  negative integer around); a key that selects nothing (an empty slice of
-  any step, or an array of size 0 of any number of dimensions, including a
-  dask array of known shape) is applied to empty in-memory labels of the
-  same dtype without a backend call, since xarray cannot read an empty
-  negative-step slice, and those labels are an empty `CFTimeIndex` when
-  xarray's CF time decoding declared cftime dates (`_reads_cftime`: an
-  `object` dtype on the `decode_cf_datetime` wrapper), as a default open's
-  are; a slice of any step stays lazy, since the backend
-  reads a stepped slice (#111); any other key the backend cannot take, a
-  multi-dimensional (vectorized) key or a dask array (one of unknown length
-  included), reads the shared labels and selects in memory, as the base
-  class does),
-  `transpose` (the identity in 1-D), and `copy`, `__deepcopy__` and
-  `__reduce__` (every copy and every pickle shares the `_LazyLabels`, since
-  a `pandas.Index` is immutable).
-- `_SharedLabelsArray` is the lazy source of the positional selections of a
-  standard-calendar CF time: an explicitly indexed array over the whole
-  coordinate's `_LazyLabels`, wrapped in a `LazilyIndexedArray` that
-  composes keys without reading. When a selection's labels are used it reads
-  the whole coordinate (the shared read) and selects from those labels with
-  the base class's selection, as a default open selects, so the selection
-  has a default open's values, dtype and index type.
+  `open_dataset(chunks=...)`), positional selection (`_index_get`: while
+  the coordinate is unread a slice or a 1-D integer array composes a new
+  selection holder, a slice that keeps every label shares this one, an
+  integer or a multi-dimensional key gives a `_LabelsAt`, and an
+  out-of-range integer raises `IndexError` at the selection, as on a
+  default open, from a check of the key alone; only a dask (or other
+  non-numpy) array, which cannot be composed without computing it, reads
+  the shared labels and selects in memory as the base class does, unless
+  its known shape selects nothing; once the labels are known every key
+  takes the base class's selection), `transpose` (the identity in 1-D), and
+  `copy`, `__deepcopy__` and `__reduce__` (every copy and every pickle
+  shares the `_LazyLabels`, since a `pandas.Index` is immutable).
+- `_LabelsAt` is the data of a selection that leaves the `IndexVariable`,
+  taken before the read: a scalar or a multi-dimensional (vectorized) key.
+  It holds an adapter over the coordinate's holder and the positions; when
+  used it reads the whole coordinate (the shared read) and takes the labels
+  with the base class's selection, as a default open does, so it has a
+  default open's values and dtype. It sits under `CopyOnWriteArray` and,
+  unless it selects nothing, `MemoryCachedArray`, as xarray wraps a lazy
+  backend variable; one that selects nothing is not cached, so it reports
+  the prediction until the read and the read's dtype after it.
 - `_LazyIndexVariable` is an `IndexVariable` whose `load` and `load_async`
   perform the shared read. `IndexVariable.load` is a no-op, because an
   `IndexVariable`'s data is normally in memory; without the override
@@ -322,31 +330,50 @@ of dask (`IndexVariable.chunk` returns a shallow copy, so `Dataset.chunk`
 and `open_dataset(chunks=...)` leave it unchunked), and makes copies share
 the immutable index. The one read is shared by the Dataset, its copies
 (`create_variables` hands each a new `_LazyIndexVariable` over the same
-`_LazyLabels`), the `LazyIndex` and every DataTree node that inherits the
-coordinate. xarray's backend post-processing adds its in-memory cache only
-to un-indexed variables; `_LazyLabels` is that cache here.
+`_LazyLabels`), the `LazyIndex`, every selection and every DataTree node
+that inherits the coordinate. xarray's backend post-processing adds its
+in-memory cache only to un-indexed variables; `_LazyLabels` is that cache
+here.
 
 A few operations need the labels themselves and so read the coordinate
 (once, like every other read): `Dataset.equals` and `Variable.equals`
 compare them, `dask.base.tokenize` hashes them, and `load` and `compute`
-read them. The design relies on two xarray internals,
-`PandasIndexingAdapter` and `IndexVariable`, and is tested with xarray
-2026.9.0.
+read them.
+
+The design is tested with xarray 2026.9.0 and uses these non-public parts
+of xarray (the module docstring of `_index.py` says what each is used for),
+all from `xarray.core.indexing` unless named otherwise:
+`PandasIndexingAdapter` (subclassed: its `array` slot and `dtype`, `shape`,
+`nbytes`, `_in_memory`, `_index_get`, `__array__`, `transpose`, `copy`,
+`_repr_inline_` and `__repr__` overridden, its `_dtype` slot set, its base
+`_index_get` and `_convert_scalar` used on read labels, its constructor
+used to build every in-memory index); `xarray.IndexVariable` (subclassed)
+with its `fastpath=True` constructor, and `Variable._data` and
+`Variable._in_memory`; `LazilyIndexedArray`; `ExplicitlyIndexedNDArrayMixin`
+(with `vindex`), `NumpyIndexingAdapter`, `MemoryCachedArray`,
+`CopyOnWriteArray`, `ExplicitIndexer`, `BasicIndexer` and
+`VectorizedIndexer`; the `Index` hooks `_copy` and `_repr_inline_`; and the
+CF decoding's move of a decoded time's `units` into `encoding`, which
+`_reads_cftime` reads (if that changes, it answers False and an empty
+selection used before the read is a plain `pandas.Index`; nothing raises).
 
 `LazyIndex` holds the variable and builds `PandasIndex.from_variables`
 on first need (`materialize()`, which reads the labels first because
-`from_variables` takes the variable's dtype before it reads; unlocked so the object stays picklable;
-a race costs a duplicate read, not a wrong answer). `create_variables`
+`from_variables` takes the variable's dtype before it reads; unlocked so
+the object stays picklable; a race costs a duplicate read, not a wrong
+answer). The index of an empty selection of an unread coordinate is built
+from the predicted empty labels and not kept, so after the read it is built
+from the read. `create_variables`
 (a new `_LazyIndexVariable` over the same `_LazyLabels` on each call,
 owning its attrs and encoding as `PandasIndex`'s result does, so a copied
 Dataset does not alias the original's attrs and encoding),
-`isel` (slices and arrays become a new `LazyIndex` over the sliced
-variable; a slice that keeps every label returns `self`; scalars and
-re-dimensioning indexers drop it), `rename` that leaves the name and
-dimension alone, `copy` (returns `self`) and `repr` never read. The
-exception is an `isel` key along the dimension that makes the coordinate
-read (above, and not one that selects nothing): it builds the index from
-that read, as `PandasIndex.isel` would. `sel`, `equals`,
+`isel` (slices and 1-D arrays become a new `LazyIndex` over the selected
+variable, which takes its labels from the coordinate's one read; a slice
+that keeps every label returns `self`; scalars and re-dimensioning indexers
+drop it), `rename` that leaves the name and dimension alone, `copy`
+(returns `self`) and `repr` never read. The exception is a dask indexer
+along the dimension (one that does not select nothing): it builds the
+index from the shared read, as `PandasIndex.isel` would. `sel`, `equals`,
 `join`, `reindex_like`, `roll`, `concat` and `to_pandas_index` read and
 delegate. Every method that returns an index
 returns a `LazyIndex`, because xarray keys alignment on the exact index
