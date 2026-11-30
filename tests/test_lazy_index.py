@@ -22,6 +22,7 @@ import dask.array as da
 import dask.base
 import icechunk
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 import zarr
@@ -31,7 +32,13 @@ from xarray.indexes import PandasIndex
 import rustytree
 from rustytree import LazyIndex, to_pandas_indexes
 from rustytree import _rustytree
-from rustytree._index import _LazyIndexingAdapter, _LazyLabels
+from rustytree._index import (
+    _as_key,
+    _as_positions_array,
+    _LazyIndexingAdapter,
+    _LazyIndexVariable,
+    _LazyLabels,
+)
 from rustytree.backend import RustytreeBackendEntrypoint
 
 X_SHAPE = (4,)
@@ -182,6 +189,17 @@ def _kind_store(tmp_path: Path, kind: str) -> Path:
         coord[:] = values
         data[:] = np.arange(values.size) + 1.0
     return path
+
+
+class _Chain(tuple):
+    """Keys in a key table that `ds.isel` takes one after the other (`_isel`)."""
+
+
+def _isel(obj: Any, key: Any) -> Any:
+    """``obj.isel(x=key)``, or each key of a `_Chain` in turn."""
+    for k in key if isinstance(key, _Chain) else (key,):
+        obj = obj.isel(x=k)
+    return obj
 
 
 def _try(action: Any) -> Any:
@@ -602,6 +620,12 @@ _EMPTY = {
     "empty-after-reversal": lambda ds: ds.isel(x=slice(None, None, -1)).isel(x=slice(2, 2)),
     "unit-step": lambda ds: ds.isel(x=slice(2, 2)),
     "stepped": lambda ds: ds.isel(x=slice(3, 1, 2)),
+    # Composed to a range that starts at -1 (review round 6).
+    "negative-step-before-the-start": lambda ds: ds.isel(x=slice(-10_000, None, -1)),
+    "stepped-before-the-start": lambda ds: ds.isel(x=slice(-10_000, 1, -2)),
+    "past-the-end-of-a-reversal": lambda ds: _isel(
+        ds, _Chain((slice(None, None, -1), slice(10_000, None)))
+    ),
     "getitem-negative-step": lambda ds: ds["x"][1:3:-1],
     "variable-negative-step": lambda ds: xr.Dataset(coords={"x": ds.variables["x"][1:3:-1]}),
 }
@@ -1050,6 +1074,9 @@ _SHARED_KEYS = {
     "scalar": 2,
     "empty": slice(2, 2),
     "selection-of-a-selection": None,
+    # Empty selections whose composed range starts at -1 (review round 6).
+    "empty-negative-step-before-the-start": slice(-(10**6), None, -1),
+    "past-the-end-of-a-reversal": _Chain((slice(None, None, -1), slice(10**6, None))),
 }
 _SHARED_ORDERS = ["selection-first", "parent-first"]
 
@@ -1058,7 +1085,7 @@ def _take(ds: xr.Dataset, key: str) -> xr.Dataset:
     """``ds`` selected by `_SHARED_KEYS` ``key``."""
     if key == "selection-of-a-selection":
         return ds.isel(x=slice(None, None, -1)).isel(x=[2, 0]).isel(x=slice(1, None))
-    return ds.isel(x=_SHARED_KEYS[key])
+    return _isel(ds, _SHARED_KEYS[key])
 
 
 @pytest.mark.parametrize("order", _SHARED_ORDERS)
@@ -2088,7 +2115,8 @@ def test_full_range_selection_shares_the_one_read(
 
 # -- every kind and positional key, compared with a default open ------------------
 #
-# Each key is taken before the read, after the coordinate's values were read and
+# Each key is taken before the read (and used with the parent unread, or after
+# the parent's values were read), after the coordinate's values were read and
 # after its index was built, on the root (the coordinate only) and on `child`
 # (which inherits it and holds `v` along it). The outcome compared is the
 # selected labels and their dtype, whether `x` keeps an index, and `.sel` on the
@@ -2101,6 +2129,13 @@ _KEYS = {
     "stepped": lambda n: slice(None, None, 2),
     "empty": lambda n: slice(2, 2),
     "empty-negative-step": lambda n: slice(1, 3, -1),
+    # Empty selections whose composed range starts at -1, which once selected
+    # labels after the read (review round 6): `range(n)[-n - 4::-1]` is
+    # `range(-1, -1, -1)`, `range(n)[-n - 2:1:-2]` is `range(-1, 1, -2)` (or
+    # `range(-1, 0, -2)`), and so is a slice past the end of a reversal.
+    "empty-negative-step-before-the-start": lambda n: slice(-n - 4, None, -1),
+    "empty-stepped-before-the-start": lambda n: slice(-n - 2, 1, -2),
+    "past-the-end-of-a-reversal": lambda n: _Chain((slice(None, None, -1), slice(n, None))),
     "list": lambda n: [0, 2],
     "negative-list": lambda n: [-1],
     "ndarray": lambda n: np.array([2, 0]),
@@ -2124,6 +2159,9 @@ _KEYS = {
 _EMPTY_KEYS = {
     "empty",
     "empty-negative-step",
+    "empty-negative-step-before-the-start",
+    "empty-stepped-before-the-start",
+    "past-the-end-of-a-reversal",
     "empty-list",
     "empty-ndarray",
     "all-false-mask",
@@ -2131,10 +2169,26 @@ _EMPTY_KEYS = {
     "2-d-empty",
     "2-d-empty-columns",
 }
-_KEY_STATES = {
-    "unread": lambda ds: None,
-    "values-read": lambda ds: ds["x"].values,
-    "index-built": lambda ds: ds.xindexes["x"].to_pandas_index(),
+
+
+def _read_values(ds: xr.Dataset) -> None:
+    """Read the coordinate's values."""
+    ds["x"].values
+
+
+def _build_index(ds: xr.Dataset) -> None:
+    """Build the coordinate's index."""
+    ds.xindexes["x"].to_pandas_index()
+
+
+# What is done to the root before the selection and after it: a selection taken
+# before the read is compared with the parent unread, and with the parent's
+# values read after the selection (review round 6).
+_KEY_STATES: dict[str, tuple[Any, Any]] = {
+    "unread": (None, None),
+    "values-read": (_read_values, None),
+    "index-built": (_build_index, None),
+    "values-read-after-the-selection": (None, _read_values),
 }
 
 
@@ -2188,13 +2242,16 @@ def test_every_positional_key_matches_a_default_open(tmp_path: Path, kind: str, 
     outcomes: dict[bool, dict[tuple[str, str], Any]] = {}
     for lazy_indexes in (False, True):
         outcomes[lazy_indexes] = {}
-        for state, prepare in _KEY_STATES.items():
+        for state, (before, after) in _KEY_STATES.items():
             for where in ("/", "child"):
                 dt = _open(store, lazy_indexes, **kwargs)
-                prepare(dt.to_dataset())
+                if before:
+                    before(dt.to_dataset())
                 ds = dt[where].to_dataset()
+                selected = _try(lambda: _isel(ds, _KEYS[key](values.size)))
+                if after:
+                    after(dt.to_dataset())
                 dtype = str(ds["x"].dtype)
-                selected = _try(lambda: ds.isel(x=_KEYS[key](values.size)))
                 outcomes[lazy_indexes][state, where] = (dtype, _select_outcome(selected, label))
 
     if kind in _PREDICTED_KINDS:
@@ -2301,3 +2358,300 @@ def test_out_of_range_selection_raises_at_the_selection_and_reads_nothing(
         with pytest.raises(IndexError, match="out of bounds"):
             select()
     assert track_raw_indexing_calls == []
+
+
+# -- composed positions select exactly what numpy selects ---------------------------
+#
+# A selection taken before the read composes its key onto the positions of the
+# coordinate (`_LazyLabels.select` and `locate`) and, once the coordinate is
+# read, takes its labels from the read with `_as_key`. Regression (review round
+# 6): an empty negative-step slice can compose to a range that starts at -1
+# (`range(6)[-10::-1] == range(-1, -1, -1)`, `range(6)[-8:1:-2] == range(-1, 1,
+# -2)`, and a slice past the end of a reversal), which `_as_key` turned into a
+# slice that selects labels (`slice(-1, None, -1)` is all of them, reversed), so
+# such a selection carried labels on a dimension of length 0 once the parent
+# was read. The tests below compare the helpers with numpy for every slice of
+# small sizes, every pair of them and samples of longer chains, with integer
+# arrays and masks, and then the same selections on a store.
+
+_SLICE_STEPS = (None, 1, 2, 3, -1, -2, -3)
+_SIZES = range(7)
+
+
+def _all_slices(n: int) -> list[slice]:
+    """Every slice with start and stop None or in ``[-(n + 2), n + 2]`` and a
+    step of `_SLICE_STEPS`."""
+    bounds = [None, *range(-(n + 2), n + 3)]
+    return [slice(a, b, s) for a in bounds for b in bounds for s in _SLICE_STEPS]
+
+
+def _array_keys(m: int) -> list[np.ndarray]:
+    """1-D integer keys within the bounds of ``m`` labels, and masks as the
+    positions xarray turns them into before a selection sees them."""
+    keys = [np.array([], dtype=np.intp)]
+    if m:
+        keys += [
+            np.array([0]),
+            np.array([-1]),
+            np.array([m - 1, 0, m - 1]),
+            np.arange(m)[::-1],
+            np.arange(-m, 0),
+        ]
+    masks = [np.zeros(m, bool), np.ones(m, bool), np.arange(m) % 2 == 0, np.arange(m) % 3 == 1]
+    return keys + [np.flatnonzero(mask) for mask in masks]
+
+
+def _composed(holder: _LazyLabels) -> tuple:
+    """What identifies a selection's holder: its composed positions."""
+    _, positions = holder._root()
+    if isinstance(positions, range):
+        return ("range", positions.start, positions.stop, positions.step)
+    return ("array", tuple(positions.tolist()))
+
+
+def _labels_of(holder: _LazyLabels, base: np.ndarray) -> list:
+    """The labels ``holder`` takes from the coordinate's read labels ``base``,
+    as `_LazyLabels.read` takes them, and a check that its positions are
+    positions of the coordinate."""
+    _, positions = holder._root()
+    if isinstance(positions, range):
+        ends = (positions[0], positions[-1]) if positions else ()
+    else:
+        ends = (positions.min(), positions.max()) if positions.size else ()
+    assert all(0 <= p < base.size for p in ends), positions
+    return base[_as_key(positions)].tolist()
+
+
+def test_as_key_selects_exactly_the_positions_of_every_range() -> None:
+    # Every range of positions of a coordinate of up to 6 labels (composed
+    # positions are positions of the coordinate) and every empty range, with
+    # any start and stop, a step of either sign and length 0, 1 and more.
+    checked = 0
+    for n in _SIZES:
+        base = np.arange(n)
+        for start in range(-(n + 3), n + 4):
+            for stop in range(-(n + 3), n + 4):
+                for step in (*range(-(n + 3), 0), *range(1, n + 4), -1000, 1000):
+                    positions = range(start, stop, step)
+                    if not all(0 <= p < n for p in positions):
+                        continue
+                    assert base[_as_key(positions)].tolist() == list(positions), positions
+                    assert _as_positions_array(positions).tolist() == list(positions)
+                    checked += 1
+    assert checked == 12_973
+
+
+def test_composed_slices_select_what_numpy_selects() -> None:
+    # Every slice of `_all_slices` and every pair of them (12,007,744 pairs for
+    # sizes 0 to 6), and triples: every 29th slice after each distinct pair
+    # (95,304). After a slice a selection is fully described by its composed
+    # range (`_composed`), so the pairs are checked once per distinct range:
+    # each slice that gives that range is checked to select numpy's labels, and
+    # the range is then checked against every second slice (1,406,496 checks).
+    pairs = checks = triples = 0
+    for n in _SIZES:
+        base = np.arange(n)
+        root = _LazyLabels((n,), index=pd.Index(base))
+        slices = _all_slices(n)
+        firsts: dict[tuple, tuple[_LazyLabels, np.ndarray]] = {}
+        for key in slices:
+            holder, expected = root.select(key), base[key]
+            assert _labels_of(holder, base) == expected.tolist(), (n, key)
+            firsts.setdefault(_composed(holder), (holder, expected))
+        seconds: dict[tuple, tuple[_LazyLabels, np.ndarray]] = {}
+        for holder, labels in firsts.values():
+            for key in slices:
+                selected, expected = holder.select(key), labels[key]
+                assert _labels_of(selected, base) == expected.tolist(), (n, key)
+                seconds.setdefault(_composed(selected), (selected, expected))
+                checks += 1
+        for holder, labels in seconds.values():
+            for key in slices[::29]:
+                assert _labels_of(holder.select(key), base) == labels[key].tolist(), (n, key)
+                triples += 1
+        pairs += len(slices) ** 2
+    assert (pairs, checks, triples) == (12_007_744, 1_406_496, 95_304)
+
+
+def test_composed_arrays_and_masks_select_what_numpy_selects() -> None:
+    # Integer arrays and masks composed onto every distinct slice selection and
+    # onto each other, slices of a stride sample composed onto them, integers
+    # and 2-D keys located in each (`locate`), and the labels read through
+    # `_LazyLabels.read` from a read coordinate, as a selection takes them.
+    checks = 0
+    for n in _SIZES:
+        base = np.arange(n) + 0.5
+        root = _LazyLabels((n,), index=pd.Index(base))
+        firsts = {}
+        for key in [*_all_slices(n), *_array_keys(n)]:
+            holder = root.select(key)
+            firsts.setdefault(_composed(holder), (holder, base[key]))
+        for holder, labels in firsts.values():
+            m = labels.size
+            keys = [*_array_keys(m), *_all_slices(n)[::7]]
+            for key in keys:
+                selected, expected = holder.select(key), labels[key]
+                assert selected.read().tolist() == expected.tolist(), (n, key)
+                checks += 1
+                if isinstance(key, np.ndarray):
+                    for again in _array_keys(expected.size):
+                        twice = selected.select(again).read()
+                        assert twice.tolist() == expected[again].tolist(), (n, key, again)
+                        checks += 1
+            for i in range(-m, m):
+                located, at = holder.locate(i)
+                assert located is root and base[at] == labels[i]
+                checks += 1
+            grid = np.arange(-m, m).reshape(2, m) if m else np.zeros((0, 2), dtype=np.intp)
+            located, at = holder.locate(grid)
+            assert base[at].tolist() == labels[grid].tolist()
+            checks += 1
+    assert checks == 262_591
+
+
+def _unread_coordinate(base: np.ndarray) -> xr.Variable:
+    """A lazily indexed coordinate over ``base``, unread, as an open makes one
+    (a length-0 one has no labels to read and counts as read)."""
+    var = xr.Variable("x", base)
+    labels = _LazyLabels((base.size,), var) if base.size else _LazyLabels.of(var)
+    adapter = _LazyIndexingAdapter(labels, base.dtype)
+    return _LazyIndexVariable(("x",), adapter, fastpath=True)
+
+
+def _variable_keys(n: int) -> list[Any]:
+    """Keys of every kind `Variable.__getitem__` takes along one dimension of
+    ``n`` labels: slices, integers (out of range too), lists, masks, a 0-d
+    array and a 2-D key."""
+    bounds = [None, -n - 2, -n, -1, 0, 1, n - 1, n, n + 2]
+    keys: list[Any] = [slice(a, b, s) for a in bounds for b in bounds for s in (None, 2, -1, -2)]
+    keys += [[], [0, -1], [n - 1, 0], [n], [-n - 1], np.zeros(n, bool), np.arange(n) % 2 == 0]
+    keys += [0, -1, n, np.array(n - 1)]
+    keys.append(xr.Variable(("a", "b"), np.zeros((0, 2), dtype=int) if not n else [[0, -1]]))
+    return keys
+
+
+def _numpy_key(key: Any) -> Any:
+    return key.values if isinstance(key, xr.Variable) else key
+
+
+@pytest.mark.parametrize("order", ["selection-first", "parent-first", "after-the-read"])
+def test_chained_variable_selection_matches_numpy(order: str) -> None:
+    # Every key of `_variable_keys`, and a fixed-stride sample of pairs, taken on
+    # a coordinate variable through the whole selection path (`_index_get`):
+    # used first, used after the coordinate was read, or taken after the read.
+    chains = 0
+    for n in _SIZES:
+        base = np.arange(n) + 0.5
+        firsts = [key for key in _variable_keys(n) if not isinstance(key, xr.Variable)]
+        candidates = [(key,) for key in _variable_keys(n)]
+        for i, first in enumerate(firsts):
+            labels = _try(lambda first=first: base[first])
+            if isinstance(labels, type) or np.ndim(labels) != 1:
+                continue  # out of range, or a scalar
+            seconds = _variable_keys(labels.size)
+            candidates += [(first, second) for second in seconds[i % 61 :: 61]]
+        for chain in candidates:
+            coordinate = _unread_coordinate(base)
+            if order == "after-the-read":
+                coordinate.values
+
+            def take(chain: tuple = chain, coordinate: xr.Variable = coordinate) -> Any:
+                selected = coordinate
+                for key in chain:
+                    selected = selected[key]
+                return selected
+
+            selected = _try(take)
+            if order == "parent-first":
+                coordinate.values
+
+            def expected(chain: tuple = chain) -> Any:
+                labels = base
+                for key in chain:
+                    labels = labels[_numpy_key(key)]
+                return labels
+
+            want = _try(expected)
+            if isinstance(want, type) or isinstance(selected, type):
+                assert selected is want, (n, chain)
+            else:
+                assert selected.shape == np.shape(want), (n, chain)
+                assert selected.values.tolist() == np.asarray(want).tolist(), (n, chain)
+            chains += 1
+    assert chains == 15_108
+
+
+# The reviewers' three cases and a representative set of other chains, on a
+# store of 6 float labels, against a default open.
+_X6 = np.arange(6) + 0.5
+_STORE_CHAINS: dict[str, _Chain] = {
+    "empty-negative-step-before-the-start": _Chain((slice(-10, None, -1),)),
+    "empty-stepped-before-the-start": _Chain((slice(-8, 1, -2),)),
+    "past-the-end-of-a-reversal": _Chain((slice(None, None, -1), slice(6, None))),
+    "past-the-end-of-a-stepped-reversal": _Chain((slice(None, None, -2), slice(3, None))),
+    "empty-of-a-reversal-then-a-list": _Chain((slice(None, None, -1), slice(9, None), [])),
+    "reversal-of-a-reversal": _Chain((slice(None, None, -1), slice(None, None, -1))),
+    "reversal-through-position-0": _Chain((slice(4, None, -2),)),
+    "stepped-reversal-past-position-0": _Chain((slice(None, None, -1), slice(1, None, 4))),
+    "slice-of-a-stepped-reversal": _Chain((slice(None, None, -2), slice(-2, None))),
+    "list-of-a-reversal": _Chain((slice(None, None, -1), [0, -1, 2])),
+    "reversal-of-a-list": _Chain(([5, 0, 3, 3], slice(None, None, -1))),
+    "mask-of-a-stepped-slice": _Chain((slice(1, None, 2), np.array([True, False, True]))),
+    "scalar-of-a-reversal": _Chain((slice(None, None, -1), -1)),
+    "2-d-of-a-reversal": _Chain(
+        (slice(None, None, -1), xr.Variable(("a", "b"), [[0, -1], [2, 3]]))
+    ),
+}
+
+
+def _store_of_x6(tmp_path: Path) -> Path:
+    """A root `x` of `_X6` and a group `child` with a variable `v` along it."""
+    path = tmp_path / "x6.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    root.create_array("x", shape=(6,), dtype="float64", dimension_names=("x",))[:] = _X6
+    child = root.create_group("child")
+    child.create_array("v", shape=(6,), dtype="float64", dimension_names=("x",))[:] = _X6 * 10
+    return path
+
+
+def _store_outcome(obj: Any) -> Any:
+    """The sizes, labels and index length of ``obj``, and of its
+    ``sel(x=slice(None))``."""
+    if isinstance(obj, type):
+        return obj
+    indexed = "x" in obj.xindexes
+    return (
+        dict(obj.sizes),
+        _try(lambda: obj["x"].values.tolist()),
+        _try(lambda: len(obj.indexes["x"])) if indexed else None,
+        _try(lambda: obj["v"].values.tolist()),
+        _try(lambda: dict(obj.sel(x=slice(None)).sizes)) if indexed else None,
+        _try(lambda: obj.sel(x=slice(None))["x"].values.tolist()) if indexed else None,
+    )
+
+
+@pytest.mark.parametrize("order", ["selection-first", "parent-first", "after-the-read"])
+@pytest.mark.parametrize("chain", list(_STORE_CHAINS))
+def test_composed_selection_on_a_store_matches_a_default_open(
+    tmp_path: Path, chain: str, order: str
+) -> None:
+    store = _store_of_x6(tmp_path)
+    keys = _STORE_CHAINS[chain]
+    labels = _X6
+    for key in keys:
+        labels = labels[_numpy_key(key)]
+    outcomes = {}
+    for lazy_indexes in (False, True):
+        dt = _open(store, lazy_indexes)
+        ds = dt["child"].to_dataset()
+        if order == "after-the-read":
+            dt.to_dataset()["x"].values
+        sub = _try(lambda: _isel(ds, keys))
+        if order == "parent-first":
+            dt.to_dataset()["x"].values
+        outcomes[lazy_indexes] = _store_outcome(sub)
+        if order == "selection-first":
+            assert dt.to_dataset()["x"].values.tolist() == _X6.tolist()
+
+    assert outcomes[True] == outcomes[False]
+    assert outcomes[True][1] == np.asarray(labels).tolist()

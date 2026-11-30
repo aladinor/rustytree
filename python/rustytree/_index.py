@@ -254,16 +254,31 @@ def _as_positions_array(positions: _Positions) -> np.ndarray:
 
 
 def _as_key(positions: _Positions) -> slice | np.ndarray:
-    """A key that selects ``positions`` from a `pandas.Index`.
+    """A key that selects exactly ``positions`` from the coordinate's labels.
 
-    A `range` becomes the slice it stands for; its stop is negative only for
-    a negative step that runs through position 0, where the slice needs no
-    stop.
+    Composed positions are positions of the coordinate, in ``[0, size)``, but
+    the start and stop of a composed `range` need not be: an empty
+    negative-step selection can compose to ``range(-1, -1, -1)``, and a slice
+    counts a negative start or stop from the end. So the slice is built from
+    the positions themselves, not from the range's bounds:
+
+    - an empty range gives an empty slice;
+    - a non-empty one starts at its first position, steps by its step and
+      stops one step past its last position: it selects the first, each
+      position a step further, up to the last, and nothing past it (a stop
+      past the end of the labels is cut to their end, which is past the
+      last too);
+    - for a negative step whose last position is within one step of 0, that
+      stop is below 0, and a slice would count it from the end: the slice
+      gets no stop, and runs down to the last position that is not below 0,
+      which is the last.
     """
-    if isinstance(positions, range):
-        stop = positions.stop if positions.stop >= 0 else None
-        return slice(positions.start, stop, positions.step)
-    return positions
+    if not isinstance(positions, range):
+        return positions
+    if not positions:
+        return slice(0, 0)
+    stop = positions[-1] + positions.step
+    return slice(positions[0], stop if stop >= 0 else None, positions.step)
 
 
 class _LazyLabels:
