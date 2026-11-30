@@ -109,7 +109,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   recommends opening without `chunks`, explains why `chunks={}` is expensive
   at open on a store with very many small chunks along one dimension (with
   the KLOT measurements of 2026-11-30), and gives two ways to use dask safely:
-  `.chunk()` on a selection, or `chunks={"<dim>": N}` at open. No behaviour
+  `.chunk()` on a selection, or `chunks={"<dim>": N}` at open. The
+  `chunks={}` example in "Distributed compute" now points to it. No behaviour
   change.
 
 ### Fixed

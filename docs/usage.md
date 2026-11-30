@@ -459,6 +459,12 @@ dt = xr.open_datatree(session.store, engine="rustytree")
 recent = dt.isel(vcp_time=slice(-288, None)).chunk({"vcp_time": 24})
 ```
 
+On the full KLOT tree with xarray 2026.9.0 (2026-11-30, same laptop) this
+took 1.4 s and 0.30 GB of process memory, and gave `DBZH` 12 dask chunks
+along time. Nothing is read until `.compute()`, and on KLOT the selection of
+one sweep is about 7.6 GB if fully computed, so compute a reduction or a
+further selection rather than the whole thing.
+
 **Group the stored chunks at open.** Pass `chunks={"<dim>": N}` for the
 dimension with many small chunks. N is the dask chunk size along that
 dimension; where the stored chunk along it is 1, as for `vcp_time` on KLOT,
@@ -478,9 +484,10 @@ dt = xr.open_datatree(
     chunks={"vcp_time": 24},
 )
 
-# Each variable along `vcp_time` reads its last scan only, not the 24 scans
-# of its dask chunk.
-last = dt.isel(vcp_time=-1).compute()
+# Fetches one stored chunk (one scan, 5 MB on KLOT), not the 24 scans of
+# its dask chunk.
+dbzh = dt["VCP-212/sweep_0"]["DBZH"]
+last = dbzh.isel(vcp_time=-1).compute()
 ```
 
 N trades task-graph size against memory per task: a larger N gives fewer
@@ -540,6 +547,10 @@ dt = xr.open_datatree(session.store, engine="rustytree", chunks={})
 # On a Coiled / distributed cluster this ships NO secret in the graph:
 dt["VOL_A/sweep_0"].DBZH.mean().compute()
 ```
+
+On a store with many small chunks along one dimension, use
+`chunks={"<dim>": N}` in this open instead of `chunks={}` (see
+[Dask and `chunks`](#dask-and-chunks)).
 
 Static credentials still work (the secret is embedded in the graph, exactly as
 icechunk does) — fine for a `LocalCluster` on your own machine, but avoid them on
