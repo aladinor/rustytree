@@ -251,7 +251,10 @@ its data object. Three small classes in `_index.py` do this:
   `open_dataset(chunks=...)`), positional selection (indexes the backend
   array lazily while unread, so a slice taken before the read has its own
   `_LazyLabels` and reads only its own labels; a slice that keeps every
-  label shares the parent's `_LazyLabels`; a key that keeps no label gets
+  label shares the parent's `_LazyLabels`; an out-of-range integer raises
+  `IndexError` at the selection, as on a default open, from a check of the
+  key alone (the lazy backend would raise only at the read, or wrap a
+  negative integer around); a key that keeps no label gets
   empty in-memory labels without a backend call, since xarray cannot read
   an empty negative-step slice; any other key the backend cannot take, a
   slice with a step other than 1 or -1 (issue #110) or a dask array, reads

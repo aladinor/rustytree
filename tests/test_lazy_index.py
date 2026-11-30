@@ -1411,3 +1411,90 @@ def test_full_range_selection_shares_the_one_read(
     assert got.equals(expected)
     ds["float64"].values
     assert len(coordinate_reads()) == 1
+
+
+# -- every kind and positional key, compared with a default open ------------------
+#
+# Each key is taken before the read, after the coordinate's values were read and
+# after its index was built, on the root (the coordinate only) and on `child`
+# (which inherits it and holds `v` along it). The outcome compared is the
+# selected labels and their dtype, whether `x` keeps an index, and `.sel` on the
+# result, or the type of the exception any of these raises.
+
+_KEYS = {
+    "full": lambda n: slice(None),
+    "unit-step": lambda n: slice(1, 3),
+    "reversed": lambda n: slice(None, None, -1),
+    "stepped": lambda n: slice(None, None, 2),
+    "empty": lambda n: slice(2, 2),
+    "empty-negative-step": lambda n: slice(1, 3, -1),
+    "list": lambda n: [0, 2],
+    "negative-list": lambda n: [-1],
+    "ndarray": lambda n: np.array([2, 0]),
+    "mask": lambda n: np.arange(n) % 2 == 0,
+    "scalar": lambda n: 0,
+    "negative-scalar": lambda n: -1,
+    "out-of-range-scalar": lambda n: n,
+    "out-of-range-list": lambda n: [0, n],
+    "out-of-range-negative-list": lambda n: [-n - 1],
+}
+_KEY_STATES = {
+    "unread": lambda ds: None,
+    "values-read": lambda ds: ds["x"].values,
+    "index-built": lambda ds: ds.xindexes["x"].to_pandas_index(),
+}
+
+
+def _select_outcome(obj: Any, label: Any) -> Any:
+    """The labels of ``obj`` and their dtype, whether it keeps an `x` index, and
+    the labels of ``obj.sel(x=label)`` and ``obj.sel(x=slice(None))``."""
+    if isinstance(obj, type):  # the selection raised
+        return obj
+    return (
+        _try(lambda: obj["x"].values.tolist()),
+        _try(lambda: str(obj["x"].values.dtype)),
+        "x" in obj.xindexes,
+        _try(lambda: obj.sel(x=label)["x"].values.tolist()),
+        _try(lambda: obj.sel(x=slice(None))["x"].values.tolist()),
+    )
+
+
+@pytest.mark.parametrize("key", list(_KEYS))
+@pytest.mark.parametrize("kind", list(_KINDS))
+def test_every_positional_key_matches_a_default_open(tmp_path: Path, kind: str, key: str) -> None:
+    store = _kind_store(tmp_path, kind)
+    values = _KINDS[kind][1]
+    # A label present in the coordinate, for `.sel` on the result.
+    label = values[0] if values.size else 0.0
+    if kind == "cf-datetime":
+        label = np.datetime64("2020-01-01T00", "ns")
+    outcomes: dict[bool, dict[tuple[str, str], Any]] = {}
+    for lazy_indexes in (False, True):
+        outcomes[lazy_indexes] = {}
+        for state, prepare in _KEY_STATES.items():
+            for where in ("/", "child"):
+                dt = _open(store, lazy_indexes)
+                prepare(dt.to_dataset())
+                ds = dt[where].to_dataset()
+                selected = _try(lambda: ds.isel(x=_KEYS[key](values.size)))
+                outcomes[lazy_indexes][state, where] = _select_outcome(selected, label)
+
+    assert outcomes[True] == outcomes[False]
+
+
+@pytest.mark.parametrize("kind", ["float64", "fixed-width-str"])
+def test_out_of_range_selection_raises_at_the_selection_and_reads_nothing(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], kind: str
+) -> None:
+    ds = _open_lazy(_kind_store(tmp_path, kind))["child"].to_dataset()
+    track_raw_indexing_calls.clear()
+    for select in (
+        lambda: ds.isel(x=4),
+        lambda: ds.isel(x=[0, 4]),
+        lambda: ds.isel(x=[-5]),
+        lambda: ds["x"][4],
+        lambda: ds.variables["x"][[1, -5]],
+    ):
+        with pytest.raises(IndexError, match="out of bounds"):
+            select()
+    assert track_raw_indexing_calls == []

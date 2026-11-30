@@ -210,6 +210,40 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     return False
 
 
+def _check_in_bounds(key: tuple[Any, ...], size: int) -> None:
+    """Raise `IndexError` for an integer in ``key`` outside ``size`` labels.
+
+    A default open selects from its in-memory labels, so an out-of-range
+    integer raises at the selection. The lazy path only composes the key, and
+    a lazily indexed backend array would raise later, when the labels are
+    used, or wrap a negative integer around. Checking the key reads nothing.
+
+    Parameters
+    ----------
+    key : tuple
+        The entries of an explicit indexer, one per dimension.
+    size : int
+        The length of the coordinate.
+
+    Raises
+    ------
+    IndexError
+        For an integer, or an integer array entry, that is not in
+        ``[-size, size)``.
+    """
+    for k in key:
+        if isinstance(k, (int, np.integer)) and not isinstance(k, (bool, np.bool_)):
+            values = np.asarray([k])
+        elif isinstance(k, np.ndarray) and k.dtype.kind in "iu" and k.size:
+            values = k
+        else:
+            continue
+        low, high = int(values.min()), int(values.max())
+        if high >= size or low < -size:
+            bad = high if high >= size else low
+            raise IndexError(f"index {bad} is out of bounds for axis 0 with size {size}")
+
+
 def _selects_nothing(key: tuple[Any, ...], size: int) -> bool:
     """Whether ``key`` selects no label of a 1-D coordinate of ``size`` labels.
 
@@ -322,6 +356,7 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
         array = self._labels.unread_array
         if array is None:
             return super()._index_get(indexer, func_name)
+        _check_in_bounds(indexer.tuple, self.shape[0])
         if _selects_nothing(indexer.tuple, self.shape[0]):
             # No labels to read. Never hand an empty selection to the backend:
             # xarray cannot read an empty negative-step slice, which is also
