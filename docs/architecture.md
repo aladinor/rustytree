@@ -424,6 +424,18 @@ indexing protocol to the handle:
   the normalisation layer for the contract above: `slice.indices()`
   clamps the endpoints, and a reversed slice (`v[5:3]`) is folded to
   an empty range here rather than reaching Rust.
+- Slices can arrive with any step: `explicit_indexing_adapter` passes
+  a `BasicIndexer`'s slices through with their step
+  (`isel(t=slice(None, None, 2))`, `thin`, and dask's fused chunk reads
+  on a `chunks={}` open). xarray's `_decompose_slice` normally rewrites
+  a negative step first into a positive-step slice plus an in-memory
+  reversal, which is why a step of -1 already arrived as step 1. For a
+  step other than 1, `_raw_indexing_method` reads the unit-step range
+  from the first to the last selected position, applies the step to
+  the returned array and copies the result. The gaps inside that range
+  are read, but the selection is never split into one read per
+  element. An empty stepped selection becomes a `(0, 0)` range, which
+  reads no chunk.
 
 The `RustytreeBackendEntrypoint` builds a `_RustyDataStore` shim
 around each `NodeData` and delegates to xarray's
