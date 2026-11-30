@@ -112,6 +112,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `.chunk()` on a selection, or `chunks={"<dim>": N}` at open. The
   `chunks={}` example in "Distributed compute" now points to it. No behaviour
   change.
+- Zarr v2 metadata that the walk reaches is now detected and refused
+  ([#116]). A bare Zarr v2 store (a v2 group of arrays) that used to open
+  now raises `NotImplementedError` at open, as does an
+  xarray-written v2 dataset (which used to fail with a `ValueError` about
+  conflicting `dim_0` sizes) and a v2 group or array under a v3 root once the
+  walk reaches it. The message uses the `zarr_format=2` guard's wording,
+  names the offending path and points to `engine="zarr"`. The vanilla walk
+  checks the metadata variant zarrs already read for every group it opens and
+  every array it lists, so a v3 store makes no extra request. The keyword
+  guard and the icechunk path are unchanged.
 
 ### Fixed
 
@@ -1170,3 +1180,4 @@ below.
 [#112]: https://github.com/aladinor/rustytree/pull/112
 [#114]: https://github.com/aladinor/rustytree/pull/114
 [#115]: https://github.com/aladinor/rustytree/pull/115
+[#116]: https://github.com/aladinor/rustytree/pull/116
