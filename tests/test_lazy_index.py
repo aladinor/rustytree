@@ -2672,58 +2672,71 @@ def test_composed_selection_on_a_store_matches_a_default_open(
     assert outcomes[True][1] == np.asarray(labels).tolist()
 
 
-# -- a scalar or multi-dimensional selection selects its labels once ---------------
+# -- a deep copy of a selection taken before the read owns its labels ----------
 #
-# Such a selection leaves the IndexVariable; taken before the read, its data
-# takes its labels from the coordinate's one read. Once taken, they are kept:
-# its dtype, nbytes and repr ask for them and must not select them again.
+# A deep copy of a scalar or 2-D selection taken before the read shares the
+# original's data object (`CopyOnWriteArray.__deepcopy__` returns
+# `type(self)(self.array)`), so that object must hand each caller labels of
+# its own: a write through the copy's coordinate must not reach the original
+# or the parent. A slice or a list selection stays an `IndexVariable`, whose
+# write is refused. Whatever happens must be what happens on a default open.
 
-_LEAVING_KEYS = {
+_COPIED_SELECTIONS = {
     "scalar": 2,
     "2-d": xr.Variable(("a", "b"), [[0, 3], [2, 1]]),
+    "slice": slice(1, 4),
+    "list": [3, 1],
+}
+_DEEP_COPIES = {
+    "copy-deep": lambda obj: obj.copy(deep=True),
+    "copy.deepcopy": lambda obj: copy.deepcopy(obj),
+}
+_COPY_WRITES = {
+    "values": lambda da: da.values.__setitem__((0,) * da.ndim, -99.0),
+    "setitem": lambda da: da.__setitem__((0,) * da.ndim, -99.0),
 }
 
 
-@pytest.mark.parametrize("key", list(_LEAVING_KEYS))
-def test_a_selection_taken_before_the_read_selects_its_labels_once(
+@pytest.mark.parametrize("write", list(_COPY_WRITES))
+@pytest.mark.parametrize("first", ["original", "copy", "neither"])
+@pytest.mark.parametrize("deep_copy", list(_DEEP_COPIES))
+@pytest.mark.parametrize("key", list(_COPIED_SELECTIONS))
+def test_writing_to_a_deep_copy_of_a_selection_leaves_the_original(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     track_raw_indexing_calls: list[tuple],
     key: str,
+    deep_copy: str,
+    first: str,
+    write: str,
 ) -> None:
     store = _kind_store(tmp_path, "float64")
-    expected = _open_default(store).to_dataset().isel(x=_LEAVING_KEYS[key])["x"]
-    ds = _open_lazy(store).to_dataset()
-    sub = ds.isel(x=_LEAVING_KEYS[key])
+    labels = _KINDS["float64"][1]
+    selection = _COPIED_SELECTIONS[key]
+    expected = labels[getattr(selection, "values", selection)].tolist()
+    outcomes = {}
+    for lazy_indexes in (False, True):
+        track_raw_indexing_calls.clear()
+        ds = _open(store, lazy_indexes).to_dataset()
+        sub = ds.isel(x=_COPIED_SELECTIONS[key])
+        dup = _DEEP_COPIES[deep_copy](sub)
+        if lazy_indexes:  # both taken before the read
+            assert _reads(track_raw_indexing_calls, X_SHAPE) == []
+        if first == "original":
+            sub["x"].values
+        elif first == "copy":
+            dup["x"].values
+        raised = _raised(lambda: _COPY_WRITES[write](dup["x"]))
+        outcomes[lazy_indexes] = (
+            raised,
+            _try(lambda: dup["x"].values.tolist()),
+            sub["x"].values.tolist(),
+            ds["x"].values.tolist(),
+            ds.xindexes["x"].to_pandas_index().tolist(),
+        )
 
-    selections: list[str] = []
-    select = _LazyIndexingAdapter._index_get
-
-    def counting(self: _LazyIndexingAdapter, indexer: Any, func_name: str) -> Any:
-        selections.append(func_name)
-        return select(self, indexer, func_name)
-
-    monkeypatch.setattr(_LazyIndexingAdapter, "_index_get", counting)
-    track_raw_indexing_calls.clear()
-
-    def ask() -> None:
-        for _ in range(3):
-            sub["x"].dtype
-        sub["x"].shape
-        sub["x"].nbytes
-        repr(sub)
-        repr(sub["x"])
-        sub._repr_html_()
-
-    ask()  # unread: nothing is read and nothing selected
-    assert track_raw_indexing_calls == []
-    assert selections == []
-
-    ds["x"].values  # the read
-    ask()
-    assert len(selections) == 1
-    assert str(sub["x"].dtype) == str(expected.dtype)
-    assert sub["x"].values.tolist() == expected.values.tolist()
-    ask()
-    assert len(selections) == 1
-    assert len(_reads(track_raw_indexing_calls, X_SHAPE)) == 1
+    assert outcomes[True] == outcomes[False]
+    raised, _, original, parent, parent_index = outcomes[True]
+    assert original == expected
+    assert parent == parent_index == labels.tolist()
+    if key in ("slice", "list"):
+        assert raised is not None

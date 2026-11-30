@@ -313,11 +313,14 @@ its data object. Four small classes in `_index.py` do this:
   It holds an adapter over the coordinate's holder and the positions; when
   used it reads the whole coordinate (the shared read) and takes the labels
   with the base class's selection, as a default open does, so it has a
-  default open's values and dtype, and keeps them (read labels never
-  change), so its `dtype`, `nbytes` and repr select them once. It sits
+  default open's values and dtype. It keeps no labels of its own: each
+  `get_duck_array` call takes them from the shared read again and returns
+  a new array, so a deep copy, which shares this object
+  (`CopyOnWriteArray.__deepcopy__`), still gets labels of its own. It sits
   under `CopyOnWriteArray` and, unless it selects nothing,
-  `MemoryCachedArray`, as xarray wraps a lazy backend variable; one that selects nothing is not cached, so it reports
-  the prediction until the read and the read's dtype after it.
+  `MemoryCachedArray`, as xarray wraps a lazy backend variable; one that
+  selects nothing is not cached, so it reports the prediction until the
+  read and the read's dtype after it.
 - `_LazyIndexVariable` is an `IndexVariable` whose `load` and `load_async`
   perform the shared read. `IndexVariable.load` is a no-op, because an
   `IndexVariable`'s data is normally in memory; without the override
