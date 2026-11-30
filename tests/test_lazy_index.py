@@ -1401,6 +1401,35 @@ def test_coordinate_dtype_matches_a_default_open(
     xr.testing.assert_identical(to_pandas_indexes(lazy), default)
 
 
+@pytest.mark.parametrize("chunks", [None, {}], ids=["unchunked", "chunks={}"])
+def test_large_vlen_string_coordinate_dtype_matches_engine_zarr(
+    tmp_path: Path, chunks: dict | None
+) -> None:
+    # Too large for the walk's pre-fetch, so it stays lazy: declared `object`
+    # by the backend, read as `StringDType`. A default `chunks={}` open reports
+    # `object` here, unlike `engine="zarr"` and its own unchunked open, so the
+    # lazy open is compared with `engine="zarr"`.
+    store = _kind_store(tmp_path, "big-vlen-str")
+
+    def dtypes(ds: xr.Dataset) -> tuple[str, ...]:
+        return (
+            str(ds["x"].dtype),  # before the read
+            str(ds.isel(x=slice(0, 2))["x"].dtype),
+            str(ds.isel(x=[0, 2])["x"].dtype),
+            str(ds.isel(x=0)["x"].dtype),
+            str(ds.isel(x=slice(2, 2))["x"].dtype),
+            str(ds.isel(x=slice(2, 2)).indexes["x"].dtype),
+            str(ds["x"].values.dtype),
+            str(ds["x"].dtype),  # after the read
+            str(ds.indexes["x"].dtype),
+        )
+
+    lazy = xr.open_dataset(str(store), engine="rustytree", lazy_indexes=True, chunks=chunks)
+    zarr_open = xr.open_dataset(str(store), engine="zarr", consolidated=False, chunks=chunks)
+    assert dtypes(lazy) == dtypes(zarr_open)
+    assert str(lazy["x"].dtype) == "StringDType()"
+
+
 # -- a full-range selection shares the one read ----------------------------------
 #
 # xarray selects the whole coordinate internally (`isel(dim=slice(None, None,

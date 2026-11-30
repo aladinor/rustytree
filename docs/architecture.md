@@ -235,8 +235,13 @@ coordinate takes the dtype its read produces, not the declared one: for an
 unread vlen string coordinate `RustyBackendArray` declares `object` but
 reads `StringDType` (its `_read_dtype`), which `attach_lazy_indexes` finds
 through the `LazilyIndexedArray` around the backend array, so the
-coordinate, its selections and its index report the dtype of a default
-open without a read.
+coordinate, its selections and its index report the dtype of
+`engine="zarr"` and of a default open without `chunks`, without a read. A
+selection that keeps no label builds its empty `pandas.Index` from one
+placeholder value of that dtype (`_no_labels`), so it keeps the pandas
+dtype (`str` for strings) that a selection of read labels keeps, and a
+scalar selection of an unread vlen string coordinate declares the read
+dtype too.
 
 `attach_lazy_indexes` replaces each such coordinate with a real
 `xarray.IndexVariable`, as on a default open, and puts the laziness inside
@@ -265,7 +270,7 @@ its data object. Three small classes in `_index.py` do this:
   dask array of known shape) is applied to empty in-memory labels of the
   same dtype without a backend call, since xarray cannot read an empty
   negative-step slice; a slice of any step stays lazy, since the backend
-  reads a stepped slice; any other key the backend cannot take, a
+  reads a stepped slice (#111); any other key the backend cannot take, a
   multi-dimensional (vectorized) key or a dask array (one of unknown length
   included), reads the shared labels and selects in memory, as the base
   class does),

@@ -65,8 +65,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   access, so it is read-only and never chunked by xarray's own rules, as on
   a default open; `assign_coords` replaces it. `equals`,
   `dask.base.tokenize`, `load`, `compute` and `xr.load_dataset` read it.
-  Vlen (`object`-dtype) string dimension coordinates are still pre-fetched
-  by the walk, and on a tree open a child group that stores its own copy of
+  Vlen (`object`-dtype) string dimension coordinates of up to 4096 values
+  and 8 MiB are still pre-fetched by the walk (a larger one stays lazy and
+  reports the `StringDType` its read produces, as `engine="zarr"` does), and
+  on a tree open a child group that stores its own copy of
   an ancestor's dimension coordinate still has both copies read at open (by
   DataTree's parent/child alignment check). Known limitation: xarray keys
   alignment on the index type, so a lazily indexed object joins with a

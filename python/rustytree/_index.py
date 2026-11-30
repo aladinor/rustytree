@@ -73,10 +73,9 @@ statement.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any
-
-import functools
 
 import numpy as np
 import pandas as pd
@@ -97,8 +96,8 @@ def _read_dtype(var: Variable) -> np.dtype:
 
     That is ``var.dtype`` for every coordinate except an unread vlen string
     one: `RustyBackendArray` declares ``object`` for it but reads
-    `numpy.dtypes.StringDType`, the dtype a default open (and
-    ``engine="zarr"``) reports once its index is built. The backend array is
+    `numpy.dtypes.StringDType`, the dtype ``engine="zarr"`` and a default
+    open without ``chunks`` report for it. The backend array is
     reached through the `LazilyIndexedArray` layers around it, which never
     change the dtype; any other wrapper (a CF decoder) sets its own dtype, so
     ``var.dtype`` is kept.
@@ -366,7 +365,8 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
         which is how the base `_index_get` re-wraps a selected `pandas.Index`
         and how an empty selection gets its labels.
     dtype : numpy.dtype, optional
-        The coordinate dtype; inferred from in-memory labels when omitted.
+        The coordinate dtype, the one its read produces (`_read_dtype`);
+        inferred from in-memory labels when omitted.
     """
 
     __slots__ = ("_labels",)
@@ -572,10 +572,9 @@ class LazyIndex(Index):
 
         The read is the one the coordinate variable shares, so a coordinate
         whose values were already read, or were in memory from the open, is
-        not read again. Not locked: two
-        threads racing here both build an equal index and one result wins.
-        That costs a duplicate build, not a wrong answer, and keeps the object
-        picklable.
+        not read again. Not locked: two threads racing here both build an
+        equal index and one result wins. That costs a duplicate build, not a
+        wrong answer, and keeps the object picklable.
 
         Returns
         -------
@@ -732,7 +731,8 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     ----------
     ds : Dataset
         A Dataset fresh from the backend, its dimension coordinates still
-        lazy, or in memory where the walk pre-fetched them (vlen strings).
+        lazy, or in memory where the walk pre-fetched them (vlen strings
+        within its size limit).
 
     Returns
     -------
@@ -752,10 +752,11 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     # unchunked. xarray's backend post-processing adds its in-memory cache
     # only to un-indexed variables; `_LazyLabels` is that cache here, shared
     # by the Dataset and the index. A coordinate the walk pre-fetched anyway
-    # (vlen strings) is already in memory: `_LazyLabels` takes it as read, so
-    # no lazy selection path is ever taken for it. The adapter gets the dtype
-    # the read produces, not the declared one (`_read_dtype`), so the
-    # coordinate reports the dtype of a default open before and after its read.
+    # (a vlen string one within its size limit) is already in memory:
+    # `_LazyLabels` takes it as read, so no lazy selection path is ever taken
+    # for it. The adapter gets the dtype the read produces, not the declared
+    # one (`_read_dtype`), so the coordinate reports, before and after its
+    # read, the dtype of `engine="zarr"` and of a default open without chunks.
     lazy = {
         name: _LazyIndexVariable(
             var.dims,

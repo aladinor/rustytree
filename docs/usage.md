@@ -122,11 +122,16 @@ variable at open; they too get a `LazyIndex`, which then builds from the
 values already in memory. Nothing reads them again: every selection of them
 works on those values, their `repr` shows them as on a default open, and
 their `LazyIndex` reports `loaded` as `False` only until an operation builds
-it. A larger vlen string coordinate is not pre-fetched and stays lazy like a
-numeric one; before and after its read it reports the dtype of a default
-open (`StringDType`, the dtype its read produces, although the backend
-declares `object`). Fixed-width (`<U`) string coordinates are not
-pre-fetched on either setting and stay lazy like numeric ones.
+it. A larger vlen string coordinate is not kept and stays lazy like a
+numeric one (one of up to 4096 values but over 8 MiB is fetched by the walk
+and then dropped, on either setting), except that when `cftime` is
+installed xarray's CF decode reads its first value at open (on either
+setting) to check for cftime dates.
+Before and after its read it reports `StringDType`, the dtype its read
+produces although the backend declares `object`, as `engine="zarr"` and a
+default open without `chunks` do (a default `chunks={}` open reports
+`object` for it). Fixed-width (`<U`) string coordinates are not pre-fetched
+on either setting and stay lazy like numeric ones.
 
 ```python
 import xarray as xr
@@ -144,9 +149,9 @@ Each dimension coordinate gets a `rustytree.LazyIndex`. It reads its
 coordinate the first time an operation needs real labels (`.sel`,
 alignment, `concat`, `ds.indexes`, `ds["x"].values`), builds the
 `PandasIndex` it stands for and reuses it from then on. Opening, `repr`
-(text and HTML), `sizes`, `nbytes`, `.isel`, `copy` (shallow and deep),
-`chunk()`, `open_dataset(chunks={})`, pickling and renames that leave the
-coordinate alone read nothing. The coordinate read once is shared by the
+(text and HTML), `sizes`, `nbytes`, `.isel` (except the two kinds of key
+below), `copy` (shallow and deep), `chunk()`, `open_dataset(chunks={})`,
+pickling and renames that leave the coordinate alone read nothing. The coordinate read once is shared by the
 Dataset, its copies, the index and every node that inherits it: a
 coordinate inherited through the tree is one `LazyIndex` shared by the
 parent and every child, so it is read once. A slice taken before the read
