@@ -633,8 +633,8 @@ async fn open_array_meta(
 ///   - **`object`-dtype scalar or self-named 1-D coord** (vlen `string`,
 ///     and incidentally `Bytes`): xarray's `_contains_datetime_like_objects`
 ///     samples one element of *every* `object`-dtype variable at decode
-///     time to rule out `cftime.datetime`, independently of the two
-///     triggers above. Scoped to scalars/self-named coords (not arbitrary
+///     time to rule out `cftime.datetime`, independently of the
+///     trigger above. Scoped to scalars/self-named coords (not arbitrary
 ///     N-D object data vars) so an ordinary small string data variable
 ///     doesn't lose its dask laziness just because it's small.
 ///

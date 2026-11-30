@@ -60,7 +60,7 @@ storage = icechunk.s3_storage(
 )
 session = icechunk.Repository.open(storage).readonly_session("main")
 
-# Open the full DataTree (107 nodes — every VCP × sweep combination).
+# Open the full DataTree (every VCP × sweep combination).
 dt = xr.open_datatree(session.store, engine="rustytree")
 
 # Or grab one specific sweep as a flat Dataset (skips walking siblings):
