@@ -50,6 +50,47 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   icechunk store on S3 (default: the public `s3://nexrad-arco/KLOT`), with a
   `default` and a `no-indexes` mode ([#108]). See `benchmarks/README.md`. It
   is not run by CI or `pytest`.
+- `lazy_indexes=True` on `xr.open_datatree(engine="rustytree")` and
+  `xr.open_dataset(engine="rustytree")` opens without reading the dimension
+  coordinates ([#107]). Each dimension coordinate gets a
+  `rustytree.LazyIndex` that reads its coordinate the first time an
+  operation needs real labels (`.sel`, alignment, `concat`, `.values`), so
+  `.sel` keeps working; opening, `repr`, `.isel`, `copy`, `chunk()` and
+  pickling read nothing (except an `.isel` with a dask indexer, which reads
+  the coordinate once; a selection that keeps nothing reads nothing unless
+  it is a dask indexer of unknown length). A positional selection taken
+  before the read takes its labels, when first used, from one read of the
+  whole coordinate, never from a read of its own range, so after the read
+  it has a default open's values, dtype and index type for every dtype and
+  decoding option; the cost is that the first use of a slice reads the whole
+  coordinate (once). That one read is shared by the Dataset, its copies, the
+  index, every selection and every DataTree node that inherits the
+  coordinate. Before the read the coordinate reports a dtype predicted from
+  metadata, which differs from a default open's where xarray picks the
+  decoded dtype from the values (some standard-calendar CF times, and a
+  `time_unit` coarser than the values need). The coordinate is a
+  real `xarray.IndexVariable` whose data object reads its labels on first
+  access, so it is read-only and never chunked by xarray's own rules, as on
+  a default open; `assign_coords` replaces it. Read-only labels
+  (`ds["x"].values[0] = v` raising `ValueError`) need pandas >= 3, as in
+  xarray itself; under pandas 2 that write is accepted on every engine, the
+  tests asserting it are skipped, and after such a write through a deep copy
+  the copy's index shows the written label on a lazy open but not on a
+  default one (`docs/usage.md`). `equals`,
+  `dask.base.tokenize`, `load`, `compute` and `xr.load_dataset` read it.
+  Vlen (`object`-dtype) string dimension coordinates of up to 4096 values
+  and 8 MiB are still pre-fetched by the walk (a larger one stays lazy and
+  reports the `StringDType` its read produces, as `engine="zarr"` does), and
+  on a tree open a child group that stores its own copy of
+  an ancestor's dimension coordinate still has both copies read at open (by
+  DataTree's parent/child alignment check). Known limitation: xarray keys
+  alignment on the index type, so a lazily indexed object joins with a
+  `PandasIndex`-indexed one only when the labels are equal (otherwise
+  `AlignmentError: conflicting indexes`), `reindex` to new labels raises the
+  same error, `xr.concat` with a `PandasIndex`-indexed object first raises
+  `AttributeError`, and `Dataset.identical` is `False` against a default
+  open; `rustytree.to_pandas_indexes` converts back. The default
+  (`lazy_indexes=False`) is unchanged.
 
 ### Changed
 
@@ -1100,5 +1141,6 @@ below.
 [#100]: https://github.com/aladinor/rustytree/pull/100
 [#105]: https://github.com/aladinor/rustytree/pull/105
 [#106]: https://github.com/aladinor/rustytree/pull/106
+[#107]: https://github.com/aladinor/rustytree/pull/107
 [#108]: https://github.com/aladinor/rustytree/pull/108
 [#111]: https://github.com/aladinor/rustytree/pull/111

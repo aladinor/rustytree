@@ -104,7 +104,256 @@ chunks are not fetched until xarray asks for them (e.g.
 `ds.foo.values`, `ds.compute()`, indexing, dask scheduling). The
 exception: 1-D self-named dim coords are **eagerly** fetched during
 the walk (the eager-fetch step) so xarray's `_maybe_create_default_indexes`
-doesn't fan out N serial chunk reads on open.
+doesn't fan out N serial chunk reads on open. With `lazy_indexes=True`
+(below) the numeric coordinates skip that step and are not read at open
+(except, on a tree open, a child group's own copy of an ancestor's
+coordinate, see below).
+
+## Lazy indexes (`lazy_indexes=True`)
+
+By default every dimension coordinate is read at open and indexed with a
+`PandasIndex`. On a large tree (hundreds of groups) that is most of the
+open time, although a session usually selects on one or two coordinates.
+`lazy_indexes=True` opens without reading the dimension coordinates (with
+one exception, below). Vlen string (`object`-dtype) dimension coordinates
+(up to 4096 values and 8 MiB) are still pre-fetched during the walk, as on a
+default open, because xarray's CF decode samples every `object`-dtype
+variable at open; they too get a `LazyIndex`, which then builds from the
+values already in memory. Nothing reads them again: every selection of them
+works on those values, their `repr` shows them as on a default open, and
+their `LazyIndex` reports `loaded` as `False` only until an operation builds
+it. A larger vlen string coordinate is not kept and stays lazy like a
+numeric one (one of up to 4096 values but over 8 MiB is fetched by the walk
+and then dropped, on either setting), except that when `cftime` is
+installed xarray's CF decode reads its first value at open (on either
+setting) to check for cftime dates.
+Before and after its read it reports `StringDType`, the dtype its read
+produces although the backend declares `object`, as `engine="zarr"` and a
+default open without `chunks` do (a default `chunks={}` open reports
+`object` for it). Fixed-width (`<U`) string coordinates are not pre-fetched
+on either setting and stay lazy like numeric ones.
+
+```python
+import xarray as xr
+import rustytree
+
+dt = xr.open_datatree(session.store, engine="rustytree", lazy_indexes=True)
+ds = xr.open_dataset(session.store, engine="rustytree",
+                     group="/VCP-12/sweep_0", lazy_indexes=True)
+
+ds.xindexes["azimuth"]                   # <LazyIndex 'azimuth' (not loaded)>
+ds.sel(azimuth=90.0, method="nearest")   # reads azimuth, once
+```
+
+Each dimension coordinate gets a `rustytree.LazyIndex`. The coordinate is
+read, once, the first time an operation needs real labels (`.sel`,
+alignment, `concat`, `ds.indexes`, `ds["x"].values`, or using the labels of
+a selection of it). The `PandasIndex` the `LazyIndex` stands for is built
+from that read when an index operation first needs it (`.sel`, alignment,
+`concat`, `ds.indexes`; `LazyIndex.materialize()`), and reused from then
+on. So `LazyIndex.loaded` says whether that index was built, not whether
+the coordinate was read: after `ds["x"].values` alone it is still `False`,
+and building the index later reads nothing more. Opening, `repr`
+(text and HTML), `sizes`, `nbytes`, `.isel` (except a dask indexer, below),
+`copy` (shallow and deep), `chunk()`, `open_dataset(chunks={})`, pickling
+and renames that leave the coordinate alone read nothing. The coordinate
+read once is shared by the Dataset, its copies, the index, every node that
+inherits it and every selection of it: a coordinate inherited through the
+tree is one `LazyIndex` shared by the parent and every child, so it is read
+once.
+
+**Selections follow one rule.** A positional selection taken before the
+read (`ds.isel(x=slice(1, 3))`, `ds.isel(x=[3, 0])`, `ds.isel(x=2)`,
+`ds.thin(x=2)`, `ds["x"][::-1]`, a multi-dimensional key, and a selection
+of a selection) reads nothing at the selection. It never reads its own
+range: it remembers the coordinate and the positions it selects, and when
+its labels are first needed the whole coordinate is read, once (the same
+read the coordinate and every other selection of it share), and the
+selection is taken from those labels in memory, as a default open selects
+from its in-memory index. Using the coordinate or another selection
+afterwards reads nothing more, in either order. So after the read the
+values, dtype, index type and `.sel` results of the coordinate and of every
+selection of it are a default open's, for every dtype and decoding option.
+A slice that keeps every label (which xarray takes internally in `rolling`
+and `cumulative`) is the coordinate itself. The cost: the first use of a
+slice of an unread coordinate reads the whole coordinate (once), not only
+the selected range; coordinates are 1-D, and a default open reads every one
+of them at open.
+
+The one key that reads the coordinate at the selection is a dask (or other
+non-numpy) array indexer, for example on an `open_dataset(chunks={})`
+open: the positions it selects are known only by computing it, and a
+default open computes it against its in-memory labels. It reads the whole
+coordinate (the shared read) and selects in memory, and the index it keeps,
+if any, is built from that read. Every other key reads nothing at the
+selection. An out-of-range integer raises `IndexError` at the selection, as
+on a default open, without a read.
+
+A selection that keeps no label reads nothing, whatever its kind: an empty
+slice of any step (such as `ds.isel(x=slice(1, 3, -1))`), an empty list, an
+all-`False` mask, or any other array of size 0 of any number of dimensions
+(such as `xr.Variable(("a", "b"), np.zeros((0, 2), int))`), including a
+dask array whose shape is known. A dask indexer of unknown (NaN) length,
+such as the result of boolean indexing a dask array, still reads, since
+whether it is empty is known only by computing it.
+
+**The dtype before the read.** Until the coordinate is read, it and its
+selections report a dtype predicted from metadata, and an empty selection
+used before the read is built from that prediction: an empty `CFTimeIndex`
+for a coordinate predicted to decode to cftime dates (a non-standard
+calendar such as `noleap` or `360_day`, `use_cftime=True`, or a reference
+date `datetime64` cannot hold), an empty `DatetimeIndex` for one predicted to
+decode to `datetime64`. Once the coordinate is read, everything reports the
+read labels, an empty selection taken before the read (and its index)
+included. For most coordinates the prediction is a default open's dtype. It
+differs where xarray decides the decoded dtype from the stored values, which
+a lazy open has not read:
+
+- A CF time in a standard calendar (`standard`, `gregorian`,
+  `proleptic_gregorian`, or no `calendar` attribute), decoded without
+  `use_cftime`, decodes to `datetime64` when every stored date fits and
+  otherwise to cftime dates, while this backend predicts from the reference
+  date of the units alone. `units="days since 0001-01-01"` (a common
+  convention in climate data) with dates in 2000 reports `object` before the
+  read, where a default open reports `datetime64[ns]`; `units="days since
+  2000-01-01"` with a value of 400000 (a date in 3095) reports
+  `datetime64[ns]`, where a default open reports `object` (cftime dates).
+- A CF time decoded with a `time_unit` coarser than its values need: xarray
+  moves to a finer resolution when a value needs it. Float values
+  `[0, 1, 2, 3.5]` with `units="seconds since 2000-01-01"` and
+  `decode_times=xr.coders.CFDatetimeCoder(time_unit="s")` report
+  `datetime64[s]` before the read, where a default open reports
+  `datetime64[ms]`; the same holds for a timedelta (`units="seconds"`,
+  `decode_timedelta=xr.coders.CFTimedeltaCoder(time_unit="s")` with
+  `decode_via_units=True` or a `dtype` attribute such as `timedelta64[s]`),
+  which reports `timedelta64[s]` before the read and `timedelta64[ms]`
+  after it.
+
+**Decoding that fails.** A coordinate whose decode fails on a default open
+at open (dates that need cftime where cftime is not installed, or with
+`use_cftime=False`) opens lazily wherever the prediction does not fail, as
+in the 3095 example: the lazy open then raises the default open's exception
+(`ImportError` without cftime, `OutOfBoundsTimedelta` with
+`use_cftime=False`) at the first operation that reads the coordinate, the
+use of any selection of it included. In the other cases that need cftime
+where it is not installed (a non-standard calendar such as `noleap`, or a
+reference date `datetime64` cannot hold), the prediction itself needs
+cftime, so the lazy open fails at open with the default open's exception.
+
+The keyword works on
+`xr.open_datatree` (including a literal `group=` subtree open) and on
+`xr.open_dataset`. The default (`lazy_indexes=False`) is unchanged.
+
+A few operations need the labels themselves and so read the coordinate
+(once; later operations reuse that read): `ds.equals(other)` and
+`Variable.equals` compare them, `dask.base.tokenize(ds)` hashes them, and
+`ds.load()`, `ds.compute()` and `xr.load_dataset(...)` read them, so the
+loaded result no longer depends on the store.
+
+On a tree open, only coordinates stored once, at the level the children
+inherit from, stay unread at open. A child group that stores its own copy of
+an ancestor's dimension coordinate (for example a store written group by
+group with `ds.to_zarr(group=...)` from Datasets that each carry it) has
+both copies read at open, because `DataTree` checks that the child's
+coordinate matches its parent's, which compares two different `LazyIndex`
+objects by value. Those reads go one at a time through the lazy backend,
+where the default open pre-fetches the coordinates during the walk. A
+literal `group=` subtree open rooted at such a child does not read them: the
+merge that brings the ancestors' coordinates onto the subtree root
+(`include_ancestor_coords=True`, the default) runs before the lazy indexes
+are attached, as on a default open, so it compares nothing and the child's
+own coordinate wins.
+
+**Read-only coordinates.** A lazily indexed coordinate is a real
+`xarray.IndexVariable`, as on a default open, so it is read-only by
+xarray's own rules: `ds["x"][0] = v` raises `TypeError`, and
+`ds["x"].values[0] = v` (under pandas >= 3, see below),
+`ds["x"].values = new` and `ds["x"].data = new` raise `ValueError`, before
+and after the read, on the Dataset, its copies, a slice of it and every
+node that inherits the coordinate. It is never turned into a dask array
+(`Dataset.chunk`, `open_dataset(chunks=...)`).
+To change the labels, assign new ones with `assign_coords`,
+for example `ds.assign_coords(x=ds["x"].values * 2)` (the new coordinate
+gets a `PandasIndex`), or convert with
+`rustytree.to_pandas_indexes(ds)`, after which the coordinates behave
+exactly as on a default open.
+
+Read-only labels (`ds["x"].values[0] = v` raising `ValueError`) are
+pandas >= 3 behaviour, as in xarray itself: pandas 3 makes index arrays
+read-only. Under pandas 2 a write into `.values` of an index coordinate is
+accepted on every engine (`engine="zarr"`, a default open and a lazy one):
+it changes the labels in place, and a write through a copy (deep ones
+included), a slice or a node that inherits the coordinate changes the
+original Dataset's labels and index too. One difference from a default
+open remains under pandas 2: after such a write through a deep copy
+(`ds.copy(deep=True)` or `copy.deepcopy(ds)`), the copy's own index
+(`copy.xindexes["x"]`) shows the written label on a lazy open, while on a
+default open and on `engine="zarr"` it keeps the original label.
+Converting with `rustytree.to_pandas_indexes(ds)` first, or running
+pandas 3, avoids it. The other refusals above hold under pandas 2 as well.
+
+**Limitation.** xarray groups indexes for alignment by their exact type.
+A `LazyIndex`-indexed object aligns with a `PandasIndex`-indexed one (for
+example a default open, or a Dataset built in memory) only when the labels
+are equal; when a join is needed xarray raises
+`AlignmentError: conflicting indexes`. For the same reason
+`Dataset.identical` is `False` against a default open, while
+`Dataset.equals` is `True`. Objects derived from one lazy open (slices,
+selections, arithmetic results) all keep `LazyIndex`, so they align and
+concat with each other.
+
+The same rule catches two more operations:
+
+- `Dataset.reindex` and `DataArray.reindex` to labels that differ from the
+  current ones (a subset, new labels, `method="nearest"`, `fill_value`)
+  raise `AlignmentError: conflicting indexes` even on a single lazily
+  indexed object, because xarray builds a `PandasIndex` from the new
+  labels. So does `reindex_like` against a `PandasIndex`-indexed object.
+  Reindexing to the current labels, or `reindex_like` against an object
+  from the same lazy open, works.
+- `xr.concat` along the indexed dimension works when a lazily indexed
+  object comes first (the result keeps a `LazyIndex`), but raises
+  `AttributeError: 'LazyIndex' object has no attribute 'dim'` when a
+  `PandasIndex`-indexed object comes first.
+
+To combine with objects indexed elsewhere, or to reindex to new labels,
+convert first:
+
+```python
+ds = rustytree.to_pandas_indexes(ds)  # reads every lazily indexed coordinate
+```
+
+`to_pandas_indexes` replaces every `LazyIndex` of a Dataset with its
+`PandasIndex` and returns the Dataset unchanged when there is none.
+
+The laziness lives in the coordinate's data object, a subclass of xarray's
+internal `PandasIndexingAdapter`, under a subclass of `IndexVariable` (see
+[`architecture.md`](architecture.md#lazy-indexes)). The feature is tested
+with xarray 2026.9.0 and uses these non-public parts of xarray, all from
+`xarray.core.indexing` unless named otherwise, so an xarray upgrade can
+break it:
+
+- `PandasIndexingAdapter`: subclassed, with its `array` slot and its
+  `dtype`, `shape`, `nbytes`, `_in_memory`, `_index_get`, `__array__`,
+  `transpose`, `copy`, `_repr_inline_` and `__repr__` overridden, its
+  `_dtype` slot set, and its base `_index_get` (with `_convert_scalar`) used
+  to select from read labels; its constructor builds every in-memory index;
+- `xarray.IndexVariable` (subclassed), its `fastpath=True` constructor, and
+  `Variable._data` and `Variable._in_memory`;
+- `LazilyIndexedArray` (looked through to find the backend array's read
+  dtype);
+- `ExplicitlyIndexedNDArrayMixin` (with its `vindex`), `NumpyIndexingAdapter`,
+  `MemoryCachedArray` and `CopyOnWriteArray` (the data of a scalar or
+  multi-dimensional selection), and the `ExplicitIndexer`, `BasicIndexer`
+  and `VectorizedIndexer` classes;
+- the `Index` hooks `_copy` and `_repr_inline_`;
+- the CF time decoding's move of a decoded coordinate's `units` into its
+  `encoding` (read to predict cftime dates for an empty selection; if it
+  changes, such a selection used before the read is a plain `pandas.Index`
+  until the read, and nothing fails).
+
+The selections do not depend on how xarray decodes CF times, since they
+always take their labels from a decode of the whole coordinate.
 
 ## Session cache
 

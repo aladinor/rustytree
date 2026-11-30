@@ -5,6 +5,7 @@ The Rust extension (``rustytree._rustytree``) is loaded lazily by
 plugin discovery) doesn't pay the cdylib load cost upfront.
 """
 
+from rustytree._index import LazyIndex, to_pandas_indexes
 from rustytree.backend import RustytreeBackendEntrypoint
 
 
@@ -26,5 +27,5 @@ def clear_session_cache() -> None:
     _clear()
 
 
-__all__ = ["RustytreeBackendEntrypoint", "clear_session_cache"]
+__all__ = ["LazyIndex", "RustytreeBackendEntrypoint", "clear_session_cache", "to_pandas_indexes"]
 __version__ = "0.5.3"

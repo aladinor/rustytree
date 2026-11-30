@@ -44,6 +44,7 @@ from xarray.core.datatree import DataTree
 from xarray.core.variable import Variable
 
 from rustytree._array import RustyBackendArray, cast_to_read_dtype
+from rustytree._index import attach_lazy_indexes
 
 ROOT = "/"
 
@@ -118,10 +119,14 @@ def _build_rust_kwargs(
     max_concurrency: int | None,
     recursive: bool | None = None,
     glob: str | None = None,
+    eager_coords: bool | None = None,
 ) -> dict[str, Any]:
     """Forward only the kwargs the user actually set, so the Rust side
     sees its own defaults (e.g. `max_concurrency=32`, `recursive=true`)
-    rather than a sea of `None`s."""
+    rather than a sea of `None`s.
+
+    ``eager_coords`` is internal: the entrypoints set it to False only for
+    ``lazy_indexes=True`` and leave it None (not forwarded) otherwise."""
     kwargs: dict[str, Any] = {}
     if group is not None:
         kwargs["group"] = group
@@ -135,6 +140,8 @@ def _build_rust_kwargs(
         kwargs["recursive"] = recursive
     if glob is not None:
         kwargs["glob"] = glob
+    if eager_coords is not None:
+        kwargs["eager_coords"] = eager_coords
     return kwargs
 
 
@@ -403,13 +410,18 @@ def _node_to_dataset(
     drop_variables: str | Iterable[str] | None,
     use_cftime: bool | None,
     decode_timedelta: bool | None,
+    lazy_indexes: bool = False,
 ) -> Dataset:
     """Convert a single ``NodeData`` dict into an ``xr.Dataset`` by
     delegating to xarray's ``StoreBackendEntrypoint`` over a
     ``_RustyDataStore`` shim — inherits CF decode, data/coord promotion,
-    and ``encoding``/``set_close`` wiring instead of reimplementing them."""
+    and ``encoding``/``set_close`` wiring instead of reimplementing them.
+
+    With ``lazy_indexes`` every dimension coordinate gets a
+    :class:`~rustytree._index.LazyIndex`, so xarray's default-index pass
+    finds them already indexed and reads nothing."""
     with _metadata_only_datetime_dtype():
-        return StoreBackendEntrypoint().open_dataset(
+        ds = StoreBackendEntrypoint().open_dataset(
             _RustyDataStore(node),
             mask_and_scale=mask_and_scale,
             decode_times=decode_times,
@@ -419,6 +431,9 @@ def _node_to_dataset(
             use_cftime=use_cftime,
             decode_timedelta=decode_timedelta,
         )
+    if lazy_indexes:
+        ds = attach_lazy_indexes(ds)
+    return ds
 
 
 class RustytreeBackendEntrypoint(BackendEntrypoint):
@@ -450,6 +465,9 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # (see `_check_zarr_v3_only`).
         "zarr_format",
         "consolidated",
+        # Opt-in: index each dimension coordinate with a `LazyIndex` that
+        # reads the coordinate on first use instead of at open.
+        "lazy_indexes",
     )
 
     def open_datatree(
@@ -471,6 +489,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         zarr_format: int | None = None,
         consolidated: bool | None = None,
         include_ancestor_coords: bool = True,
+        lazy_indexes: bool = False,
     ) -> DataTree:
         _check_zarr_v3_only(zarr_format, consolidated)
         _validate_group_filter(group, group_filter)
@@ -510,6 +529,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 storage_options=storage_options_arg,
                 max_concurrency=max_concurrency,
                 glob=group_filter,
+                eager_coords=False if lazy_indexes else None,
             ),
         )
 
@@ -522,6 +542,13 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             # for it per xarray PR #11302's semantics.
             raise KeyError(f"rustytree.open_datatree: group {group!r} not found in store")
 
+        # `group_filter` results stay rooted at "/" — matched paths may
+        # span ancestors with no common non-root prefix; only a literal
+        # `group` subtree gets rerooted and the ancestor merge. (`group`
+        # and `group_filter` are mutually exclusive, so a truthy `group`
+        # already implies no filter — no need to re-test it here.)
+        is_literal_subtree = bool(group) and group != ROOT
+        merge_ancestors = include_ancestor_coords and is_literal_subtree
         groups: dict[str, Dataset] = {
             path: _node_to_dataset(
                 node,
@@ -532,15 +559,12 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 drop_variables=drop_variables,
                 use_cftime=use_cftime,
                 decode_timedelta=decode_timedelta,
+                # The subtree root that takes the ancestor merge gets its
+                # lazy indexes after the merge (below).
+                lazy_indexes=lazy_indexes and not (merge_ancestors and path == group),
             )
             for path, node in tree.items()
         }
-        # `group_filter` results stay rooted at "/" — matched paths may
-        # span ancestors with no common non-root prefix; only a literal
-        # `group` subtree gets rerooted and the ancestor merge. (`group`
-        # and `group_filter` are mutually exclusive, so a truthy `group`
-        # already implies no filter — no need to re-test it here.)
-        is_literal_subtree = bool(group) and group != ROOT
         if is_literal_subtree:
             groups = _reroot(groups, group)
         # Promote ancestor groups onto the new root so a literal subtree
@@ -548,13 +572,21 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # `compat="override"`: new root wins over ancestors; closer
         # ancestors win over farther (`PurePosixPath.parents` is
         # closest-first).
-        if include_ancestor_coords and is_literal_subtree:
+        if merge_ancestors:
+            # The merge runs on un-indexed Datasets, as on a default open,
+            # so nothing is aligned and the subtree's own coordinates win.
+            # Merging Datasets that already carried a `LazyIndex` would
+            # outer-join a child's own copy of an ancestor's coordinate with
+            # the ancestor's. The ancestors still skip the coordinate
+            # pre-fetch (`lazy_coords`), and the merged root gets its lazy
+            # indexes after the merge.
             # `source` is reused so each ancestor open skips the
             # icechunk session re-encode in `_to_rust_source`.
             ancestor_dses = [
-                self.open_dataset(
+                self._open_unindexed_dataset(
                     source,
                     group=str(ancestor),
+                    group_filter=None,
                     drop_variables=drop_variables,
                     branch=branch,
                     storage_options=storage_options,
@@ -567,10 +599,13 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                     decode_timedelta=decode_timedelta,
                     zarr_format=zarr_format,
                     consolidated=consolidated,
+                    lazy_coords=lazy_indexes,
                 )
                 for ancestor in PurePosixPath(group).parents
             ]
             groups[ROOT] = merge([groups[ROOT], *ancestor_dses], compat="override")
+            if lazy_indexes:
+                groups[ROOT] = attach_lazy_indexes(groups[ROOT])
         return datatree_from_dict_with_io_cleanup(groups)
 
     def open_dataset(
@@ -591,7 +626,54 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         decode_timedelta: bool | None = None,
         zarr_format: int | None = None,
         consolidated: bool | None = None,
+        lazy_indexes: bool = False,
     ) -> Dataset:
+        ds = self._open_unindexed_dataset(
+            filename_or_obj,
+            drop_variables=drop_variables,
+            group=group,
+            group_filter=group_filter,
+            branch=branch,
+            storage_options=storage_options,
+            max_concurrency=max_concurrency,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+            zarr_format=zarr_format,
+            consolidated=consolidated,
+            lazy_coords=lazy_indexes,
+        )
+        return attach_lazy_indexes(ds) if lazy_indexes else ds
+
+    def _open_unindexed_dataset(
+        self,
+        filename_or_obj: Any,
+        *,
+        drop_variables: str | Iterable[str] | None,
+        group: str | None,
+        group_filter: str | None,
+        branch: str | None,
+        storage_options: dict[str, Any] | None,
+        max_concurrency: int | None,
+        mask_and_scale: bool,
+        decode_times: bool,
+        concat_characters: bool,
+        decode_coords: bool | str,
+        use_cftime: bool | None,
+        decode_timedelta: bool | None,
+        zarr_format: int | None,
+        consolidated: bool | None,
+        lazy_coords: bool,
+    ) -> Dataset:
+        """`open_dataset` without the lazy indexes.
+
+        ``lazy_coords`` skips the Rust coordinate pre-fetch (``eager_coords``)
+        but attaches no `LazyIndex`, so `open_datatree` can merge an
+        ancestor's Dataset un-indexed, as on a default open, and attach the
+        indexes after the merge."""
         _check_zarr_v3_only(zarr_format, consolidated)
         _validate_group_filter(group, group_filter)
         # `open_dataset` returns one Dataset, so for literal-path opens
@@ -629,6 +711,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 storage_options=storage_options_arg,
                 max_concurrency=max_concurrency,
                 recursive=False,
+                eager_coords=False if lazy_coords else None,
             ),
         )
 
