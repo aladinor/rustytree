@@ -2655,3 +2655,60 @@ def test_composed_selection_on_a_store_matches_a_default_open(
 
     assert outcomes[True] == outcomes[False]
     assert outcomes[True][1] == np.asarray(labels).tolist()
+
+
+# -- a scalar or multi-dimensional selection selects its labels once ---------------
+#
+# Such a selection leaves the IndexVariable; taken before the read, its data
+# takes its labels from the coordinate's one read. Once taken, they are kept:
+# its dtype, nbytes and repr ask for them and must not select them again.
+
+_LEAVING_KEYS = {
+    "scalar": 2,
+    "2-d": xr.Variable(("a", "b"), [[0, 3], [2, 1]]),
+}
+
+
+@pytest.mark.parametrize("key", list(_LEAVING_KEYS))
+def test_a_selection_taken_before_the_read_selects_its_labels_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    track_raw_indexing_calls: list[tuple],
+    key: str,
+) -> None:
+    store = _kind_store(tmp_path, "float64")
+    expected = _open_default(store).to_dataset().isel(x=_LEAVING_KEYS[key])["x"]
+    ds = _open_lazy(store).to_dataset()
+    sub = ds.isel(x=_LEAVING_KEYS[key])
+
+    selections: list[str] = []
+    select = _LazyIndexingAdapter._index_get
+
+    def counting(self: _LazyIndexingAdapter, indexer: Any, func_name: str) -> Any:
+        selections.append(func_name)
+        return select(self, indexer, func_name)
+
+    monkeypatch.setattr(_LazyIndexingAdapter, "_index_get", counting)
+    track_raw_indexing_calls.clear()
+
+    def ask() -> None:
+        for _ in range(3):
+            sub["x"].dtype
+        sub["x"].shape
+        sub["x"].nbytes
+        repr(sub)
+        repr(sub["x"])
+        sub._repr_html_()
+
+    ask()  # unread: nothing is read and nothing selected
+    assert track_raw_indexing_calls == []
+    assert selections == []
+
+    ds["x"].values  # the read
+    ask()
+    assert len(selections) == 1
+    assert str(sub["x"].dtype) == str(expected.dtype)
+    assert sub["x"].values.tolist() == expected.values.tolist()
+    ask()
+    assert len(selections) == 1
+    assert len(_reads(track_raw_indexing_calls, X_SHAPE)) == 1

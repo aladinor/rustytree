@@ -549,7 +549,9 @@ class _LabelsAt(indexing.ExplicitlyIndexedNDArrayMixin):
     takes the labels from the read labels as a default open does, so it has
     a default open's values and dtype. Positions that select nothing need no
     read: until the coordinate is read they give an empty array of the
-    predicted dtype, and after it one of the read dtype.
+    predicted dtype, and after it one of the read dtype. The labels taken
+    from the read are kept, since read labels never change, so ``dtype``,
+    ``nbytes`` and the repr, which ask for them, select them once.
 
     Parameters
     ----------
@@ -560,11 +562,12 @@ class _LabelsAt(indexing.ExplicitlyIndexedNDArrayMixin):
         integer array of any number of dimensions.
     """
 
-    __slots__ = ("_adapter", "_positions")
+    __slots__ = ("_adapter", "_positions", "_selected")
 
     def __init__(self, adapter: _LazyIndexingAdapter, positions: int | np.ndarray) -> None:
         self._adapter = adapter
         self._positions = positions
+        self._selected: np.ndarray | None = None
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -580,14 +583,20 @@ class _LabelsAt(indexing.ExplicitlyIndexedNDArrayMixin):
         return self._adapter.dtype
 
     def get_duck_array(self) -> np.ndarray:
+        if self._selected is not None:
+            return self._selected
         adapter = self._adapter
         positions = self._positions
         if isinstance(positions, np.ndarray) and positions.size == 0 and not adapter._labels.loaded:
+            # Not kept: once the coordinate is read, it follows the read.
             return np.empty(positions.shape, dtype=adapter.dtype)
         _ = adapter.array  # the one shared read
         if isinstance(positions, np.ndarray):
-            return np.asarray(adapter.vindex[indexing.VectorizedIndexer((positions,))])
-        return np.asarray(adapter[indexing.BasicIndexer((positions,))])
+            selected = np.asarray(adapter.vindex[indexing.VectorizedIndexer((positions,))])
+        else:
+            selected = np.asarray(adapter[indexing.BasicIndexer((positions,))])
+        self._selected = selected
+        return selected
 
     def _get(self, indexer: indexing.ExplicitIndexer, func_name: str) -> np.ndarray:
         return getattr(indexing.NumpyIndexingAdapter(self.get_duck_array()), func_name)(indexer)
