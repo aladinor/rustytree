@@ -377,23 +377,34 @@ def test_dropped_variables_are_not_prefetched(
     assert "x" in vars_by_name(open_datatree(str(path), drop_variables=["x"]))
 
 
-@pytest.mark.parametrize(
-    ("drop_variables", "dropped"),
-    [("x", {"x"}), (["x", "label"], {"x", "label"}), ({"label"}, {"label"}), (None, set())],
-    ids=["str", "list", "set", "none"],
-)
+# Each case makes its `drop_variables` afresh, so a one-shot iterable is new
+# for every open: a name, collections, None, and one-shot iterables (a
+# generator, `iter(list)`, `map`) naming a var of each group.
+_DROP_CASES: dict[str, tuple[Any, set[str]]] = {
+    "str": (lambda: "x", {"x"}),
+    "list": (lambda: ["x", "label"], {"x", "label"}),
+    "set": (lambda: {"label"}, {"label"}),
+    "none": (lambda: None, set()),
+    "generator": (lambda: (n for n in ["temp", "dbz", "label"]), {"temp", "dbz", "label"}),
+    "iter": (lambda: iter(["temp", "dbz"]), {"temp", "dbz"}),
+    "map": (lambda: map(str, ["dbz", "label"]), {"dbz", "label"}),
+}
+
+
+@pytest.mark.parametrize("case", list(_DROP_CASES))
 def test_entrypoint_forwards_drop_variables(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     track_raw_indexing_calls: list[tuple],
-    drop_variables: Any,
-    dropped: set[str],
+    case: str,
 ) -> None:
     """`open_datatree` and `open_dataset` pass xarray's `drop_variables` (a
-    name or an iterable of names) to the walk, so a dropped var is never
-    fetched, at open or by the walk, and the result equals `engine="zarr"`."""
+    name or an iterable of names, one-shot ones included) to the walk and to
+    xarray, so a dropped var is never fetched, at open or by the walk, in any
+    group, and the result equals `engine="zarr"`."""
     import rustytree._rustytree as rust
 
+    make, dropped = _DROP_CASES[case]
     path = tmp_path / "mixed.zarr"
     _write_mixed_layout(zarr.create_group(store=str(path), zarr_format=3))
     walks: list[dict] = []
@@ -406,26 +417,36 @@ def test_entrypoint_forwards_drop_variables(
 
     monkeypatch.setattr(rust, "open_datatree", recording)
 
-    rst = xr.open_datatree(str(path), engine="rustytree", drop_variables=drop_variables)
-    ds = xr.open_dataset(
-        str(path), engine="rustytree", group="sweep_0", drop_variables=drop_variables
-    )
-    assert len(walks) == 2
+    rst = xr.open_datatree(str(path), engine="rustytree", drop_variables=make())
+    rst_groups = {
+        group: xr.open_dataset(str(path), engine="rustytree", group=group, drop_variables=make())
+        for group in ("/", "sweep_0")
+    }
+    assert len(walks) == 3
     for tree in walks:
         for path_, names in _prefetched(tree).items():
             assert not names & dropped, path_
     assert {"azimuth", "range"} <= _prefetched(walks[0])["/sweep_0"]
-    assert ("label" in _prefetched(walks[1])["/sweep_0"]) is ("label" not in dropped)
+    assert ("label" in _prefetched(walks[2])["/sweep_0"]) is ("label" not in dropped)
     # The only lazy reads at open are of the fixed-width `lab` coord, which the
     # walk never pre-fetches; no dropped var is read.
     assert {dtype.kind for _, dtype in track_raw_indexing_calls} == {"U"}
 
-    ref = xr.open_datatree(path, engine="zarr", consolidated=False, drop_variables=drop_variables)
+    # `engine="zarr"` reads a one-shot iterable in its first group and drops
+    # nothing in the others (xarray 2026.9), so the tree is compared with its
+    # open of the same names as a list, which drops them in every group.
+    names = make()
+    names = names if names is None or isinstance(names, str) else list(names)
+    ref = xr.open_datatree(path, engine="zarr", consolidated=False, drop_variables=names)
     xr.testing.assert_identical(rst, ref)
-    ref_ds = xr.open_dataset(
-        path, engine="zarr", consolidated=False, group="sweep_0", drop_variables=drop_variables
-    )
-    xr.testing.assert_identical(ds, ref_ds)
+    for node in rst.subtree:
+        assert not set(node.to_dataset(inherit=False).variables) & dropped, node.path
+    for group, ds in rst_groups.items():
+        ref_ds = xr.open_dataset(
+            path, engine="zarr", consolidated=False, group=group, drop_variables=make()
+        )
+        xr.testing.assert_identical(ds, ref_ds)
+        assert not set(ds.variables) & dropped, group
 
 
 def _write_glob_layout(root: zarr.Group) -> None:

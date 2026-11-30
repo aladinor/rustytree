@@ -120,7 +120,7 @@ def _build_rust_kwargs(
     recursive: bool | None = None,
     glob: str | None = None,
     eager_coords: bool | None = None,
-    drop_variables: str | Iterable[str] | None = None,
+    drop_variables: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Forward only the kwargs the user actually set, so the Rust side
     sees its own defaults (e.g. `max_concurrency=32`, `recursive=true`)
@@ -129,10 +129,9 @@ def _build_rust_kwargs(
     ``eager_coords`` is internal: the entrypoints set it to False only for
     ``lazy_indexes=True`` and leave it None (not forwarded) otherwise.
 
-    ``drop_variables`` is xarray's: a name or an iterable of names, which
-    the Rust walk never pre-fetches (xarray drops them from every group,
-    so their values would be fetched for nothing). Normalised here the way
-    ``xarray.conventions.decode_cf_variables`` normalises it."""
+    ``drop_variables`` is the list `_drop_variables_list` makes of xarray's
+    ``drop_variables``: names the Rust walk never pre-fetches (xarray drops
+    them from every group, so their values would be fetched for nothing)."""
     kwargs: dict[str, Any] = {}
     if group is not None:
         kwargs["group"] = group
@@ -149,10 +148,28 @@ def _build_rust_kwargs(
     if eager_coords is not None:
         kwargs["eager_coords"] = eager_coords
     if drop_variables is not None:
-        names = [drop_variables] if isinstance(drop_variables, str) else drop_variables
         # Variable names in a store are strings; any other name matches none.
-        kwargs["drop_variables"] = sorted({name for name in names if isinstance(name, str)})
+        kwargs["drop_variables"] = sorted(
+            {name for name in drop_variables if isinstance(name, str)}
+        )
     return kwargs
+
+
+def _drop_variables_list(drop_variables: str | Iterable[str] | None) -> list[Any] | None:
+    """xarray's ``drop_variables`` (a name, an iterable of names, or None) as a
+    list, made once per open.
+
+    The entrypoints use it twice, for the Rust walk and for xarray's
+    ``decode_cf_variables`` (once per group), so a one-shot iterable such as
+    a generator has to be read into a list first: read directly, the first
+    use would leave nothing for the others. A name becomes a one-element
+    list, as in ``decode_cf_variables``; None stays None.
+    """
+    if drop_variables is None:
+        return None
+    if isinstance(drop_variables, str):
+        return [drop_variables]
+    return list(drop_variables)
 
 
 def _validate_group_filter(group: str | None, group_filter: str | None) -> None:
@@ -514,6 +531,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
     ) -> DataTree:
         _check_zarr_v3_only(zarr_format, consolidated)
         _validate_group_filter(group, group_filter)
+        drop_variables = _drop_variables_list(drop_variables)
         # Lazy-imported so plugin discovery (which only needs the entrypoint
         # class object) doesn't pay the cdylib load cost.
         from rustytree._rustytree import open_datatree as _rust_open
@@ -698,6 +716,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         indexes after the merge."""
         _check_zarr_v3_only(zarr_format, consolidated)
         _validate_group_filter(group, group_filter)
+        drop_variables = _drop_variables_list(drop_variables)
         # `open_dataset` returns one Dataset, so for literal-path opens
         # (`group=None`/`"/"` or any exact path) we ask the Rust walk to
         # skip recursion past `group` — the descendants would be discarded
