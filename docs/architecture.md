@@ -419,8 +419,9 @@ key lookup.
 
 ## Performance
 
-Headline measurements against `s3://nexrad-arco/KLOT` (anonymous,
-107-node radar DataTree) via the public-API entrypoint
+Headline measurements against `s3://nexrad-arco/KLOT` (anonymous
+radar DataTree; measured when the tree had 107 nodes, and the store
+keeps growing: 185 nodes as of 2026-11-29) via the public-API entrypoint
 `xr.open_datatree(session.store, engine="rustytree", ...)`. Cold-
 cache from a US-East home connection unless noted. To reproduce an
 open timing, run `benchmarks/open_store.py` (see `benchmarks/README.md`);
@@ -428,7 +429,7 @@ set `RUSTYTREE_TIMING=1` for the per-span breakdown.
 
 | Workload | `engine="rustytree"` | `engine="zarr"` | Speedup |
 | --- | --- | --- | --- |
-| Full tree (107 nodes) | ~2.0 s | ~50 s | **~25×** |
+| Full tree (107 nodes when measured) | ~2.0 s | ~50 s | **~25×** |
 | Glob `/*/sweep_0` (15 matched) | ~1.4 s | n/a* | — |
 | Single-Dataset `open_dataset(group="/VCP-12/sweep_0")` | ~1.3 s | n/a* | — |
 
@@ -440,10 +441,10 @@ that would otherwise be required.
 The S3 win has multiple stacked drivers, each shipped as its own PR
 (see `CHANGELOG.md`):
 
-- **Cross-group parallelism** ([#12]): xarray opens 107 groups
-  sequentially through `IcechunkStore`'s `SyncMixin`, paying ~470 ms
-  per group. The recursive walk fans them out through one tokio
-  runtime with `try_join_all` and a 32-permit semaphore.
+- **Cross-group parallelism** ([#12]): xarray opens the groups (107
+  when measured) sequentially through `IcechunkStore`'s `SyncMixin`,
+  paying ~470 ms per group. The recursive walk fans them out through
+  one tokio runtime with `try_join_all` and a 32-permit semaphore.
 - **Probe pipelining** ([#13]): the icechunk-vs-vanilla auto-detect
   HEAD on `<prefix>/repo` races alongside `Repository::open` rather
   than running before it.

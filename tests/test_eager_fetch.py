@@ -1,22 +1,38 @@
 """Phase C eager-fetch correctness.
 
-The Rust walk's Phase C identifies "decoder-trigger" vars (1-D
-self-named dim coords + CF time-likes) and pre-fetches their full
-contents in parallel during the open. The Python entrypoint uses the
-resident numpy data directly so xarray's per-node CF decoders and
-Index construction don't trigger lazy chunk reads through our backend.
+The Rust walk's Phase C (`src/walk.rs::should_eager_fetch`) picks the
+vars that xarray's per-node CF decoders and Index construction read
+anyway and pre-fetches their full contents in parallel during the
+open. The Python entrypoint uses the resident numpy data directly so
+those reads don't go through our lazy backend. Pre-fetched today,
+within the element caps:
+
+  - 1-D self-named numeric coords (`var.dims == [var.name]`), up to
+    1 M elements. `eager_coords=False` leaves them lazy.
+  - `object`-dtype (vlen `string`) scalars and self-named coords, up
+    to 4096 elements, on either `eager_coords` setting.
+
+CF time-likes (`units` containing `" since "`) stay lazy: their
+datetime dtype is inferred from metadata alone
+(`python/rustytree/backend.py::_metadata_only_datetime_dtype`), so
+decoding them reads no chunks.
 
 These tests exercise the predicate boundaries:
 
-  - 1-D self-named coords are present as `"data"` on the var dict.
-  - CF time-like vars (`units` containing `" since "`) are present
-    even when not 1-D self-named.
+  - 1-D self-named coords are present as `"data"` on the var dict,
+    holding the raw on-disk values.
+  - CF time-like vars that are not self-named are absent (lazy).
   - 2-D ordinary data variables are absent (lazy fallback).
   - Variables larger than the 1 M-element cap are absent (lazy
-    fallback) regardless of coord/time shape.
+    fallback).
   - End-to-end: opening a tree with time vars triggers zero calls
-    through `RustyBackendArray._raw_indexing_method` for the time vars
-    under `decode_times=True`.
+    through `RustyBackendArray._raw_indexing_method` for the
+    self-named coord (pre-fetched) or the time var (its dtype comes
+    from metadata).
+  - `eager_coords=False` drops `"data"` only from numeric self-named
+    coords, on both walkers: `object`-dtype scalars and coords keep
+    it, fixed-width (`<U`) coords carry it on neither setting, and a
+    lazy coord still reads the right values through its handle.
 """
 
 from __future__ import annotations
@@ -52,7 +68,7 @@ def time_zarr_store(tmp_path: Path) -> Path:
     x = root.create_array("x", shape=(4,), dtype="float64", chunks=(4,), dimension_names=("x",))
     x[:] = np.array([0.0, 1.0, 2.0, 3.0])
 
-    # CF time-like, not self-named. Triggers eager fetch via units arm.
+    # CF time-like, not self-named. Stays lazy: its dtype comes from metadata.
     t = root.create_array("time", shape=(3,), dtype="int64", chunks=(3,), dimension_names=("m",))
     t[:] = np.array([100, 200, 300])
     t.attrs["units"] = "seconds since 2020-01-01"
@@ -143,17 +159,18 @@ def test_oversized_coord_stays_lazy(tmp_path: Path) -> None:
 def test_engine_rustytree_does_not_trigger_reads_for_eager_vars(
     time_zarr_store: Path, track_raw_indexing_calls: list[tuple]
 ) -> None:
-    """End-to-end: with eager-fetch in place, opening via
-    `engine="rustytree"` must NOT route the eager-fetched vars through
-    the lazy backend. We track which `RustyBackendArray` instances saw
-    a `_raw_indexing_method` call and check the eager vars (`x`,
-    `time`) are absent. Lazy vars (`grid`) may or may not get touched
-    by xarray internals — we don't pin that.
+    """End-to-end: opening via `engine="rustytree"` must NOT read `x`
+    or `time` through the lazy backend. We track which
+    `RustyBackendArray` instances saw a `_raw_indexing_method` call and
+    check that `x` (pre-fetched) and `time` (lazy, but its datetime
+    dtype comes from metadata, so decoding reads no chunks) saw zero
+    calls. Lazy vars (`grid`) may or may not get touched by xarray
+    internals — we don't pin that.
     """
     dt = xr.open_datatree(str(time_zarr_store), engine="rustytree")
 
-    # Eager-fetch should have produced numpy data inline; both `x` and
-    # `time` decode without any backend call.
+    # `x` was pre-fetched as numpy data inline; `time` decodes from
+    # metadata alone. Neither needs a backend call.
     np.testing.assert_array_equal(dt["x"].values, np.array([0.0, 1.0, 2.0, 3.0]))
     assert "time" in dt.dataset.coords or "time" in dt.dataset.data_vars
 

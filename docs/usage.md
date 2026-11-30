@@ -430,10 +430,10 @@ so the guidance is icechunk's own:
 
 | Credentials | Secret in the task graph? | Remote cluster? |
 |---|---|---|
-| `s3_from_env_credentials()` / `from_env=True` | no — each worker reads its own env / instance role | ✅ recommended |
-| `s3_refreshable_credentials(fn)` | no — the picklable `fn` runs on each worker | ✅ |
-| `s3_anonymous_credentials()` | no — public store | ✅ |
-| `s3_static_credentials(key, secret)` | **yes — the secret is embedded** | ❌ avoid |
+| `s3_from_env_credentials()` / `from_env=True` | no — each worker reads its own env / instance role | yes (recommended) |
+| `s3_refreshable_credentials(fn)` | no — the picklable `fn` runs on each worker | yes |
+| `s3_anonymous_credentials()` | no — public store | yes |
+| `s3_static_credentials(key, secret)` | **yes — the secret is embedded** | no (avoid) |
 
 For a remote cluster, open the session with `from_env` (and make sure the
 workers have credentials — forwarded env vars, an instance role, or a
@@ -479,7 +479,8 @@ The win profile depends on backend and workload:
 - **icechunk on S3**: dominant win on metadata. icechunk's snapshot
   is fetched once and parsed in Rust; the per-group Python `SyncMixin`
   + GIL ping-pong of `engine="zarr"` is gone. Headline KLOT
-  cold-cache: full tree (107 nodes) ≈ 2 s; glob `/*/sweep_0`
+  cold-cache: full tree (107 nodes when measured; the store keeps
+  growing, 185 nodes as of 2026-11-29) ≈ 2 s; glob `/*/sweep_0`
   (15 nodes) ≈ 1.4 s. `engine="zarr"` on the same workload is ~50 s.
 
 - **vanilla Zarr v3 on object storage**: discovery walk runs
