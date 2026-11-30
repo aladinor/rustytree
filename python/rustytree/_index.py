@@ -194,7 +194,7 @@ def _reads_cftime(var: Variable) -> bool:
         including ``decode_times=False``.
     """
     units = var.encoding.get("units")
-    return var.dtype == np.dtype(object) and isinstance(units, str) and " since " in units
+    return var.dtype == np.dtype(object) and isinstance(units, str) and "since" in units
 
 
 def _to_index(values: Any) -> pd.Index:
@@ -860,6 +860,10 @@ class LazyIndex(Index):
         equal index and one result wins. That costs a duplicate build, not a
         wrong answer, and keeps the object picklable.
 
+        An empty selection of a coordinate that is not read yet has no label
+        to read: its index is built from the predicted empty labels and not
+        kept, so that once the coordinate is read it is built from the read.
+
         Returns
         -------
         PandasIndex
@@ -871,7 +875,10 @@ class LazyIndex(Index):
                 # Read first: `from_variables` takes the variable's dtype
                 # before it reads, and the dtype is the read's once read.
                 _ = data.array
-            self._real = PandasIndex.from_variables({self._name: self._variable}, options={})
+            real = PandasIndex.from_variables({self._name: self._variable}, options={})
+            if isinstance(data, _LazyIndexingAdapter) and not data._labels.loaded:
+                return real  # the prediction, for an empty selection
+            self._real = real
         return self._real
 
     # -- operations that do not read the coordinate (but see `isel`, `rename`) --

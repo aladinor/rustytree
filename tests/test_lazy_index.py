@@ -1134,15 +1134,21 @@ def test_empty_selection_taken_before_the_read_follows_the_read(
     track_raw_indexing_calls.clear()
     empty = ds.isel(x=slice(2, 2))
     stepped_empty = ds.isel(x=slice(None, None, -1)).isel(x=[])
+    grid_empty = ds.isel(x=xr.Variable(("a", "b"), np.zeros((0, 2), dtype=int)))
 
-    # Before the read: the prediction, and nothing is read.
+    # Before the read: the prediction, also for an index built then, and
+    # nothing is read.
     predicted = str(empty["x"].dtype)
     assert predicted != str(default["x"].dtype)
     assert empty["x"].values.tolist() == []
+    assert str(empty.indexes["x"].dtype) == predicted
     assert str(stepped_empty["x"].dtype) == predicted
+    assert str(grid_empty["x"].values.dtype) == predicted
     assert track_raw_indexing_calls == []
 
     _ = ds["x"].values  # the read
+    assert str(grid_empty["x"].dtype) == str(default["x"].dtype)
+    assert str(grid_empty["x"].values.dtype) == str(default["x"].dtype)
     for obj in (empty, stepped_empty):
         assert str(obj["x"].dtype) == str(default["x"].dtype)
         assert str(obj["x"].values.dtype) == str(default["x"].values.dtype)
@@ -2194,9 +2200,10 @@ def test_every_positional_key_matches_a_default_open(tmp_path: Path, kind: str, 
     if kind in _PREDICTED_KINDS:
         # Before the read the coordinate and its selections report the
         # prediction: compare what the read decides. Leave out the empty
-        # selections, whose index this outcome builds before the read, from
-        # the prediction (`test_empty_selection_taken_before_the_read_follows_the_read`
-        # pins what such a selection reports after the read).
+        # selections: nothing in their outcome reads the coordinate, so all of
+        # it is the prediction here
+        # (`test_empty_selection_taken_before_the_read_follows_the_read` pins
+        # what such a selection reports after the read).
         for outcome in outcomes.values():
             for where in ("/", "child"):
                 _, selected = outcome.pop(("unread", where))
