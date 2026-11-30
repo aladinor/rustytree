@@ -7,9 +7,13 @@ usually selects on one or two coordinates.
 
 With ``lazy_indexes=True`` the backend attaches a `LazyIndex` to each
 dimension coordinate instead. The first operation that needs real labels
-(`.sel`, alignment, concat, `ds.indexes`, ``.values``) reads the coordinate
-once and builds the `PandasIndex` it stands for, which serves every later
-call. Positional selection (`.isel` with a slice of any step, an integer, an
+(`.sel`, alignment, concat, `ds.indexes`, ``.values``, or using the labels
+of a selection) reads the coordinate, once. The `PandasIndex` the
+`LazyIndex` stands for is built from that read when an index operation
+first needs it (`.sel`, alignment, concat, `ds.indexes`:
+`LazyIndex.materialize`), and serves every later call; ``loaded`` says
+whether it was built, not whether the coordinate was read, so it stays
+False after ``.values`` alone. Positional selection (`.isel` with a slice of any step, an integer, an
 integer array or a multi-dimensional key), `copy`, `chunk`, pickling and
 `repr` never read, except a dask (or other non-numpy) array indexer, which
 reads the coordinate at the selection and indexes it in memory, as a default

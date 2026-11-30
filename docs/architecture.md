@@ -313,9 +313,10 @@ its data object. Four small classes in `_index.py` do this:
   It holds an adapter over the coordinate's holder and the positions; when
   used it reads the whole coordinate (the shared read) and takes the labels
   with the base class's selection, as a default open does, so it has a
-  default open's values and dtype. It sits under `CopyOnWriteArray` and,
-  unless it selects nothing, `MemoryCachedArray`, as xarray wraps a lazy
-  backend variable; one that selects nothing is not cached, so it reports
+  default open's values and dtype, and keeps them (read labels never
+  change), so its `dtype`, `nbytes` and repr select them once. It sits
+  under `CopyOnWriteArray` and, unless it selects nothing,
+  `MemoryCachedArray`, as xarray wraps a lazy backend variable; one that selects nothing is not cached, so it reports
   the prediction until the read and the read's dtype after it.
 - `_LazyIndexVariable` is an `IndexVariable` whose `load` and `load_async`
   perform the shared read. `IndexVariable.load` is a no-op, because an
@@ -358,10 +359,14 @@ CF decoding's move of a decoded time's `units` into `encoding`, which
 selection used before the read is a plain `pandas.Index`; nothing raises).
 
 `LazyIndex` holds the variable and builds `PandasIndex.from_variables`
-on first need (`materialize()`, which reads the labels first because
+when an index operation first needs it (`materialize()`, which reads the
+labels first, or reuses the shared read, because
 `from_variables` takes the variable's dtype before it reads; unlocked so
 the object stays picklable; a race costs a duplicate read, not a wrong
-answer). The index of an empty selection of an unread coordinate is built
+answer). Reading the labels alone (`.values`, or using a selection's
+labels) performs the shared read without building the index, so `loaded`
+reports whether the index was built, not whether the coordinate was read.
+The index of an empty selection of an unread coordinate is built
 from the predicted empty labels and not kept, so after the read it is built
 from the read. `create_variables`
 (a new `_LazyIndexVariable` over the same `_LazyLabels` on each call,

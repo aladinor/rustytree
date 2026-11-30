@@ -145,10 +145,15 @@ ds.xindexes["azimuth"]                   # <LazyIndex 'azimuth' (not loaded)>
 ds.sel(azimuth=90.0, method="nearest")   # reads azimuth, once
 ```
 
-Each dimension coordinate gets a `rustytree.LazyIndex`. It reads its
-coordinate the first time an operation needs real labels (`.sel`,
-alignment, `concat`, `ds.indexes`, `ds["x"].values`), builds the
-`PandasIndex` it stands for and reuses it from then on. Opening, `repr`
+Each dimension coordinate gets a `rustytree.LazyIndex`. The coordinate is
+read, once, the first time an operation needs real labels (`.sel`,
+alignment, `concat`, `ds.indexes`, `ds["x"].values`, or using the labels of
+a selection of it). The `PandasIndex` the `LazyIndex` stands for is built
+from that read when an index operation first needs it (`.sel`, alignment,
+`concat`, `ds.indexes`; `LazyIndex.materialize()`), and reused from then
+on. So `LazyIndex.loaded` says whether that index was built, not whether
+the coordinate was read: after `ds["x"].values` alone it is still `False`,
+and building the index later reads nothing more. Opening, `repr`
 (text and HTML), `sizes`, `nbytes`, `.isel` (except a dask indexer, below),
 `copy` (shallow and deep), `chunk()`, `open_dataset(chunks={})`, pickling
 and renames that leave the coordinate alone read nothing. The coordinate

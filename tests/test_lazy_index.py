@@ -346,6 +346,21 @@ def test_repeated_sel_reads_no_further_coordinate(
     assert len(track_raw_indexing_calls) == reads
 
 
+def test_reading_the_values_reads_the_coordinate_but_builds_no_index(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    # `loaded` says whether the index was built, not whether the coordinate was
+    # read (docs/usage.md, *Lazy indexes*).
+    ds = _open_lazy(multilevel_zarr_store)["volume_a"].to_dataset()
+    ds["x"].values
+    assert _reads(track_raw_indexing_calls, X_SHAPE) == [(X_SHAPE, np.dtype("float64"))]
+    assert not ds.xindexes["x"].loaded
+
+    ds.sel(x=2.0)  # builds the index from that read
+    assert ds.xindexes["x"].loaded
+    assert len(_reads(track_raw_indexing_calls, X_SHAPE)) == 1
+
+
 # -- AC 4: isel slices the labels and keeps or drops the index ------------------
 
 
