@@ -7,7 +7,7 @@
 //! resulting `Array` is then handed out wrapped in a `ZarrsArrayHandle`
 //! so xarray can call back through `read_subset` whenever it needs data.
 //!
-//! `read_subset` runs `runtime.block_on(array.async_retrieve_array_subset::<Vec<T>>(...))`
+//! `read_subset` runs `runtime.block_on(read_selection::<T>(&array, &ranges))`
 //! with the GIL released (`Python::detach`) so concurrent loads from a
 //! Python thread pool overlap on the network rather than serialising
 //! through the GIL.
@@ -21,7 +21,7 @@ use pyo3::exceptions::{PyIndexError, PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString, PyTuple};
 use tokio::runtime::Handle;
-use zarrs::array::{Array, ArraySubset, DataType, data_type};
+use zarrs::array::{Array, ArrayError, ArraySubset, DataType, FromArrayBytes, data_type};
 use zarrs::plugin::ExtensionName;
 use zarrs_storage::AsyncReadableListableStorageTraits;
 
@@ -70,11 +70,7 @@ impl ZarrsArrayHandle {
     fn read_string_subset<'py>(
         &self,
         py: Python<'py>,
-        subset: &ArraySubset,
-        is_empty: bool,
-        aligned_shape: &[u64],
-        offsets: &[u64],
-        request_shape: &[u64],
+        ranges: &[(u64, u64)],
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let dtype = self.array.data_type();
         let is_string = dtype.is::<data_type::StringDataType>();
@@ -82,43 +78,109 @@ impl ZarrsArrayHandle {
         if !is_string && !is_utf32 {
             return Ok(None);
         }
-        let strings: Vec<String> = if is_empty {
-            Vec::new()
-        } else {
-            let array = self.array.clone();
-            let runtime = self.runtime.clone();
-            py.detach(|| -> PyResult<Vec<String>> {
-                let read_err = |err| PyValueError::new_err(format!("zarrs read failed: {err}"));
-                if is_string {
-                    runtime
-                        .block_on(array.async_retrieve_array_subset::<Vec<String>>(subset))
-                        .map_err(read_err)
-                } else {
-                    // zarrs decodes `fixed_length_utf32` into one `Vec<char>`
-                    // per element (trailing U+0000 padding trimmed). Known
-                    // limitation: Rust `char` can't hold lone surrogate code
-                    // points (U+D800–U+DFFF), so zarrs drops them — unlike numpy
-                    // `<U`, which keeps the raw bytes. That diverges from
-                    // `engine="zarr"` only for malformed Unicode; valid content
-                    // round-trips exactly (see `test_utf32_lone_surrogate_dropped`).
-                    let rows: Vec<Vec<char>> = runtime
-                        .block_on(array.async_retrieve_array_subset::<Vec<Vec<char>>>(subset))
-                        .map_err(read_err)?;
-                    Ok(rows
-                        .into_iter()
-                        .map(|chars| chars.into_iter().collect())
-                        .collect())
-                }
-            })?
-        };
-        Ok(Some(strings_to_object_pyarray(
-            py,
-            strings,
-            aligned_shape,
-            offsets,
-            request_shape,
-        )?))
+        let array = self.array.clone();
+        let runtime = self.runtime.clone();
+        let strings = py.detach(|| -> PyResult<Vec<String>> {
+            if is_string {
+                runtime
+                    .block_on(read_selection::<String>(&array, ranges))
+                    .map_err(|err| read_failed(&err))
+            } else {
+                // zarrs decodes `fixed_length_utf32` into one `Vec<char>`
+                // per element (trailing U+0000 padding trimmed). Known
+                // limitation: Rust `char` can't hold lone surrogate code
+                // points (U+D800–U+DFFF), so zarrs drops them — unlike numpy
+                // `<U`, which keeps the raw bytes. That diverges from
+                // `engine="zarr"` only for malformed Unicode; valid content
+                // round-trips exactly (see `test_utf32_lone_surrogate_dropped`).
+                let rows: Vec<Vec<char>> = runtime
+                    .block_on(read_selection::<Vec<char>>(&array, ranges))
+                    .map_err(|err| read_failed(&err))?;
+                Ok(rows
+                    .into_iter()
+                    .map(|chars| chars.into_iter().collect())
+                    .collect())
+            }
+        })?;
+        Ok(Some(strings_to_pyobject_array(py, &strings)?))
     }
+}
+
+/// The `PyErr` for a failed chunk read in `read_subset`.
+fn read_failed(err: &ArrayError) -> PyErr {
+    PyValueError::new_err(format!("zarrs read failed: {err}"))
+}
+
+/// Read the hyperrectangle `ranges` of `array` as a flat row-major `Vec`.
+///
+/// `ranges` must already be validated: one `(start, stop)` per dimension with
+/// `start <= stop <= shape[i]`. An empty selection (`start == stop` on any
+/// axis, e.g. `isel(time=slice(1, 1))`) returns no elements without touching
+/// the store; a 0-D array (no ranges) reads its one element.
+///
+/// The read is made by chunk index: `async_retrieve_chunks` over exactly the
+/// chunks the selection touches, then [`slice_nd`] cuts the selection out of
+/// the decoded block. zarrs answers a read of whole chunks through its
+/// `async_retrieve_chunk_*` paths, which fall back to the array's
+/// `fill_value` when a chunk was never written. Any read of only part of a
+/// chunk goes through `AsyncStoragePartialDecoder` instead, which has no such
+/// fallback: on icechunk, whose partial reads report a missing chunk as
+/// `ChunkNotFound`, it raises where `engine="zarr"` returns the fill value
+/// (issue #66). An earlier version expanded the request to chunk boundaries
+/// but clamped them to the array shape, so the last chunk of a dimension that
+/// is not a multiple of its chunk length was still read in part. The block
+/// zarrs returns here is the chunks' full extent, past the array edge where
+/// the last chunk is ragged; [`slice_nd`] (or a truncation, see below) drops
+/// that padding.
+///
+/// This reads the same chunks the selection touches, no more, and reads each
+/// whole, which over-fetches when a selection is much smaller than a chunk
+/// (as the clamped read already did away from the array edge). A compressed
+/// chunk is fetched whole either way; for an uncompressed or sharded chunk
+/// at a ragged edge it fetches the whole stored chunk where a partial read
+/// fetched only the in-bounds part. A read that reaches the end of a ragged
+/// axis other than the first is now sliced out of the padded block by
+/// [`slice_nd`], a copy the clamped read did not need.
+pub(crate) async fn read_selection<E>(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    ranges: &[(u64, u64)],
+) -> Result<Vec<E>, ArrayError>
+where
+    E: Clone,
+    Vec<E>: FromArrayBytes,
+{
+    let request_ranges: Vec<std::ops::Range<u64>> = ranges.iter().map(|&(s, e)| s..e).collect();
+    let request = ArraySubset::new_with_ranges(&request_ranges);
+    if request.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chunks = array
+        .chunks_in_array_subset(&request)?
+        .ok_or_else(|| ArrayError::InvalidArraySubset(request.clone(), array.shape().to_vec()))?;
+    let window = array.chunks_subset(&chunks)?;
+    let offsets: Vec<u64> = request
+        .start()
+        .iter()
+        .zip(window.start())
+        .map(|(r, w)| r - w)
+        .collect();
+    let mut elements: Vec<E> = array.async_retrieve_chunks(&chunks).await?;
+    // When the block extends past the selection only at the end of the first
+    // axis, the selection is the block's leading run: truncate it instead of
+    // copying it out element by element. This is the common read to the end of
+    // an array ragged only along its first axis (a whole-array read included),
+    // which the clamped read used to return without a copy.
+    if offsets.iter().all(|&o| o == 0) && request.shape().get(1..) == window.shape().get(1..) {
+        elements.truncate(request.num_elements_usize());
+        elements.shrink_to_fit();
+        return Ok(elements);
+    }
+    Ok(slice_nd(
+        elements,
+        window.shape(),
+        &offsets,
+        request.shape(),
+    ))
 }
 
 #[pymethods]
@@ -256,95 +318,32 @@ impl ZarrsArrayHandle {
             }
         }
 
-        // An empty selection (any axis with `start == stop`, e.g.
-        // `isel(time=slice(1, 1))`) has nothing to fetch. Skipping the
-        // read matters: chunk alignment below would expand it to a whole
-        // chunk and pull that off the network — a full round-trip on S3 —
-        // only to slice everything back out again.
-        let is_empty = ranges.iter().any(|(start, stop)| start == stop);
-
-        // Align the requested ranges to chunk-grid boundaries so each
-        // chunk read goes through zarrs's `async_retrieve_chunk_opt`
-        // fast path (which falls back to the array's `fill_value` when
-        // a chunk is missing from storage). The slow path
-        // `async_retrieve_chunk_subset_opt` does NOT do that fallback —
-        // it asks the storage directly via `AsyncStoragePartialDecoder`
-        // and propagates the icechunk `ChunkNotFound` error. By
-        // expanding the read to whole chunks we bypass that bug; we
-        // then slice the result down to what was actually asked for.
-        // Cost: over-fetches when the request is much smaller than a
-        // chunk, but that's usually a CF-decode peek and the over-fetch
-        // is a single chunk worth of data.
-        // Upstream: https://github.com/LDeakin/zarrs (chunk subset
-        // partial-decode bypasses fill_value fallback).
-        let chunk_shape_nz = self
-            .array
-            .chunk_shape(&vec![0; self.array.dimensionality()])
-            .map_err(|err| {
-                PyValueError::new_err(format!("zarrs: chunk_shape lookup failed: {err}"))
-            })?;
-        let chunk_shape: Vec<u64> = chunk_shape_nz.iter().map(|n| n.get()).collect();
-
-        let mut aligned_ranges: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        let mut request_offsets_in_aligned: Vec<u64> = Vec::with_capacity(ranges.len());
-        let mut request_shape: Vec<u64> = Vec::with_capacity(ranges.len());
-        let mut aligned_shape: Vec<u64> = Vec::with_capacity(ranges.len());
-        for (i, (start, stop)) in ranges.iter().enumerate() {
-            let cs = chunk_shape[i].max(1);
-            let aligned_start = (start / cs) * cs;
-            let aligned_stop_unbounded = stop.div_ceil(cs) * cs;
-            let aligned_stop = aligned_stop_unbounded.min(shape[i]);
-            aligned_ranges.push((aligned_start, aligned_stop));
-            request_offsets_in_aligned.push(start - aligned_start);
-            request_shape.push(stop - start);
-            aligned_shape.push(aligned_stop - aligned_start);
-        }
-        let aligned_std_ranges: Vec<std::ops::Range<u64>> =
-            aligned_ranges.iter().map(|(s, e)| *s..*e).collect();
-        let subset = ArraySubset::new_with_ranges(&aligned_std_ranges);
-
-        // Dispatch on dtype via the shared macro: each branch decodes
-        // into the matching primitive type and hands a 1-D `NumPy`
-        // array back to Python. The Python adapter reshapes; doing it
-        // here would force every dtype to materialise an ndarray crate
-        // type, which costs an extra dependency for no benefit.
         // String-like dtypes (`string`, `fixed_length_utf32`) are handled ahead
         // of the numeric `for_each_supported_dtype!` macro (which is shared with
         // the eager-fetch path and stays numeric-only).
-        if let Some(result) = self.read_string_subset(
-            py,
-            &subset,
-            is_empty,
-            &aligned_shape,
-            &request_offsets_in_aligned,
-            &request_shape,
-        )? {
+        if let Some(result) = self.read_string_subset(py, &ranges)? {
             return Ok(result);
         }
 
         let array = self.array.clone();
         let runtime = self.runtime.clone();
 
+        // Dispatch on dtype via the shared macro: each branch decodes
+        // into the matching primitive type and hands a 1-D `NumPy`
+        // array back to Python. The Python adapter reshapes; doing it
+        // here would force every dtype to materialise an ndarray crate
+        // type, which costs an extra dependency for no benefit.
         for_each_supported_dtype!(self.array.data_type(), T => {
-            // The empty case skips the read but still flows through this
-            // one dispatch, so the returned array carries the same dtype
-            // a non-empty read would, from a single code path.
-            let elements: Vec<T> = if is_empty {
-                Vec::new()
-            } else {
-                py.detach(|| -> PyResult<Vec<T>> {
-                    runtime
-                        .block_on(array.async_retrieve_array_subset::<Vec<T>>(&subset))
-                        .map_err(|err| PyValueError::new_err(format!("zarrs read failed: {err}")))
-                })?
-            };
-            let sliced = slice_nd(
-                elements,
-                &aligned_shape,
-                &request_offsets_in_aligned,
-                &request_shape,
-            );
-            PyArray1::from_vec(py, sliced).into_bound_py_any(py)
+            // An empty selection reads nothing (`read_selection` returns
+            // before the store) but still flows through this one dispatch,
+            // so the returned array carries the same dtype a non-empty read
+            // would, from a single code path.
+            let elements: Vec<T> = py.detach(|| -> PyResult<Vec<T>> {
+                runtime
+                    .block_on(read_selection::<T>(&array, &ranges))
+                    .map_err(|err| read_failed(&err))
+            })?;
+            PyArray1::from_vec(py, elements).into_bound_py_any(py)
         }, other => {
             // The store's own spelling — see `zarrs_dtype_zarr_name`.
             let name = zarrs_dtype_zarr_name(other);
@@ -435,29 +434,9 @@ fn slice_nd<T: Clone>(
     out
 }
 
-/// Slice a flat `Vec<String>` down to the requested hyperrectangle and hand it
-/// back as a 1-D numpy `object` array of `PyString`s.
-///
-/// Both string-like dtypes (`string`, `fixed_length_utf32`) funnel through
-/// here: the `numpy` crate can only build `object` arrays, so the Python
-/// adapter (`RustyBackendArray`) reshapes and casts the result to the declared
-/// `StringDType` / `<U…` dtype.
-fn strings_to_object_pyarray<'py>(
-    py: Python<'py>,
-    strings: Vec<String>,
-    aligned_shape: &[u64],
-    offsets: &[u64],
-    request_shape: &[u64],
-) -> PyResult<Bound<'py, PyAny>> {
-    let sliced = slice_nd(strings, aligned_shape, offsets, request_shape);
-    strings_to_pyobject_array(py, &sliced)
-}
-
 /// Build a flat 1-D numpy `object` array of `PyString`s from a string slice.
-/// Shared tail of [`strings_to_object_pyarray`] (the lazy, possibly-sliced
-/// read path) and Phase C's eager-fetch path (`lib.rs::eager_to_pyarray`,
-/// which reads the whole array and reshapes separately, so needs no slicing
-/// here).
+/// Shared tail of [`ZarrsArrayHandle::read_string_subset`] (the lazy read
+/// path) and Phase C's eager-fetch path (`lib.rs::eager_to_pyarray`).
 pub(crate) fn strings_to_pyobject_array<'py>(
     py: Python<'py>,
     strings: &[String],
@@ -743,6 +722,241 @@ mod tests {
         // complex64 is nameable but not readable — it must reach the
         // fallback arm, not silently pick a primitive.
         assert_eq!(primitive_for(&data_type::complex64()), "unsupported");
+    }
+
+    /// `read_selection` over arrays whose chunks are not all written (#66).
+    ///
+    /// Every array here is the issue's layout: shape 7x5, chunks 3x2, so the
+    /// chunk grid is 3x3 and ragged along both axes (the last chunk row
+    /// holds one array row, the last chunk column one array column).
+    mod unwritten_chunks {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use icechunk::Repository;
+        use icechunk::storage::new_local_filesystem_storage;
+        use zarrs::array::{Array, ArrayMetadata};
+        use zarrs_icechunk::AsyncIcechunkStore;
+        use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
+        use zarrs_storage::store::AsyncMemoryStore;
+        use zarrs_storage::{
+            AsyncReadableListableStorageTraits, AsyncReadableWritableListableStorageTraits,
+            AsyncWritableStorageTraits, StoreKey,
+        };
+
+        use super::super::read_selection;
+
+        const SHAPE: [usize; 2] = [7, 5];
+        const CHUNK: [usize; 2] = [3, 2];
+
+        /// The chunks written, by chunk index: one interior-corner chunk and
+        /// the ragged corner chunk, so both a written and an unwritten edge
+        /// chunk are read. Chunk `(c0, c1)` holds `100 * c0 + 10 * c1 + k`
+        /// at its `k`-th element (row-major over the full chunk shape).
+        const WRITTEN: [[u64; 2]; 2] = [[0, 0], [2, 2]];
+
+        /// Selections as `(start, stop)` per axis. Each touches at least one
+        /// unwritten chunk on the ragged edge, except the first.
+        const SELECTIONS: [[(u64, u64); 2]; 8] = [
+            [(0, 3), (0, 2)], // exactly the written chunk (0, 0)
+            [(0, 7), (0, 5)], // the whole array
+            [(0, 3), (4, 5)], // the issue's failing chunk, `dbz/c/0/2`
+            [(6, 7), (0, 5)], // the ragged last row, across three chunks
+            [(1, 2), (0, 5)], // one row, written and unwritten chunks
+            [(3, 6), (2, 4)], // the interior unwritten chunk (1, 1)
+            [(2, 7), (1, 5)], // part of all nine chunks
+            [(6, 7), (4, 5)], // the written ragged corner, one element
+        ];
+
+        fn metadata() -> ArrayMetadata {
+            serde_json::from_str(
+                r#"{"zarr_format": 3, "node_type": "array", "shape": [7, 5],
+                    "data_type": "float64",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3, 2]}},
+                    "chunk_key_encoding": {"name": "default"},
+                    "fill_value": "NaN",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+            )
+            .expect("valid array metadata")
+        }
+
+        #[expect(clippy::cast_precision_loss, reason = "small test indices")]
+        fn chunk_values(chunk: [u64; 2]) -> Vec<f64> {
+            let base = 100 * chunk[0] + 10 * chunk[1];
+            (0..CHUNK[0] * CHUNK[1])
+                .map(|k| (base + k as u64) as f64)
+                .collect()
+        }
+
+        /// The whole array as `engine="zarr"` reads it: written chunks'
+        /// values, `NaN` (the fill value) everywhere else.
+        fn expected_full() -> Vec<f64> {
+            let mut full = vec![f64::NAN; SHAPE[0] * SHAPE[1]];
+            for chunk in WRITTEN {
+                let values = chunk_values(chunk);
+                for (k, value) in values.into_iter().enumerate() {
+                    let row = usize::try_from(chunk[0]).expect("fits") * CHUNK[0] + k / CHUNK[1];
+                    let col = usize::try_from(chunk[1]).expect("fits") * CHUNK[1] + k % CHUNK[1];
+                    if row < SHAPE[0] && col < SHAPE[1] {
+                        full[row * SHAPE[1] + col] = value;
+                    }
+                }
+            }
+            full
+        }
+
+        fn expected(selection: [(u64, u64); 2]) -> Vec<f64> {
+            let full = expected_full();
+            let [(r0, r1), (c0, c1)] = selection.map(|(a, b)| {
+                (
+                    usize::try_from(a).expect("fits"),
+                    usize::try_from(b).expect("fits"),
+                )
+            });
+            (r0..r1)
+                .flat_map(|r| (c0..c1).map(move |c| (r, c)))
+                .map(|(r, c)| full[r * SHAPE[1] + c])
+                .collect()
+        }
+
+        /// Bitwise equality, so `NaN` matches `NaN`.
+        fn assert_same(actual: &[f64], expected: &[f64], what: &str) {
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(actual),
+                bits(expected),
+                "{what}: {actual:?} != {expected:?}"
+            );
+        }
+
+        /// Write the group and array metadata and the `WRITTEN` chunks.
+        async fn populate(store: Arc<dyn AsyncReadableWritableListableStorageTraits>) {
+            store
+                .set(
+                    &StoreKey::new("zarr.json").expect("valid key"),
+                    r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#.into(),
+                )
+                .await
+                .expect("store root group");
+            let array = Array::new_with_metadata(store, "/dbz", metadata()).expect("create array");
+            array
+                .async_store_metadata()
+                .await
+                .expect("store array metadata");
+            for chunk in WRITTEN {
+                array
+                    .async_store_chunk(&chunk, chunk_values(chunk))
+                    .await
+                    .expect("store chunk");
+            }
+        }
+
+        async fn open(
+            store: Arc<dyn AsyncReadableListableStorageTraits>,
+        ) -> Array<dyn AsyncReadableListableStorageTraits> {
+            Array::async_open(store, "/dbz").await.expect("open array")
+        }
+
+        fn temp_dir(name: &str) -> PathBuf {
+            let tmp = std::env::temp_dir().join(format!("rustytree-unwritten-chunks-{name}"));
+            let _ = std::fs::remove_dir_all(&tmp);
+            tmp
+        }
+
+        /// The issue: icechunk reports a missing chunk read in part as
+        /// `ChunkNotFound`, so every selection touching an unwritten ragged
+        /// edge chunk raised. Each must read the fill value instead.
+        #[test]
+        fn icechunk_reads_unwritten_chunks_as_fill_value() {
+            let tmp = temp_dir("icechunk");
+            crate::runtime::handle().block_on(async {
+                let storage = new_local_filesystem_storage(&tmp)
+                    .await
+                    .expect("create local storage");
+                let repo = Repository::create(storage)
+                    .execute()
+                    .await
+                    .expect("create repository");
+                let session = repo
+                    .writable_session("main")
+                    .await
+                    .expect("writable session");
+                let store = Arc::new(AsyncIcechunkStore::new(session));
+                populate(store.clone()).await;
+                let array = open(store).await;
+                for selection in SELECTIONS {
+                    let actual = read_selection::<f64>(&array, &selection)
+                        .await
+                        .unwrap_or_else(|err| panic!("{selection:?}: {err}"));
+                    assert_same(&actual, &expected(selection), &format!("{selection:?}"));
+                }
+            });
+            std::fs::remove_dir_all(&tmp).expect("cleanup");
+        }
+
+        /// The read is made by chunk index, so it must fetch exactly the
+        /// chunks the selection touches: one store request per chunk (an
+        /// unwritten chunk is a request that finds nothing), and none for an
+        /// empty selection.
+        #[test]
+        fn reads_only_the_chunks_the_selection_touches() {
+            crate::runtime::handle().block_on(async {
+                let store = Arc::new(PerformanceMetricsStorageAdapter::new(Arc::new(
+                    AsyncMemoryStore::new(),
+                )));
+                populate(store.clone()).await;
+                let array = open(store.clone()).await;
+                for (selection, chunks_touched) in
+                    SELECTIONS.into_iter().zip([1, 9, 1, 3, 3, 1, 9, 1])
+                {
+                    store.reset();
+                    let actual = read_selection::<f64>(&array, &selection)
+                        .await
+                        .expect("read");
+                    assert_same(&actual, &expected(selection), &format!("{selection:?}"));
+                    assert_eq!(store.reads(), chunks_touched, "{selection:?}");
+                }
+                store.reset();
+                let empty = read_selection::<f64>(&array, &[(2, 2), (0, 5)])
+                    .await
+                    .expect("read");
+                assert!(empty.is_empty());
+                assert_eq!(
+                    store.reads(),
+                    0,
+                    "an empty selection must not reach the store"
+                );
+            });
+        }
+
+        /// A 0-D array has no ranges and one element; unwritten, it reads as
+        /// its fill value.
+        #[test]
+        fn zero_d_unwritten_reads_its_fill_value() {
+            crate::runtime::handle().block_on(async {
+                let store = Arc::new(AsyncMemoryStore::new());
+                let metadata: ArrayMetadata = serde_json::from_str(
+                    r#"{"zarr_format": 3, "node_type": "array", "shape": [],
+                        "data_type": "int32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                        "chunk_key_encoding": {"name": "default"},
+                        "fill_value": -7,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+                )
+                .expect("valid array metadata");
+                Array::new_with_metadata(store.clone(), "/s", metadata)
+                    .expect("create array")
+                    .async_store_metadata()
+                    .await
+                    .expect("store array metadata");
+                let store: Arc<dyn AsyncReadableListableStorageTraits> = store;
+                let array = Array::async_open(store, "/s").await.expect("open array");
+                assert_eq!(
+                    read_selection::<i32>(&array, &[]).await.expect("read"),
+                    vec![-7]
+                );
+            });
+        }
     }
 
     /// Pins the upstream behaviour that forced this mapper to exist. If
