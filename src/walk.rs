@@ -23,6 +23,7 @@ use icechunk::session::Session;
 use tokio::sync::{RwLock, Semaphore};
 use zarrs::array::{Array, ArrayMetadata, data_type};
 use zarrs::group::{Group, GroupCreateError, GroupMetadata};
+use zarrs::node::NodeMetadata;
 use zarrs_storage::{AsyncReadableListableStorage, AsyncReadableListableStorageTraits};
 
 use crate::array::{read_selection, zarrs_dtype_to_numpy_str, zarrs_dtype_zarr_name};
@@ -86,7 +87,24 @@ fn map_group_open_err(path: &str, ctx: &str, err: GroupCreateError) -> Rustytree
     }
 }
 
+/// Refuse a group whose metadata zarrs read from Zarr v2 keys
+/// (`.zgroup`). `Group::async_open` tries `zarr.json` first and falls back
+/// to `.zgroup` only when it is absent, and records which one it read in
+/// the metadata variant, so the check reads no key of its own.
+fn refuse_v2_group<TStorage: ?Sized>(group: &Group<TStorage>, path: &str) -> Result<()> {
+    match group.metadata() {
+        GroupMetadata::V3(_) => Ok(()),
+        GroupMetadata::V2(_) => Err(RustytreeError::ZarrV2 {
+            kind: "group",
+            path: path.to_string(),
+        }),
+    }
+}
+
 /// Open a single group and capture its metadata + that of its child arrays.
+///
+/// Raises [`RustytreeError::ZarrV2`] if the group or any of its child
+/// arrays carries Zarr v2 metadata.
 pub(crate) async fn open_single(
     store: &AsyncReadableListableStorage,
     path: &str,
@@ -94,11 +112,30 @@ pub(crate) async fn open_single(
     let group = Group::async_open(store.clone(), path)
         .await
         .map_err(|err| map_group_open_err(path, "", err))?;
+    refuse_v2_group(&group, path)?;
 
-    let array_paths = group
-        .async_child_array_paths()
+    // `async_children` is what `async_child_array_paths` calls: it reads
+    // each child's metadata to tell arrays from groups. Calling it directly
+    // keeps that metadata, so a Zarr v2 array is refused here, before
+    // `Array::async_open`, at no extra request. Child groups are skipped:
+    // the recursive walk opens (and checks) the ones it visits.
+    let children = group
+        .async_children(false)
         .await
         .map_err(|err| RustytreeError::Other(format!("failed to list arrays in {path}: {err}")))?;
+    let mut array_paths = Vec::new();
+    for child in children {
+        match child.metadata() {
+            NodeMetadata::Array(ArrayMetadata::V3(_)) => array_paths.push(child.path().clone()),
+            NodeMetadata::Array(ArrayMetadata::V2(_)) => {
+                return Err(RustytreeError::ZarrV2 {
+                    kind: "array",
+                    path: child.path().to_string(),
+                });
+            }
+            NodeMetadata::Group(_) => {}
+        }
+    }
 
     // Opening each array's metadata is independent of the others — fan out
     // with `try_join_all`. Bounded by `array_paths.len()`, so no semaphore
@@ -208,6 +245,11 @@ pub(crate) async fn walk_recursive(
 /// then fans out per-group metadata fetches via `open_single`. With
 /// `recursive=false` the discovery step is skipped: only `root_path`
 /// itself is opened.
+///
+/// Every group the walk opens and every array it lists is checked for Zarr
+/// v2 metadata, which raises [`RustytreeError::ZarrV2`] before any chunk is
+/// read. The checks inspect metadata zarrs has already read, so a v3 store
+/// costs no extra request.
 async fn walk_via_zarrs(
     store: &AsyncReadableListableStorage,
     root_path: &str,
@@ -527,6 +569,7 @@ fn discover_paths<'a>(
             let group = Group::async_open(store.clone(), &path)
                 .await
                 .map_err(|err| map_group_open_err(&path, " during walk", err))?;
+            refuse_v2_group(&group, &path)?;
 
             group.async_child_group_paths().await.map_err(|err| {
                 RustytreeError::Other(format!("failed to list child groups in {path}: {err}"))

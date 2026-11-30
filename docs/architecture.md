@@ -69,6 +69,16 @@ Detection cues:
 - **`s3://` string**: vanilla Zarr v3 only. Remote icechunk requires an explicit `Session`.
 - **GCS / Azure / HTTP**: not yet supported.
 
+Vanilla stores are Zarr v3 only, and Zarr v2 metadata the walk reaches is
+refused: when the walk opens a group or lists an array whose metadata zarrs
+read from `.zgroup` / `.zarray` (its `GroupMetadata::V2` / `ArrayMetadata::V2`
+variant), the open raises `NotImplementedError` naming the path and pointing
+to `engine="zarr"`, before any chunk is read. The check inspects metadata
+zarrs has already read, so a v3 store pays no extra request. icechunk cannot
+hold v2 metadata, so its snapshot path has no such check. A store whose root
+is a bare v2 array has no root group for the walk to open and raises
+`KeyError` instead.
+
 The cross-extension Session unwrap goes through `PySession.as_bytes()`
 (msgpack-serde) and, on a session-cache miss or with the cache bypassed,
 `icechunk::session::Session::from_bytes()`. Both

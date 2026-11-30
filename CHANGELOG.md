@@ -105,6 +105,23 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   measured on a 107-node tree (185 nodes as of 2026-11-29), and the
   credentials table in `docs/usage.md` uses words instead of emoji. No
   behaviour change.
+- `docs/usage.md` has a new section, "Dask and `chunks`" ([#114]). It
+  recommends opening without `chunks`, explains why `chunks={}` is expensive
+  at open on a store with very many small chunks along one dimension (with
+  the KLOT measurements of 2026-11-30), and gives two ways to use dask safely:
+  `.chunk()` on a selection, or `chunks={"<dim>": N}` at open. The
+  `chunks={}` example in "Distributed compute" now points to it. No behaviour
+  change.
+- Zarr v2 metadata that the walk reaches is now detected and refused
+  ([#116]). A bare Zarr v2 store (a v2 group of arrays) that used to open
+  now raises `NotImplementedError` at open, as does an
+  xarray-written v2 dataset (which used to fail with a `ValueError` about
+  conflicting `dim_0` sizes) and a v2 group or array under a v3 root once the
+  walk reaches it. The message uses the `zarr_format=2` guard's wording,
+  names the offending path and points to `engine="zarr"`. The vanilla walk
+  checks the metadata variant zarrs already read for every group it opens and
+  every array it lists, so a v3 store makes no extra request. The keyword
+  guard and the icechunk path are unchanged.
 
 ### Fixed
 
@@ -130,11 +147,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   A selection made of whole chunks inside the array is still decoded straight
   into the output. Peak memory is the selection plus the chunks being decoded
   at once, as before. The run-wise copy replaces the element-by-element
-  `slice_nd` (issue #69). For an uncompressed or sharded chunk on a ragged edge the whole
-  stored chunk is now fetched rather than its in-bounds part, and a
-  whole-array read of an array ragged along a trailing axis takes about 15 %
-  longer on a local store. Vanilla Zarr stores return the same values as
+  `slice_nd` (issue #69). For an uncompressed or sharded chunk on a ragged
+  edge the whole stored chunk is now fetched rather than its in-bounds part,
+  and a whole-array read of an array ragged along a trailing axis takes about
+  15 % longer on a local store. Vanilla Zarr stores return the same values as
   before.
+
+### Security
+
+- Bump the locked `rustls` from 0.23.45 to 0.23.46 (lockfile only), fixing
+  GHSA-c8m5-c952-6cm4 (medium: session `Debug` formatting exposes TLS master
+  secrets and resumption PSKs), GHSA-w44r-93j7-qv28 (low: an unauthenticated
+  ServerHello can downgrade later ClientHellos to a classical X25519 share),
+  GHSA-h2v8-394m-p7vv (low: Brotli certificate decompression can allocate up
+  to 1 GiB before authentication) and GHSA-vp88-798v-h67f (low: ECH rejection
+  can expose buffered application data) ([#115]). No other package moves.
 
 ## [0.5.3] - 2026-11-16
 
@@ -1171,4 +1198,7 @@ below.
 [#108]: https://github.com/aladinor/rustytree/pull/108
 [#111]: https://github.com/aladinor/rustytree/pull/111
 [#112]: https://github.com/aladinor/rustytree/pull/112
+[#114]: https://github.com/aladinor/rustytree/pull/114
+[#115]: https://github.com/aladinor/rustytree/pull/115
+[#116]: https://github.com/aladinor/rustytree/pull/116
 [#117]: https://github.com/aladinor/rustytree/pull/117

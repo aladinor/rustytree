@@ -14,11 +14,13 @@ These exercise the path that real users hit:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
 import pytest
 import xarray as xr
+import zarr
 from conftest import KTWX_PATH, KTWX_SKIP_REASON, ktwx_repo_available
 
 
@@ -450,6 +452,111 @@ def test_v2_implying_kwargs_rejected_open_dataset(
             zarr_format=2,
             group="/volume_a",
         )
+
+
+# ---- Zarr v2 stores are detected and refused (#67) ----
+
+
+def _v2_refusal(kind: str, path: str) -> str:
+    """Regex for the refusal the walk raises on Zarr v2 metadata."""
+    return re.escape(
+        f"rustytree currently supports Zarr v3 only; found Zarr v2 {kind} "
+        f"metadata at {path}. Use `engine='zarr'` for Zarr v2 stores."
+    )
+
+
+@pytest.fixture
+def bare_v2_store(tmp_path: Path) -> Path:
+    """The issue's reproducer: a Zarr v2 group of arrays with no dimension
+    names, which rustytree used to open and read."""
+    path = tmp_path / "v2.zarr"
+    root = zarr.open_group(str(path), mode="w", zarr_format=2)
+    for name, dt in [("le", "<f8"), ("be", ">f8"), ("i2be", ">i2")]:
+        arr = root.create_array(name, shape=(4,), dtype=dt, chunks=(4,))
+        arr[:] = np.arange(4).astype(dt)
+    return path
+
+
+def _write_v3_root_with_sub(path: Path, sub_zarr_format: int) -> None:
+    """A Zarr v3 root holding one array and a child group `/sub` written
+    in `sub_zarr_format`."""
+    root = zarr.open_group(str(path), mode="w", zarr_format=3)
+    root.create_array("x", shape=(2,), dtype="f8", dimension_names=["x"])[:] = [1.0, 2.0]
+    sub = zarr.open_group(str(path / "sub"), mode="w", zarr_format=sub_zarr_format)
+    kwargs = {"dimension_names": ["y"]} if sub_zarr_format == 3 else {}
+    sub.create_array("b", shape=(3,), dtype="f8", **kwargs)[:] = [3.0, 4.0, 5.0]
+
+
+@pytest.mark.parametrize(
+    "opener, kwargs",
+    [
+        (xr.open_datatree, {}),
+        (xr.open_datatree, {"group": "/"}),
+        (xr.open_datatree, {"group_filter": "*"}),
+        (xr.open_dataset, {}),
+        (xr.open_dataset, {"group": "/"}),
+    ],
+)
+def test_bare_v2_store_refused(bare_v2_store: Path, opener, kwargs: dict) -> None:
+    """The issue's reproducer opened (and read big-endian data correctly);
+    a Zarr v2 root group is now refused at open, naming the path."""
+    with pytest.raises(NotImplementedError, match=_v2_refusal("group", "/")):
+        opener(str(bare_v2_store), engine="rustytree", **kwargs)
+
+
+@pytest.mark.parametrize("opener", [xr.open_datatree, xr.open_dataset])
+def test_xarray_written_v2_dataset_refused(tmp_path: Path, opener) -> None:
+    """A v2 dataset written by xarray stores dimension names in
+    `_ARRAY_DIMENSIONS`, which rustytree does not read; it used to fail
+    with `ValueError: conflicting sizes for dimension 'dim_0'`."""
+    path = tmp_path / "xr_v2.zarr"
+    ds = xr.Dataset(
+        {"t": (("x", "y"), np.zeros((3, 2)))},
+        coords={"x": [10, 20, 30], "y": [1, 2]},
+    )
+    ds.to_zarr(str(path), mode="w", zarr_format=2, consolidated=False)
+    with pytest.raises(NotImplementedError, match=_v2_refusal("group", "/")):
+        opener(str(path), engine="rustytree")
+
+
+@pytest.mark.parametrize(
+    "opener, kwargs",
+    [
+        (xr.open_datatree, {}),
+        (xr.open_datatree, {"group": "/sub"}),
+        (xr.open_datatree, {"group_filter": "/sub"}),
+        (xr.open_dataset, {"group": "/sub"}),
+    ],
+)
+def test_v2_group_under_v3_root_refused(tmp_path: Path, opener, kwargs: dict) -> None:
+    """A Zarr v2 group nested under a v3 root is refused when the walk
+    reaches it, naming the nested path."""
+    path = tmp_path / "mixed.zarr"
+    _write_v3_root_with_sub(path, sub_zarr_format=2)
+    with pytest.raises(NotImplementedError, match=_v2_refusal("group", "/sub")):
+        opener(str(path), engine="rustytree", **kwargs)
+
+
+@pytest.mark.parametrize("opener", [xr.open_datatree, xr.open_dataset])
+def test_v2_array_under_v3_root_refused(tmp_path: Path, opener) -> None:
+    """A Zarr v2 array inside a v3 group is refused, naming the array."""
+    path = tmp_path / "mixed_array.zarr"
+    root = zarr.open_group(str(path), mode="w", zarr_format=3)
+    root.create_array("x", shape=(2,), dtype="f8", dimension_names=["x"])[:] = [1.0, 2.0]
+    v2 = zarr.open_array(str(path / "b"), mode="w", zarr_format=2, shape=(2,), dtype="f8")
+    v2[:] = [3.0, 4.0]
+    with pytest.raises(NotImplementedError, match=_v2_refusal("array", "/b")):
+        opener(str(path), engine="rustytree")
+
+
+def test_v3_store_with_subgroup_opens_identically(tmp_path: Path) -> None:
+    """Control for the nested case: the same layout written all in v3
+    opens, and matches `engine="zarr"` node for node."""
+    path = tmp_path / "all_v3.zarr"
+    _write_v3_root_with_sub(path, sub_zarr_format=3)
+    rusty = xr.open_datatree(str(path), engine="rustytree")
+    stock = xr.open_datatree(str(path), engine="zarr", consolidated=False)
+    xr.testing.assert_identical(rusty, stock)
 
 
 def test_open_dataset_group_filter_rejects() -> None:

@@ -181,7 +181,9 @@ def _check_zarr_v3_only(zarr_format: int | None, consolidated: bool | None) -> N
         and direct the user at ``engine="zarr"`` for v2 stores.
 
     ``zarr_format=3`` / ``None`` and ``consolidated=False`` / ``None``
-    pass through silently — those are the v3 path.
+    pass through silently — those are the v3 path. A store that holds
+    Zarr v2 metadata is detected by the Rust walk and refused with the
+    same ``NotImplementedError`` wording, naming the offending path.
     """
     # `zarr_format` is checked before `consolidated`: when both v2-implying
     # kwargs are passed together, the user sees the more specific
