@@ -162,7 +162,9 @@ selected labels: only those labels for a step of 1, and for any other step
 whole range from the first selected position to the last, gaps included,
 since the backend's stepped read applies the step in memory. A slice that
 keeps every label (which xarray takes internally in `rolling` and
-`cumulative`) shares the parent's read.
+`cumulative`) shares the parent's read. The exception is a CF time
+coordinate in a standard calendar (below), whose selections take their
+labels from the whole coordinate's read (the shared one, once).
 Two kinds of positional selection taken before the read read the whole
 coordinate (the shared read, once) and select from it in memory, as a
 default open does, and the index they keep, if any, is built from that
@@ -188,19 +190,56 @@ along another dimension) reads nothing at the selection.
 An empty selection taken before the read has the index a default open gives
 it: an empty `CFTimeIndex` for a CF time coordinate that decodes to cftime
 dates (a non-standard calendar such as `noleap` or `360_day`,
-`use_cftime=True`, or a reference date `datetime64[ns]` cannot hold), an
-empty `DatetimeIndex` for one that decodes to `datetime64`. Which one is
-known without a read from the dtype xarray's time decoding declares at open,
-which this backend decides from the reference date of the units alone, not
-from the stored values. So stored dates on the other side of the
-`datetime64[ns]` range from the reference date are found only by the read:
-for `units="days since 2000-01-01"` with a value of 400000 (a date past
-2262) the coordinate reports `datetime64[ns]` and an empty selection is a
-`DatetimeIndex` until it is read, and a reference date out of range with
-every stored date in range reports `object` and gives a `CFTimeIndex`. A
-default open reads the coordinate at open and reports the type of the
-decoded dates. After the read, empty selections and the index follow the
-decoded dates, while `ds["x"].dtype` keeps the declared dtype.
+`use_cftime=True`, or dates `datetime64` cannot hold), an empty
+`DatetimeIndex` for one that decodes to `datetime64`. For a CF time in a
+standard calendar that type is predicted, as described next.
+
+**CF times in a standard calendar.** Whether a CF time coordinate in a
+standard calendar (`standard`, `gregorian`, `proleptic_gregorian`, or no
+`calendar` attribute) decodes to `datetime64` or to cftime dates depends on
+every stored date: xarray decodes them all to `datetime64` when it can, and
+otherwise all to cftime dates. A default open reads the coordinate at open
+and reports what the decode gave. A lazy open reads nothing at open, and this
+backend decides the dtype it declares at open from the reference date of the
+units alone (it decodes the reference date, not the stored values), so until
+the read the lazy coordinate reports a prediction, which differs from a
+default open's in two cases:
+
+- the reference date alone decodes to cftime dates and the stored dates to
+  `datetime64`: `units="days since 0001-01-01"` (a common convention in
+  climate data) with dates in 2000 reports `object` before the read, where a
+  default open reports `datetime64[ns]`;
+- the reference date decodes to `datetime64` and a stored date does not:
+  `units="days since 2000-01-01"` with a value of 400000 (a date in 3095)
+  reports `datetime64[ns]` before the read, where a default open reports
+  `object` (cftime dates).
+
+Before the read, the coordinate's dtype, the dtype of a selection taken
+then, and the dtype and empty index type of an empty selection taken then
+are that prediction. The first operation that reads the coordinate
+(`.values`, `.sel`, `load`, `to_index`, `ds.indexes`, or using the labels of
+a selection of it) decides: from then on the coordinate's dtype, `.values`,
+index type and `.sel` results are a default open's, and so are those of
+every non-empty selection of it, one taken before the read included. An
+empty selection taken before the read holds no label to read and keeps the
+predicted dtype and index type; one taken after the read follows the read.
+In every other case (another calendar, `use_cftime=True`, or a reference
+date and stored dates that decode alike) the prediction is a default open's
+dtype.
+
+Because a part of such a coordinate can decode to another kind than the
+whole (in the second example, the dates before the one in 3095 decode to
+`datetime64` by themselves), a selection of a standard-calendar CF time
+taken before the read does not read the range that covers its labels: when
+its labels are used, it reads the whole coordinate (the shared read, which
+every later operation reuses) and selects from it, as a default open does.
+
+Without cftime installed, a coordinate whose dates need cftime fails on a
+default open at open. The lazy open of the second example opens (the
+prediction is `datetime64`) and raises the same exception, `ImportError`, at
+the first operation that reads the coordinate, the use of a selection of its
+in-range dates included; the other cases that need cftime fail at open on
+both, as on `engine="zarr"`.
 
 The keyword works on
 `xr.open_datatree` (including a literal `group=` subtree open) and on

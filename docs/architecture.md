@@ -243,9 +243,23 @@ dtype (`str` for strings) that a selection of read labels keeps, and a
 scalar selection of an unread vlen string coordinate declares the read
 dtype too.
 
+That dtype is a prediction from metadata, and the read decides: once the
+labels are read, the coordinate reports the dtype of the values the read
+gave (`_LazyLabels.read_dtype`), which is what a default open, built from
+those values, reports. The two differ only for a CF time in a standard
+calendar, where xarray decodes every date to `datetime64` or, when one does
+not fit, every date to cftime, while this backend declares the dtype from
+the reference date alone (`backend._metadata_only_datetime_dtype`): a
+reference date out of range with dates in range is declared `object`, a
+reference date in range with a date out of range `datetime64[ns]`. Because a
+part of such a coordinate can decode to another kind than the whole, its
+selections take their labels from the whole coordinate's shared read
+(`_kind_depends_on_values`, `_SharedLabelsArray`) instead of reading their
+own range.
+
 `attach_lazy_indexes` replaces each such coordinate with a real
 `xarray.IndexVariable`, as on a default open, and puts the laziness inside
-its data object. Three small classes in `_index.py` do this:
+its data object. Four small classes in `_index.py` do this:
 
 - `_LazyLabels` is the one read of one coordinate: it holds the backend
   array until the first access, then the `pandas.Index` built from it, and
@@ -253,11 +267,16 @@ its data object. Three small classes in `_index.py` do this:
   coordinate) and a length-0 array are taken as read when the holder is
   made, so the backend is never called for them. It is not locked (a race
   costs a duplicate read, not a wrong answer) and pickles with whichever of
-  the two it holds.
+  the two it holds. It records the dtype of the values its read gave
+  (`read_dtype`).
 - `_LazyIndexingAdapter` is a `PandasIndexingAdapter`, the data object of
   every `IndexVariable`, whose `pandas.Index` comes from a shared
-  `_LazyLabels`. It overrides only what would otherwise read: the `array`
-  attribute itself (the read), `shape`, `nbytes`, `_in_memory` and the
+  `_LazyLabels`. It overrides only what would otherwise read or would cast
+  the read labels to the predicted dtype: the `array` attribute itself (the
+  read), `dtype` (the prediction until the read, then the read's, or, for a
+  selection of a standard-calendar CF time, the whole coordinate's read's as
+  soon as that is made), `__array__` (reads before it takes the dtype, which
+  the base takes first), `shape`, `nbytes`, `_in_memory` and the
   reprs (answered from metadata while unread, for sizes, `repr`, HTML and
   `open_dataset(chunks=...)`), positional selection (indexes the backend
   array lazily while unread, so a slice taken before the read has its own
@@ -283,6 +302,13 @@ its data object. Three small classes in `_index.py` do this:
   `transpose` (the identity in 1-D), and `copy`, `__deepcopy__` and
   `__reduce__` (every copy and every pickle shares the `_LazyLabels`, since
   a `pandas.Index` is immutable).
+- `_SharedLabelsArray` is the lazy source of the positional selections of a
+  standard-calendar CF time: an explicitly indexed array over the whole
+  coordinate's `_LazyLabels`, wrapped in a `LazilyIndexedArray` that
+  composes keys without reading. When a selection's labels are used it reads
+  the whole coordinate (the shared read) and selects from those labels with
+  the base class's selection, as a default open selects, so the selection
+  has a default open's values, dtype and index type.
 - `_LazyIndexVariable` is an `IndexVariable` whose `load` and `load_async`
   perform the shared read. `IndexVariable.load` is a no-op, because an
   `IndexVariable`'s data is normally in memory; without the override
@@ -308,7 +334,8 @@ read them. The design relies on two xarray internals,
 2026.9.0.
 
 `LazyIndex` holds the variable and builds `PandasIndex.from_variables`
-on first need (`materialize()`, unlocked so the object stays picklable;
+on first need (`materialize()`, which reads the labels first because
+`from_variables` takes the variable's dtype before it reads; unlocked so the object stays picklable;
 a race costs a duplicate read, not a wrong answer). `create_variables`
 (a new `_LazyIndexVariable` over the same `_LazyLabels` on each call,
 owning its attrs and encoding as `PandasIndex`'s result does, so a copied
