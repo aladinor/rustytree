@@ -197,10 +197,9 @@ def test_empty_selection_does_not_fetch_the_chunk(tmp_path: Path) -> None:
 
     Truncate the ragged final chunk on disk: an empty selection landing
     in it must still succeed (nothing is fetched), while a one-element
-    read of the same chunk must fail. Without the short-circuit the empty
-    read would chunk-align, fetch the corrupt chunk, and raise -- so this
-    is what distinguishes it from the `slice_nd` fix, which would return
-    an empty array either way.
+    read of the same chunk must fail. `read_selection` answers an empty
+    request before it looks up any chunk, so the corrupt chunk is never
+    fetched; a read that reached the store would fetch it and raise.
     """
     path = tmp_path / "corrupt.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
