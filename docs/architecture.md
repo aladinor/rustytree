@@ -329,7 +329,9 @@ its data object. Four small classes in `_index.py` do this:
 
 Because the coordinate is an `IndexVariable`, xarray's own code makes it
 read-only (element writes raise `TypeError`, `.values =` and `.data =`
-raise `ValueError`, and `.values` returns a read-only array), keeps it out
+raise `ValueError`, and under pandas >= 3 `.values` returns a read-only
+array; under pandas 2 a write into it is accepted on every engine, see
+`docs/usage.md`, *Read-only coordinates*), keeps it out
 of dask (`IndexVariable.chunk` returns a shallow copy, so `Dataset.chunk`
 and `open_dataset(chunks=...)` leave it unchunked), and makes copies share
 the immutable index. The one read is shared by the Dataset, its copies

@@ -69,7 +69,8 @@ indexes*); once read, everything reports the read labels.
 Because the coordinate is an `IndexVariable`, xarray's own rules apply to
 it: its values cannot be written (``ds["x"][0] = v`` raises `TypeError`,
 ``ds["x"].values = v`` raises `ValueError`, the array ``.values`` returns is
-read-only), it is never turned into a dask array (`Dataset.chunk`,
+read-only under pandas >= 3; under pandas 2 a write into it is accepted on
+every engine), it is never turned into a dask array (`Dataset.chunk`,
 ``open_dataset(chunks=...)``), and copies share the immutable index. New
 labels go in with `assign_coords`.
 

@@ -267,15 +267,30 @@ own coordinate wins.
 **Read-only coordinates.** A lazily indexed coordinate is a real
 `xarray.IndexVariable`, as on a default open, so it is read-only by
 xarray's own rules: `ds["x"][0] = v` raises `TypeError`, and
-`ds["x"].values[0] = v`, `ds["x"].values = new` and `ds["x"].data = new`
-raise `ValueError`, before and after the read, on the Dataset, its copies,
-a slice of it and every node that inherits the coordinate. It is never
-turned into a dask array (`Dataset.chunk`, `open_dataset(chunks=...)`).
+`ds["x"].values[0] = v` (under pandas >= 3, see below),
+`ds["x"].values = new` and `ds["x"].data = new` raise `ValueError`, before
+and after the read, on the Dataset, its copies, a slice of it and every
+node that inherits the coordinate. It is never turned into a dask array
+(`Dataset.chunk`, `open_dataset(chunks=...)`).
 To change the labels, assign new ones with `assign_coords`,
 for example `ds.assign_coords(x=ds["x"].values * 2)` (the new coordinate
 gets a `PandasIndex`), or convert with
 `rustytree.to_pandas_indexes(ds)`, after which the coordinates behave
 exactly as on a default open.
+
+Read-only labels (`ds["x"].values[0] = v` raising `ValueError`) are
+pandas >= 3 behaviour, as in xarray itself: pandas 3 makes index arrays
+read-only. Under pandas 2 a write into `.values` of an index coordinate is
+accepted on every engine (`engine="zarr"`, a default open and a lazy one):
+it changes the labels in place, and a write through a copy (deep ones
+included), a slice or a node that inherits the coordinate changes the
+original Dataset's labels and index too. One difference from a default
+open remains under pandas 2: after such a write through a deep copy
+(`ds.copy(deep=True)` or `copy.deepcopy(ds)`), the copy's own index
+(`copy.xindexes["x"]`) shows the written label on a lazy open, while on a
+default open and on `engine="zarr"` it keeps the original label.
+Converting with `rustytree.to_pandas_indexes(ds)` first, or running
+pandas 3, avoids it. The other refusals above hold under pandas 2 as well.
 
 **Limitation.** xarray groups indexes for alignment by their exact type.
 A `LazyIndex`-indexed object aligns with a `PandasIndex`-indexed one (for

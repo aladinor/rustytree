@@ -86,7 +86,8 @@ pre-fetched, larger ones and fixed-width `<U` ones are not, and on a tree
 open a child group's own copy of an ancestor's coordinate is read at open):
 each index then reads its coordinate on first use (see
 [`docs/usage.md`](docs/usage.md#lazy-indexes-lazy_indexestrue) for the
-alignment and `reindex` limitations, read-only coordinates and
+alignment and `reindex` limitations, read-only coordinates (read-only
+labels under pandas >= 3 only, as in xarray) and
 `rustytree.to_pandas_indexes`).
 
 ## Quick start

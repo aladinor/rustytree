@@ -1450,6 +1450,17 @@ def test_deep_copy_owns_its_coordinate_attrs_and_encoding(
 # Every test here runs the same steps on a default open and on a lazy one and
 # requires the same outcome: the same exception type (or none) and the same
 # labels everywhere afterwards.
+#
+# A write into `.values` is refused only under pandas >= 3, whose index
+# arrays are read-only; under pandas 2 every engine accepts it, so the tests
+# of that write are skipped there.
+
+_PANDAS_3_REASON = (
+    "a write into .values of an index coordinate is refused only under pandas >= 3 "
+    "(read-only index arrays); pandas 2 accepts it on every engine"
+)
+_PANDAS_3 = int(pd.__version__.split(".")[0]) >= 3
+_needs_pandas_3 = pytest.mark.skipif(not _PANDAS_3, reason=_PANDAS_3_REASON)
 
 ORIGINAL_X = [0.0, 1.0, 2.0, 3.0]
 
@@ -1457,6 +1468,12 @@ _WRITES = {
     "setitem": lambda da: da.__setitem__(0, 99.0),
     "values": lambda da: da.values.__setitem__(0, 99.0),
 }
+# `_WRITES` as parameters, the `values` write marked `_needs_pandas_3`.
+_WRITE_PARAMS = ["setitem", pytest.param("values", marks=_needs_pandas_3)]
+# The writes refused on this pandas, with the exception each raises.
+_REFUSED_WRITES = (
+    {"setitem": TypeError, "values": ValueError} if _PANDAS_3 else {"setitem": TypeError}
+)
 _WRITE_TARGETS = {
     "original": lambda dt, ds: ds,
     "shallow-copy": lambda dt, ds: ds.copy(deep=False),
@@ -1495,7 +1512,7 @@ def _tree_labels(dt: xr.DataTree) -> dict[str, tuple[list, list]]:
     return {path: _labels(dt[path].to_dataset()) for path in ("/", "volume_a", "volume_a/sweep_1")}
 
 
-@pytest.mark.parametrize("write", list(_WRITES))
+@pytest.mark.parametrize("write", _WRITE_PARAMS)
 @pytest.mark.parametrize("target", list(_WRITE_TARGETS))
 @pytest.mark.parametrize("state", _STATES)
 def test_coordinate_is_read_only_as_on_a_default_open(
@@ -1542,7 +1559,7 @@ _DERIVED = {
 }
 
 
-@pytest.mark.parametrize("write", list(_WRITES))
+@pytest.mark.parametrize("write", _WRITE_PARAMS)
 @pytest.mark.parametrize("derived", list(_DERIVED))
 @pytest.mark.parametrize("indexer", list(_INDEXERS))
 @pytest.mark.parametrize("state", _STATES)
@@ -1569,7 +1586,7 @@ _REVIVED_TARGETS = {
 }
 
 
-@pytest.mark.parametrize("write", list(_WRITES))
+@pytest.mark.parametrize("write", _WRITE_PARAMS)
 @pytest.mark.parametrize("target", list(_REVIVED_TARGETS))
 @pytest.mark.parametrize("state", _STATES)
 @pytest.mark.parametrize("protocol", [4, 5])
@@ -1640,11 +1657,11 @@ def test_chunking_keeps_an_unchunked_read_only_index_variable(
         var = ds.variables["x"]
         assert isinstance(var, xr.IndexVariable)
         assert var.chunks is None
-        raised = tuple(_raised(lambda w=w: w(ds["x"])) for w in _WRITES.values())
+        raised = tuple(_raised(lambda w=w: _WRITES[w](ds["x"])) for w in _REFUSED_WRITES)
         outcomes[lazy_indexes] = (raised, _labels(ds), _labels(ds.chunk()))
 
     assert outcomes[True] == outcomes[False]
-    assert outcomes[True][0] == (TypeError, ValueError)
+    assert outcomes[True][0] == tuple(_REFUSED_WRITES.values())
     assert outcomes[True][1] == (ORIGINAL_X, ORIGINAL_X)
 
 
@@ -2679,7 +2696,9 @@ def test_composed_selection_on_a_store_matches_a_default_open(
 # `type(self)(self.array)`), so that object must hand each caller labels of
 # its own: a write through the copy's coordinate must not reach the original
 # or the parent. A slice or a list selection stays an `IndexVariable`, whose
-# write is refused. Whatever happens must be what happens on a default open.
+# write is refused (a `values` write only under pandas >= 3, so those cases
+# are skipped under pandas 2). Whatever happens must be what happens on a
+# default open.
 
 _COPIED_SELECTIONS = {
     "scalar": 2,
@@ -2709,6 +2728,8 @@ def test_writing_to_a_deep_copy_of_a_selection_leaves_the_original(
     first: str,
     write: str,
 ) -> None:
+    if key in ("slice", "list") and write == "values" and not _PANDAS_3:
+        pytest.skip(_PANDAS_3_REASON)
     store = _kind_store(tmp_path, "float64")
     labels = _KINDS["float64"][1]
     selection = _COPIED_SELECTIONS[key]

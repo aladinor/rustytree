@@ -71,7 +71,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `time_unit` coarser than the values need). The coordinate is a
   real `xarray.IndexVariable` whose data object reads its labels on first
   access, so it is read-only and never chunked by xarray's own rules, as on
-  a default open; `assign_coords` replaces it. `equals`,
+  a default open; `assign_coords` replaces it. Read-only labels
+  (`ds["x"].values[0] = v` raising `ValueError`) need pandas >= 3, as in
+  xarray itself; under pandas 2 that write is accepted on every engine, the
+  tests asserting it are skipped, and after such a write through a deep copy
+  the copy's index shows the written label on a lazy open but not on a
+  default one (`docs/usage.md`). `equals`,
   `dask.base.tokenize`, `load`, `compute` and `xr.load_dataset` read it.
   Vlen (`object`-dtype) string dimension coordinates of up to 4096 values
   and 8 MiB are still pre-fetched by the walk (a larger one stays lazy and
