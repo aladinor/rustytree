@@ -366,10 +366,10 @@ def test_isel_after_load_returns_a_loaded_lazy_index(tmp_path: Path, kind: str) 
 
 # -- a stepped positional selection taken before the read -----------------------
 #
-# The backend reads a stepped slice (#111), so a selection with any step stays
-# lazy: it reads nothing at the selection, then makes one backend read, of the
-# range that covers its labels (gaps included for a step other than 1), when
-# they are used. Compared on `child`, which holds a data variable along `x`.
+# A selection with any step stays lazy: it reads nothing at the selection, and
+# when its labels are used it takes them from the one read of the whole
+# coordinate, which it shares with the parent and every other selection.
+# Compared on `child`, which holds a data variable along `x`.
 
 _STEPS = {
     "every-2nd": slice(None, None, 2),
@@ -430,17 +430,19 @@ def test_stepped_isel_reads_nothing_until_its_labels_are_used(
         assert not sub.xindexes["x"].loaded
     assert track_raw_indexing_calls == []
 
-    # Each selection makes one read, of the range covering its labels, when they
-    # are used; the parent stays unread. The walk pre-fetched the small vlen
-    # string coordinate at open, so it is never read here.
-    reads_per_use = 0 if kind == "vlen-str" else 1
-    for uses, sub in enumerate(selections, start=1):
+    # The first selection used reads the whole coordinate once; that read serves
+    # every other selection, taken before it, and the parent. The walk
+    # pre-fetched the small vlen string coordinate at open, so it is never read
+    # here.
+    reads = 0 if kind == "vlen-str" else 1
+    for sub in selections:
         sub.sel(x=sub["x"].values[0])
         sub["x"].values
-        assert len(track_raw_indexing_calls) == uses * reads_per_use
+        assert len(track_raw_indexing_calls) == reads
     ds["x"][::2].values
-    assert len(track_raw_indexing_calls) == (len(selections) + 1) * reads_per_use
-    assert not ds.xindexes["x"].loaded
+    ds["x"].values
+    ds.sel(x=ds["x"].values[1])
+    assert len(track_raw_indexing_calls) == reads
 
 
 @pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
@@ -547,13 +549,15 @@ def test_prefetched_vlen_string_coordinate_is_in_memory_and_says_so(
 
 
 @pytest.mark.parametrize(
-    "wrap", [lambda a: a, indexing.NumpyIndexingAdapter], ids=["ndarray", "numpy-adapter"]
+    "wrap",
+    [lambda a: a, lambda a: indexing.MemoryCachedArray(indexing.NumpyIndexingAdapter(a))],
+    ids=["ndarray", "cached-numpy-adapter"],
 )
 def test_in_memory_labels_are_taken_as_read(wrap: Any) -> None:
     values = np.array(["aa", "b", "ccc"], dtype=object)
-    labels = _LazyLabels(wrap(values), values.shape)
+    labels = _LazyLabels.of(xr.Variable("x", wrap(values)))
     assert labels.loaded
-    assert labels.unread_array is None
+    assert labels.read().tolist() == values.tolist()
 
     adapter = _LazyIndexingAdapter(labels, values.dtype)
     keys = {
@@ -866,12 +870,9 @@ def test_cf_time_coordinate_matches_default_and_engine_zarr_after_the_read(
         afters[name] = _after_the_read(ds, selections, label)
         if name == "lazy":
             reads = [t for t in track_raw_indexing_calls if t == ((4,), np.dtype("int64"))]
-            # A standard-calendar CF time decodes to one kind or the other by
-            # all its values, so its selections take their labels from the
-            # one shared read. Any other coordinate reads the whole once, and
-            # each selection taken before the read its own labels (the slice
-            # and the scalar here).
-            assert len(reads) == (1 if calendar == "standard" else 3)
+            # The selections taken before the read take their labels from the
+            # one read of the whole coordinate.
+            assert len(reads) == 1
 
     assert afters["lazy"] == afters["default"] == afters["zarr"]
     assert befores["default"] == befores["zarr"]
