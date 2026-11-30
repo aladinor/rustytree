@@ -105,6 +105,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   measured on a 107-node tree (185 nodes as of 2026-11-29), and the
   credentials table in `docs/usage.md` uses words instead of emoji. No
   behaviour change.
+- `docs/usage.md` has a new section, "Dask and `chunks`" ([#114]). It
+  recommends opening without `chunks`, explains why `chunks={}` is expensive
+  at open on a store with very many small chunks along one dimension (with
+  the KLOT measurements of 2026-11-30), and gives two ways to use dask safely:
+  `.chunk()` on a selection, or `chunks={"<dim>": N}` at open. No behaviour
+  change.
 
 ### Fixed
 
@@ -1151,3 +1157,4 @@ below.
 [#108]: https://github.com/aladinor/rustytree/pull/108
 [#111]: https://github.com/aladinor/rustytree/pull/111
 [#112]: https://github.com/aladinor/rustytree/pull/112
+[#114]: https://github.com/aladinor/rustytree/pull/114
