@@ -493,11 +493,13 @@ calls (to populate `VarMeta`); the handle keeps the resulting
 `ZarrsArrayHandle` exposes:
 
 - `shape`, `dtype` (canonical NumPy string), `chunks`
-- `read_subset(ranges)` where `ranges = list[tuple[int, int]]` (one
-  `(start, stop)` per dim, exclusive stop). Runs
-  `runtime.block_on(read_selection::<T>(&array, &ranges))` with the GIL
-  released via `Python::detach`. Returns a 1-D NumPy array of the
-  matching primitive type.
+- `read_subset(ranges, steps=None)` where `ranges = list[tuple[int, int]]`
+  (one `(start, stop)` per dim, exclusive stop) and `steps`, when given, is
+  one positive step per dim. Runs
+  `runtime.block_on(read_stepped_selection::<T>(&array, &ranges, &steps))`
+  with the GIL released via `Python::detach`; with every step 1 (or no
+  `steps`) that is `read_selection`. Returns a 1-D NumPy array of the
+  matching primitive type, holding the selected elements only.
 
   `read_selection` (`src/array.rs`, also used by the walk's eager
   pre-fetch) reads every chunk the selection touches whole, with one
@@ -524,6 +526,21 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   An empty selection (`start == stop` on any axis) is answered without
   fetching a chunk.
 
+  `read_stepped_selection` (#118) selects `range(start, stop, step)` along
+  each axis. It finds, axis by axis, the chunks along that axis that hold a
+  selected position, and fetches every combination of them, each whole with
+  one request, concurrently with the same limits as `read_selection`; a
+  chunk that lies wholly in the gaps between selected positions is never
+  requested. Each fetched chunk's selected elements are copied into an
+  output the size of the selection that starts out holding the fill value:
+  trailing unit-step axes in contiguous runs, a stepped last axis element by
+  element. A chunk that was never written is skipped. The covering range
+  from the first to the last selected position is never allocated, so peak
+  memory is the selection plus the chunks being decoded at once. When the
+  chunks along a stepped axis are longer than the step, every chunk of the
+  covering range holds a selected position and the same chunks are fetched
+  as for the covering range.
+
 Python-side, `RustyBackendArray(BackendArray)` adapts xarray's
 indexing protocol to the handle:
 
@@ -543,12 +560,15 @@ indexing protocol to the handle:
   on a `chunks={}` open). xarray's `_decompose_slice` normally rewrites
   a negative step first into a positive-step slice plus an in-memory
   reversal, which is why a step of -1 already arrived as step 1. For a
-  step other than 1, `_raw_indexing_method` reads the unit-step range
-  from the first to the last selected position, applies the step to
-  the returned array and copies the result. The gaps inside that range
-  are read, but the selection is never split into one read per
-  element. An empty stepped selection becomes a `(0, 0)` range, which
-  reads no chunk.
+  step other than 1, `_raw_indexing_method` passes the range from the
+  lowest to the highest selected position with the step's magnitude, so
+  `read_subset` reads only the selected positions and fetches only the
+  chunks that hold one; the gaps are neither fetched nor allocated, and the
+  selection is never split into one read per element. A negative step
+  selects the same positions in reverse, so its axis is reversed (a view)
+  after the read. A slice that selects one position is read as a plain
+  one-element range, and an empty stepped selection becomes a `(0, 0)`
+  range, which reads no chunk.
 
 The `RustytreeBackendEntrypoint` builds a `_RustyDataStore` shim
 around each `NodeData` and delegates to xarray's

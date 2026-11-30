@@ -122,6 +122,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   checks the metadata variant zarrs already read for every group it opens and
   every array it lists, so a v3 store makes no extra request. The keyword
   guard and the icechunk path are unchanged.
+- A positional selection with a step other than 1 on a lazily read variable
+  now fetches only the chunks that hold a selected position ([#120], issue
+  #118). It used to read the whole unit-step range from the first to the
+  last selected position and apply the step in memory, so on a store with
+  one chunk per position along the stepped axis it decoded every chunk in
+  the gaps: `isel(vcp_time=slice(20000, 22016, 24))` on KLOT decoded 1,993
+  scans (about 10.5 GB) to return 84. The values are the same. Each fetched
+  chunk's selected elements are copied into an output the size of the
+  selection, so peak memory is the result plus the chunks in flight instead
+  of the covering range; a negative step is read as its positive
+  counterpart and reversed as a view. When the chunks are longer than the
+  step, the same chunks are fetched as before. `ZarrsArrayHandle.read_subset`
+  takes an optional `steps` argument, one positive step per dimension; a
+  call without it reads exactly as before.
 
 ### Fixed
 
@@ -1202,3 +1216,4 @@ below.
 [#115]: https://github.com/aladinor/rustytree/pull/115
 [#116]: https://github.com/aladinor/rustytree/pull/116
 [#117]: https://github.com/aladinor/rustytree/pull/117
+[#120]: https://github.com/aladinor/rustytree/pull/120
