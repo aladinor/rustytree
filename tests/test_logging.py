@@ -166,7 +166,9 @@ def test_icechunk_documented_forms(
 @pytest.mark.parametrize(
     ("value", "reason"),
     [
-        ("icechunk=loud", "error parsing level filter"),
+        ("icechunk=loud", "`loud` is not a level"),
+        ("debgu", "`debgu` is not a level"),
+        ("=trace", "an entry has an empty target"),
         ("icechunk[fetch_snapshot]=debug", "span and field directives are not supported"),
         ("icechunk[{snapshot_id}]=debug", "span and field directives are not supported"),
     ],
@@ -243,7 +245,6 @@ READ_HEADER_VALUE = "Bearer READHEADERMARKER7f3a"
 CONTAINER_TOKEN = "CONTAINERTOKENMARKER7f3a"
 SECRET_MARKERS = (SESSION_TOKEN, SECRET_KEY, "HEADERMARKER7f3a", CONTAINER_TOKEN)
 
-ALLOWLIST = ("icechunk", "rustytree")
 BARE_LEVEL_CASES = [
     {"RUSTYTREE_LOG": "warn"},
     {"RUSTYTREE_LOG": "info"},
@@ -252,7 +253,31 @@ BARE_LEVEL_CASES = [
     {"RUSTYTREE_LOG": "icechunk=trace"},
     {"ICECHUNK_LOG": "trace"},
 ]
-BARE_LEVEL_IDS = ["warn", "info", "debug", "trace", "icechunk=trace", "ICECHUNK_LOG=trace"]
+# Valid values that name no real crate: a target matches only itself and
+# its `::` sub-paths, never a crate whose name merely starts with it.
+NO_CRATE_CASES = [{variable: value} for value in ("a=trace", "aws=trace") for variable in VARIABLES]
+# Invalid values: an empty target is not a target. Each prints one error
+# line and leaves logging off.
+INVALID_CASES = [
+    {variable: value}
+    for value in ("=trace", "=debug", "=warn", "icechunk=debug,=trace")
+    for variable in VARIABLES
+]
+LEAK_CASES = BARE_LEVEL_CASES + NO_CRATE_CASES + INVALID_CASES
+
+
+def _case_id(variables: dict[str, str]) -> str:
+    """Return a readable test id for one environment case."""
+    ((name, value),) = variables.items()
+    return value if name == "RUSTYTREE_LOG" else f"{name}={value}"
+
+
+def _allowlisted(target: str) -> bool:
+    """Whether `target` belongs to the Icechunk family or to rustytree."""
+    first = target.split("::")[0]
+    return first in ("icechunk", "_rustytree") or first.startswith("icechunk_")
+
+
 PROXY_VARIABLES = (
     "HTTP_PROXY",
     "http_proxy",
@@ -506,14 +531,14 @@ def _line_targets(stderr: str) -> list[str]:
     return targets
 
 
-@pytest.mark.parametrize("variables", BARE_LEVEL_CASES, ids=BARE_LEVEL_IDS)
+@pytest.mark.parametrize("variables", LEAK_CASES, ids=_case_id)
 def test_s3_secrets_never_printed(variables: dict[str, str], s3_session_bytes: Path) -> None:
     stderr = _open_s3(s3_session_bytes, _child_env(**variables))
     for marker in SECRET_MARKERS:
         assert marker not in stderr, marker
 
 
-@pytest.mark.parametrize("variables", BARE_LEVEL_CASES, ids=BARE_LEVEL_IDS)
+@pytest.mark.parametrize("variables", LEAK_CASES, ids=_case_id)
 def test_s3_container_token_never_printed(
     variables: dict[str, str], s3_from_env_session: tuple[Path, dict[str, str]]
 ) -> None:
@@ -527,16 +552,34 @@ def test_s3_container_token_never_printed(
     assert CONTAINER_TOKEN not in result.stderr
 
 
-@pytest.mark.parametrize("variables", BARE_LEVEL_CASES, ids=BARE_LEVEL_IDS)
-def test_bare_level_prints_only_allowlisted_targets(
+@pytest.mark.parametrize("variables", BARE_LEVEL_CASES + NO_CRATE_CASES, ids=_case_id)
+def test_only_allowlisted_targets_are_printed(
     variables: dict[str, str], s3_session_bytes: Path
 ) -> None:
-    targets = _line_targets(_open_s3(s3_session_bytes, _child_env(**variables)))
-    outside = sorted({t for t in targets if not t.startswith(ALLOWLIST)})
+    stderr = _open_s3(s3_session_bytes, _child_env(**variables))
+    assert PARSE_ERROR not in stderr
+    targets = _line_targets(stderr)
+    outside = sorted({t for t in targets if not _allowlisted(t)})
     assert outside == [], outside
-    if variables != {"RUSTYTREE_LOG": "warn"} and variables != {"RUSTYTREE_LOG": "info"}:
+    if variables in NO_CRATE_CASES:
+        # `a` and `aws` name no crate, so nothing is printed at all.
+        assert targets == [], targets
+    elif list(variables.values())[0] not in ("warn", "info"):
         # Logging is on: Icechunk's fetches over S3 are printed.
         assert any(t.startswith("icechunk::") for t in targets), targets
+
+
+@pytest.mark.parametrize("variables", INVALID_CASES, ids=_case_id)
+def test_s3_invalid_value_prints_only_the_error_line(
+    variables: dict[str, str], s3_session_bytes: Path
+) -> None:
+    stderr = _open_s3(s3_session_bytes, _child_env(**variables))
+    ((name, _),) = variables.items()
+    errors = [line for line in stderr.splitlines() if line.startswith(PARSE_ERROR)]
+    assert errors == [f"{PARSE_ERROR} {name} (an entry has an empty target); logging stays off"], (
+        stderr
+    )
+    assert not FMT_LINE.search(stderr), stderr
 
 
 def test_naming_a_crate_prints_its_events(s3_session_bytes: Path) -> None:

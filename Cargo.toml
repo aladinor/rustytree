@@ -80,7 +80,7 @@ rmp-serde = "1"
 # (`src/logging.rs`, `RUSTYTREE_LOG` / `ICECHUNK_LOG`). Already in Cargo.lock
 # through icechunk's `tracing-error`, with these same features; `env-filter`
 # is left off because it would add a package (`matchers`) to the lock, so the
-# directive is parsed with `filter::Targets` instead.
+# value is parsed by `src/logging.rs` itself and applied with `filter_fn`.
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 
 [lints.clippy]

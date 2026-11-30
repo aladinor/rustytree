@@ -642,24 +642,51 @@ When `RUSTYTREE_LOG` is unset or empty, `ICECHUNK_LOG` is used instead, so
 keep `ICECHUNK_LOG` for the Icechunk Python package but silence rustytree,
 set `RUSTYTREE_LOG=off`.
 
-The value is a comma-separated list of `target=level` entries and bare
-levels, which covers the forms in Icechunk's documentation
-(`icechunk=info`, `trace`, `icechunk=trace`,
-`debug,icechunk=trace,rustls=info,h2=info,hyper=info`). Empty entries (a
-trailing or doubled comma) are skipped. The span and field directives of
-`tracing-subscriber`'s `EnvFilter` (an entry containing `[`, `]`, `{` or `}`)
-are not supported and make the value invalid.
+**Accepted values.** The value is a comma-separated list of entries; each
+entry is trimmed, and an empty entry (a trailing or doubled comma) is
+skipped. Every other entry must be one of:
 
-**Which crates are logged.** A bare level applies only to Icechunk (the
-`icechunk` target, which also covers the `icechunk_*` crates) and to
-rustytree itself: `RUSTYTREE_LOG=trace` means `icechunk=trace,rustytree=trace`
-and nothing else, and the same holds for a bare level in `ICECHUNK_LOG`. Any
-other crate is logged only when the value names it, for example
-`aws_config=debug` or `hyper_util=debug`; rustytree then prints whatever that
-crate emits. Name such a crate only on purpose: the AWS SDK and HTTP crates
-can print credentials, such as the session token in a signed request
-(`aws_sigv4` at `trace`), an ECS/EKS container authorization token
-(`aws_config` at `warn`), or the values of custom headers passed with
+- a level: `off`, `error`, `warn`, `info`, `debug` or `trace`, in any case.
+  At most one per value (`debug,trace` is invalid).
+- `target=level`, where `level` is one of those words and `target` is a Rust
+  path: one or more identifiers (letters, digits and `_`, not starting with a
+  digit) joined by `::`, such as `icechunk`, `icechunk::asset_manager` or
+  `aws_sigv4`. Each target at most once per value.
+
+Anything else makes the whole value invalid: an empty target (`=trace`), a
+word that is not a level (a misspelled level such as `debgu`, a bare target
+such as `icechunk`, or a number), whitespace inside an entry
+(`icechunk =debug`), more than one `=`, or the span and field directives of
+`tracing-subscriber`'s `EnvFilter` (`[`, `]`, `{`, `}`). An invalid value
+prints one line naming the variable and the reason to stderr, and logging
+stays off; the open still succeeds. Icechunk's documented forms
+(`icechunk=info`, `trace`, `icechunk=trace`,
+`debug,icechunk=trace,rustls=info,h2=info,hyper=info`) are all valid.
+
+**Which crates are logged.** A target applies to its own events and to
+those of its `::` sub-paths, never to a crate whose name merely starts with
+it: `aws=trace` enables a crate named `aws` only, not `aws_sigv4`, and
+`aws_smithy_runtime=debug` does not enable `aws_smithy_runtime_api`. Two
+names are special:
+
+- `icechunk` stands for the Icechunk family: `icechunk` and every crate
+  whose name starts with `icechunk_` (`icechunk_s3`, `icechunk_storage`, ...).
+- `rustytree` is an alias for rustytree's own target, `_rustytree` (the name
+  the compiled library is built under).
+
+A bare level applies only to those two: `RUSTYTREE_LOG=trace` means
+`icechunk=trace,rustytree=trace` and nothing else, and the same holds for a
+bare level in `ICECHUNK_LOG`. A level written for one of them by name wins
+over the bare level (`debug,icechunk=trace` logs Icechunk at `trace`). When
+several entries apply to an event, the one with the longest target decides,
+so `trace,icechunk::asset_manager=info` or `icechunk=debug,icechunk_s3=off`
+narrow one part of Icechunk. Any other crate is logged only when the value
+names it, for example `aws_config=debug` or `hyper_util=debug`; rustytree
+then prints whatever that crate emits. Name such a crate only on purpose:
+the AWS SDK and HTTP crates can print credentials, such as the session token
+in a signed request (`aws_sigv4` at `trace`), an ECS/EKS container
+authorization token (`aws_config` at `warn`), or the values of custom
+headers passed with
 `icechunk.s3_storage(headers=..., read_headers=..., write_headers=...)`,
 which appear in the span context of their events. Do not share such output.
 
