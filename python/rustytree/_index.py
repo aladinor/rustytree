@@ -79,6 +79,28 @@ from xarray.indexes import Index, PandasIndex
 __all__ = ["LazyIndex", "attach_lazy_indexes", "to_pandas_indexes"]
 
 
+def _is_in_memory(array: Any) -> bool:
+    """Whether ``array`` holds its values in memory rather than in a store.
+
+    Parameters
+    ----------
+    array : Any
+        A coordinate's data object, or None.
+
+    Returns
+    -------
+    bool
+        True for an array that is not explicitly indexed (a numpy or other
+        duck array) and for a `NumpyIndexingAdapter`; False for None and for
+        a lazily indexed backend array.
+    """
+    if array is None:
+        return False
+    return not isinstance(array, indexing.ExplicitlyIndexed) or isinstance(
+        array, indexing.NumpyIndexingAdapter
+    )
+
+
 class _LazyLabels:
     """The one, shared read of a 1-D coordinate into a `pandas.Index`.
 
@@ -93,7 +115,9 @@ class _LazyLabels:
     ----------
     array : Any
         The unread backend array (explicitly indexed), or None when ``index``
-        is given.
+        is given. An array that is already in memory (a numpy array, or a
+        `NumpyIndexingAdapter` over one) is taken as read: it becomes the
+        labels at once, so `read` never treats it as a backend array.
     shape : tuple of int
         The shape of the labels, known from metadata.
     index : pandas.Index, optional
@@ -103,6 +127,9 @@ class _LazyLabels:
     __slots__ = ("_array", "_index", "shape")
 
     def __init__(self, array: Any, shape: tuple[int, ...], index: pd.Index | None = None) -> None:
+        if index is None and _is_in_memory(array):
+            index = safe_cast_to_index(np.asarray(array))
+            array = None
         self._array = array
         self._index = index
         self.shape = shape
@@ -550,7 +577,9 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     # `PandasIndexingAdapter`, so xarray itself keeps it immutable and
     # unchunked. xarray's backend post-processing adds its in-memory cache
     # only to un-indexed variables; `_LazyLabels` is that cache here, shared
-    # by the Dataset and the index.
+    # by the Dataset and the index. A coordinate the walk pre-fetched anyway
+    # (vlen strings) is already in memory: `_LazyLabels` takes it as read, so
+    # no lazy selection path is ever taken for it.
     lazy = {
         name: _LazyIndexVariable(
             var.dims,

@@ -25,11 +25,13 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
+from xarray.core import indexing
 from xarray.indexes import PandasIndex
 
 import rustytree
 from rustytree import LazyIndex, to_pandas_indexes
 from rustytree import _rustytree
+from rustytree._index import _LazyIndexingAdapter, _LazyLabels
 from rustytree.backend import RustytreeBackendEntrypoint
 
 X_SHAPE = (4,)
@@ -78,6 +80,52 @@ def two_coord_store(multilevel_zarr_store: Path) -> Path:
         dimension_names=("azimuth",),
     )[:] = np.arange(0.0, 360.0, 45.0)
     return multilevel_zarr_store
+
+
+# -- coordinate kinds ------------------------------------------------------------
+#
+# The positional-selection tests run for a float64 coordinate and for both kinds
+# of string coordinate: a fixed-width `<U` one, which stays lazy, and a vlen one,
+# which the walk pre-fetches even with `lazy_indexes=True`, so its labels are in
+# memory from the open. The comparison matrix at the end of the file runs every
+# kind.
+
+_KINDS: dict[str, tuple[Any, Any, dict[str, str]]] = {
+    "float64": ("float64", np.array([0.0, 1.0, 2.0, 3.0]), {}),
+    "int32": ("int32", np.array([5, 6, 7, 8], dtype=np.int32), {}),
+    "cf-datetime": ("int64", np.array([0, 1, 2, 3]), {"units": "hours since 2020-01-01"}),
+    "fixed-width-str": ("<U3", np.array(["a", "bb", "ccc", "d"]), {}),
+    "vlen-str": (str, np.array(["aa", "b", "ccc", "dd"], dtype=object), {}),
+    "bool": ("bool", np.array([True, False, False, True]), {}),
+    "length-1": ("float64", np.array([7.0]), {}),
+    "length-0": ("float64", np.array([], dtype=np.float64), {}),
+}
+_POSITIONAL_KINDS = ["float64", "fixed-width-str", "vlen-str"]
+
+
+def _kind_store(tmp_path: Path, kind: str) -> Path:
+    """A root `x` coordinate of ``kind`` (`_KINDS`) and a group `child` with a
+    float64 variable `v` along it, which the child inherits `x` for."""
+    dtype, values, attrs = _KINDS[kind]
+    path = tmp_path / f"{kind}.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    coord = root.create_array("x", shape=values.shape, dtype=dtype, dimension_names=("x",))
+    coord.attrs.update(attrs)
+    data = root.create_group("child").create_array(
+        "v", shape=values.shape, dtype="float64", dimension_names=("x",)
+    )
+    if values.size:
+        coord[:] = values
+        data[:] = np.arange(values.size) + 1.0
+    return path
+
+
+def _try(action: Any) -> Any:
+    """``action()``, or the type of the exception it raises."""
+    try:
+        return action()
+    except Exception as exc:  # noqa: BLE001 - the type is compared with a default open
+        return type(exc)
 
 
 # -- keyword plumbing ----------------------------------------------------------
@@ -219,41 +267,53 @@ def test_repeated_sel_reads_no_further_coordinate(
 # -- AC 4: isel slices the labels and keeps or drops the index ------------------
 
 
+@pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
 def test_isel_slices_labels_without_loading(
-    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], kind: str
 ) -> None:
-    ds = _open_lazy(multilevel_zarr_store).to_dataset()
+    store = _kind_store(tmp_path, kind)
+    expected = _open_default(store).to_dataset()
+    track_raw_indexing_calls.clear()
+    ds = _open_lazy(store).to_dataset()
 
     sliced = ds.isel(x=slice(1, 3))
     assert isinstance(sliced.xindexes["x"], LazyIndex)
     assert not sliced.xindexes["x"].loaded
     assert track_raw_indexing_calls == []
     # Regression: returning the pre-selection variables gave all 4 labels.
-    np.testing.assert_array_equal(sliced["x"].values, [1.0, 2.0])
+    assert sliced["x"].values.tolist() == expected["x"].values[1:3].tolist()
+    assert sliced["x"].dtype == expected["x"].dtype
     assert not sliced.xindexes["x"].loaded
 
     assert "x" not in ds.isel(x=0).xindexes
     assert "x" not in ds.isel(x=xr.Variable((), 0)).xindexes
 
 
-def test_isel_with_array_indexers(multilevel_zarr_store: Path) -> None:
-    ds = _open_lazy(multilevel_zarr_store).to_dataset()
+@pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
+def test_isel_with_array_indexers(tmp_path: Path, kind: str) -> None:
+    store = _kind_store(tmp_path, kind)
+    expected = _open_default(store).to_dataset()
+    ds = _open_lazy(store).to_dataset()
 
-    picked = ds.isel(x=[0, 3])
-    assert isinstance(picked.xindexes["x"], LazyIndex)
-    np.testing.assert_array_equal(picked["x"].values, [0.0, 3.0])
+    for indexer in ([0, 3], np.array([3, 1])):
+        picked = ds.isel(x=indexer)
+        assert isinstance(picked.xindexes["x"], LazyIndex)
+        assert picked["x"].values.tolist() == expected.isel(x=indexer)["x"].values.tolist()
 
     redim = ds.isel(x=xr.Variable("y", [0, 1]))
     assert "x" not in redim.xindexes
 
 
-def test_isel_after_load_returns_a_loaded_lazy_index(multilevel_zarr_store: Path) -> None:
-    ds = _open_lazy(multilevel_zarr_store).to_dataset()
-    ds.sel(x=1.0)
+@pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
+def test_isel_after_load_returns_a_loaded_lazy_index(tmp_path: Path, kind: str) -> None:
+    store = _kind_store(tmp_path, kind)
+    expected = _open_default(store).to_dataset()
+    ds = _open_lazy(store).to_dataset()
+    ds.sel(x=expected["x"].values[1])
     sliced = ds.isel(x=slice(2, 4))
     assert type(sliced.xindexes["x"]) is LazyIndex
     assert sliced.xindexes["x"].loaded
-    np.testing.assert_array_equal(sliced["x"].values, [2.0, 3.0])
+    assert sliced["x"].values.tolist() == expected["x"].values[2:4].tolist()
 
 
 # -- a stepped positional selection taken before the read -----------------------
@@ -272,12 +332,14 @@ _STEPS = {
 
 
 @pytest.mark.parametrize("key", list(_STEPS))
+@pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
 def test_stepped_isel_before_the_read_matches_a_default_open(
-    multilevel_zarr_store: Path, key: str
+    tmp_path: Path, kind: str, key: str
 ) -> None:
+    store = _kind_store(tmp_path, kind)
     outcomes = {}
     for lazy_indexes in (False, True):
-        ds = _open(multilevel_zarr_store, lazy_indexes).to_dataset()
+        ds = _open(store, lazy_indexes).to_dataset()
         sub = ds.isel(x=_STEPS[key])
         first = sub["x"].values[0]
         left, right = xr.align(sub, ds.isel(x=slice(None, None, 2)), join="inner")
@@ -296,10 +358,12 @@ def test_stepped_isel_before_the_read_matches_a_default_open(
     assert outcomes[True][0]
 
 
+@pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
 def test_stepped_isel_reads_the_coordinate_once(
-    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], kind: str
 ) -> None:
-    ds = _open_lazy(multilevel_zarr_store).to_dataset()
+    ds = _open_lazy(_kind_store(tmp_path, kind)).to_dataset()  # the root: `x` only
+    track_raw_indexing_calls.clear()
 
     # A step of -1 stays lazy: xarray reads it as a unit-step slice, reversed.
     reversed_ = ds.isel(x=slice(None, None, -1))
@@ -310,24 +374,130 @@ def test_stepped_isel_reads_the_coordinate_once(
     stepped = ds.isel(x=slice(None, None, 2))
     assert stepped.xindexes["x"].loaded
     assert ds.xindexes["x"].loaded
-    stepped.sel(x=2.0)
+    stepped.sel(x=stepped["x"].values[1])
     ds["x"][::2].values
     ds.isel(x=slice(1, None, 2))["x"].values
-    assert track_raw_indexing_calls == [(X_SHAPE, np.dtype("float64"))]
+    # The walk pre-fetched the vlen string coordinate at open: never read here.
+    assert len(track_raw_indexing_calls) == (0 if kind == "vlen-str" else 1)
 
 
-def test_thin_and_stepped_tree_isel_match_a_default_open(multilevel_zarr_store: Path) -> None:
-    lazy = _open_lazy(multilevel_zarr_store)
-    default = _open_default(multilevel_zarr_store)
+@pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
+def test_thin_and_stepped_tree_isel_match_a_default_open(tmp_path: Path, kind: str) -> None:
+    store = _kind_store(tmp_path, kind)
+    lazy = _open_lazy(store)
+    default = _open_default(store)
 
     xr.testing.assert_equal(lazy.to_dataset().thin(x=2), default.to_dataset().thin(x=2))
     # DataTree has no `thin`; its stepped `isel` is the same selection.
     thinned = lazy.isel(x=slice(None, None, 2))
     expected = default.isel(x=slice(None, None, 2))
-    for path in ("/", "volume_a", "volume_a/sweep_0"):
-        assert thinned[path]["x"].values.tolist() == expected[path]["x"].values.tolist() == [0, 2]
-    assert type(thinned["volume_a"].to_dataset().xindexes["x"]) is LazyIndex
-    assert thinned["volume_a"].to_dataset().sel(x=2.0)["x"].item() == 2.0
+    for path in ("/", "child"):
+        assert thinned[path]["x"].values.tolist() == expected[path]["x"].values.tolist()
+    assert len(expected["child"]["x"]) == 2
+    node = thinned["child"].to_dataset()
+    assert type(node.xindexes["x"]) is LazyIndex
+    label = expected["child"]["x"].values[1]
+    assert node.sel(x=label)["x"].item() == label
+
+
+# -- positional selections of each kind, compared with a default open -----------
+#
+# Regression (review round 2): the walk pre-fetches a vlen string coordinate, so
+# its labels are in memory at open, and a selection of it taken before the read
+# raised AttributeError as soon as its labels were used. Stepped selections run
+# on the root, which holds no data variable (#110, see above).
+
+_SELECTIONS = {
+    "isel-slice": lambda dt: dt["child"].to_dataset().isel(x=slice(1, 3)),
+    "isel-reversed": lambda dt: dt["child"].to_dataset().isel(x=slice(None, None, -1)),
+    "isel-stepped": lambda dt: dt.to_dataset().isel(x=slice(None, None, 2)),
+    "isel-list": lambda dt: dt["child"].to_dataset().isel(x=[0, 2]),
+    "isel-ndarray": lambda dt: dt["child"].to_dataset().isel(x=np.array([3, 1])),
+    "head": lambda dt: dt["child"].to_dataset().head(x=2),
+    "tail": lambda dt: dt["child"].to_dataset().tail(x=2),
+    "thin": lambda dt: dt.to_dataset().thin(x=2),
+    "getitem-slice": lambda dt: dt["child"].to_dataset()["x"][1:3],
+    "getitem-list": lambda dt: dt["child"].to_dataset()["x"][[2, 0]],
+    "datatree-isel": lambda dt: dt.isel(x=[0, 2])["child"].to_dataset(),
+}
+
+
+def _selection_outcome(obj: Any, other: xr.Dataset, label: Any) -> tuple:
+    """The labels of ``obj`` and their dtype, the labels of ``obj.sel(x=label)``,
+    and the labels of an inner and an outer `xr.align` of ``obj`` and ``other``."""
+
+    def aligned(join: str) -> list[list]:
+        return [o["x"].values.tolist() for o in xr.align(obj, other, join=join)]
+
+    return (
+        _try(lambda: obj["x"].values.tolist()),
+        _try(lambda: str(obj["x"].values.dtype)),
+        _try(lambda: obj.sel(x=label)["x"].values.tolist()),
+        _try(lambda: aligned("inner")),
+        _try(lambda: aligned("outer")),
+    )
+
+
+@pytest.mark.parametrize("state", ["before-the-read", "after-the-read"])
+@pytest.mark.parametrize("selection", list(_SELECTIONS))
+@pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
+def test_positional_selection_matches_a_default_open(
+    tmp_path: Path, kind: str, selection: str, state: str
+) -> None:
+    store = _kind_store(tmp_path, kind)
+    outcomes = {}
+    label = None
+    for lazy_indexes in (False, True):
+        dt = _open(store, lazy_indexes)
+        if state == "after-the-read":
+            dt.to_dataset().xindexes["x"].to_pandas_index()
+        obj = _SELECTIONS[selection](dt)
+        if label is None:  # the default open runs first
+            label = obj["x"].values[-1]
+        other = dt["child"].to_dataset().isel(x=[1, 2])
+        outcomes[lazy_indexes] = _selection_outcome(obj, other, label)
+
+    assert outcomes[True] == outcomes[False]
+    assert not any(isinstance(item, type) for item in outcomes[False])
+
+
+def test_prefetched_vlen_string_coordinate_is_in_memory_and_says_so(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    store = _kind_store(tmp_path, "vlen-str")
+    default = _open_default(store).to_dataset()
+    ds = _open_lazy(store).to_dataset()
+    index = ds.xindexes["x"]
+
+    # The walk pre-fetched the labels: the coordinate is in memory and shows its
+    # values, as on a default open; the index is built on first use.
+    assert ds.variables["x"]._in_memory
+    assert "'aa' 'b' 'ccc' 'dd'" in repr(ds["x"]) and "'aa' 'b' 'ccc' 'dd'" in repr(default["x"])
+    assert not index.loaded
+    assert "not loaded" in repr(index)
+
+    ds.sel(x="b")
+    assert index.loaded
+    assert track_raw_indexing_calls == []
+
+
+@pytest.mark.parametrize(
+    "wrap", [lambda a: a, indexing.NumpyIndexingAdapter], ids=["ndarray", "numpy-adapter"]
+)
+def test_in_memory_labels_are_taken_as_read(wrap: Any) -> None:
+    values = np.array(["aa", "b", "ccc"], dtype=object)
+    labels = _LazyLabels(wrap(values), values.shape)
+    assert labels.loaded
+    assert labels.unread_array is None
+
+    adapter = _LazyIndexingAdapter(labels, values.dtype)
+    keys = {
+        "slice": indexing.BasicIndexer((slice(0, 2),)),
+        "reversed": indexing.BasicIndexer((slice(None, None, -1),)),
+        "array": indexing.OuterIndexer((np.array([2, 0]),)),
+    }
+    for name, key in keys.items():
+        assert np.asarray(adapter[key]).tolist() == values[key.tuple].tolist(), name
 
 
 # -- AC 5: an inherited coordinate shares one index -----------------------------
