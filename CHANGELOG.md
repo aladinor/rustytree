@@ -144,6 +144,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- `group_filter` patterns with a `.` segment now match as
+  `PurePosixPath.match` does ([#122]). `group_filter="/a/./b"` returned only
+  `/`, because the walk took `.` as a literal group name and pruned `/a/b`;
+  `.` segments are now dropped, as Python drops them.
 - A positional selection with a step other than 1 on a lazily read variable
   now returns data instead of raising `NotImplementedError` ([#111]). This
   covers `isel(t=slice(None, None, 2))`, `thin` and `ds.v[::2]`, on a default
