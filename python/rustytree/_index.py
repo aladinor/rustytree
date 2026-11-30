@@ -9,13 +9,13 @@ With ``lazy_indexes=True`` the backend attaches a `LazyIndex` to each
 dimension coordinate instead. The first operation that needs real labels
 (`.sel`, alignment, concat, `ds.indexes`, ``.values``) reads the coordinate
 once and builds the `PandasIndex` it stands for, which serves every later
-call. Positional selection (`.isel`, a slice of any step, an integer or an
-integer array), `copy`, `chunk`, pickling and `repr` never read, except two
-kinds of positional key that read the coordinate at the selection and select
-in memory, as a default open does: a multi-dimensional (vectorized) key and a
-dask (or other non-numpy) array indexer. A key that selects nothing reads
-nothing, whatever its kind, except a dask array of unknown (NaN) length,
-whose emptiness is known only by computing it. A coordinate whose values are
+call. Positional selection (`.isel` with a slice of any step, an integer, an
+integer array or a multi-dimensional key), `copy`, `chunk`, pickling and
+`repr` never read, except a dask (or other non-numpy) array indexer, which
+reads the coordinate at the selection and indexes it in memory, as a default
+open does. A key that selects nothing reads nothing, whatever its kind,
+except a dask array of unknown (NaN) length, whose emptiness is known only by
+computing it. A coordinate whose values are
 in memory at open (a vlen string coordinate small enough for the walk's
 pre-fetch, which runs on either setting) is never read again: its
 `LazyIndex` builds from those values.
@@ -78,27 +78,36 @@ depends on the store.
 xarray internals
 ----------------
 Tested with xarray 2026.9.0. Besides the public `xarray.indexes.Index` and
-`PandasIndex` API, the design uses these non-public parts of xarray:
+`PandasIndex` API, the design uses these non-public parts of xarray, all
+from ``xarray.core.indexing`` unless named otherwise:
 
-- ``xarray.core.indexing.PandasIndexingAdapter``, the data object of every
-  `IndexVariable`, subclassed by `_LazyIndexingAdapter`, which overrides its
-  ``array`` slot and ``dtype``, ``shape``, ``nbytes``, ``_in_memory``,
-  ``_index_get``, ``__array__``, ``transpose``, ``copy``, ``_repr_inline_``
-  and ``__repr__``, relies on its ``_dtype`` slot, and builds in-memory
-  labels through its constructor;
-- `xarray.IndexVariable` (subclassed by `_LazyIndexVariable`; its ``load`` is
-  a no-op there) and its ``fastpath=True`` constructor;
-- ``Variable._data`` and ``Variable._in_memory``;
-- ``xarray.core.indexing.LazilyIndexedArray`` (the layer `_read_dtype` looks
-  through to reach the backend array), ``ExplicitlyIndexedNDArrayMixin`` (the
-  base of `_LabelAt`), ``MemoryCachedArray`` and ``CopyOnWriteArray`` (around
-  a scalar selection, as xarray wraps a lazy backend variable) and
-  ``BasicIndexer``;
+- ``PandasIndexingAdapter``, the data object of every `IndexVariable`:
+  `_LazyIndexingAdapter` subclasses it, overrides its ``array`` slot and its
+  ``dtype``, ``shape``, ``nbytes``, ``_in_memory``, ``_index_get`` (which its
+  ``__getitem__``, ``_oindex_get`` and ``_vindex_get`` call),
+  ``__array__``, ``transpose``, ``copy``, ``_repr_inline_`` and
+  ``__repr__``, sets its ``_dtype`` slot, and relies on the base
+  ``_index_get`` (and its ``_convert_scalar``) to select from read labels as
+  a default open does; its constructor builds every in-memory index
+  (`_to_index`);
+- `xarray.IndexVariable` (subclassed by `_LazyIndexVariable`, whose ``load``
+  is a no-op there), its ``fastpath=True`` constructor, and
+  ``Variable._data`` and ``Variable._in_memory``;
+- ``LazilyIndexedArray`` (the layer `_read_dtype` looks through to reach the
+  backend array);
+- ``ExplicitlyIndexedNDArrayMixin`` (the base of `_LabelsAt`, with its
+  ``vindex``), ``NumpyIndexingAdapter``, ``MemoryCachedArray`` and
+  ``CopyOnWriteArray`` (around a scalar or multi-dimensional selection, as
+  xarray wraps a lazy backend variable), and the ``ExplicitIndexer``,
+  ``BasicIndexer`` and ``VectorizedIndexer`` classes;
 - the `Index` hooks ``_copy`` and ``_repr_inline_``;
 - xarray's CF time decoding moving a decoded coordinate's ``units`` into its
   ``encoding`` (`_reads_cftime` reads it there; if that changes, an empty
-  selection of a cftime coordinate taken before the read is a plain
+  selection of a cftime coordinate used before the read is a plain
   `pandas.Index` until the read, and nothing raises).
+
+No CF decoding internal is used: the selections never depend on how xarray
+decodes, since they always take their labels from a whole-coordinate decode.
 
 Limitation
 ----------
@@ -337,10 +346,24 @@ class _LazyLabels:
             selected = _as_positions_array(positions)[key]
         return _LazyLabels((len(selected),), (root, selected))
 
-    def locate(self, position: int) -> tuple[_LazyLabels, int]:
-        """The coordinate's holder and the position in it of label ``position``."""
+    def locate(self, key: int | np.ndarray) -> tuple[_LazyLabels, int | np.ndarray]:
+        """The coordinate's holder and the positions in it that ``key`` picks.
+
+        Parameters
+        ----------
+        key : int or numpy.ndarray
+            An integer, or an integer array of any shape, within bounds.
+
+        Returns
+        -------
+        tuple
+            The coordinate's holder, and an integer or an integer array of
+            the shape of ``key``.
+        """
         root, positions = self._root()
-        return root, int(positions[position])
+        if isinstance(key, np.ndarray):
+            return root, _as_positions_array(positions)[key]
+        return root, int(positions[key])
 
     @property
     def loaded(self) -> bool:
@@ -406,13 +429,12 @@ def _is_other_array(k: Any) -> bool:
 def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     """Whether selecting ``key`` from unread labels has to read them first.
 
-    Two kinds of key cannot stay lazy. A multi-dimensional (vectorized) key
-    leaves the `IndexVariable`. A dask (or other non-numpy) array cannot be
-    composed without computing it; a default open indexes its in-memory
+    Only a dask (or other non-numpy) array key cannot stay lazy: it cannot be
+    composed without computing it, and a default open indexes its in-memory
     labels with it, which computes it. Such a key reads the whole coordinate
-    (the shared read) and indexes it in memory, as a default open does. A
-    key of these kinds that selects nothing (`_selects_nothing`) reads
-    nothing; callers check that.
+    (the shared read) and indexes it in memory, as a default open does. One
+    that selects nothing (`_selects_nothing`) reads nothing; callers check
+    that.
 
     Parameters
     ----------
@@ -425,13 +447,7 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     bool
         True when the selection must read the labels.
     """
-    for k in key:
-        if isinstance(k, np.ndarray):
-            if k.ndim > 1:
-                return True
-        elif _is_other_array(k):
-            return True
-    return False
+    return any(_is_other_array(k) for k in key)
 
 
 def _check_in_bounds(key: tuple[Any, ...], size: int) -> None:
@@ -516,55 +532,69 @@ def _selects_everything(indexer: Any, size: int) -> bool:
     return isinstance(indexer, slice) and indexer.indices(size) == (0, size, 1)
 
 
-class _LabelAt(indexing.ExplicitlyIndexedNDArrayMixin):
-    """One label of a coordinate, taken from its one shared read when used.
+class _LabelsAt(indexing.ExplicitlyIndexedNDArrayMixin):
+    """Labels of a coordinate at given positions, taken from its one read.
 
-    The data of a scalar selection taken before the read. Using it reads the
-    whole coordinate (once, shared) and takes the label from the read labels
-    as a default open does, so it has a default open's value and dtype.
+    The data of a selection that leaves the `IndexVariable`, taken before
+    the read: a scalar (an integer key) or a multi-dimensional array (a
+    vectorized key). Using it reads the whole coordinate (once, shared) and
+    takes the labels from the read labels as a default open does, so it has
+    a default open's values and dtype. Positions that select nothing need no
+    read: until the coordinate is read they give an empty array of the
+    predicted dtype, and after it one of the read dtype.
 
     Parameters
     ----------
     adapter : _LazyIndexingAdapter
         An adapter over the coordinate's label holder.
-    position : int
-        The label's position in the coordinate, from 0.
+    positions : int or numpy.ndarray
+        The labels' positions in the coordinate, from 0: an integer, or an
+        integer array of any number of dimensions.
     """
 
-    __slots__ = ("_adapter", "_position")
+    __slots__ = ("_adapter", "_positions")
 
-    def __init__(self, adapter: _LazyIndexingAdapter, position: int) -> None:
+    def __init__(self, adapter: _LazyIndexingAdapter, positions: int | np.ndarray) -> None:
         self._adapter = adapter
-        self._position = position
+        self._positions = positions
 
     @property
     def shape(self) -> tuple[int, ...]:
-        return ()
+        return np.shape(self._positions)
 
     @property
     def dtype(self) -> Any:
-        # The prediction until the read; then the label's own dtype (a
-        # default open gives ``datetime64[ns]`` for NaT, whatever the unit).
+        # The prediction until the read; then the labels' own dtype (a
+        # default open gives ``datetime64[ns]`` for a NaT scalar, whatever
+        # the unit).
         if self._adapter._labels.loaded:
             return self.get_duck_array().dtype
         return self._adapter.dtype
 
     def get_duck_array(self) -> np.ndarray:
         adapter = self._adapter
+        positions = self._positions
+        if isinstance(positions, np.ndarray) and positions.size == 0 and not adapter._labels.loaded:
+            return np.empty(positions.shape, dtype=adapter.dtype)
         _ = adapter.array  # the one shared read
-        return np.asarray(adapter[indexing.BasicIndexer((self._position,))])
+        if isinstance(positions, np.ndarray):
+            return np.asarray(adapter.vindex[indexing.VectorizedIndexer((positions,))])
+        return np.asarray(adapter[indexing.BasicIndexer((positions,))])
+
+    def _get(self, indexer: indexing.ExplicitIndexer, func_name: str) -> np.ndarray:
+        return getattr(indexing.NumpyIndexingAdapter(self.get_duck_array()), func_name)(indexer)
 
     def __getitem__(self, indexer: indexing.ExplicitIndexer) -> np.ndarray:
-        return self.get_duck_array()[indexer.tuple]
+        return self._get(indexer, "__getitem__")
 
     def _oindex_get(self, indexer: indexing.ExplicitIndexer) -> np.ndarray:
-        return self[indexer]
+        return self._get(indexer, "_oindex_get")
 
     def _vindex_get(self, indexer: indexing.ExplicitIndexer) -> np.ndarray:
-        return self[indexer]
+        return self._get(indexer, "_vindex_get")
 
     def __repr__(self) -> str:
-        return f"{type(self).__name__}(position={self._position}, dtype={self.dtype!r})"
+        return f"{type(self).__name__}(shape={self.shape}, dtype={self.dtype!r})"
 
 
 class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
@@ -682,23 +712,23 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
             # Share the labels, and with them the one read (xarray selects
             # the full range internally, in `rolling` for example).
             return self.copy()
-        if isinstance(k, (int, np.integer)):
-            # A scalar becomes a plain Variable (`_finalize_indexing_result`):
-            # keep it lazy, read at most once and copy-on-write, as xarray
-            # wraps every other lazy backend variable.
-            root, position = labels.locate(int(k))
-            label = _LabelAt(type(self)(root, self._dtype, self._cftime), position)
-            return indexing.MemoryCachedArray(indexing.CopyOnWriteArray(label))
         if not isinstance(k, slice) and _selects_nothing(key, size):
             # An array key (numpy, or dask with a known shape) that selects
-            # nothing reads nothing: a 1-D one composes like any other, a
-            # multi-dimensional one gives the base's empty plain array, of
-            # the predicted dtype.
+            # nothing reads nothing; it is composed like an empty numpy key.
             k = np.empty(k.shape, dtype=np.intp)
-            if k.ndim != 1:
-                empty = type(self)(_no_labels(self._dtype, self._cftime), self._dtype)
-                return empty._index_get(type(indexer)((k,)), func_name)
+        if isinstance(k, (int, np.integer)) or (isinstance(k, np.ndarray) and k.ndim != 1):
+            # A scalar or a multi-dimensional selection becomes a plain
+            # Variable (`_finalize_indexing_result`): keep it lazy, copy-on-
+            # write, as xarray wraps every other lazy backend variable, and
+            # cached once read, unless it selects nothing, so that until the
+            # coordinate is read it shows the prediction and then the read.
+            root, positions = labels.locate(k if isinstance(k, np.ndarray) else int(k))
+            at = indexing.CopyOnWriteArray(
+                _LabelsAt(type(self)(root, self._dtype, self._cftime), positions)
+            )
+            return at if np.size(positions) == 0 else indexing.MemoryCachedArray(at)
         if _must_read_to_select((k,)):
+            # A dask (or other non-numpy) array: select from the shared read.
             return super()._index_get(indexer, func_name)
         return type(self)(labels.select(k), self._dtype, self._cftime)
 
@@ -886,8 +916,7 @@ class LazyIndex(Index):
         labels, which takes them from the coordinate's one read when they
         are first used. A re-dimensioning key (multi-dimensional, or along
         another dimension) and a scalar drop the index, which reads nothing
-        for them (the coordinate variable still reads for a
-        multi-dimensional key).
+        for them.
         """
         if self._real is not None:
             return _wrap(self._real.isel(indexers))
@@ -898,8 +927,9 @@ class LazyIndex(Index):
                 # `PandasIndex.isel`.
                 return None
             indexer = indexer.data
-        if not isinstance(indexer, slice) and np.ndim(indexer) == 0:
-            # A scalar selection drops the dimension and with it the index.
+        if not isinstance(indexer, slice) and np.ndim(indexer) != 1:
+            # A scalar selection drops the dimension and with it the index,
+            # and a multi-dimensional one re-dimensions it.
             return None
         size = self._variable.shape[0]
         if _selects_everything(indexer, size):

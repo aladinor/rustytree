@@ -2228,7 +2228,7 @@ _READ_AT_SELECTION: dict[str, tuple[Any, int]] = {
     "list": (lambda: [0, 2], 0),
     "mask": (lambda: np.array([True, False, True, True]), 0),
     "other-dim": (lambda: xr.Variable("y", [0, 1]), 0),
-    "2-d": (lambda: xr.Variable(("a", "b"), [[0, 1], [2, 3]]), 1),
+    "2-d": (lambda: xr.Variable(("a", "b"), [[0, 1], [2, 3]]), 0),
     "dask": (lambda: xr.Variable("x", da.from_array(np.array([0, 2]))), 1),
     "empty-slice": (lambda: slice(2, 2), 0),
     "empty-negative-step": (lambda: slice(1, 3, -1), 0),
