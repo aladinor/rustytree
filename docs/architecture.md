@@ -229,8 +229,14 @@ Only coordinates stored once, at the level the children inherit from, stay
 unread at a tree open. Vlen string (`object`-dtype) dimension coordinates
 are pre-fetched by the walk on either setting (see the `eager_coords` doc
 comment in `src/lib.rs`), so their `LazyIndex` builds from data already in
-memory; fixed-width (`<U`) string coordinates are not pre-fetched and stay
-lazy like numeric ones.
+memory; one too large for that pre-fetch, and fixed-width (`<U`) string
+coordinates, are not pre-fetched and stay lazy like numeric ones. The lazy
+coordinate takes the dtype its read produces, not the declared one: for an
+unread vlen string coordinate `RustyBackendArray` declares `object` but
+reads `StringDType` (its `_read_dtype`), which `attach_lazy_indexes` finds
+through the `LazilyIndexedArray` around the backend array, so the
+coordinate, its selections and its index report the dtype of a default
+open without a read.
 
 `attach_lazy_indexes` replaces each such coordinate with a real
 `xarray.IndexVariable`, as on a default open, and puts the laziness inside

@@ -72,15 +72,70 @@ from __future__ import annotations
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any
 
+import functools
+
 import numpy as np
 import pandas as pd
 from xarray import Coordinates, Dataset, IndexVariable, Variable
+from xarray.coding.common import _ElementwiseFunctionArray
 from xarray.core import indexing
 from xarray.core.indexes import safe_cast_to_index
 from xarray.core.utils import is_duck_array
 from xarray.indexes import Index, PandasIndex
 
+from rustytree._array import RustyBackendArray, cast_to_read_dtype
+
 __all__ = ["LazyIndex", "attach_lazy_indexes", "to_pandas_indexes"]
+
+
+def _read_dtype(var: Variable) -> np.dtype:
+    """The dtype a read of ``var`` produces, found without reading it.
+
+    That is ``var.dtype`` for every coordinate except an unread vlen string
+    one: `RustyBackendArray` declares ``object`` for it but reads
+    `numpy.dtypes.StringDType`, the dtype a default open (and
+    ``engine="zarr"``) reports once its index is built. The backend array is
+    reached through the `LazilyIndexedArray` layers around it, which never
+    change the dtype; any other wrapper (a CF decoder) sets its own dtype, so
+    ``var.dtype`` is kept.
+
+    Parameters
+    ----------
+    var : Variable
+        A coordinate variable fresh from the backend.
+
+    Returns
+    -------
+    numpy.dtype
+        The dtype the coordinate's labels have once read.
+    """
+    array = var._data
+    while isinstance(array, indexing.LazilyIndexedArray):
+        array = array.array
+    if isinstance(array, RustyBackendArray) and array.dtype == var.dtype:
+        return array._read_dtype
+    return var.dtype
+
+
+def _no_labels(dtype: np.dtype) -> pd.Index:
+    """Empty labels with the `pandas.Index` dtype a read of ``dtype`` labels has.
+
+    A selection that keeps no label of read labels keeps the index's dtype
+    (pandas ``str`` for string labels), while an index built from an empty
+    array infers ``object`` for it. The index is built from one placeholder
+    value of ``dtype``, as a read builds it, and then emptied.
+
+    Parameters
+    ----------
+    dtype : numpy.dtype
+        The coordinate dtype.
+
+    Returns
+    -------
+    pandas.Index
+        An empty index.
+    """
+    return safe_cast_to_index(np.empty(1, dtype=dtype))[:0]
 
 
 def _is_in_memory(array: Any) -> bool:
@@ -361,7 +416,7 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
             # No labels to read. Never hand an empty selection to the backend:
             # xarray cannot read an empty negative-step slice, which is also
             # what an empty slice of a lazy reversal composes to.
-            return type(self)(np.empty(0, dtype=self._dtype), self._dtype)
+            return type(self)(_no_labels(self._dtype), self._dtype)
         if _must_read_to_select(indexer.tuple):
             return super()._index_get(indexer, func_name)
         if len(indexer.tuple) == 1 and _selects_everything(indexer.tuple[0], self.shape[0]):
@@ -376,7 +431,13 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
             return type(self)(_LazyLabels(selected, selected.shape), self._dtype)
         # A scalar becomes a plain Variable (`_finalize_indexing_result`):
         # keep it lazy, read at most once and copy-on-write, as xarray wraps
-        # every other lazy backend variable.
+        # every other lazy backend variable. Where the read dtype differs from
+        # the declared one (a vlen string), declare the read dtype, as a
+        # default open's in-memory scalar has it.
+        if selected.dtype != self._dtype:
+            selected = _ElementwiseFunctionArray(
+                selected, functools.partial(cast_to_read_dtype, read_dtype=self._dtype), self._dtype
+            )
         return indexing.MemoryCachedArray(indexing.CopyOnWriteArray(selected))
 
     def transpose(self, order: Any) -> Any:
@@ -681,12 +742,14 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     # only to un-indexed variables; `_LazyLabels` is that cache here, shared
     # by the Dataset and the index. A coordinate the walk pre-fetched anyway
     # (vlen strings) is already in memory: `_LazyLabels` takes it as read, so
-    # no lazy selection path is ever taken for it.
+    # no lazy selection path is ever taken for it. The adapter gets the dtype
+    # the read produces, not the declared one (`_read_dtype`), so the
+    # coordinate reports the dtype of a default open before and after its read.
     lazy = {
         name: _LazyIndexVariable(
             var.dims,
             _LazyIndexingAdapter(
-                _LazyLabels(indexing.as_indexable(var._data), var.shape), var.dtype
+                _LazyLabels(indexing.as_indexable(var._data), var.shape), _read_dtype(var)
             ),
             attrs=var.attrs,
             encoding=var.encoding,

@@ -84,11 +84,15 @@ def two_coord_store(multilevel_zarr_store: Path) -> Path:
 
 # -- coordinate kinds ------------------------------------------------------------
 #
-# The positional-selection tests run for a float64 coordinate and for both kinds
-# of string coordinate: a fixed-width `<U` one, which stays lazy, and a vlen one,
-# which the walk pre-fetches even with `lazy_indexes=True`, so its labels are in
-# memory from the open. The comparison matrix at the end of the file runs every
-# kind.
+# The positional-selection tests run for a float64 coordinate and for every kind
+# of string coordinate: a fixed-width `<U` one, which stays lazy; a small vlen
+# one, which the walk pre-fetches even with `lazy_indexes=True`, so its labels
+# are in memory from the open; and a vlen one too large for that pre-fetch (over
+# 4096 values), which stays lazy and is declared `object` by the backend but read
+# as `StringDType`. The comparison matrix at the end of the file runs every kind.
+
+# More values than the walk pre-fetches for a vlen string coordinate.
+_BIG_VLEN = np.array([f"s{i:04d}" for i in range(5000)], dtype=object)
 
 _KINDS: dict[str, tuple[Any, Any, dict[str, str]]] = {
     "float64": ("float64", np.array([0.0, 1.0, 2.0, 3.0]), {}),
@@ -96,11 +100,12 @@ _KINDS: dict[str, tuple[Any, Any, dict[str, str]]] = {
     "cf-datetime": ("int64", np.array([0, 1, 2, 3]), {"units": "hours since 2020-01-01"}),
     "fixed-width-str": ("<U3", np.array(["a", "bb", "ccc", "d"]), {}),
     "vlen-str": (str, np.array(["aa", "b", "ccc", "dd"], dtype=object), {}),
+    "big-vlen-str": (str, _BIG_VLEN, {}),
     "bool": ("bool", np.array([True, False, False, True]), {}),
     "length-1": ("float64", np.array([7.0]), {}),
     "length-0": ("float64", np.array([], dtype=np.float64), {}),
 }
-_POSITIONAL_KINDS = ["float64", "fixed-width-str", "vlen-str"]
+_POSITIONAL_KINDS = ["float64", "fixed-width-str", "vlen-str", "big-vlen-str"]
 
 
 def _kind_store(tmp_path: Path, kind: str) -> Path:
@@ -273,8 +278,11 @@ def test_isel_slices_labels_without_loading(
 ) -> None:
     store = _kind_store(tmp_path, kind)
     expected = _open_default(store).to_dataset()
-    track_raw_indexing_calls.clear()
     ds = _open_lazy(store).to_dataset()
+    # Cleared after the open: with cftime installed, xarray's CF decoding reads
+    # the first value of every unread `object` array at open (on either
+    # setting) to check for cftime dates, which the large vlen coordinate is.
+    track_raw_indexing_calls.clear()
 
     sliced = ds.isel(x=slice(1, 3))
     assert isinstance(sliced.xindexes["x"], LazyIndex)
@@ -393,7 +401,7 @@ def test_thin_and_stepped_tree_isel_match_a_default_open(tmp_path: Path, kind: s
     expected = default.isel(x=slice(None, None, 2))
     for path in ("/", "child"):
         assert thinned[path]["x"].values.tolist() == expected[path]["x"].values.tolist()
-    assert len(expected["child"]["x"]) == 2
+    assert len(expected["child"]["x"]) == len(_KINDS[kind][1][::2])
     node = thinned["child"].to_dataset()
     assert type(node.xindexes["x"]) is LazyIndex
     label = expected["child"]["x"].values[1]
@@ -458,7 +466,11 @@ def test_positional_selection_matches_a_default_open(
         outcomes[lazy_indexes] = _selection_outcome(obj, other, label)
 
     assert outcomes[True] == outcomes[False]
-    assert not any(isinstance(item, type) for item in outcomes[False])
+    if not (kind == "big-vlen-str" and selection == "getitem-list"):
+        # There the outer align of the coordinate's own `StringDType` DataArray
+        # fills a missing label with NaN, which numpy cannot promote, on both
+        # opens.
+        assert not any(isinstance(item, type) for item in outcomes[False])
 
 
 def test_prefetched_vlen_string_coordinate_is_in_memory_and_says_so(
@@ -1446,14 +1458,17 @@ _KEY_STATES = {
 
 
 def _select_outcome(obj: Any, label: Any) -> Any:
-    """The labels of ``obj`` and their dtype, whether it keeps an `x` index, and
-    the labels of ``obj.sel(x=label)`` and ``obj.sel(x=slice(None))``."""
+    """The dtype of ``obj``'s `x` before and after its values are read, those
+    values, whether it keeps an `x` index and that index's dtype, and the labels
+    of ``obj.sel(x=label)`` and ``obj.sel(x=slice(None))``."""
     if isinstance(obj, type):  # the selection raised
         return obj
     return (
+        str(obj["x"].dtype),  # before anything reads the labels
         _try(lambda: obj["x"].values.tolist()),
         _try(lambda: str(obj["x"].values.dtype)),
         "x" in obj.xindexes,
+        _try(lambda: str(obj.indexes["x"].dtype)) if "x" in obj.xindexes else None,
         _try(lambda: obj.sel(x=label)["x"].values.tolist()),
         _try(lambda: obj.sel(x=slice(None))["x"].values.tolist()),
     )
@@ -1476,8 +1491,9 @@ def test_every_positional_key_matches_a_default_open(tmp_path: Path, kind: str, 
                 dt = _open(store, lazy_indexes)
                 prepare(dt.to_dataset())
                 ds = dt[where].to_dataset()
+                dtype = str(ds["x"].dtype)
                 selected = _try(lambda: ds.isel(x=_KEYS[key](values.size)))
-                outcomes[lazy_indexes][state, where] = _select_outcome(selected, label)
+                outcomes[lazy_indexes][state, where] = (dtype, _select_outcome(selected, label))
 
     assert outcomes[True] == outcomes[False]
 

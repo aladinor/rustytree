@@ -122,8 +122,11 @@ variable at open; they too get a `LazyIndex`, which then builds from the
 values already in memory. Nothing reads them again: every selection of them
 works on those values, their `repr` shows them as on a default open, and
 their `LazyIndex` reports `loaded` as `False` only until an operation builds
-it. Fixed-width (`<U`) string coordinates are not pre-fetched on either
-setting and stay lazy like numeric ones.
+it. A larger vlen string coordinate is not pre-fetched and stays lazy like a
+numeric one; before and after its read it reports the dtype of a default
+open (`StringDType`, the dtype its read produces, although the backend
+declares `object`). Fixed-width (`<U`) string coordinates are not
+pre-fetched on either setting and stay lazy like numeric ones.
 
 ```python
 import xarray as xr
