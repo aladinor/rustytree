@@ -404,6 +404,101 @@ rustytree.clear_session_cache()                             # next open starts c
 Like the tokio runtime, cached sessions are not fork-safe: a process forked
 after an open must not reuse them (use the `spawn` start-method, as below).
 
+## Dask and `chunks`
+
+Open without `chunks` (xarray's default, `chunks=None`). rustytree returns
+no dask arrays itself: the variables come back lazy (see
+[Lazy reads](#lazy-reads)) and are read when xarray asks for them. Add dask
+after selecting, as below.
+
+`chunks={}` asks xarray for one dask chunk per stored chunk: rustytree
+reports each variable's stored chunks as its `preferred_chunks`. On a store
+with very many small chunks along one dimension this is expensive at open,
+although no data is read. Dask keeps a list of chunk sizes and a list of
+chunk start offsets per dimension, for every variable, and builds them when
+xarray creates the dask arrays, before any scheduler runs. The public KLOT
+store (`s3://nexrad-arco/KLOT`) stores each moment with one scan per chunk:
+`VCP-212/sweep_0/DBZH` has shape `(230198, 720, 1832)` and chunks
+`(1, 720, 1832)`. With 230,198 chunks along `vcp_time` that is about 11 MB
+per variable, repeated for every variable of every node. rustytree 0.5.3,
+`main` and `engine="zarr"` behave the same.
+
+The cost follows the number of chunks along a single dimension, not the
+total number of chunks. For comparison, the public MRMS store of
+dynamical.org (chunks `(648, 100, 100)`, 164 x 35 x 70 = 401,800 chunks per
+variable) opens with `chunks={}` in 1.1 s and 42 MB.
+
+Measured on KLOT on 2026-11-30, on a 30 GB laptop, anonymous read-only,
+each run under a memory cap. These are measurements of that store on that
+machine, not guarantees:
+
+| Open | Result |
+|---|---|
+| one sweep group, `chunks={}` | about 1.5 s, 100 to 130 MB added (same with `engine="zarr"`) |
+| full tree (185 nodes), `chunks={}`, 0.5.3 / `main` default / `main` lazy | memory grows about 0.3 GB/s, over 5 GB at 20 s, never finishes; an uncapped run was killed by the kernel at 13.9 GB |
+| full tree, `lazy_indexes=True`, `chunks={"vcp_time": 24}` | 3.4 s, 0.53 GB; `DBZH` has 9,592 dask chunks of 127 MB |
+| full tree, `lazy_indexes=True`, `chunks={"vcp_time": -1}` | 2.35 s, 0.26 GB; one dask chunk along time |
+
+Dask versions 2023.12 to 2026.11 and the Frisky scheduler gave the same
+numbers.
+
+Two ways to use dask on such a store:
+
+**Select, then chunk.** Open without `chunks`, select what you need, and
+call `.chunk()` on the selection. The dask arrays are then built for the
+selection only.
+
+```python
+import xarray as xr
+
+# No `chunks`: no dask arrays, and no variable is read yet.
+dt = xr.open_datatree(session.store, engine="rustytree")
+
+# The last 288 scans of every node with a `vcp_time` dimension, as dask
+# arrays of 24 scans per dask chunk.
+recent = dt.isel(vcp_time=slice(-288, None)).chunk({"vcp_time": 24})
+```
+
+On the full KLOT tree with xarray 2026.9.0 (2026-11-30, same laptop) this
+took 1.4 s and 0.30 GB of process memory, and gave `DBZH` 12 dask chunks
+along time. Nothing is read until `.compute()`, and on KLOT the selection of
+one sweep is about 7.6 GB if fully computed, so compute a reduction or a
+further selection rather than the whole thing.
+
+**Group the stored chunks at open.** Pass `chunks={"<dim>": N}` for the
+dimension with many small chunks. N is the dask chunk size along that
+dimension; where the stored chunk along it is 1, as for `vcp_time` on KLOT,
+each dask chunk covers N stored chunks. A sliced read still fetches only the
+selected stored chunks: on KLOT, `isel(vcp_time=-1).compute()` on a
+variable opened this way issued one backend read of one scan (5 MB).
+
+```python
+import xarray as xr
+
+# 24 stored chunks per dask chunk along `vcp_time`. `lazy_indexes=True`
+# matches the measured runs above.
+dt = xr.open_datatree(
+    session.store,
+    engine="rustytree",
+    lazy_indexes=True,
+    chunks={"vcp_time": 24},
+)
+
+# Fetches one stored chunk (one scan, 5 MB on KLOT), not the 24 scans of
+# its dask chunk.
+dbzh = dt["VCP-212/sweep_0"]["DBZH"]
+last = dbzh.isel(vcp_time=-1).compute()
+```
+
+N trades task-graph size against memory per task: a larger N gives fewer
+dask chunks, so a smaller graph and a cheaper open, and more memory for a
+task that computes a whole dask chunk. On KLOT, N = 24 gives `DBZH` dask
+chunks of 127 MB, close to dask's default `array.chunk-size` of 128 MiB,
+and `chunks={"vcp_time": -1}` gives one dask chunk along time. Where the
+stored chunk along the dimension is larger than 1, choose N as a whole
+multiple of it, so that no dask chunk splits a stored chunk and xarray
+raises no chunk-alignment warning.
+
 ## Distributed compute (`dask.distributed` / Coiled)
 
 rustytree-backed arrays are picklable, so they compute under a
@@ -452,6 +547,10 @@ dt = xr.open_datatree(session.store, engine="rustytree", chunks={})
 # On a Coiled / distributed cluster this ships NO secret in the graph:
 dt["VOL_A/sweep_0"].DBZH.mean().compute()
 ```
+
+On a store with many small chunks along one dimension, use
+`chunks={"<dim>": N}` in this open instead of `chunks={}` (see
+[Dask and `chunks`](#dask-and-chunks)).
 
 Static credentials still work (the secret is embedded in the graph, exactly as
 icechunk does) — fine for a `LocalCluster` on your own machine, but avoid them on
