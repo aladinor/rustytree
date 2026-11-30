@@ -1449,6 +1449,14 @@ _KEYS = {
     "out-of-range-scalar": lambda n: n,
     "out-of-range-list": lambda n: [0, n],
     "out-of-range-negative-list": lambda n: [-n - 1],
+    "empty-list": lambda n: [],
+    "empty-ndarray": lambda n: np.array([], dtype=int),
+    "all-false-mask": lambda n: np.zeros(n, dtype=bool),
+    "other-dim": lambda n: xr.Variable("y", np.zeros(2, dtype=int)),
+    "other-dim-empty": lambda n: xr.Variable("y", np.zeros(0, dtype=int)),
+    "2-d": lambda n: xr.Variable(("a", "b"), [[0, n - 1], [n - 1, 0]]),
+    "2-d-empty": lambda n: xr.Variable(("a", "b"), np.zeros((0, 2), dtype=int)),
+    "2-d-empty-columns": lambda n: xr.Variable(("a", "b"), np.zeros((2, 0), dtype=int)),
 }
 _KEY_STATES = {
     "unread": lambda ds: None,
@@ -1496,6 +1504,77 @@ def test_every_positional_key_matches_a_default_open(tmp_path: Path, kind: str, 
                 outcomes[lazy_indexes][state, where] = (dtype, _select_outcome(selected, label))
 
     assert outcomes[True] == outcomes[False]
+
+
+# -- which positional keys read, before the read ----------------------------------
+#
+# Each key is taken on a `chunks={}` open (so a dask indexer is accepted), and the
+# reads of `x` at the selection are counted. Using the selected labels afterwards
+# reads at most once more, and the result matches a default open.
+
+
+def _unknown_length_empty() -> Any:
+    """A dask indexer along `x` whose length is unknown (NaN) until computed,
+    and is then 0."""
+    key = da.from_array(np.array([0, 1, 2]))
+    return xr.Variable("x", key[key > 5])
+
+
+_READ_AT_SELECTION: dict[str, tuple[Any, int]] = {
+    "slice": (lambda: slice(1, 3), 0),
+    "reversed": (lambda: slice(None, None, -1), 0),
+    "stepped": (lambda: slice(None, None, 2), 1),
+    "list": (lambda: [0, 2], 0),
+    "mask": (lambda: np.array([True, False, True, True]), 0),
+    "other-dim": (lambda: xr.Variable("y", [0, 1]), 0),
+    "2-d": (lambda: xr.Variable(("a", "b"), [[0, 1], [2, 3]]), 1),
+    "dask": (lambda: xr.Variable("x", da.from_array(np.array([0, 2]))), 1),
+    "empty-slice": (lambda: slice(2, 2), 0),
+    "empty-negative-step": (lambda: slice(1, 3, -1), 0),
+    "empty-stepped": (lambda: slice(3, 1, 2), 0),
+    "empty-list": (lambda: [], 0),
+    "all-false-mask": (lambda: np.zeros(4, dtype=bool), 0),
+    "2-d-empty": (lambda: xr.Variable(("a", "b"), np.zeros((0, 2), dtype=int)), 0),
+    "dask-empty": (lambda: xr.Variable("x", da.from_array(np.zeros(0, dtype=int))), 0),
+    "dask-unknown-length-empty": (_unknown_length_empty, 1),
+}
+
+
+@pytest.mark.parametrize("key", list(_READ_AT_SELECTION))
+def test_which_positional_keys_read_before_the_read(
+    multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple], key: str
+) -> None:
+    make_key, reads_at_selection = _READ_AT_SELECTION[key]
+
+    def x_reads() -> int:
+        return len(_reads(track_raw_indexing_calls, X_SHAPE))
+
+    outcomes = {}
+    for lazy_indexes in (False, True):
+        ds = _open(multilevel_zarr_store, lazy_indexes, chunks={})["volume_a"].to_dataset()
+        track_raw_indexing_calls.clear()
+        sub = _try(lambda: ds.isel(x=make_key()))
+        if lazy_indexes:
+            assert x_reads() == reads_at_selection
+        if isinstance(sub, type):
+            outcomes[lazy_indexes] = sub
+            continue
+        outcomes[lazy_indexes] = (
+            sub["x"].dims,
+            str(sub["x"].dtype),
+            sub["x"].values.tolist(),
+            "x" in sub.xindexes,
+        )
+        if lazy_indexes:
+            # Using the labels reads at most once in all. Counted before `temp`
+            # is read, which has the shape of `x`.
+            assert x_reads() <= 1
+        outcomes[lazy_indexes] += (sub["temp"].values.tolist(),)
+
+    assert outcomes[True] == outcomes[False]
+    # Both opens refuse only the unknown-length dask indexer: the selected
+    # coordinate has a length, the selected `temp` does not.
+    assert (outcomes[True] is ValueError) == (key == "dask-unknown-length-empty")
 
 
 @pytest.mark.parametrize("kind", ["float64", "fixed-width-str"])

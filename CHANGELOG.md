@@ -57,8 +57,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   operation needs real labels (`.sel`, alignment, `concat`, `.values`), so
   `.sel` keeps working; opening, `repr`, `.isel`, `copy`, `chunk()` and
   pickling read nothing (except an `.isel` with a step other than 1 or -1,
-  until issue #110, or with a dask indexer, which reads the coordinate
-  once), and the one read is shared by the Dataset, its copies, the index
+  until issue #110, a multi-dimensional key or a dask indexer, which reads
+  the coordinate once; a selection that keeps nothing reads nothing unless
+  it is a dask indexer of unknown length), and the one read is shared by
+  the Dataset, its copies, the index
   and every DataTree node that inherits the coordinate. The coordinate is a
   real `xarray.IndexVariable` whose data object reads its labels on first
   access, so it is read-only and never chunked by xarray's own rules, as on

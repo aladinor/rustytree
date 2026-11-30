@@ -10,13 +10,17 @@ dimension coordinate instead. The first operation that needs real labels
 (`.sel`, alignment, concat, `ds.indexes`, ``.values``) reads the coordinate
 once and builds the `PandasIndex` it stands for, which serves every later
 call. Positional selection (`.isel`), `copy`, `chunk`, pickling and `repr`
-never read, except a selection the backend cannot make lazily: a slice with
-a step other than 1 or -1 (until issue #110) or a dask array indexer reads
-the coordinate (the shared read) and selects in memory, as a default open
-does. A selection that keeps no label never reads. A coordinate whose values
-are in memory at open (a vlen string coordinate, which the walk pre-fetches
-on either setting) is never read again: its `LazyIndex` builds from those
-values.
+never read, except three kinds of positional key the lazy path cannot take,
+which read the coordinate (the shared read) and select in memory, as a
+default open does: a slice with a step other than 1 or -1 (until issue
+#110), a multi-dimensional (vectorized) key, and a dask (or other non-numpy)
+array indexer. A key that selects nothing reads nothing, whatever its kind:
+an empty slice, or an array of size 0 of any number of dimensions, including
+a dask array whose shape is known; only a dask array of unknown (NaN) length
+is read for, since its emptiness is known only by computing it. A coordinate
+whose values are in memory at open (a vlen string coordinate small enough
+for the walk's pre-fetch, which runs on either setting) is never read again:
+its `LazyIndex` builds from those values.
 
 A coordinate inherited through a DataTree shares one `LazyIndex`, so a
 parent's coordinate is read once for all its children. On a tree open, only a
@@ -239,8 +243,9 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     dask (or other non-numpy) array cannot index the backend array; a
     default open indexes its in-memory labels with it, which computes it.
     Such a key reads the whole coordinate (the shared read) and indexes it in
-    memory, as a default open does. Callers check `_selects_nothing` first:
-    a key that keeps no label reads nothing, whatever its kind.
+    memory, as a default open does. Callers check `_selects_nothing` first,
+    so a key of these kinds that selects nothing (`_selects_nothing` says
+    which) reads nothing.
 
     Parameters
     ----------
@@ -313,16 +318,21 @@ def _selects_nothing(key: tuple[Any, ...], size: int) -> bool:
     Returns
     -------
     bool
-        True for one slice (of any step) or one 1-D numpy array that selects
-        nothing; False for anything else, including a dask array, whose
-        length may be unknown.
+        True for one slice (of any step) that selects nothing, and for one
+        array of size 0, of any number of dimensions: a numpy array, or a
+        dask (or other duck) array whose shape is known. False for anything
+        else, including a dask array with an unknown (NaN) length, whose
+        emptiness is known only by computing it.
     """
     if len(key) != 1:
         return False
     (k,) = key
     if isinstance(k, slice):
         return len(range(*k.indices(size))) == 0
-    return isinstance(k, np.ndarray) and k.ndim == 1 and k.size == 0
+    if isinstance(k, np.generic) or not is_duck_array(k):
+        return False
+    shape = k.shape
+    return all(isinstance(n, (int, np.integer)) for n in shape) and 0 in shape
 
 
 def _selects_everything(indexer: Any, size: int) -> bool:
@@ -404,19 +414,22 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
     def _index_get(self, indexer: indexing.ExplicitIndexer, func_name: str) -> Any:
         # Base: indexes ``self.array``. While unread, index the backend array
         # lazily instead (`LazyIndex.isel`, `Dataset.isel`), so a slice reads
-        # only its own labels when it needs them. A key that keeps no label
-        # reads nothing; any other key the lazy path cannot take
-        # (`_must_read_to_select`) reads as the base. Labels already in
-        # memory (read, pre-fetched or empty) always take the base path.
+        # only its own labels when it needs them. A key that selects nothing
+        # (`_selects_nothing`) reads nothing; any other key the lazy path
+        # cannot take (`_must_read_to_select`) reads as the base. Labels
+        # already in memory (read, pre-fetched or empty) always take the base
+        # path.
         array = self._labels.unread_array
         if array is None:
             return super()._index_get(indexer, func_name)
         _check_in_bounds(indexer.tuple, self.shape[0])
         if _selects_nothing(indexer.tuple, self.shape[0]):
-            # No labels to read. Never hand an empty selection to the backend:
-            # xarray cannot read an empty negative-step slice, which is also
-            # what an empty slice of a lazy reversal composes to.
-            return type(self)(_no_labels(self._dtype), self._dtype)
+            # No labels to read: select from empty labels of the same dtype,
+            # which gives the shape (and, for a multi-dimensional key, the
+            # plain array) the base gives. Never hand an empty selection to the
+            # backend: xarray cannot read an empty negative-step slice, which is
+            # also what an empty slice of a lazy reversal composes to.
+            return type(self)(_no_labels(self._dtype), self._dtype)._index_get(indexer, func_name)
         if _must_read_to_select(indexer.tuple):
             return super()._index_get(indexer, func_name)
         if len(indexer.tuple) == 1 and _selects_everything(indexer.tuple[0], self.shape[0]):
@@ -612,10 +625,13 @@ class LazyIndex(Index):
 
         While unloaded it reads nothing, except for a key the backend cannot
         select lazily: a slice whose step is not None, 1 or -1, or a dask (or
-        other non-numpy) array indexer. Such a key reads the shared labels,
-        unless they are in memory already, and builds the index from them, as
-        the coordinate variable does for the same key. A key that keeps no
-        label never reads.
+        other non-numpy) array indexer along this dimension. Such a key reads
+        the shared labels, unless they are in memory already, and builds the
+        index from them, as the coordinate variable does for the same key,
+        unless it selects nothing (`_selects_nothing`). A re-dimensioning key
+        (multi-dimensional, or along another dimension) and a scalar drop the
+        index, which reads nothing for them (the coordinate variable still
+        reads for a multi-dimensional key).
         """
         if self._real is not None:
             return _wrap(self._real.isel(indexers))

@@ -260,11 +260,14 @@ its data object. Three small classes in `_index.py` do this:
   label shares the parent's `_LazyLabels`; an out-of-range integer raises
   `IndexError` at the selection, as on a default open, from a check of the
   key alone (the lazy backend would raise only at the read, or wrap a
-  negative integer around); a key that keeps no label gets
-  empty in-memory labels without a backend call, since xarray cannot read
-  an empty negative-step slice; any other key the backend cannot take, a
-  slice with a step other than 1 or -1 (issue #110) or a dask array, reads
-  the shared labels and selects in memory, as the base class does),
+  negative integer around); a key that selects nothing (an empty slice of
+  any step, or an array of size 0 of any number of dimensions, including a
+  dask array of known shape) is applied to empty in-memory labels of the
+  same dtype without a backend call, since xarray cannot read an empty
+  negative-step slice; any other key the backend cannot take, a slice with
+  a step other than 1 or -1 (issue #110), a multi-dimensional (vectorized)
+  key or a dask array (one of unknown length included), reads the shared
+  labels and selects in memory, as the base class does),
   `transpose` (the identity in 1-D), and `copy`, `__deepcopy__` and
   `__reduce__` (every copy and every pickle shares the `_LazyLabels`, since
   a `pandas.Index` is immutable).
@@ -302,9 +305,9 @@ Dataset does not alias the original's attrs and encoding),
 variable; a slice that keeps every label returns `self`; scalars and
 re-dimensioning indexers drop it), `rename` that leaves the name and
 dimension alone, `copy` (returns `self`) and `repr` never read. The
-exception is an `isel` key that makes the coordinate read (above, and not
-one that keeps no label): it builds the index from that read, as
-`PandasIndex.isel` would. `sel`, `equals`,
+exception is an `isel` key along the dimension that makes the coordinate
+read (above, and not one that selects nothing): it builds the index from
+that read, as `PandasIndex.isel` would. `sel`, `equals`,
 `join`, `reindex_like`, `roll`, `concat` and `to_pandas_index` read and
 delegate. Every method that returns an index
 returns a `LazyIndex`, because xarray keys alignment on the exact index
