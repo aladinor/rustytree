@@ -116,6 +116,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   then the step is applied in memory. An empty stepped selection fetches no
   chunk.
 
+### Security
+
+- Bump the locked `rustls` from 0.23.45 to 0.23.46 (lockfile only), fixing
+  GHSA-c8m5-c952-6cm4 (medium: session `Debug` formatting exposes TLS master
+  secrets and resumption PSKs), GHSA-w44r-93j7-qv28 (low: an unauthenticated
+  ServerHello can downgrade later ClientHellos to a classical X25519 share),
+  GHSA-h2v8-394m-p7vv (low: Brotli certificate decompression can allocate up
+  to 1 GiB before authentication) and GHSA-vp88-798v-h67f (low: ECH rejection
+  can expose buffered application data) ([#115]). No other package moves.
+
 ## [0.5.3] - 2026-11-16
 
 ### Added
@@ -1151,3 +1161,4 @@ below.
 [#108]: https://github.com/aladinor/rustytree/pull/108
 [#111]: https://github.com/aladinor/rustytree/pull/111
 [#112]: https://github.com/aladinor/rustytree/pull/112
+[#115]: https://github.com/aladinor/rustytree/pull/115
