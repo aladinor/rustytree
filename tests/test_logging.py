@@ -258,6 +258,10 @@ READ_HEADER_VALUE = "Bearer READHEADERMARKER7f3a"
 # An ECS/EKS container authorization token, read from a file that ends in a
 # newline; aws-config 1.8.16 logs it at WARN as an invalid header value.
 CONTAINER_TOKEN = "CONTAINERTOKENMARKER7f3a"
+# The parent's throwaway key in the `from_env` fixture; the Icechunk Python
+# package in the test process may still be preloading with it while a child
+# runs, so its requests are told apart by this key.
+PARENT_ACCESS_KEY_ID = "AKIDPARENT"
 SECRET_MARKERS = (SESSION_TOKEN, SECRET_KEY, "HEADERMARKER7f3a", CONTAINER_TOKEN)
 
 BARE_LEVEL_CASES = [
@@ -328,8 +332,9 @@ class _S3StandIn(BaseHTTPRequestHandler):
     """
 
     root: Path
-    # Every request path received, in order (one list per fixture).
-    requests: list[str]
+    # Every request received, as (path, Authorization header), in order (one
+    # list per fixture).
+    requests: list[tuple[str, str]]
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args: object) -> None:
@@ -339,7 +344,7 @@ class _S3StandIn(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self) -> None:
-        self.requests.append(self.path)
+        self.requests.append((self.path, self.headers.get("Authorization", "")))
         bucket, _, key = self.path.split("?", 1)[0].lstrip("/").partition("/")
         path = self.root / key
         if bucket != "bkt" or not key or not path.is_file():
@@ -439,7 +444,7 @@ def s3_from_env_session(
     which aws-config 1.8.16 logs at WARN with the token. No AWS variable of
     the developer's environment reaches the child.
     """
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDPARENT")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", PARENT_ACCESS_KEY_ID)
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "SECRETPARENT")
     storage = icechunk.s3_storage(
         bucket="bkt",
@@ -573,10 +578,16 @@ def test_s3_container_token_never_printed(
     # failure (the request was never sent) and the stand-in receives no
     # request from the child at all, neither for credentials nor for S3.
     # The exception text names no credentials, so these two facts are the
-    # recognisable signature.
+    # recognisable signature. Requests signed with the parent's key come
+    # from the test process's own background preload, not from the child.
     assert result.returncode != 0, result.stdout
     assert "dispatch failure" in result.stderr, result.stderr
-    assert requests[before:] == [], requests[before:]
+    from_child = [
+        path
+        for path, auth in requests[before:]
+        if f"Credential={PARENT_ACCESS_KEY_ID}/" not in auth
+    ]
+    assert from_child == [], from_child
     assert CONTAINER_TOKEN not in result.stderr
 
 
