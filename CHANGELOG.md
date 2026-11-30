@@ -112,7 +112,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   of those (all of them for a relative pattern or one with `?` or `[`) and
   fetched their coordinates for nothing. A literal `group=` already walked
   only its subtree. The private `_rustytree.open_datatree` takes a new
-  keyword-only `drop_variables` (a list of names).
+  keyword-only `drop_variables` (a list of names). A one-shot iterable (a
+  generator, `iter(list)`, `map`) given as `drop_variables` now drops its
+  names in every group of an `open_datatree`, as the same names in a list
+  do; `engine="zarr"` and earlier releases drop them only in the first
+  group, because the iterator is used up by then.
 - The minimum supported xarray is now 2026.9.0, up from 2024.10 ([#100]).
   xarray 2026.9.0 handles an empty fancy index (`isel(n=[])`, all-False
   masks) at `IndexingSupport.BASIC`, so `engine="rustytree"` now matches

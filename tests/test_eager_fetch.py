@@ -381,7 +381,8 @@ def test_dropped_variables_are_not_prefetched(
 # for every open: a name, collections, None, and one-shot iterables (a
 # generator, `iter(list)`, `map`) naming a var of each group.
 _DROP_CASES: dict[str, tuple[Any, set[str]]] = {
-    "str": (lambda: "x", {"x"}),
+    # More than one character, so splitting a name into characters fails.
+    "str": (lambda: "temp", {"temp"}),
     "list": (lambda: ["x", "label"], {"x", "label"}),
     "set": (lambda: {"label"}, {"label"}),
     "none": (lambda: None, set()),

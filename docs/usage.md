@@ -110,12 +110,17 @@ doesn't fan out N serial chunk reads on open. With `lazy_indexes=True`
 (below) the coordinates skip that step and are not read at open
 (except, on a tree open, a child group's own copy of an ancestor's
 coordinate, see below). A variable named in `drop_variables`, and every
-variable of a group that `group_filter` leaves out, is never fetched. (The
-walk decides which groups `group_filter` keeps as `PurePosixPath.match` does
-on Python 3.14; Python 3.12 matches a few relative patterns differently, for
-example one with `**` or one whose first segment is a character class, and
-there a group that the filter leaves out can still have its coordinates
-fetched.)
+variable of a group that `group_filter` leaves out, is never fetched. A
+one-shot iterable (a generator, `iter(list)`, `map`) given as
+`drop_variables` drops its names in every group of a tree open, unlike
+`engine="zarr"` and earlier releases, which drop them only in the first
+group. (The walk decides which groups `group_filter` keeps as
+`PurePosixPath.match` does on Python 3.14; Python 3.12 matches a few relative
+patterns differently, for example one with `**` or one whose first segment is
+a character class. There a group that the filter leaves out can still have
+its coordinates fetched, and a group that Python 3.12's filter keeps but the
+walk's matcher does not, for example `/sweep_0` for `**/sweep_0`, is not
+pre-fetched by the walk, so xarray reads its coordinates at open.)
 
 Variable-length string variables (Zarr v3 `string`) are declared as numpy
 2's `StringDType`, with `encoding["dtype"]` set to it, as `engine="zarr"`

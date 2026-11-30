@@ -28,7 +28,10 @@
 //! patterns differently (`**`, and a first segment that is a class able
 //! to match the anchor `/`). A disagreement with Python changes only
 //! which coordinates are read during the walk instead of by xarray at
-//! open, never the result.
+//! open, never the result. Group names that are non-ASCII or contain
+//! `*`, `?`, `[`, `]` or `^` are reachable only through the icechunk
+//! walker for now: the vanilla walker omits them on a local directory
+//! store.
 
 use std::collections::BTreeSet;
 
