@@ -462,7 +462,10 @@ def _write_glob_layout(root: zarr.Group) -> None:
 
 
 @pytest.mark.parametrize("walker", ["zarr", "icechunk"])
-@pytest.mark.parametrize("pattern", ["/*/sweep_0", "*/sweep_0", "/?/sweep_[0]", "sweep_0"])
+@pytest.mark.parametrize(
+    "pattern",
+    ["/*/sweep_0", "*/sweep_0", "/?/sweep_[0]", "sweep_0", "/A/./sweep_0", "./A/sweep_0"],
+)
 def test_groups_the_filter_drops_are_not_prefetched(
     tmp_path: Path, walker: str, pattern: str
 ) -> None:
@@ -487,6 +490,19 @@ def test_groups_the_filter_drops_are_not_prefetched(
     assert kept == {"/", "/A", "/A/sweep_0"}
     got = {p for p, names in _prefetched(tree).items() if names}
     assert got == {"/A", "/A/sweep_0"}
+
+
+@pytest.mark.parametrize("pattern", ["//A/sweep_0", "//*/*"])
+def test_double_slash_pattern_fetches_nothing(tmp_path: Path, pattern: str) -> None:
+    """A pattern starting with exactly `//` keeps no group (POSIX keeps `//`
+    as an anchor of its own), so the walk pre-fetches nothing."""
+    from rustytree.backend import _filter_by_glob
+
+    path = tmp_path / "glob.zarr"
+    _write_glob_layout(zarr.create_group(store=str(path), zarr_format=3))
+    tree = open_datatree(str(path), glob=pattern)
+    assert _filter_by_glob(tree, pattern) == {}
+    assert {p for p, names in _prefetched(tree).items() if names} == set()
 
 
 def test_literal_group_walks_only_its_subtree(tmp_path: Path) -> None:

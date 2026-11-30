@@ -110,7 +110,12 @@ doesn't fan out N serial chunk reads on open. With `lazy_indexes=True`
 (below) the coordinates skip that step and are not read at open
 (except, on a tree open, a child group's own copy of an ancestor's
 coordinate, see below). A variable named in `drop_variables`, and every
-variable of a group that `group_filter` leaves out, is never fetched.
+variable of a group that `group_filter` leaves out, is never fetched. (The
+walk decides which groups `group_filter` keeps as `PurePosixPath.match` does
+on Python 3.14; Python 3.12 matches a few relative patterns differently, for
+example one with `**` or one whose first segment is a character class, and
+there a group that the filter leaves out can still have its coordinates
+fetched.)
 
 Variable-length string variables (Zarr v3 `string`) are declared as numpy
 2's `StringDType`, with `encoding["dtype"]` set to it, as `engine="zarr"`
