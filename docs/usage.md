@@ -636,12 +636,31 @@ RUSTYTREE_LOG=icechunk=debug python my_open_script.py
 ```
 
 When `RUSTYTREE_LOG` is unset or empty, `ICECHUNK_LOG` is used instead, so
-`ICECHUNK_LOG=icechunk=debug` alone shows the requests of both packages.
+`ICECHUNK_LOG=icechunk=debug` alone shows the requests of both packages. To
+keep `ICECHUNK_LOG` for the Icechunk Python package but silence rustytree,
+set `RUSTYTREE_LOG=off`.
+
 The value is a comma-separated list of `target=level` entries and bare
 levels, which covers the forms in Icechunk's documentation
 (`icechunk=info`, `trace`, `icechunk=trace`,
-`debug,icechunk=trace,rustls=info,h2=info,hyper=info`); the span and field
-directives of `tracing-subscriber`'s `EnvFilter` are not supported.
+`debug,icechunk=trace,rustls=info,h2=info,hyper=info`). Empty entries (a
+trailing or doubled comma) are skipped. The span and field directives of
+`tracing-subscriber`'s `EnvFilter` (an entry containing `[`, `]`, `{` or `}`)
+are not supported and make the value invalid.
+
+`icechunk=debug` is the recommended form: it shows Icechunk's own fetches
+and nothing else. A bare level such as `debug` or `trace` also turns on the
+crates Icechunk uses (the AWS SDK, the HTTP client and others), whose lines
+carry request details; for an S3 repository they include the access key id
+(an identifier, not a secret). Two AWS crates whose events can print
+credentials are capped unless the value names them: `aws_sigv4` (request
+signing) is off, and `aws_smithy_runtime` stops at `debug`, so no bare level
+prints a session token, secret key or bearer token. A value that names one
+of them, such as `trace,aws_sigv4=trace`, lifts its cap, and then its
+`trace` lines do print secrets: `aws_sigv4` prints the signed request with
+its `x-amz-security-token` header, and `aws_smithy_runtime` prints request
+bodies, which for STS and SSO credential requests hold web identity or
+bearer tokens. Do not share such output.
 
 The variable is read once per process, when rustytree's compiled extension
 is first loaded (the first open, or the first array unpickled on a dask
@@ -649,11 +668,8 @@ worker); changing it later has no effect. A value that cannot be parsed
 prints one line naming the variable to stderr and leaves logging off; the
 open still succeeds. When neither variable is set (or both are empty),
 nothing is installed and nothing is printed. A log line that cannot be
-written (stderr closed or a broken pipe) is dropped. The lines are the
-`tracing` events of Icechunk (and, for a bare level such as `trace`, of the
-libraries it uses), the same events the Icechunk Python package prints for
-the same `ICECHUNK_LOG` value; rustytree adds no fields to them.
-`RUSTYTREE_TIMING` is separate and unchanged.
+written (stderr closed or a broken pipe) is dropped. rustytree adds no
+fields to the lines it prints. `RUSTYTREE_TIMING` is separate and unchanged.
 
 ## Run the test suite
 
