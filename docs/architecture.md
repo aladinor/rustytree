@@ -164,7 +164,8 @@ RustytreeBackendEntrypoint.open_datatree           [python/rustytree/backend.py]
    │
    ▼  (one PyO3 call, GIL released around `Python::detach` + block_on)
 _rustytree.open_datatree(source, *, group, branch, storage_options,
-                         max_concurrency, recursive, glob, eager_coords)
+                         max_concurrency, recursive, glob, eager_coords,
+                         drop_variables)
    │
    ▼  Rust: runtime.block_on(...)
 1. Build WalkSource:
@@ -173,7 +174,7 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
      • local path → auto-detect icechunk vs vanilla
      • s3:// URL  → vanilla S3 (icechunk-on-S3 requires a Session)
 2. walk::walk_recursive(source, root, max_concurrency, recursive, glob,
-                         eager_coords)
+                         eager_coords, drop_variables)
      • Icechunk: snapshot walk via Session::list_nodes (fetches the
        snapshot on a new session; in memory on a cached one)
        (one parse per group from `user_data`)
@@ -184,10 +185,11 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
        Array::new_with_metadata)
      • recursive=False short-circuits to a single NodeData
 3. eager_phase: parallel try_join_all over 1-D self-named coords
-     (gated on the same semaphore); numeric coords only when
-     eager_coords is true, object-dtype (vlen string) scalars and
-     self-named coords on either setting, both within their element
-     caps; fixed-width <U string coords never
+     (gated on the same semaphore), numeric and vlen string, only when
+     eager_coords is true and within their element caps; never a
+     dropped var (drop_variables), a var in a group the glob
+     post-filter drops (step 5), any other vlen string var, or a
+     fixed-width <U string coord
 4. Build PyDict[path → {path, attrs, vars: [{name, dims, dtype,
    shape, attrs, handle, eager_data?}]}]
    │
@@ -236,18 +238,14 @@ Each node gets its own `LazyIndex`, so when a child group stores its own
 copy of an ancestor's dimension coordinate, the check calls
 `LazyIndex.equals` on two different objects and both coordinates are read.
 Only coordinates stored once, at the level the children inherit from, stay
-unread at a tree open. Vlen string (`object`-dtype) dimension coordinates
-are pre-fetched by the walk on either setting (see the `eager_coords` doc
-comment in `src/lib.rs`), so their `LazyIndex` builds from data already in
-memory; one too large for that pre-fetch, and fixed-width (`<U`) string
-coordinates, are not pre-fetched and stay lazy like numeric ones. Before
-its read the lazy coordinate reports the dtype its read is predicted to
-produce, not the declared one: for an
-unread vlen string coordinate `RustyBackendArray` declares `object` but
-reads `StringDType` (its `_read_dtype`), which `attach_lazy_indexes` finds
-through the `LazilyIndexedArray` around the backend array, so the
-coordinate, its selections and its index report the dtype of
-`engine="zarr"` and of a default open without `chunks`, without a read. A
+unread at a tree open. String dimension coordinates, vlen and fixed-width
+(`<U`), are not pre-fetched with `lazy_indexes=True` and stay lazy like
+numeric ones. Before its read the lazy coordinate reports the dtype its read
+is predicted to produce (`_read_dtype`, which `attach_lazy_indexes` finds
+through the `LazilyIndexedArray` around the backend array): an unread vlen
+string coordinate is declared and read as `StringDType`, so the coordinate,
+its selections and its index report the dtype of `engine="zarr"` and of a
+default open, without a read. A
 selection that keeps no label, used before the read, builds its empty
 `pandas.Index` from one placeholder value of that dtype (`_no_labels`), so
 it keeps the pandas dtype (`str` for strings) that a selection of read
@@ -289,9 +287,8 @@ its data object. Four small classes in `_index.py` do this:
 - `_LazyLabels` holds the labels of a coordinate or of a selection of it.
   A coordinate's holder (`_LazyLabels.of`) keeps the backend variable until
   the first access, then the `pandas.Index` built from it, and drops the
-  variable. Data already in memory (a pre-fetched vlen string coordinate)
-  and a length-0 array are taken as read when the holder is made, so the
-  backend is never called for them. A selection's holder keeps the
+  variable. Data already in memory and a length-0 array are taken as read
+  when the holder is made, so the backend is never called for them. A selection's holder keeps the
   coordinate's holder and its positions, as above. It is not locked (a race
   costs a duplicate read, not a wrong answer) and pickles with whatever it
   holds, so objects pickled before the read read once per unpickled
@@ -492,7 +489,12 @@ calls (to populate `VarMeta`); the handle keeps the resulting
 
 `ZarrsArrayHandle` exposes:
 
-- `shape`, `dtype` (canonical NumPy string), `chunks`
+- `shape`, `dtype` (canonical NumPy string), `chunks`. A vlen `string`
+  array is `"T"`, numpy-2 `StringDType`, and `_RustyDataStore` puts that
+  dtype in the variable's `encoding["dtype"]` too, as `engine="zarr"` does:
+  xarray's `Numpy2StringDTypeCoder` then keeps it instead of converting it
+  to `object`, and xarray's open-time check for cftime dates, which samples
+  the first element of every `object`-dtype variable, never reads it.
 - `read_subset(ranges)` where `ranges = list[tuple[int, int]]` (one
   `(start, stop)` per dim, exclusive stop). Runs
   `runtime.block_on(read_selection::<T>(&array, &ranges))` with the GIL

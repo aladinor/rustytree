@@ -2,18 +2,20 @@
 
 rustytree opens both zarr v3 string flavours and mirrors ``engine="zarr"``:
 
-  - **variable-length ``string``** (the production flavour — raw2zarr's FM301
-    retrofit writes ``sweep_mode``/``prt_mode``/``follow_mode`` this way, as the
-    registered, warning-free zarr v3 string type): the *variable* is declared
-    ``object`` while its *values* materialise as numpy-2 ``StringDType``. That
-    split is exactly what ``engine="zarr"`` produces — xarray's CF-decode
-    flattens a ``StringDType``-declared variable's values to ``object``, so
-    declaring ``object`` up-front is the only way to keep ``StringDType`` values.
+  - **variable-length ``string``** (the registered, warning-free zarr v3
+    string type): declared and read as numpy-2 ``StringDType``, with
+    ``encoding["dtype"]`` set to it, as ``engine="zarr"`` does on xarray
+    2026.9 (issue #119). The encoding keeps xarray's ``Numpy2StringDTypeCoder``
+    from converting the variable to ``object``, and because it is not
+    ``object`` xarray's open-time check for cftime dates never reads it, so
+    nothing but a self-named coordinate on a default open (for its index) is
+    read at open.
   - **``fixed_length_utf32``** (numpy ``<U…``, xarray's default ``str`` encoding):
     declared and read as ``<U{n}``.
 
 The strongest assertion here is ``xr.testing.assert_identical`` against
-``engine="zarr"``: the two backends are identical for all valid-Unicode content
+``engine="zarr"``, with the dtypes and encoding dtypes compared too (which
+``assert_identical`` does not): the two backends are identical for all valid-Unicode content
 (one documented exception — lone surrogate code points in ``fixed_length_utf32``,
 see ``test_utf32_lone_surrogate_dropped``). Both the vanilla-Zarr and icechunk
 walkers are exercised.
@@ -21,6 +23,9 @@ walkers are exercised.
 
 from __future__ import annotations
 
+import pickle
+import sys
+import types
 import warnings
 from pathlib import Path
 from typing import Any
@@ -152,10 +157,10 @@ def _handle(store: Path, name: str) -> Any:
 
 
 def test_vlen_handle_dtypes(vlen_zarr_store: Path) -> None:
-    """Declared dtype is ``object``; the read materialises ``StringDType``."""
+    """Declared and read dtype are both ``StringDType``."""
     handles = {n: v["handle"] for n, v in vars_by_name(open_datatree(str(vlen_zarr_store))).items()}
     for name in ("sweep_mode", "labels"):
-        assert handles[name].dtype == "object", name
+        assert handles[name].dtype == "T", name
         assert handles[name].read_dtype == "T", name
 
 
@@ -189,15 +194,15 @@ def test_vlen_1d_read_full_and_slice(vlen_zarr_store: Path) -> None:
 
 def test_vlen_open_datatree(vlen_zarr_store: Path) -> None:
     """Issue #70 MRE: the full ``engine="rustytree"`` open no longer raises,
-    and mirrors ``engine="zarr"`` — ``object`` variable, ``StringDType`` values."""
+    and mirrors ``engine="zarr"`` — ``StringDType`` variable and values."""
     dt = xr.open_datatree(vlen_zarr_store, engine="rustytree")
 
     sweep = dt["sweep_mode"]
-    assert sweep.variable.dtype == np.dtype("object")
+    assert sweep.variable.dtype == STRING_DTYPE
     assert str(sweep.item()) == SCALAR_VALUE
 
     labels = dt["labels"]
-    assert labels.variable.dtype == np.dtype("object")
+    assert labels.variable.dtype == STRING_DTYPE
     assert np.asarray(labels.values).dtype == STRING_DTYPE
     assert [str(x) for x in labels.values] == LABELS
 
@@ -205,7 +210,7 @@ def test_vlen_open_datatree(vlen_zarr_store: Path) -> None:
 def test_vlen_icechunk(vlen_icechunk_repo: Path) -> None:
     """The icechunk snapshot walker parses a ``string`` array's zarr.json."""
     dt = xr.open_datatree(vlen_icechunk_repo, engine="rustytree")
-    assert dt["sweep_mode"].variable.dtype == np.dtype("object")
+    assert dt["sweep_mode"].variable.dtype == STRING_DTYPE
     assert str(dt["sweep_mode"].item()) == SCALAR_VALUE
     assert [str(x) for x in dt["labels"].values] == LABELS
 
@@ -275,16 +280,16 @@ def test_2d_chunked_string_slicing(string_2d_zarr_store: Path) -> None:
 
 
 def test_selfnamed_string_dim_coord(tmp_path: Path) -> None:
-    """A self-named 1-D `string` dim coord now triggers eager-fetch (Phase C
-    extended to `object`-dtype scalars/self-named coords) — it must be
-    eager, read correctly, and still work as a pandas Index."""
+    """A self-named 1-D `string` dim coord is pre-fetched on a default open,
+    for its index, like a numeric one — it must be eager, read correctly, and
+    still work as a pandas Index."""
     path = tmp_path / "coord.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     cat = root.create_array("category", shape=(3,), dtype="string", dimension_names=("category",))
     cat[:] = ["low", "medium", "high"]
 
-    # The walk now eager-fetches it: self-named 1-D coord, `object` dtype,
-    # under both the element-count and byte-size caps.
+    # The walk eager-fetches it: self-named 1-D coord, vlen `string`, under
+    # both the element-count and byte-size caps.
     assert "data" in vars_by_name(open_datatree(str(path)))["category"]
 
     ref = xr.open_datatree(path, engine="zarr", consolidated=False)
@@ -293,36 +298,33 @@ def test_selfnamed_string_dim_coord(tmp_path: Path) -> None:
     assert str(rst["category"].sel(category="medium").item()) == "medium"
 
 
-def test_eager_string_scalar_no_lazy_read(
+def test_string_scalar_not_read_at_open(
     tmp_path: Path, track_raw_indexing_calls: list[tuple]
 ) -> None:
-    """A 0-D `object`-dtype scalar (mirrors `sweep_mode`) is eager after the
-    walk and never round-trips through the lazy backend. Its decoded value
-    matches ``engine="zarr"`` exactly via `assert_identical` — the actual
-    materialised dtype for a 0-D vlen-string scalar turns out to be `<U…`
-    for *both* backends (xarray's CF-decode resolves 0-D string scalars
-    differently than 1-D arrays, which do keep `StringDType` — see
-    `test_vlen_open_datatree`'s `labels` check), so parity with
-    `engine="zarr"`, not a literal dtype claim, is the correctness bar."""
+    """A 0-D vlen `string` scalar is neither pre-fetched by the walk nor read
+    through the lazy backend at open (issue #119); its first use reads it.
+    Its decoded value matches ``engine="zarr"`` exactly via `assert_identical`."""
     path = tmp_path / "scalar.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     root.create_array("mode", shape=(), dtype="string")[()] = SCALAR_VALUE
 
     by_name = vars_by_name(open_datatree(str(path)))
-    assert "data" in by_name["mode"]
+    assert "data" not in by_name["mode"]
 
     dt = xr.open_datatree(str(path), engine="rustytree")
-    assert str(dt["mode"].item()) == SCALAR_VALUE
     assert track_raw_indexing_calls == [], (
-        f"eager-fetched scalar triggered a lazy read: {track_raw_indexing_calls}"
+        f"the open read the string scalar: {track_raw_indexing_calls}"
     )
+    assert dt["mode"].dtype == STRING_DTYPE
+    assert str(dt["mode"].item()) == SCALAR_VALUE
+    assert len(track_raw_indexing_calls) == 1
 
     ref = xr.open_datatree(path, engine="zarr", consolidated=False)
     xr.testing.assert_identical(ref, dt)
 
 
 def test_object_dtype_over_count_cap_stays_lazy(tmp_path: Path) -> None:
-    """An `object`-dtype self-named coord above `EAGER_FETCH_MAX_OBJECT_ELEMENTS`
+    """A vlen `string` self-named coord above `EAGER_FETCH_MAX_OBJECT_ELEMENTS`
     (4096) must stay lazy — coverage of the count cap, mirroring
     `test_eager_fetch.py::test_oversized_coord_stays_lazy` for the numeric cap."""
     path = tmp_path / "big_object.zarr"
@@ -340,7 +342,7 @@ def test_object_dtype_over_count_cap_stays_lazy(tmp_path: Path) -> None:
 
 
 def test_object_dtype_over_byte_cap_stays_lazy(tmp_path: Path) -> None:
-    """An `object`-dtype self-named coord under the *count* cap but whose
+    """A vlen `string` self-named coord under the *count* cap but whose
     total payload exceeds `EAGER_FETCH_MAX_OBJECT_BYTES` (8 MiB) must also
     stay lazy — proves the byte cap gates independently of the count cap."""
     path = tmp_path / "big_bytes.zarr"
@@ -359,9 +361,8 @@ def test_object_dtype_over_byte_cap_stays_lazy(tmp_path: Path) -> None:
 
 
 def test_eager_predicate_skips_nd_object_dtype_var(string_2d_zarr_store: Path) -> None:
-    """A small (12-element) N-D, non-self-named `object`-dtype data variable
-    must stay lazy — the object-dtype eager branch is deliberately narrower
-    than the numeric one (scalars + self-named 1-D coords only) so an
+    """A small (12-element) N-D, non-self-named vlen `string` data variable
+    must stay lazy — only self-named 1-D string coords are pre-fetched, so an
     ordinary small string data variable doesn't lose its dask laziness just
     because it fits under the element-count cap. Mirrors
     `test_eager_fetch.py::test_eager_predicate_skips_ordinary_data_var` for
@@ -374,11 +375,10 @@ def test_eager_predicate_skips_nd_object_dtype_var(string_2d_zarr_store: Path) -
 
 
 def test_multiple_eager_vars_one_group(tmp_path: Path) -> None:
-    """Mixed numeric + string eager vars in one group — the real raw2zarr
-    FM301 shape (self-named numeric coords alongside string scalars like
-    `sweep_mode`). Catches an index mixup in `eager_phase`'s `(ni, vi)`
-    assign-back-into-`nodes` loop that a single-eager-var-per-group test
-    can't."""
+    """Mixed numeric + string eager vars in one group, beside a string scalar
+    that is not pre-fetched. Catches an index mixup in `eager_phase`'s
+    `(ni, vi)` assign-back-into-`nodes` loop that a single-eager-var-per-group
+    test can't."""
     path = tmp_path / "mixed.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     root.create_array("x", shape=(4,), dtype="float64", dimension_names=("x",))[:] = np.arange(4.0)
@@ -389,7 +389,7 @@ def test_multiple_eager_vars_one_group(tmp_path: Path) -> None:
     by_name = vars_by_name(open_datatree(str(path)))
     assert "data" in by_name["x"]
     assert "data" in by_name["category"]
-    assert "data" in by_name["sweep_mode"]
+    assert "data" not in by_name["sweep_mode"]
 
     ref = xr.open_datatree(path, engine="zarr", consolidated=False)
     rst = xr.open_datatree(path, engine="rustytree")
@@ -427,12 +427,10 @@ def test_object_dtype_byte_cap_boundary(tmp_path: Path, n_bytes: int, expect_eag
 
 @pytest.mark.filterwarnings("ignore::FutureWarning")
 def test_bytes_dtype_stays_lazy(tmp_path: Path) -> None:
-    """`variable_length_bytes` (also declared `object`, same as `string`) must
-    not be eagerly fetched: `should_eager_fetch`'s object branch doesn't
-    distinguish `String`/`Bytes` by dtype name alone, but `fetch_all_elements`
-    only implements the `String` retrieval — `Bytes` falls through to the
-    unsupported-dtype arm and degrades to lazy, exercised here through the
-    new predicate rather than the old numeric-only one."""
+    """`variable_length_bytes` (declared `object`) must not be eagerly
+    fetched: `should_eager_fetch`'s `object` branch selects it, but
+    `fetch_all_elements` only implements the `String` retrieval — `Bytes`
+    falls through to the unsupported-dtype arm and degrades to lazy."""
     path = tmp_path / "bytes.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     arr = root.create_array("b", shape=(3,), dtype="variable_length_bytes", dimension_names=("b",))
@@ -444,11 +442,10 @@ def test_bytes_dtype_stays_lazy(tmp_path: Path) -> None:
 
 def test_vlen_icechunk_eager_predicate(vlen_icechunk_repo: Path) -> None:
     """The icechunk snapshot walker runs the same `eager_phase` as the
-    vanilla walker — confirm the object-dtype branch actually fires through
-    it, not just through the vanilla-store code path every other test in
-    this module exercises."""
+    vanilla walker — confirm the string rule holds through it, not just
+    through the vanilla-store code path most tests in this module exercise."""
     by_name = vars_by_name(open_datatree(str(vlen_icechunk_repo)))
-    assert "data" in by_name["sweep_mode"], "0-D scalar should be eager via the icechunk walker"
+    assert "data" not in by_name["sweep_mode"], "0-D string scalar should stay lazy"
     assert "data" not in by_name["labels"], "non-self-named 1-D var should stay lazy"
 
 
@@ -496,3 +493,190 @@ def test_utf32_lone_surrogate_dropped(tmp_path: Path) -> None:
     rst = xr.open_datatree(path, engine="rustytree")
     # The lone surrogate is dropped; the rest of the string survives.
     assert str(rst["s"].values[0]) == "bad"
+
+
+# --------------------------------------------------------------------------
+# issue #119 (P1): vlen strings are `StringDType` and are not read at open
+# --------------------------------------------------------------------------
+
+
+def _write_string_tree(root: zarr.Group) -> None:
+    """Every shape of vlen `string` variable, at the root and in a child group.
+
+    Layout::
+
+        /        mode () string scalar, cat (cat=3) self-named string coord,
+                 names (cat=3) string data var, grid (cat=3, n=2) string data
+                 var in 2x1 chunks, x (cat=3) float64 data var
+        /child   flag () string scalar, v (cat=3) float64 data var
+    """
+    root.create_array("mode", shape=(), dtype="string")[()] = SCALAR_VALUE
+    root.create_array("cat", shape=(3,), dtype="string", dimension_names=("cat",))[:] = [
+        "low",
+        "medium",
+        "high",
+    ]
+    root.create_array("names", shape=(3,), dtype="string", dimension_names=("cat",))[:] = LABELS
+    grid = root.create_array(
+        "grid", shape=(3, 2), chunks=(2, 1), dtype="string", dimension_names=("cat", "n")
+    )
+    grid[:] = np.array([[f"r{i}c{j}" for j in range(2)] for i in range(3)], dtype=object)
+    root.create_array("x", shape=(3,), dtype="float64", dimension_names=("cat",))[:] = [1, 2, 3]
+    child = root.create_group("child")
+    child.create_array("flag", shape=(), dtype="string")[()] = "on"
+    child.create_array("v", shape=(3,), dtype="float64", dimension_names=("cat",))[:] = [4, 5, 6]
+
+
+@pytest.fixture(params=["zarr", "icechunk"])
+def string_tree(request: pytest.FixtureRequest, tmp_path: Path) -> tuple[Any, Any]:
+    """``(rustytree source, engine="zarr" source)`` of `_write_string_tree`, on
+    both walkers. The icechunk one is opened from a read-only session store,
+    the source whose handles pickle (the `dask.distributed` path)."""
+    if request.param == "zarr":
+        path = tmp_path / "strings.zarr"
+        _write_string_tree(zarr.create_group(store=str(path), zarr_format=3))
+        return str(path), str(path)
+    icechunk = pytest.importorskip("icechunk")
+    storage = icechunk.local_filesystem_storage(str(tmp_path / "repo"))
+    session = icechunk.Repository.create(storage).writable_session("main")
+    _write_string_tree(zarr.create_group(store=session.store, zarr_format=3))
+    session.commit("init")
+    store = icechunk.Repository.open(storage).readonly_session("main").store
+    return store, store
+
+
+_STRING_VARS = {"/": ["mode", "cat", "names", "grid"], "/child": ["flag"]}
+
+
+def _assert_strings_match(rst: xr.Dataset, ref: xr.Dataset, names: list[str]) -> None:
+    """Each named vlen string variable has the dtype, encoding dtype, chunk
+    encoding, attrs and values (with their dtype) of ``engine="zarr"``."""
+    for name in names:
+        got, want = rst.variables[name], ref.variables[name]
+        assert got.dtype == want.dtype == STRING_DTYPE, name
+        assert got.encoding.get("dtype") == want.encoding.get("dtype") == STRING_DTYPE, name
+        for key in ("chunks", "preferred_chunks"):
+            assert got.encoding[key] == want.encoding[key], (name, key)
+        assert got.attrs == want.attrs, name
+        got_values, want_values = np.asarray(got.values), np.asarray(want.values)
+        assert got_values.dtype == want_values.dtype, name
+        np.testing.assert_array_equal(got_values, want_values)
+
+
+@pytest.mark.parametrize("chunks", [None, {}], ids=["unchunked", "chunks={}"])
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy_indexes"])
+def test_vlen_strings_match_engine_zarr_on_every_open(
+    string_tree: tuple[Any, Any], lazy_indexes: bool, chunks: dict | None
+) -> None:
+    """Rule 3 of issue #119: for every vlen string variable and every open
+    mode, dtype, values, attrs and encoding equal ``engine="zarr"``, and
+    ``assert_identical`` holds (after `to_pandas_indexes` for
+    ``lazy_indexes=True``, whose `LazyIndex` is a different index type).
+    The self-named string coordinate works as an index on every mode."""
+    from rustytree import to_pandas_indexes
+
+    source, zarr_source = string_tree
+    kwargs = {"lazy_indexes": lazy_indexes, "chunks": chunks}
+
+    ref_tree = xr.open_datatree(zarr_source, engine="zarr", consolidated=False, chunks=chunks)
+    rst_tree = xr.open_datatree(source, engine="rustytree", **kwargs)
+    for path, names in _STRING_VARS.items():
+        _assert_strings_match(rst_tree[path].to_dataset(), ref_tree[path].to_dataset(), names)
+    rst_indexed = rst_tree.map_over_datasets(to_pandas_indexes) if lazy_indexes else rst_tree
+    xr.testing.assert_identical(rst_indexed, ref_tree)
+    assert rst_tree.sel(cat="medium")["x"].values == 2.0
+    assert rst_tree["child"].sel(cat="high")["v"].values == 6.0
+
+    for group, names in (("/", _STRING_VARS["/"]), ("child", ["flag"])):
+        ref = xr.open_dataset(
+            zarr_source, engine="zarr", consolidated=False, group=group, chunks=chunks
+        )
+        rst = xr.open_dataset(source, engine="rustytree", group=group, **kwargs)
+        _assert_strings_match(rst, ref, names)
+        xr.testing.assert_identical(to_pandas_indexes(rst) if lazy_indexes else rst, ref)
+    root = xr.open_dataset(source, engine="rustytree", **kwargs)
+    assert root.sel(cat=["high", "low"])["names"].values.tolist() == ["vp", "azimuth_surveillance"]
+
+
+def test_vlen_strings_keep_their_dtype_after_pickling(string_tree: tuple[Any, Any]) -> None:
+    """A dask-backed vlen string variable keeps `StringDType` through a pickle
+    round-trip of its graph (the handles it holds), as `dask.distributed`
+    ships it; only icechunk-session handles pickle."""
+    pytest.importorskip("dask")
+    source, _ = string_tree
+    if isinstance(source, str):
+        pytest.skip("handles of a vanilla store are not picklable")
+    tree = xr.open_datatree(source, engine="rustytree", chunks={})
+    for path, names in _STRING_VARS.items():
+        for name in names:
+            var = tree[path][name]
+            revived = pickle.loads(pickle.dumps(var))
+            assert revived.dtype == STRING_DTYPE, name
+            assert revived.encoding["dtype"] == STRING_DTYPE, name
+            computed = revived.values
+            assert computed.dtype == STRING_DTYPE, name
+            np.testing.assert_array_equal(computed, var.values)
+    handle = vars_by_name(open_datatree(source._store.session.as_bytes()))["mode"]["handle"]
+    revived_array = pickle.loads(pickle.dumps(RustyBackendArray(handle)))
+    assert revived_array.dtype == STRING_DTYPE
+    assert revived_array[indexing.BasicIndexer(())].dtype == STRING_DTYPE
+
+
+@pytest.fixture(params=["cftime-importable", "cftime-unimportable"])
+def cftime_state(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Run with xarray's cftime check active or inactive.
+
+    xarray samples the first element of every `object`-dtype variable at open
+    when ``cftime`` imported (`xarray.core.common._contains_cftime_datetimes`,
+    which tests the module global ``cftime``). cftime is not a dependency, so
+    where it is missing a stand-in module with a ``datetime`` class takes its
+    place, which is all that check uses; "unimportable" sets the global to
+    None and blocks the import."""
+    import xarray.core.common as xr_common
+
+    if request.param == "cftime-importable":
+        try:
+            import cftime
+        except ImportError:
+            cftime = types.ModuleType("cftime")
+            cftime.datetime = type("datetime", (), {})  # type: ignore[attr-defined]
+        monkeypatch.setattr(xr_common, "cftime", cftime)
+    else:
+        monkeypatch.setattr(xr_common, "cftime", None)
+        monkeypatch.setitem(sys.modules, "cftime", None)
+    return request.param
+
+
+@pytest.mark.parametrize("chunks", [None, {}], ids=["unchunked", "chunks={}"])
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy_indexes"])
+def test_no_string_chunk_is_requested_at_open(
+    string_tree: tuple[Any, Any],
+    cftime_state: str,
+    track_raw_indexing_calls: list[tuple],
+    lazy_indexes: bool,
+    chunks: dict | None,
+) -> None:
+    """Rule 4 of issue #119: counts the chunk requests an open makes for vlen
+    string variables, with cftime importable and unimportable. The walk
+    pre-fetches none (no ``"data"``) except the self-named coordinate on a
+    default open, whose index needs its values as with ``engine="zarr"``,
+    and the open reads none through the lazy backend. The Rust test
+    `eager_phase_requests_no_string_chunk_and_no_dropped_var` counts the
+    walk's own store requests."""
+    source, _ = string_tree
+    rust_source = source if isinstance(source, str) else source._store.session.as_bytes()
+    walked = open_datatree(rust_source, eager_coords=not lazy_indexes)
+    prefetched = {
+        (path, var["name"])
+        for path, node in walked.items()
+        for var in node["vars"]
+        if "data" in var and var["handle"].read_dtype == "T"
+    }
+    assert prefetched == (set() if lazy_indexes else {("/", "cat")})
+
+    kwargs = {"lazy_indexes": lazy_indexes, "chunks": chunks}
+    xr.open_datatree(source, engine="rustytree", **kwargs)
+    xr.open_dataset(source, engine="rustytree", **kwargs)
+    xr.open_dataset(source, engine="rustytree", group="child", **kwargs)
+    # The only other variables are float64 data variables, which no open reads.
+    assert track_raw_indexing_calls == [], f"{cftime_state}: {track_raw_indexing_calls}"

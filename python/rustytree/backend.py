@@ -120,13 +120,19 @@ def _build_rust_kwargs(
     recursive: bool | None = None,
     glob: str | None = None,
     eager_coords: bool | None = None,
+    drop_variables: str | Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Forward only the kwargs the user actually set, so the Rust side
     sees its own defaults (e.g. `max_concurrency=32`, `recursive=true`)
     rather than a sea of `None`s.
 
     ``eager_coords`` is internal: the entrypoints set it to False only for
-    ``lazy_indexes=True`` and leave it None (not forwarded) otherwise."""
+    ``lazy_indexes=True`` and leave it None (not forwarded) otherwise.
+
+    ``drop_variables`` is xarray's: a name or an iterable of names, which
+    the Rust walk never pre-fetches (xarray drops them from every group,
+    so their values would be fetched for nothing). Normalised here the way
+    ``xarray.conventions.decode_cf_variables`` normalises it."""
     kwargs: dict[str, Any] = {}
     if group is not None:
         kwargs["group"] = group
@@ -142,6 +148,10 @@ def _build_rust_kwargs(
         kwargs["glob"] = glob
     if eager_coords is not None:
         kwargs["eager_coords"] = eager_coords
+    if drop_variables is not None:
+        names = [drop_variables] if isinstance(drop_variables, str) else drop_variables
+        # Variable names in a store are strings; any other name matches none.
+        kwargs["drop_variables"] = sorted({name for name in names if isinstance(name, str)})
     return kwargs
 
 
@@ -369,16 +379,16 @@ class _RustyDataStore(AbstractDataStore):
         for var in self._node["vars"]:
             dims = tuple(var["dims"])
             # Phase C may have pre-fetched the variable's full contents
-            # (1-D self-named numeric dim coords, unless `eager_coords` is
-            # false, and `object`-dtype scalars and self-named coords); other
-            # vars, CF time-likes included, stay lazy through
+            # (1-D self-named dim coords, numeric and vlen string, unless
+            # `eager_coords` is false); other vars, CF time-likes and every
+            # other vlen string included, stay lazy through
             # `RustyBackendArray`.
             handle = var["handle"]
             if "data" in var:
                 # Eager path (Phase C): eager vars bypass `RustyBackendArray`
-                # entirely, so the declared-dtype/read-dtype reconciliation
-                # (`object`-declared/`StringDType`-materialized vlen strings,
-                # added for #71) has to be applied here explicitly instead.
+                # entirely, so the cast of a string read (an `object` array of
+                # `str` from Rust) to its `StringDType` has to be applied here
+                # explicitly instead.
                 data: Any = cast_to_read_dtype(var["data"], np.dtype(handle.read_dtype))
             else:
                 data = indexing.LazilyIndexedArray(RustyBackendArray(handle))
@@ -392,12 +402,19 @@ class _RustyDataStore(AbstractDataStore):
             fv = attrs.get("_FillValue")
             if isinstance(fv, (str, bytes)):
                 attrs["_FillValue"] = FillValueCoder.decode(fv, handle.dtype)
-            out[var["name"]] = Variable(
-                dims=dims,
-                data=data,
-                attrs=attrs,
-                encoding={"chunks": chunks, "preferred_chunks": dict(zip(dims, chunks))},
-            )
+            encoding: dict[str, Any] = {
+                "chunks": chunks,
+                "preferred_chunks": dict(zip(dims, chunks)),
+            }
+            dtype = np.dtype(handle.dtype)
+            if dtype.kind == "T":
+                # As `engine="zarr"` does: with `encoding["dtype"]` equal to the
+                # variable's `StringDType`, xarray's `Numpy2StringDTypeCoder`
+                # keeps it instead of converting it to `object`, so the open
+                # needs no read of it (xarray's check for cftime dates samples
+                # `object` variables only).
+                encoding["dtype"] = dtype
+            out[var["name"]] = Variable(dims=dims, data=data, attrs=attrs, encoding=encoding)
         return out
 
     def get_attrs(self) -> dict[str, Any]:
@@ -534,6 +551,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 max_concurrency=max_concurrency,
                 glob=group_filter,
                 eager_coords=False if lazy_indexes else None,
+                drop_variables=drop_variables,
             ),
         )
 
@@ -716,6 +734,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 max_concurrency=max_concurrency,
                 recursive=False,
                 eager_coords=False if lazy_coords else None,
+                drop_variables=drop_variables,
             ),
         )
 
