@@ -624,6 +624,37 @@ open also opens each ancestor group (unless `include_ancestor_coords=False`),
 and each of those prints its own spans. `benchmarks/open_store.py` times repeated opens of a
 store on S3; see `benchmarks/README.md`.
 
+### Logging Icechunk requests (`RUSTYTREE_LOG`)
+
+rustytree links its own copy of Icechunk, so the requests it makes (the
+repository file, snapshots, manifests, chunks) do not appear in the
+Icechunk Python package's `ICECHUNK_LOG` output. Set `RUSTYTREE_LOG` to
+have rustytree print them to stderr:
+
+```bash
+RUSTYTREE_LOG=icechunk=debug python my_open_script.py
+```
+
+When `RUSTYTREE_LOG` is unset or empty, `ICECHUNK_LOG` is used instead, so
+`ICECHUNK_LOG=icechunk=debug` alone shows the requests of both packages.
+The value is a comma-separated list of `target=level` entries and bare
+levels, which covers the forms in Icechunk's documentation
+(`icechunk=info`, `trace`, `icechunk=trace`,
+`debug,icechunk=trace,rustls=info,h2=info,hyper=info`); the span and field
+directives of `tracing-subscriber`'s `EnvFilter` are not supported.
+
+The variable is read once per process, when rustytree's compiled extension
+is first loaded (the first open, or the first array unpickled on a dask
+worker); changing it later has no effect. A value that cannot be parsed
+prints one line naming the variable to stderr and leaves logging off; the
+open still succeeds. When neither variable is set (or both are empty),
+nothing is installed and nothing is printed. A log line that cannot be
+written (stderr closed or a broken pipe) is dropped. The lines are the
+`tracing` events of Icechunk (and, for a bare level such as `trace`, of the
+libraries it uses), the same events the Icechunk Python package prints for
+the same `ICECHUNK_LOG` value; rustytree adds no fields to them.
+`RUSTYTREE_TIMING` is separate and unchanged.
+
 ## Run the test suite
 
 ```bash

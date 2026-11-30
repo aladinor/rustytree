@@ -76,6 +76,13 @@ zarrs_icechunk = "0.6"
 # to round-trip `S3Credentials`.
 rmp-serde = "1"
 
+# Opt-in stderr logging of the requests made by our own copy of icechunk
+# (`src/logging.rs`, `RUSTYTREE_LOG` / `ICECHUNK_LOG`). Already in Cargo.lock
+# through icechunk's `tracing-error`, with these same features; `env-filter`
+# is left off because it would add a package (`matchers`) to the lock, so the
+# directive is parsed with `filter::Targets` instead.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 perf = { level = "deny", priority = -1 }
