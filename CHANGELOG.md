@@ -116,6 +116,22 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   then the step is applied in memory. An empty stepped selection fetches no
   chunk.
 
+- On an icechunk store, a read that touches a chunk that was never written
+  now returns the array's fill value, as `engine="zarr"` does, instead of
+  raising `zarrs read failed: chunk cannot be find for key ...` ([#117],
+  issue #66). It raised wherever a read covered part of an unwritten chunk,
+  which meant every read reaching the last chunk of a dimension whose length
+  is not a multiple of its chunk length; a 1-D self-named coordinate with
+  such a chunk made the open itself raise. Reads, and the walk's eager
+  pre-fetch, now fetch exactly the chunks a selection touches by chunk index,
+  whole, and cut the selection out. The same chunks are read as before;
+  compressed chunks fetch the same bytes, while an uncompressed or sharded
+  chunk on a ragged edge is now fetched whole rather than in part. A read
+  that reaches the end of a ragged axis other than the first now copies the
+  selection out of the decoded chunks, which roughly doubles a whole-array
+  read of such an array from local storage. Vanilla Zarr stores return the
+  same values as before.
+
 ## [0.5.3] - 2026-11-16
 
 ### Added
@@ -1151,3 +1167,4 @@ below.
 [#108]: https://github.com/aladinor/rustytree/pull/108
 [#111]: https://github.com/aladinor/rustytree/pull/111
 [#112]: https://github.com/aladinor/rustytree/pull/112
+[#117]: https://github.com/aladinor/rustytree/pull/117
