@@ -441,8 +441,8 @@ def _is_other_array(k: Any) -> bool:
     )
 
 
-def _must_read_to_select(key: tuple[Any, ...]) -> bool:
-    """Whether selecting ``key`` from unread labels has to read them first.
+def _must_read_to_select(k: Any) -> bool:
+    """Whether selecting with ``k`` from unread labels has to read them first.
 
     Only a dask (or other non-numpy) array key cannot stay lazy: it cannot be
     composed without computing it, and a default open indexes its in-memory
@@ -453,20 +453,19 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
 
     Parameters
     ----------
-    key : tuple
-        The entries of an explicit indexer, one per dimension, or the one
-        indexer `LazyIndex.isel` is given.
+    k : Any
+        The key along the coordinate's dimension.
 
     Returns
     -------
     bool
         True when the selection must read the labels.
     """
-    return any(_is_other_array(k) for k in key)
+    return _is_other_array(k)
 
 
-def _check_in_bounds(key: tuple[Any, ...], size: int) -> None:
-    """Raise `IndexError` for an integer in ``key`` outside ``size`` labels.
+def _check_in_bounds(k: Any, size: int) -> None:
+    """Raise `IndexError` for an integer key ``k`` outside ``size`` labels.
 
     A default open selects from its in-memory labels, so an out-of-range
     integer raises at the selection. The lazy path only composes the key, so
@@ -474,55 +473,49 @@ def _check_in_bounds(key: tuple[Any, ...], size: int) -> None:
 
     Parameters
     ----------
-    key : tuple
-        The entries of an explicit indexer, one per dimension.
+    k : Any
+        The key along the coordinate's dimension: only an integer or a
+        non-empty integer array is checked.
     size : int
         The length of the coordinate.
 
     Raises
     ------
     IndexError
-        For an integer, or an integer array entry, that is not in
+        For an integer, or an integer in an array, that is not in
         ``[-size, size)``.
     """
-    for k in key:
-        if isinstance(k, (int, np.integer)) and not isinstance(k, (bool, np.bool_)):
-            values = np.asarray([k])
-        elif isinstance(k, np.ndarray) and k.dtype.kind in "iu" and k.size:
-            values = k
-        else:
-            continue
-        low, high = int(values.min()), int(values.max())
-        if high >= size or low < -size:
-            bad = high if high >= size else low
-            raise IndexError(f"index {bad} is out of bounds for axis 0 with size {size}")
+    if isinstance(k, (int, np.integer)) and not isinstance(k, (bool, np.bool_)):
+        values = np.asarray([k])
+    elif isinstance(k, np.ndarray) and k.dtype.kind in "iu" and k.size:
+        values = k
+    else:
+        return
+    low, high = int(values.min()), int(values.max())
+    if high >= size or low < -size:
+        bad = high if high >= size else low
+        raise IndexError(f"index {bad} is out of bounds for axis 0 with size {size}")
 
 
-def _selects_nothing(key: tuple[Any, ...], size: int) -> bool:
-    """Whether ``key`` selects no label of a 1-D coordinate of ``size`` labels.
+def _selects_nothing(k: Any) -> bool:
+    """Whether the array key ``k`` selects no label.
+
+    An empty slice needs no check: it composes to an empty range, which
+    selects nothing and reads nothing.
 
     Parameters
     ----------
-    key : tuple
-        The entries of an explicit indexer, or the one indexer `LazyIndex.isel`
-        is given.
-    size : int
-        The length of the coordinate.
+    k : Any
+        The key along the coordinate's dimension.
 
     Returns
     -------
     bool
-        True for one slice (of any step) that selects nothing, and for one
-        array of size 0, of any number of dimensions: a numpy array, or a
-        dask (or other) array whose shape is known. False for anything
-        else, including a dask array with an unknown (NaN) length, whose
-        emptiness is known only by computing it.
+        True for an array of size 0, of any number of dimensions: a numpy
+        array, or a dask (or other) array whose shape is known. False for
+        anything else, including a dask array with an unknown (NaN) length,
+        whose emptiness is known only by computing it.
     """
-    if len(key) != 1:
-        return False
-    (k,) = key
-    if isinstance(k, slice):
-        return len(range(*k.indices(size))) == 0
     if not (isinstance(k, np.ndarray) or _is_other_array(k)):
         return False
     shape = k.shape
@@ -720,14 +713,13 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
         if labels.loaded:
             return super()._index_get(indexer, func_name)
         size = self.shape[0]
-        key = indexer.tuple
-        _check_in_bounds(key, size)
-        (k,) = key
+        (k,) = indexer.tuple
+        _check_in_bounds(k, size)
         if _selects_everything(k, size):
             # Share the labels, and with them the one read (xarray selects
             # the full range internally, in `rolling` for example).
             return self.copy()
-        if not isinstance(k, slice) and _selects_nothing(key, size):
+        if _selects_nothing(k):
             # An array key (numpy, or dask with a known shape) that selects
             # nothing reads nothing; it is composed like an empty numpy key.
             k = np.empty(k.shape, dtype=np.intp)
@@ -742,7 +734,7 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
                 _LabelsAt(type(self)(root, self._dtype, self._cftime), positions)
             )
             return at if np.size(positions) == 0 else indexing.MemoryCachedArray(at)
-        if _must_read_to_select((k,)):
+        if _must_read_to_select(k):
             # A dask (or other non-numpy) array: select from the shared read.
             return super()._index_get(indexer, func_name)
         return type(self)(labels.select(k), self._dtype, self._cftime)
@@ -958,7 +950,7 @@ class LazyIndex(Index):
             # As `PandasIndex.isel` does for ``slice(None)``: keep this index,
             # so the selection shares its one read.
             return self
-        if _must_read_to_select((indexer,)) and not _selects_nothing((indexer,), size):
+        if _must_read_to_select(indexer) and not _selects_nothing(indexer):
             # The coordinate variable reads for this key too; build the index
             # from that one shared read.
             return _wrap(self.materialize().isel(indexers))
