@@ -105,6 +105,15 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   measured on a 107-node tree (185 nodes as of 2026-11-29), and the
   credentials table in `docs/usage.md` uses words instead of emoji. No
   behaviour change.
+- Zarr v2 stores are now detected and refused ([#116]). A bare Zarr v2 store
+  that used to open now raises `NotImplementedError` at open, as does an
+  xarray-written v2 dataset (which used to fail with a `ValueError` about
+  conflicting `dim_0` sizes) and a v2 group or array under a v3 root once the
+  walk reaches it. The message uses the `zarr_format=2` guard's wording,
+  names the offending path and points to `engine="zarr"`. The vanilla walk
+  checks the metadata variant zarrs already read for every group it opens and
+  every array it lists, so a v3 store makes no extra request. The keyword
+  guard and the icechunk path are unchanged.
 
 ### Fixed
 
@@ -1151,3 +1160,4 @@ below.
 [#108]: https://github.com/aladinor/rustytree/pull/108
 [#111]: https://github.com/aladinor/rustytree/pull/111
 [#112]: https://github.com/aladinor/rustytree/pull/112
+[#116]: https://github.com/aladinor/rustytree/pull/116
