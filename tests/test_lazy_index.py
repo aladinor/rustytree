@@ -137,10 +137,29 @@ _KINDS: dict[str, tuple[Any, Any, dict[str, str]]] = {
         np.array([0, 1, 2, 400000]),
         {"units": "days since 2000-01-01"},
     ),
+    # A CF time decoded with a `time_unit` coarser than its values need
+    # (`_KIND_OPEN_KWARGS`): xarray moves to a finer resolution when a value
+    # needs it (3.5 s needs `ms`), which it decides from every value it decodes,
+    # and this backend predicts the coarser one.
+    "cf-timedelta-coarse-unit": ("float64", np.array([0, 1, 2, 3.5]), {"units": "seconds"}),
+    "cf-datetime-coarse-unit": (
+        "float64",
+        np.array([0, 1, 2, 3.5]),
+        {"units": "seconds since 2000-01-01"},
+    ),
 }
+# Open keywords of the kinds that need them, on every open compared.
+_KIND_OPEN_KWARGS: dict[str, dict[str, Any]] = {
+    "cf-timedelta-coarse-unit": {
+        "decode_timedelta": xr.coders.CFTimedeltaCoder(time_unit="s", decode_via_units=True)
+    },
+    "cf-datetime-coarse-unit": {"decode_times": xr.coders.CFDatetimeCoder(time_unit="s")},
+}
+# Kinds whose kind of dates depends on cftime.
+_CFTIME_KINDS = {"cf-datetime-old-reference", "cf-datetime-past-2262"}
 # Kinds whose dtype before the read is a prediction that differs from a default
 # open's (``docs/usage.md``, *Lazy indexes*).
-_PREDICTED_KINDS = {"cf-datetime-old-reference", "cf-datetime-past-2262"}
+_PREDICTED_KINDS = _CFTIME_KINDS | {"cf-timedelta-coarse-unit", "cf-datetime-coarse-unit"}
 _POSITIONAL_KINDS = ["float64", "fixed-width-str", "vlen-str", "big-vlen-str"]
 
 
@@ -148,8 +167,8 @@ def _kind_store(tmp_path: Path, kind: str) -> Path:
     """A root `x` coordinate of ``kind`` (`_KINDS`) and a group `child` with a
     float64 variable `v` along it, which the child inherits `x` for. A kind
     that decodes to cftime dates, or whose kind depends on cftime
-    (`_PREDICTED_KINDS`), is skipped where cftime is not installed."""
-    if kind.startswith("cftime-") or kind in _PREDICTED_KINDS:
+    (`_CFTIME_KINDS`), is skipped where cftime is not installed."""
+    if kind.startswith("cftime-") or kind in _CFTIME_KINDS:
         pytest.importorskip("cftime")
     dtype, values, attrs = _KINDS[kind]
     path = tmp_path / f"{kind}.zarr"
@@ -906,6 +925,228 @@ def test_cf_time_coordinate_in_seconds_matches_a_default_open_after_the_read(
         afters[name] = _after_the_read(ds, selections, label)
 
     assert afters["lazy"] == afters["default"] == afters["zarr"]
+
+
+# -- a resolution xarray picks from the values -----------------------------------
+#
+# Regression (review round 5): xarray decodes a CF time with a `time_unit`
+# coarser than its values need to a finer resolution (`[0, 1, 2, 3.5]` seconds
+# with `time_unit="s"` decode to `ms`), which it decides from every value it
+# decodes. A selection taken before the read used to read and decode its own
+# range alone, and kept a coarser dtype than a default open after the read.
+# Now every selection takes its labels from the whole coordinate's one read.
+
+_FRACTIONAL_SECONDS = [0.0, 1.0, 2.0, 3.5]
+# name: (units, extra attrs, open kwargs, needs cftime)
+_COARSE_UNITS: dict[str, tuple[str, dict[str, str], dict[str, Any], bool]] = {
+    "timedelta-time_unit-s": (
+        "seconds",
+        {},
+        {"decode_timedelta": xr.coders.CFTimedeltaCoder(time_unit="s")},
+        False,
+    ),
+    "timedelta-time_unit-s-decode_via_units": (
+        "seconds",
+        {},
+        {"decode_timedelta": xr.coders.CFTimedeltaCoder(time_unit="s", decode_via_units=True)},
+        False,
+    ),
+    "timedelta-time_unit-s-dtype-attr": (
+        "seconds",
+        {"dtype": "timedelta64[s]"},
+        {"decode_timedelta": xr.coders.CFTimedeltaCoder(time_unit="s")},
+        False,
+    ),
+    "datetime-time_unit-s": (
+        "seconds since 2000-01-01",
+        {},
+        {"decode_times": xr.coders.CFDatetimeCoder(time_unit="s")},
+        False,
+    ),
+    "datetime-use_cftime": (
+        "seconds since 2000-01-01",
+        {},
+        {"decode_times": xr.coders.CFDatetimeCoder(use_cftime=True)},
+        True,
+    ),
+}
+# What reads the coordinate first: the coordinate itself, or the labels of the
+# slice taken before the read.
+_FIRST_READS = {
+    "coordinate": lambda ds, sub: ds["t"].values,
+    "selection": lambda ds, sub: sub["t"].values,
+}
+
+
+def _coarse_unit_store(tmp_path: Path, units: str, attrs: dict[str, str]) -> Path:
+    """One group with a float64 CF time coordinate `t` of fractional seconds."""
+    path = tmp_path / "coarse.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    coord = root.create_array("t", shape=(4,), dtype="float64", dimension_names=("t",))
+    coord[:] = np.array(_FRACTIONAL_SECONDS)
+    coord.attrs.update({"units": units, **attrs})
+    # float32, so its reads are told apart from those of `t`.
+    data = root.create_array("v", shape=(4,), dtype="float32", dimension_names=("t",))
+    data[:] = np.arange(4, dtype=np.float32) + 1.0
+    return path
+
+
+@pytest.mark.filterwarnings("ignore:Can't decode floating point")
+@pytest.mark.parametrize("first", list(_FIRST_READS))
+@pytest.mark.parametrize("case", list(_COARSE_UNITS))
+def test_coarse_time_unit_selections_match_default_and_engine_zarr_after_the_read(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], case: str, first: str
+) -> None:
+    units, attrs, kwargs, needs_cftime = _COARSE_UNITS[case]
+    if needs_cftime:
+        pytest.importorskip("cftime")
+    store = _coarse_unit_store(tmp_path, units, attrs)
+    outcomes = {}
+    for name, open_store in _cf_time_opens(store, kwargs).items():
+        ds = open_store()
+        track_raw_indexing_calls.clear()
+        sub = ds.isel(t=slice(0, 3))
+        stepped = ds.isel(t=slice(None, None, 2))
+        point = ds.isel(t=1)
+        if name == "lazy":
+            assert track_raw_indexing_calls == []
+        _FIRST_READS[first](ds, sub)
+        # One read of the whole coordinate serves it and every selection.
+        t_read = ((4,), np.dtype("float64"))
+        if name == "lazy":
+            assert track_raw_indexing_calls == [t_read]
+        outcomes[name] = (
+            str(ds["t"].dtype),
+            str(ds.indexes["t"].dtype),
+            [
+                (
+                    str(obj["t"].dtype),
+                    str(obj["t"].values.dtype),
+                    obj["t"].values.tolist(),
+                    str(obj.indexes["t"].dtype) if "t" in obj.xindexes else None,
+                    type(obj.indexes["t"]).__name__ if "t" in obj.xindexes else None,
+                )
+                for obj in (sub, stepped, point)
+            ],
+            sub.sel(t=ds["t"].values[1])["v"].item(),
+        )
+        if name == "lazy":
+            assert track_raw_indexing_calls.count(t_read) == 1
+
+    assert outcomes["lazy"] == outcomes["default"] == outcomes["zarr"]
+
+
+# -- one read, shared by a coordinate and its selections ---------------------------
+#
+# A positional selection taken before the read reads nothing at the selection.
+# Using it reads the whole coordinate once; using the parent, or any other
+# selection, afterwards reads nothing more, and the other way round.
+
+_SHARED_KEYS = {
+    "slice": slice(1, 3),
+    "stepped": slice(None, None, 2),
+    "reversed": slice(None, None, -1),
+    "list": [3, 0],
+    "scalar": 2,
+    "empty": slice(2, 2),
+    "selection-of-a-selection": None,
+}
+_SHARED_ORDERS = ["selection-first", "parent-first"]
+
+
+def _take(ds: xr.Dataset, key: str) -> xr.Dataset:
+    """``ds`` selected by `_SHARED_KEYS` ``key``."""
+    if key == "selection-of-a-selection":
+        return ds.isel(x=slice(None, None, -1)).isel(x=[2, 0]).isel(x=slice(1, None))
+    return ds.isel(x=_SHARED_KEYS[key])
+
+
+@pytest.mark.parametrize("order", _SHARED_ORDERS)
+@pytest.mark.parametrize("key", list(_SHARED_KEYS))
+@pytest.mark.parametrize("kind", [*_POSITIONAL_KINDS, "cf-datetime", "cf-timedelta"])
+def test_selection_taken_before_the_read_shares_the_coordinates_one_read(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], kind: str, key: str, order: str
+) -> None:
+    store = _kind_store(tmp_path, kind)
+    shape = _KINDS[kind][1].shape
+    # The root holds only the coordinate, so every read counted is of `x`.
+    expected_ds = _open_default(store).to_dataset()
+    expected = _take(expected_ds, key)
+    ds = _open_lazy(store).to_dataset()
+    track_raw_indexing_calls.clear()
+
+    sub = _take(ds, key)
+    assert _reads(track_raw_indexing_calls, shape) == []
+
+    def use(obj: xr.Dataset) -> Any:
+        return (
+            obj["x"].values.tolist(),
+            str(obj["x"].dtype),
+            obj.indexes["x"].tolist() if "x" in obj.xindexes else None,
+        )
+
+    users = [sub, ds] if order == "selection-first" else [ds, sub]
+    got = {id(obj): use(obj) for obj in users}
+    # The walk pre-fetched the small vlen string coordinate at open. An empty
+    # selection used first has no labels to read.
+    reads = 0 if kind == "vlen-str" else 1
+    assert len(_reads(track_raw_indexing_calls, shape)) == reads
+    _take(ds, key)["x"].values
+    sub.load()
+    assert len(_reads(track_raw_indexing_calls, shape)) == reads
+
+    assert got[id(sub)] == use(expected)
+    assert got[id(ds)] == use(expected_ds)
+
+
+def test_selections_pickled_before_the_read_read_once_per_process(
+    multilevel_icechunk_repo: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    ds = _open_icechunk(multilevel_icechunk_repo, lazy_indexes=True)
+    pieces = (ds, ds.isel(x=slice(1, 3)), ds.isel(x=[3, 0]), ds.isel(x=2))
+    payload = pickle.dumps(pieces)
+    assert track_raw_indexing_calls == []
+
+    for _ in range(2):  # each revival is a process of its own
+        revived = pickle.loads(payload)
+        track_raw_indexing_calls.clear()
+        whole, sliced, picked, point = revived
+        assert sliced["x"].values.tolist() == ORIGINAL_X[1:3]
+        assert picked["x"].values.tolist() == [ORIGINAL_X[3], ORIGINAL_X[0]]
+        assert point["x"].item() == ORIGINAL_X[2]
+        assert whole["x"].values.tolist() == ORIGINAL_X
+        assert whole.sel(x=2.0)["x"].item() == 2.0
+        assert _reads(track_raw_indexing_calls, X_SHAPE) == [(X_SHAPE, np.dtype("float64"))]
+
+
+# -- an empty selection taken before the read follows the read --------------------
+
+
+@pytest.mark.filterwarnings("ignore:Can't decode floating point")
+@pytest.mark.parametrize("kind", ["cf-timedelta-coarse-unit", "cf-datetime-coarse-unit"])
+def test_empty_selection_taken_before_the_read_follows_the_read(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], kind: str
+) -> None:
+    store = _kind_store(tmp_path, kind)
+    kwargs = _KIND_OPEN_KWARGS[kind]
+    default = xr.open_dataset(str(store), engine="rustytree", **kwargs).isel(x=slice(2, 2))
+    ds = xr.open_dataset(str(store), engine="rustytree", lazy_indexes=True, **kwargs)
+    track_raw_indexing_calls.clear()
+    empty = ds.isel(x=slice(2, 2))
+    stepped_empty = ds.isel(x=slice(None, None, -1)).isel(x=[])
+
+    # Before the read: the prediction, and nothing is read.
+    predicted = str(empty["x"].dtype)
+    assert predicted != str(default["x"].dtype)
+    assert empty["x"].values.tolist() == []
+    assert str(stepped_empty["x"].dtype) == predicted
+    assert track_raw_indexing_calls == []
+
+    _ = ds["x"].values  # the read
+    for obj in (empty, stepped_empty):
+        assert str(obj["x"].dtype) == str(default["x"].dtype)
+        assert str(obj["x"].values.dtype) == str(default["x"].values.dtype)
+        assert str(obj.indexes["x"].dtype) == str(default.indexes["x"].dtype)
 
 
 @pytest.mark.filterwarnings("ignore:Unable to decode time axis")
@@ -1910,6 +2151,7 @@ def _select_outcome(obj: Any, label: Any) -> Any:
     )
 
 
+@pytest.mark.filterwarnings("ignore:Can't decode floating point")
 @pytest.mark.filterwarnings("ignore:Unable to decode time axis")
 @pytest.mark.parametrize("key", list(_KEYS))
 @pytest.mark.parametrize("kind", list(_KINDS))
@@ -1932,12 +2174,17 @@ def test_every_positional_key_matches_a_default_open(tmp_path: Path, kind: str, 
         import cftime
 
         label = cftime.DatetimeGregorian(2000, 1, 1)
+    if kind == "cf-timedelta-coarse-unit":
+        label = np.timedelta64(1, "s")
+    if kind == "cf-datetime-coarse-unit":
+        label = np.datetime64("2000-01-01T00:00:01")
+    kwargs = _KIND_OPEN_KWARGS.get(kind, {})
     outcomes: dict[bool, dict[tuple[str, str], Any]] = {}
     for lazy_indexes in (False, True):
         outcomes[lazy_indexes] = {}
         for state, prepare in _KEY_STATES.items():
             for where in ("/", "child"):
-                dt = _open(store, lazy_indexes)
+                dt = _open(store, lazy_indexes, **kwargs)
                 prepare(dt.to_dataset())
                 ds = dt[where].to_dataset()
                 dtype = str(ds["x"].dtype)
@@ -1946,10 +2193,10 @@ def test_every_positional_key_matches_a_default_open(tmp_path: Path, kind: str, 
 
     if kind in _PREDICTED_KINDS:
         # Before the read the coordinate and its selections report the
-        # prediction, and an empty selection taken then keeps it: compare what
-        # the read decides, and leave out the empty selections, which
-        # `test_cf_time_coordinate_matches_default_and_engine_zarr_after_the_read`
-        # pins.
+        # prediction: compare what the read decides. Leave out the empty
+        # selections, whose index this outcome builds before the read, from
+        # the prediction (`test_empty_selection_taken_before_the_read_follows_the_read`
+        # pins what such a selection reports after the read).
         for outcome in outcomes.values():
             for where in ("/", "child"):
                 _, selected = outcome.pop(("unread", where))
