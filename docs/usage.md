@@ -52,7 +52,8 @@ dt = xr.open_datatree(session.store, engine="rustytree")
 #     layout heuristic.
 dt = xr.open_datatree("/path/to/repo", engine="rustytree", branch="main")
 
-# (c) Vanilla Zarr v3 (path or s3:// URL).
+# (c) Vanilla Zarr v3 (path or s3:// URL). Zarr v2 stores are detected
+#     at open and refused with NotImplementedError; use engine="zarr".
 dt = xr.open_datatree("s3://bucket/store.zarr", engine="rustytree",
                       storage_options={"region": "us-east-1"})
 

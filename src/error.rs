@@ -8,12 +8,15 @@
 //!   - I/O failures   -> `OSError`
 //!   - missing keys   -> `KeyError`
 //!   - bad input      -> `ValueError`
+//!   - Zarr v2 metadata found in the store -> `NotImplementedError`
 //!   - everything else (catch-all upstream errors) -> `RuntimeError`
 //!
 //! Concrete `From<UpstreamError>` impls (zarrs, icechunk, `object_store`) land
 //! alongside the modules that introduce those dependencies.
 
-use pyo3::exceptions::{PyKeyError, PyOSError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{
+    PyKeyError, PyNotImplementedError, PyOSError, PyRuntimeError, PyValueError,
+};
 use pyo3::prelude::*;
 use thiserror::Error;
 
@@ -44,6 +47,20 @@ pub(crate) enum RustytreeError {
     #[error("icechunk session: {0}")]
     IcechunkSession(#[from] icechunk::session::SessionError),
 
+    /// The walk opened a group or array whose metadata is Zarr v2
+    /// (`.zgroup` / `.zarray`). rustytree supports Zarr v3 only; the
+    /// wording matches the Python keyword guard `_check_zarr_v3_only`.
+    #[error(
+        "rustytree currently supports Zarr v3 only; found Zarr v2 {kind} metadata at \
+         {path}. Use `engine='zarr'` for Zarr v2 stores."
+    )]
+    ZarrV2 {
+        /// `"group"` or `"array"`.
+        kind: &'static str,
+        /// Absolute path of the offending node in the store.
+        path: String,
+    },
+
     /// Transitional catch-all for upstream errors that don't yet have a typed
     /// variant. Replace each call site with a typed variant (`Zarrs`,
     /// `Icechunk`, `ObjectStore`, ...) as the corresponding crates are added,
@@ -66,6 +83,7 @@ impl From<RustytreeError> for PyErr {
             RustytreeError::InvalidInput(_) | RustytreeError::IcechunkSession(_) => {
                 PyValueError::new_err(msg)
             }
+            RustytreeError::ZarrV2 { .. } => PyNotImplementedError::new_err(msg),
             RustytreeError::Other(_) => PyRuntimeError::new_err(msg),
         }
     }
@@ -95,6 +113,19 @@ mod tests {
     fn display_invalid_input() {
         let err = RustytreeError::InvalidInput("bad url".into());
         assert_eq!(err.to_string(), "invalid input: bad url");
+    }
+
+    #[test]
+    fn display_zarr_v2() {
+        let err = RustytreeError::ZarrV2 {
+            kind: "group",
+            path: "/sub".into(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "rustytree currently supports Zarr v3 only; found Zarr v2 group metadata at /sub. \
+             Use `engine='zarr'` for Zarr v2 stores."
+        );
     }
 
     #[test]
