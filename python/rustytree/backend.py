@@ -680,8 +680,8 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # (`group=None`/`"/"` or any exact path) we ask the Rust walk to
         # skip recursion past `group` — the descendants would be discarded
         # anyway. On `s3://nexrad-arco/KLOT` that drops a full-tree open
-        # (107 nodes) to a single-group open. A non-empty `group_filter`
-        # (a glob) is rejected just below — a multi-match pattern has no
+        # (107 nodes when measured) to a single-group open. A non-empty
+        # `group_filter` (a glob) is rejected just below — a multi-match pattern has no
         # defined target for a single Dataset (`_validate_group_filter`
         # above already rejected the empty and both-set cases). Use
         # `open_datatree(group_filter="*/sweep_0")` instead. `group` is an

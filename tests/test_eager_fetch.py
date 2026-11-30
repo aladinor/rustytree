@@ -68,7 +68,7 @@ def time_zarr_store(tmp_path: Path) -> Path:
     x = root.create_array("x", shape=(4,), dtype="float64", chunks=(4,), dimension_names=("x",))
     x[:] = np.array([0.0, 1.0, 2.0, 3.0])
 
-    # CF time-like, not self-named. Triggers eager fetch via units arm.
+    # CF time-like, not self-named. Stays lazy: its dtype comes from metadata.
     t = root.create_array("time", shape=(3,), dtype="int64", chunks=(3,), dimension_names=("m",))
     t[:] = np.array([100, 200, 300])
     t.attrs["units"] = "seconds since 2020-01-01"
@@ -159,17 +159,18 @@ def test_oversized_coord_stays_lazy(tmp_path: Path) -> None:
 def test_engine_rustytree_does_not_trigger_reads_for_eager_vars(
     time_zarr_store: Path, track_raw_indexing_calls: list[tuple]
 ) -> None:
-    """End-to-end: with eager-fetch in place, opening via
-    `engine="rustytree"` must NOT route the eager-fetched vars through
-    the lazy backend. We track which `RustyBackendArray` instances saw
-    a `_raw_indexing_method` call and check the eager vars (`x`,
-    `time`) are absent. Lazy vars (`grid`) may or may not get touched
-    by xarray internals — we don't pin that.
+    """End-to-end: opening via `engine="rustytree"` must NOT read `x`
+    or `time` through the lazy backend. We track which
+    `RustyBackendArray` instances saw a `_raw_indexing_method` call and
+    check that `x` (pre-fetched) and `time` (lazy, but its datetime
+    dtype comes from metadata, so decoding reads no chunks) saw zero
+    calls. Lazy vars (`grid`) may or may not get touched by xarray
+    internals — we don't pin that.
     """
     dt = xr.open_datatree(str(time_zarr_store), engine="rustytree")
 
-    # Eager-fetch should have produced numpy data inline; both `x` and
-    # `time` decode without any backend call.
+    # `x` was pre-fetched as numpy data inline; `time` decodes from
+    # metadata alone. Neither needs a backend call.
     np.testing.assert_array_equal(dt["x"].values, np.array([0.0, 1.0, 2.0, 3.0]))
     assert "time" in dt.dataset.coords or "time" in dt.dataset.data_vars
 

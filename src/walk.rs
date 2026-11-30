@@ -32,10 +32,11 @@ use crate::glob::GlobPredicate;
 use crate::node::{EagerElements, NodeData, VarMeta};
 use crate::store::WalkSource;
 
-/// Cap on element count for eager pre-fetching. Coords / time-likes
-/// larger than this stay lazy — at 1 M elements an int64 coord is 8 MB,
-/// already a meaningful cold-cache cost we don't want to pay
-/// unconditionally during open. Tunable later if profiles say so.
+/// Cap on element count for eager pre-fetching numeric vars. Coords
+/// larger than this stay lazy (CF time-likes stay lazy at any size) —
+/// at 1 M elements an int64 coord is 8 MB, already a meaningful
+/// cold-cache cost we don't want to pay unconditionally during open.
+/// Tunable later if profiles say so.
 const EAGER_FETCH_MAX_ELEMENTS: u64 = 1 << 20;
 
 /// Coarse element-count cap for eager pre-fetching `object`-dtype (vlen
@@ -190,10 +191,11 @@ pub(crate) async fn walk_recursive(
 
     // Phase C: eager-fetch values for vars that xarray's per-node CF
     // decoders + Index construction will read anyway (1-D self-named
-    // dim coords + CF time-likes). Doing it here in parallel turns
-    // hundreds of serialised lazy-backend reads into one bounded
-    // `try_join_all` against the same tokio runtime. See
-    // `should_eager_fetch` for the predicate.
+    // numeric dim coords, unless `eager_coords` is false, and
+    // `object`-dtype scalars and self-named coords; CF time-likes stay
+    // lazy). Doing it here in parallel turns hundreds of serialised
+    // lazy-backend reads into one bounded `try_join_all` against the
+    // same tokio runtime. See `should_eager_fetch` for the predicate.
     let eager_start = Instant::now();
     eager_phase(&semaphore, &mut nodes, eager_coords).await?;
     crate::runtime::timing("eager phase", eager_start);
@@ -238,8 +240,8 @@ async fn walk_via_zarrs(
 ///
 /// This bypasses zarrs's `Group::async_open` + `Array::async_open`
 /// round-trips through the session for every node. On
-/// `s3://nexrad-arco/KLOT` (107 groups + 1300 arrays) the generic
-/// walker pays ~1.6 s wall on this work.
+/// `s3://nexrad-arco/KLOT` (107 groups + 1300 arrays when measured)
+/// the generic walker pays ~1.6 s wall on this work.
 ///
 /// The snapshot is not in memory on a new session: a session rebuilt
 /// from bytes (`Session::from_bytes`) carries only the snapshot id, so
@@ -277,10 +279,11 @@ async fn walk_icechunk_session_snapshot(
     // can't fuse them.
     //
     // Two filters apply during materialisation. icechunk's
-    // `list_nodes` always returns the full subtree (it's already in
-    // memory), so we filter at construction time — the win is
-    // skipping the CPU-bound `Array::new_with_metadata` for nodes
-    // we'd otherwise drop.
+    // `list_nodes` always returns the full subtree (from the snapshot,
+    // fetched on a new session's first call and in memory on a cached
+    // one), so we filter at construction time — the win is skipping
+    // the CPU-bound `Array::new_with_metadata` for nodes we'd
+    // otherwise drop.
     //   - `recursive=false`: keep only the root group itself + arrays
     //     whose immediate parent is `root_path`.
     //   - `glob=Some(_)`: keep only groups whose path could be an
