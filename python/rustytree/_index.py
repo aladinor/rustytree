@@ -46,7 +46,17 @@ used and then makes one backend read, of the range that covers them (only
 those labels for a step of 1; from the first selected position to the last,
 gaps included, for any other step, since the backend applies the step in
 memory), unless it keeps every label, in which case it shares the parent's
-holder.
+holder. A CF time in a standard calendar is the exception: whether its dates
+decode to ``datetime64`` or to cftime dates depends on all of them, so its
+selections take their labels from the whole coordinate's shared read
+(`_SharedLabelsArray`).
+
+The dtype the coordinate reports before its read is a prediction from
+metadata (`_read_dtype`); once read, it is the dtype of the values the read
+gave, which is what a default open, built from those values, reports. The
+two differ only for a standard-calendar CF time whose reference date and
+stored dates decode to different kinds (``docs/usage.md``, *Lazy indexes*).
+
 Because the coordinate is an `IndexVariable`, xarray's own rules apply to
 it: its values cannot be written (``ds["x"][0] = v`` raises `TypeError`,
 ``ds["x"].values = v`` raises `ValueError`, the array ``.values`` returns is
@@ -85,7 +95,7 @@ import numpy as np
 import pandas as pd
 from xarray import CFTimeIndex, Coordinates, Dataset, IndexVariable, Variable
 from xarray.coding.common import _ElementwiseFunctionArray
-from xarray.coding.times import decode_cf_datetime
+from xarray.coding.times import _is_standard_calendar, decode_cf_datetime
 from xarray.core import indexing
 from xarray.core.indexes import safe_cast_to_index
 from xarray.core.utils import is_duck_array
@@ -125,23 +135,50 @@ def _read_dtype(var: Variable) -> np.dtype:
     return var.dtype
 
 
+def _cf_datetime_decoder(var: Variable) -> _ElementwiseFunctionArray | None:
+    """The CF time decoding wrapper of ``var``, or None.
+
+    xarray's CF time decoding wraps the backend array in an
+    `_ElementwiseFunctionArray` over a `functools.partial` of
+    `decode_cf_datetime` that carries the units, calendar, ``use_cftime`` and
+    ``time_unit``, and declares the dtype decided at open. Nothing is read.
+
+    Parameters
+    ----------
+    var : Variable
+        A coordinate variable fresh from the backend.
+
+    Returns
+    -------
+    _ElementwiseFunctionArray or None
+        The wrapper; None for ``decode_times=False`` and for any coordinate
+        that is not a CF time.
+    """
+    array = var._data
+    while isinstance(array, _ElementwiseFunctionArray):
+        func = array.func
+        if isinstance(func, functools.partial) and func.func is decode_cf_datetime:
+            return array
+        array = array.array
+    return None
+
+
 def _reads_cftime(var: Variable) -> bool:
-    """Whether a read of ``var`` gives cftime dates, found without reading it.
+    """Whether a read of ``var`` is predicted to give cftime dates.
 
     xarray's CF time decoding decides at open whether the dates decode to
     ``datetime64`` or to cftime objects (a non-standard calendar,
-    ``use_cftime=True``, or a date ``datetime64`` cannot hold) and wraps the
-    backend array in an `_ElementwiseFunctionArray` over `decode_cf_datetime`
-    that declares the dtype it decided. `decode_cf_datetime` gives
-    ``datetime64`` or cftime objects, so a declared ``object`` dtype there
-    means cftime. Nothing is read and nothing is imported from cftime.
+    ``use_cftime=True``, or a date ``datetime64`` cannot hold) and declares
+    the dtype it decided on its wrapper (`_cf_datetime_decoder`).
+    `decode_cf_datetime` gives ``datetime64`` or cftime objects, so a
+    declared ``object`` dtype there means cftime. Nothing is read and
+    nothing is imported from cftime.
 
     On this backend the decision is made from the reference date of the
     units alone (`rustytree.backend._metadata_only_datetime_dtype`), not
-    from the first and last stored values xarray itself peeks at, so stored
-    dates on the other side of the ``datetime64[ns]`` range from the
-    reference date are found only by the read (``docs/usage.md``, *Lazy
-    indexes*).
+    from the stored values, so for a standard calendar it is only a
+    prediction (`_kind_depends_on_values`): the read decides, and every
+    selection follows the read once it is made.
 
     Parameters
     ----------
@@ -151,17 +188,46 @@ def _reads_cftime(var: Variable) -> bool:
     Returns
     -------
     bool
-        True when xarray decodes ``var`` to cftime dates; False otherwise,
-        including ``decode_times=False`` and any coordinate that is not a CF
-        time.
+        True when the declared dtype of ``var``'s CF time decoding is
+        ``object``; False otherwise, including ``decode_times=False`` and any
+        coordinate that is not a CF time.
     """
-    array = var._data
-    while isinstance(array, _ElementwiseFunctionArray):
-        func = array.func
-        if isinstance(func, functools.partial) and func.func is decode_cf_datetime:
-            return array.dtype == np.dtype(object)
-        array = array.array
-    return False
+    decoder = _cf_datetime_decoder(var)
+    return decoder is not None and decoder.dtype == np.dtype(object)
+
+
+def _kind_depends_on_values(var: Variable) -> bool:
+    """Whether the decoded kind of ``var``'s labels depends on every value.
+
+    A CF time in a standard calendar (``standard``, ``gregorian``,
+    ``proleptic_gregorian``, or no calendar), decoded without
+    ``use_cftime=True``, decodes to ``datetime64`` when every stored date
+    fits the ``time_unit`` range, and otherwise to cftime dates (or, without
+    cftime or with ``use_cftime=False``, raises). That is decided over the
+    whole array a decode is given, so a part of the coordinate can decode to
+    another kind than the whole: for ``days since 2000-01-01`` and the values
+    ``[0, 1, 400000]``, the first two decode to ``datetime64`` alone and to
+    cftime dates with the third. A default open decodes the whole
+    coordinate. Nothing is read.
+
+    Parameters
+    ----------
+    var : Variable
+        A coordinate variable fresh from the backend.
+
+    Returns
+    -------
+    bool
+        True for such a CF time; False for every other coordinate,
+        including a non-standard calendar, ``use_cftime=True`` (always
+        cftime) and ``decode_times=False``.
+    """
+    decoder = _cf_datetime_decoder(var)
+    if decoder is None:
+        return False
+    keywords = decoder.func.keywords
+    calendar = keywords.get("calendar") or "standard"
+    return keywords.get("use_cftime") is not True and _is_standard_calendar(calendar)
 
 
 def _no_labels(dtype: np.dtype, cftime: bool = False) -> pd.Index:
@@ -236,9 +302,16 @@ class _LazyLabels:
         The shape of the labels, known from metadata.
     index : pandas.Index, optional
         Labels that are already in memory.
+
+    Attributes
+    ----------
+    read_dtype : numpy.dtype or None
+        The dtype of the values the read of the backend array gave, which is
+        the dtype a default open, built from those values, reports; None
+        until that read, and for labels in memory from the start.
     """
 
-    __slots__ = ("_array", "_index", "shape")
+    __slots__ = ("_array", "_index", "read_dtype", "shape")
 
     def __init__(self, array: Any, shape: tuple[int, ...], index: pd.Index | None = None) -> None:
         if index is None and _is_in_memory(array):
@@ -250,6 +323,7 @@ class _LazyLabels:
             array = None
         self._array = array
         self._index = index
+        self.read_dtype: np.dtype | None = None
         self.shape = shape
 
     @property
@@ -275,7 +349,10 @@ class _LazyLabels:
             array = self._array
             if array is None:  # another thread finished the read meanwhile
                 return self._index
-            index = safe_cast_to_index(np.asarray(array.get_duck_array()))
+            values = np.asarray(array.get_duck_array())
+            index = safe_cast_to_index(values)
+            # Set before the index, so `loaded` implies a known read dtype.
+            self.read_dtype = values.dtype
             self._index = index
             # Drop the store handle: pickles and copies carry the labels from
             # now on, and the labels no longer depend on the store.
@@ -398,6 +475,59 @@ def _selects_everything(indexer: Any, size: int) -> bool:
     return isinstance(indexer, slice) and indexer.indices(size) == (0, size, 1)
 
 
+class _SharedLabelsArray(indexing.ExplicitlyIndexedNDArrayMixin):
+    """A coordinate's full labels, from its one shared read, as a lazy array.
+
+    The source of the positional selections of a coordinate whose decoded
+    kind depends on every value (`_kind_depends_on_values`): a selection
+    taken before the read wraps it in a `LazilyIndexedArray`, which composes
+    keys without reading, and when its labels are used it reads the whole
+    coordinate (the shared read, once) and selects from those labels as a
+    default open does, so it has the values, dtype and index type of a
+    default open's selection. Reading only the selected range would decode
+    those dates alone, which can give another kind than the whole.
+
+    Parameters
+    ----------
+    adapter : _LazyIndexingAdapter
+        An adapter over the coordinate's shared `_LazyLabels`.
+    """
+
+    __slots__ = ("_adapter",)
+
+    def __init__(self, adapter: _LazyIndexingAdapter) -> None:
+        self._adapter = adapter
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._adapter.shape
+
+    @property
+    def dtype(self) -> Any:
+        # The prediction until the shared read, then the read's dtype.
+        return self._adapter.dtype
+
+    def get_duck_array(self) -> np.ndarray:
+        return np.asarray(self._adapter)
+
+    def _select(self, indexer: indexing.ExplicitIndexer, func_name: str) -> np.ndarray:
+        # The base class's selection on the read labels, as a default open's.
+        selected = indexing.PandasIndexingAdapter._index_get(self._adapter, indexer, func_name)
+        return np.asarray(selected)
+
+    def __getitem__(self, indexer: indexing.ExplicitIndexer) -> np.ndarray:
+        return self._select(indexer, "__getitem__")
+
+    def _oindex_get(self, indexer: indexing.OuterIndexer) -> np.ndarray:
+        return self._select(indexer, "_oindex_get")
+
+    def _vindex_get(self, indexer: indexing.VectorizedIndexer) -> np.ndarray:
+        return self._select(indexer, "_vindex_get")
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(shape={self.shape}, dtype={self.dtype!r})"
+
+
 class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
     """`PandasIndexingAdapter` whose `pandas.Index` is read on first access.
 
@@ -416,16 +546,31 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
         which is how the base `_index_get` re-wraps a selected `pandas.Index`
         and how an empty selection gets its labels.
     dtype : numpy.dtype, optional
-        The coordinate dtype, the one its read produces (`_read_dtype`);
-        inferred from in-memory labels when omitted.
+        The dtype the coordinate's read is predicted to produce
+        (`_read_dtype`), which it reports until the labels are read; inferred
+        from in-memory labels when omitted. Once read, the coordinate reports
+        the dtype of the values the read gave (`dtype`).
     cftime : bool, default False
-        Whether the labels read as cftime dates (`_reads_cftime`), so an
-        empty selection of them, taken before the read, is a `CFTimeIndex`.
+        Whether the labels are predicted to read as cftime dates
+        (`_reads_cftime`), so an empty selection of them, taken before the
+        read, is a `CFTimeIndex`.
+    shared : _LazyLabels, optional
+        The coordinate's full shared labels, for a coordinate whose decoded
+        kind depends on every value (`_kind_depends_on_values`): its
+        positional selections take their labels from that one read
+        (`_SharedLabelsArray`), and report its dtype once it is made. None
+        for every other coordinate.
     """
 
-    __slots__ = ("_cftime", "_labels")
+    __slots__ = ("_cftime", "_labels", "_shared")
 
-    def __init__(self, labels: _LazyLabels | Any, dtype: Any = None, cftime: bool = False) -> None:
+    def __init__(
+        self,
+        labels: _LazyLabels | Any,
+        dtype: Any = None,
+        cftime: bool = False,
+        shared: _LazyLabels | None = None,
+    ) -> None:
         # The base `__init__` would read: it casts its argument to an index.
         if not isinstance(labels, _LazyLabels):
             in_memory = indexing.PandasIndexingAdapter(labels, dtype)
@@ -434,6 +579,41 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
         self._labels = labels
         self._dtype = dtype
         self._cftime = cftime
+        self._shared = shared
+
+    @property
+    def dtype(self) -> Any:  # type: ignore[override]
+        # Base: the ``dtype`` given at construction. Here that is only the
+        # prediction made before the read, from metadata; once the labels are
+        # read, the dtype of the values the read gave, which is what a default
+        # open (built from those values) reports. `__array__`, `get_duck_array`,
+        # `nbytes`, the selections of read labels and `_convert_scalar` all
+        # take it from here. A selection of a coordinate whose kind depends on
+        # its values follows the full coordinate's read as soon as it is made,
+        # since its own labels come from it.
+        labels = self._labels
+        if labels.read_dtype is not None and labels.loaded:
+            return labels.read_dtype
+        shared = self._shared
+        if shared is not None and shared.read_dtype is not None and shared.loaded:
+            return shared.read_dtype
+        return self._dtype
+
+    def __array__(self, dtype: Any = None, /, *, copy: bool | None = None) -> np.ndarray:
+        # Base: takes ``self.dtype`` and then reads, which would cast the read
+        # labels to the prediction (cftime dates to ``datetime64``, or
+        # ``datetime64`` to integers through ``object``). Read first.
+        _ = self.array
+        return super().__array__(dtype, copy=copy)
+
+    def _empty_is_cftime(self) -> bool:
+        """Whether an empty selection of the unread labels is a `CFTimeIndex`:
+        the prediction, or, once the shared labels it follows are read, what
+        they are."""
+        shared = self._shared
+        if shared is not None and shared.loaded:
+            return isinstance(shared.read(), CFTimeIndex)
+        return self._cftime
 
     # The base class keeps the index in an ``array`` slot; this property
     # shadows it, so every base method that touches ``self.array`` triggers
@@ -457,8 +637,9 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
     @property
     def nbytes(self) -> int:
         # Base: ``len(self.array)`` again (``Dataset.nbytes``, the HTML repr).
-        if not self._labels.loaded and isinstance(self._dtype, np.dtype):
-            return self._dtype.itemsize * self.shape[0]
+        dtype = self.dtype
+        if not self._labels.loaded and isinstance(dtype, np.dtype):
+            return dtype.itemsize * self.shape[0]
         return super().nbytes
 
     def _index_get(self, indexer: indexing.ExplicitIndexer, func_name: str) -> Any:
@@ -480,26 +661,35 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
             # plain array) the base gives. Never hand an empty selection to the
             # backend: xarray cannot read an empty negative-step slice, which is
             # also what an empty slice of a lazy reversal composes to.
-            empty = _no_labels(self._dtype, self._cftime)
-            return type(self)(empty, self._dtype)._index_get(indexer, func_name)
+            dtype = self.dtype
+            empty = _no_labels(dtype, self._empty_is_cftime())
+            return type(self)(empty, dtype)._index_get(indexer, func_name)
         if _must_read_to_select(indexer.tuple):
             return super()._index_get(indexer, func_name)
         if len(indexer.tuple) == 1 and _selects_everything(indexer.tuple[0], self.shape[0]):
             # Share the labels, and with them the one read (xarray selects
             # the full range internally, in `rolling` for example).
             return self.copy()
+        if self._labels is self._shared:
+            # The decoded kind depends on every value (`_kind_depends_on_values`):
+            # select from the full coordinate's shared read, not the backend.
+            array = indexing.LazilyIndexedArray(_SharedLabelsArray(self.copy()))
         # The base pairs `_oindex_get`, `_vindex_get` and `__getitem__` with
         # outer, vectorized and basic indexers, which is how `apply_indexer`
         # dispatches; ``func_name`` serves only the base path above.
         selected = indexing.apply_indexer(array, indexer)
         if len(selected.shape) == 1:
-            return type(self)(_LazyLabels(selected, selected.shape), self._dtype, self._cftime)
+            return type(self)(
+                _LazyLabels(selected, selected.shape), self._dtype, self._cftime, self._shared
+            )
         # A scalar becomes a plain Variable (`_finalize_indexing_result`):
         # keep it lazy, read at most once and copy-on-write, as xarray wraps
         # every other lazy backend variable. Where the read dtype differs from
         # the declared one (a vlen string), declare the read dtype, as a
-        # default open's in-memory scalar has it.
-        if selected.dtype != self._dtype:
+        # default open's in-memory scalar has it. A selection of the shared
+        # labels already declares the prediction until their read, then the
+        # read's dtype (`_SharedLabelsArray.dtype`).
+        if self._shared is None and selected.dtype != self._dtype:
             selected = _ElementwiseFunctionArray(
                 selected, functools.partial(cast_to_read_dtype, read_dtype=self._dtype), self._dtype
             )
@@ -513,7 +703,7 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
         # Base: ``self.array.copy(deep=True)``. A pandas.Index is immutable,
         # so copies share the one read instead (`IndexVariable.copy` makes a
         # deep copy through ``copy.deepcopy``, which routes here too).
-        return type(self)(self._labels, self._dtype, self._cftime)
+        return type(self)(self._labels, self._dtype, self._cftime, self._shared)
 
     def __deepcopy__(self, memo: dict[int, Any] | None = None) -> _LazyIndexingAdapter:
         # Without it ``copy.deepcopy`` would deep-copy the shared labels, and
@@ -523,7 +713,7 @@ class _LazyIndexingAdapter(indexing.PandasIndexingAdapter):
     def __reduce__(self) -> tuple[Any, ...]:
         # The default slot pickling would ``getattr`` the ``array`` slot and
         # so read. ``copy.copy`` routes here as well.
-        return (type(self), (self._labels, self._dtype, self._cftime))
+        return (type(self), (self._labels, self._dtype, self._cftime, self._shared))
 
     def _repr_inline_(self, max_width: int) -> str:
         # Base: formats the labels. "..." is how xarray shows a lazy array.
@@ -639,6 +829,11 @@ class LazyIndex(Index):
             The built index, kept for every later call.
         """
         if self._real is None:
+            data = self._variable._data
+            if isinstance(data, indexing.PandasIndexingAdapter):
+                # Read first: `from_variables` takes the variable's dtype
+                # before it reads, and the dtype is the read's once read.
+                _ = data.array
             self._real = PandasIndex.from_variables({self._name: self._variable}, options={})
         return self._real
 
@@ -777,6 +972,27 @@ class LazyIndex(Index):
         return _wrap(self.materialize()[indexer])
 
 
+def _lazy_index_variable(var: Variable) -> _LazyIndexVariable:
+    """The lazily indexed `IndexVariable` that stands for the coordinate ``var``.
+
+    Parameters
+    ----------
+    var : Variable
+        A 1-D dimension coordinate fresh from the backend.
+
+    Returns
+    -------
+    _LazyIndexVariable
+        A variable over a `_LazyIndexingAdapter` of ``var``'s unread labels.
+    """
+    labels = _LazyLabels(indexing.as_indexable(var._data), var.shape)
+    shared = labels if _kind_depends_on_values(var) else None
+    adapter = _LazyIndexingAdapter(labels, _read_dtype(var), _reads_cftime(var), shared)
+    return _LazyIndexVariable(
+        var.dims, adapter, attrs=var.attrs, encoding=var.encoding, fastpath=True
+    )
+
+
 def attach_lazy_indexes(ds: Dataset) -> Dataset:
     """Give every un-indexed 1-D dimension coordinate of ``ds`` a `LazyIndex`.
 
@@ -812,24 +1028,15 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     # (a vlen string one within its size limit) is already in memory:
     # `_LazyLabels` takes it as read, so no lazy selection path is ever taken
     # for it. The adapter gets the dtype the read produces, not the declared
-    # one (`_read_dtype`), so the coordinate reports, before and after its
-    # read, the dtype of `engine="zarr"` and of a default open without chunks,
-    # and is told whether the read gives cftime dates (`_reads_cftime`), so an
-    # empty selection taken before the read is a `CFTimeIndex`, as after it.
-    lazy = {
-        name: _LazyIndexVariable(
-            var.dims,
-            _LazyIndexingAdapter(
-                _LazyLabels(indexing.as_indexable(var._data), var.shape),
-                _read_dtype(var),
-                _reads_cftime(var),
-            ),
-            attrs=var.attrs,
-            encoding=var.encoding,
-            fastpath=True,
-        )
-        for name, var in variables.items()
-    }
+    # one (`_read_dtype`), so the coordinate reports, before its read, the
+    # dtype of `engine="zarr"` and of a default open without chunks, and is
+    # told whether the read is predicted to give cftime dates
+    # (`_reads_cftime`), so an empty selection taken before the read is a
+    # `CFTimeIndex`, as after it. Both are predictions from metadata; once
+    # the labels are read the read decides (`_LazyIndexingAdapter.dtype`), and
+    # a CF time whose decoded kind depends on its values selects from the
+    # full read (`_kind_depends_on_values`).
+    lazy = {name: _lazy_index_variable(var) for name, var in variables.items()}
     indexes = {name: LazyIndex(var, name) for name, var in lazy.items()}
     return ds.assign_coords(Coordinates(coords=lazy, indexes=indexes))
 
