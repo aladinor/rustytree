@@ -15,9 +15,14 @@
 //!   `EnvFilter` skips them. `EnvFilter`'s span and field directives are not
 //!   supported (its feature would add a package to `Cargo.lock`), and an entry
 //!   containing `[`, `]`, `{` or `}` is rejected rather than misread.
-//! - Dependency crates whose events can carry a credential are capped (see
-//!   [`CREDENTIAL_CAPS`]) unless the value names them, so a bare `trace` never
-//!   prints a session token, secret key or bearer token.
+//! - A bare level applies only to [`BARE_LEVEL_TARGETS`] (`icechunk`, which by
+//!   prefix covers the `icechunk_*` crates, and `rustytree`); it is never a
+//!   default for other crates, so `trace` means `icechunk=trace,rustytree=trace`.
+//!   Any other crate (the AWS SDK, the HTTP stack, ...) is logged only when the
+//!   value names it, because those crates can print credentials: a session
+//!   token in a signed request, a container authorization token in a WARN
+//!   line, or the values of custom S3 headers recorded by Icechunk's
+//!   `icechunk_s3::mk_client` span, which their events carry.
 //! - Output goes to stderr. With neither variable set nothing is installed,
 //!   exactly as before this module existed: Icechunk's events are dropped by
 //!   `tracing`'s no-op default dispatcher.
@@ -37,29 +42,10 @@ use tracing_subscriber::util::SubscriberInitExt;
 /// The variables consulted, in order of precedence.
 const VARIABLES: [&str; 2] = ["RUSTYTREE_LOG", "ICECHUNK_LOG"];
 
-/// Dependency targets whose events can print a credential above the given
-/// level, with the most verbose level at which, in the versions pinned in
-/// `Cargo.lock`, none of their events can.
-///
-/// - `aws_sigv4` (1.4.3) logs the canonical request unredacted at TRACE
-///   (`http_request/sign.rs`), `x-amz-security-token` included. It has no
-///   event below TRACE, so it is turned off.
-/// - `aws_smithy_runtime` (1.11.3) logs every request and response with
-///   `Debug` at TRACE (`client/orchestrator.rs`, `client/orchestrator/http.rs`).
-///   Headers such as `authorization` and `x-amz-security-token` are redacted,
-///   but in-memory bodies are not (the STS `AssumeRoleWithWebIdentity` body
-///   holds the web identity token), `x-amz-sso_bearer_token` is not on the
-///   redaction list, and `LOG_SENSITIVE_BODIES=true` prints STS credential
-///   responses. Its DEBUG events print no request or response.
-///
-/// A cap applies only when the user's value would enable the target above
-/// it, and is skipped when the value names the target itself; a value naming
-/// one of its modules overrides the cap for that module, because `Targets`
-/// uses the most specific match.
-const CREDENTIAL_CAPS: [(&str, LevelFilter); 2] = [
-    ("aws_sigv4", LevelFilter::OFF),
-    ("aws_smithy_runtime", LevelFilter::DEBUG),
-];
+/// The targets a bare level applies to. `Targets` matches by prefix, so
+/// `icechunk` also covers `icechunk_s3`, `icechunk_storage` and the other
+/// `icechunk_*` crates.
+const BARE_LEVEL_TARGETS: [&str; 2] = ["icechunk", "rustytree"];
 
 /// Install the stderr subscriber if `RUSTYTREE_LOG` or `ICECHUNK_LOG` is set.
 ///
@@ -74,7 +60,7 @@ pub(crate) fn init_from_env() {
             return;
         };
         match parse_directives(&value) {
-            Ok(targets) => install(targets),
+            Ok(parsed) => install(restrict_bare_level(&parsed)),
             Err(reason) => {
                 // A failed write (stderr closed or a broken pipe) is dropped:
                 // a diagnostic line must never fail the import.
@@ -130,38 +116,31 @@ fn parse_directives(value: &OsStr) -> Result<Targets, String> {
         .map_err(|err| err.to_string())
 }
 
-/// Add a cap from [`CREDENTIAL_CAPS`] for each target that `targets` would
-/// enable above its cap and does not name itself.
-fn cap_credential_targets(targets: Targets) -> Targets {
-    CREDENTIAL_CAPS
-        .into_iter()
-        .fold(targets, |targets, (target, cap)| {
-            let named = targets.iter().any(|(name, _)| name == target);
-            if named || !enables_above(&targets, target, cap) {
-                targets
-            } else {
-                targets.with_target(target, cap)
-            }
+/// Build the filter that is installed from the parsed value.
+///
+/// Every `target=level` entry is kept as written. The bare level, if any,
+/// becomes `target=level` for each of [`BARE_LEVEL_TARGETS`] that the value
+/// does not name itself, and no default level remains, so no other crate is
+/// enabled unless named. A more specific entry (`icechunk::session=info`)
+/// still wins over an expanded one (`icechunk=trace`), because `Targets`
+/// uses the most specific match.
+fn restrict_bare_level(parsed: &Targets) -> Targets {
+    let named: Vec<(&str, LevelFilter)> = parsed.iter().collect();
+    let expanded: Vec<(&str, LevelFilter)> = parsed
+        .default_level()
+        .map(|level| {
+            BARE_LEVEL_TARGETS
+                .into_iter()
+                .filter(|target| !named.iter().any(|(name, _)| name == target))
+                .map(|target| (target, level))
+                .collect()
         })
-}
-
-/// Whether `targets` enables `target` at any level more verbose than `cap`.
-fn enables_above(targets: &Targets, target: &str, cap: LevelFilter) -> bool {
-    [
-        LevelFilter::ERROR,
-        LevelFilter::WARN,
-        LevelFilter::INFO,
-        LevelFilter::DEBUG,
-        LevelFilter::TRACE,
-    ]
-    .into_iter()
-    .filter(|level| *level > cap)
-    .filter_map(LevelFilter::into_level)
-    .any(|level| targets.would_enable(target, &level))
+        .unwrap_or_default();
+    Targets::new().with_targets(named.into_iter().chain(expanded))
 }
 
 /// Install a global `fmt` subscriber that writes to stderr, filtered by
-/// `targets` with the [`CREDENTIAL_CAPS`] applied.
+/// `targets` (built by [`restrict_bare_level`]).
 ///
 /// `log_internal_errors(false)` keeps the formatter from reporting a failed
 /// write with `eprintln!`, which would panic on a broken stderr. `try_init`
@@ -172,7 +151,7 @@ fn install(targets: Targets) {
         .with_writer(std::io::stderr)
         .log_internal_errors(false);
     let _ = tracing_subscriber::registry()
-        .with(cap_credential_targets(targets))
+        .with(targets)
         .with(layer)
         .try_init();
 }
@@ -289,52 +268,97 @@ mod tests {
         }
     }
 
-    fn capped(value: &str) -> Targets {
-        cap_credential_targets(parse_directives(OsStr::new(value)).expect("parses"))
+    fn built(value: &str) -> Targets {
+        restrict_bare_level(&parse_directives(OsStr::new(value)).expect("parses"))
+    }
+
+    fn enables(targets: &Targets, target: &str, filter: LevelFilter) -> bool {
+        let level = filter.into_level().expect("a level");
+        targets.would_enable(target, &level)
     }
 
     #[test]
-    fn bare_level_caps_credential_targets() {
-        let trace = LevelFilter::TRACE.into_level().expect("a level");
-        let debug = LevelFilter::DEBUG.into_level().expect("a level");
-        let error = LevelFilter::ERROR.into_level().expect("a level");
-        for value in ["trace", "aws=trace", "debug,icechunk=trace"] {
-            let targets = capped(value);
-            assert!(
-                !targets.would_enable("aws_sigv4::http_request::sign", &error),
-                "{value}"
-            );
-            assert!(
-                !targets.would_enable("aws_smithy_runtime::client::orchestrator", &trace),
-                "{value}"
-            );
+    fn bare_level_expands_to_the_allowlist_only() {
+        let targets = built("trace");
+        assert_eq!(targets.default_level(), None, "no default level remains");
+        for target in ["icechunk::asset_manager", "icechunk_s3", "rustytree"] {
+            assert!(enables(&targets, target, LevelFilter::TRACE), "{target}");
         }
-        let targets = capped("trace");
-        assert!(targets.would_enable("icechunk::asset_manager", &trace));
-        assert!(targets.would_enable("aws_smithy_runtime::client::orchestrator", &debug));
+        for target in [
+            "aws_config::ecs",
+            "aws_sigv4::http_request::sign",
+            "aws_smithy_runtime",
+            "hyper_util",
+        ] {
+            assert!(!enables(&targets, target, LevelFilter::ERROR), "{target}");
+        }
     }
 
     #[test]
-    fn naming_a_credential_target_lifts_its_cap() {
-        let trace = LevelFilter::TRACE.into_level().expect("a level");
-        let targets = capped("trace,aws_sigv4=trace");
-        assert!(targets.would_enable("aws_sigv4::http_request::sign", &trace));
-        // The other cap still applies.
-        assert!(!targets.would_enable("aws_smithy_runtime::client::orchestrator", &trace));
-        // Naming a module lifts the cap for that module only.
-        let targets = capped("trace,aws_sigv4::http_request::sign=trace");
-        assert!(targets.would_enable("aws_sigv4::http_request::sign", &trace));
-        assert!(!targets.would_enable("aws_sigv4::event_stream", &trace));
+    fn a_named_crate_is_kept() {
+        let targets = built("aws_config=debug");
+        assert!(enables(&targets, "aws_config::ecs", LevelFilter::DEBUG));
+        assert!(!enables(&targets, "aws_config::ecs", LevelFilter::TRACE));
+        assert!(!enables(&targets, "icechunk", LevelFilter::ERROR));
     }
 
     #[test]
-    fn caps_never_enable_a_target() {
-        // `icechunk=debug` leaves every dependency crate off; a cap must not
-        // turn one on.
-        let error = LevelFilter::ERROR.into_level().expect("a level");
-        let targets = capped("icechunk=debug");
-        assert!(!targets.would_enable("aws_sigv4", &error));
-        assert!(!targets.would_enable("aws_smithy_runtime", &error));
-        assert_eq!(targets.iter().count(), 1, "no directive was added");
+    fn a_bare_level_plus_a_named_crate() {
+        let targets = built("debug,aws_sigv4=trace");
+        assert!(enables(&targets, "icechunk::session", LevelFilter::DEBUG));
+        assert!(!enables(&targets, "icechunk::session", LevelFilter::TRACE));
+        assert!(enables(
+            &targets,
+            "aws_sigv4::http_request::sign",
+            LevelFilter::TRACE
+        ));
+        assert!(!enables(&targets, "aws_config", LevelFilter::ERROR));
+    }
+
+    #[test]
+    fn icechunk_documented_example_behaves() {
+        let targets = built("debug,icechunk=trace,rustls=info,h2=info,hyper=info");
+        // The named `icechunk=trace` wins over the expanded `icechunk=debug`.
+        assert!(enables(
+            &targets,
+            "icechunk::asset_manager",
+            LevelFilter::TRACE
+        ));
+        assert!(enables(&targets, "rustytree", LevelFilter::DEBUG));
+        assert!(!enables(&targets, "rustytree", LevelFilter::TRACE));
+        assert!(enables(&targets, "h2::proto", LevelFilter::INFO));
+        assert!(!enables(&targets, "h2::proto", LevelFilter::DEBUG));
+        assert!(!enables(&targets, "aws_config", LevelFilter::ERROR));
+    }
+
+    #[test]
+    fn off_enables_nothing() {
+        let targets = built("off");
+        for target in ["icechunk", "rustytree", "aws_config"] {
+            assert!(!enables(&targets, target, LevelFilter::ERROR), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_more_specific_entry_wins_over_the_expanded_one() {
+        let targets = built("trace,icechunk::asset_manager=info");
+        assert!(enables(
+            &targets,
+            "icechunk::asset_manager",
+            LevelFilter::INFO
+        ));
+        assert!(!enables(
+            &targets,
+            "icechunk::asset_manager",
+            LevelFilter::DEBUG
+        ));
+        assert!(enables(&targets, "icechunk::session", LevelFilter::TRACE));
+    }
+
+    #[test]
+    fn named_targets_only_without_a_bare_level() {
+        let targets = built("icechunk=debug");
+        assert_eq!(targets.iter().count(), 1, "nothing was added");
+        assert!(!enables(&targets, "rustytree", LevelFilter::ERROR));
     }
 }

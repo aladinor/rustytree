@@ -626,14 +626,16 @@ store on S3; see `benchmarks/README.md`.
 
 ### Logging Icechunk requests (`RUSTYTREE_LOG`)
 
-rustytree links its own copy of Icechunk, so the requests it makes (the
-repository file, snapshots, manifests, chunks) do not appear in the
-Icechunk Python package's `ICECHUNK_LOG` output. Set `RUSTYTREE_LOG` to
-have rustytree print them to stderr:
+rustytree links its own copy of Icechunk, so the requests it makes do not
+appear in the Icechunk Python package's `ICECHUNK_LOG` output. Set
+`RUSTYTREE_LOG` to have rustytree print Icechunk's events to stderr:
 
 ```bash
 RUSTYTREE_LOG=icechunk=debug python my_open_script.py
 ```
+
+`icechunk=debug` shows the repository file, snapshot and manifest fetches.
+Chunk fetches are logged at TRACE, so seeing them needs `icechunk=trace`.
 
 When `RUSTYTREE_LOG` is unset or empty, `ICECHUNK_LOG` is used instead, so
 `ICECHUNK_LOG=icechunk=debug` alone shows the requests of both packages. To
@@ -648,19 +650,27 @@ trailing or doubled comma) are skipped. The span and field directives of
 `tracing-subscriber`'s `EnvFilter` (an entry containing `[`, `]`, `{` or `}`)
 are not supported and make the value invalid.
 
-`icechunk=debug` is the recommended form: it shows Icechunk's own fetches
-and nothing else. A bare level such as `debug` or `trace` also turns on the
-crates Icechunk uses (the AWS SDK, the HTTP client and others), whose lines
-carry request details; for an S3 repository they include the access key id
-(an identifier, not a secret). Two AWS crates whose events can print
-credentials are capped unless the value names them: `aws_sigv4` (request
-signing) is off, and `aws_smithy_runtime` stops at `debug`, so no bare level
-prints a session token, secret key or bearer token. A value that names one
-of them, such as `trace,aws_sigv4=trace`, lifts its cap, and then its
-`trace` lines do print secrets: `aws_sigv4` prints the signed request with
-its `x-amz-security-token` header, and `aws_smithy_runtime` prints request
-bodies, which for STS and SSO credential requests hold web identity or
-bearer tokens. Do not share such output.
+**Which crates are logged.** A bare level applies only to Icechunk (the
+`icechunk` target, which also covers the `icechunk_*` crates) and to
+rustytree itself: `RUSTYTREE_LOG=trace` means `icechunk=trace,rustytree=trace`
+and nothing else, and the same holds for a bare level in `ICECHUNK_LOG`. Any
+other crate is logged only when the value names it, for example
+`aws_config=debug` or `hyper_util=debug`; rustytree then prints whatever that
+crate emits. Name such a crate only on purpose: the AWS SDK and HTTP crates
+can print credentials, such as the session token in a signed request
+(`aws_sigv4` at `trace`), an ECS/EKS container authorization token
+(`aws_config` at `warn`), or the values of custom headers passed with
+`icechunk.s3_storage(headers=..., read_headers=..., write_headers=...)`,
+which appear in the span context of their events. Do not share such output.
+
+To diagnose a slow or stalled request on S3, name the crates that report
+attempts, retries and connections next to Icechunk's own events:
+
+```bash
+# Prints AWS SDK and connection-pool lines too; they include request details
+# such as the access key id, and can include credentials. Do not share.
+RUSTYTREE_LOG=icechunk=trace,aws_smithy_runtime=debug,hyper_util=debug python my_open_script.py
+```
 
 The variable is read once per process, when rustytree's compiled extension
 is first loaded (the first open, or the first array unpickled on a dask

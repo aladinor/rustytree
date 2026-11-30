@@ -221,16 +221,46 @@ def test_broken_stderr_does_not_fail_open(value: str, tiny_icechunk_repo: Path) 
 
 # ---- credentials over S3 (owner rule 6) -------------------------------------
 #
-# A request to S3 is signed, and at TRACE some AWS crates print the signed
-# request. These cases serve `tiny_icechunk_repo` through a read-only S3
-# stand-in on 127.0.0.1 and open it with marker credentials, then check that
-# no marker reaches rustytree's stderr. The parent opens the repository with
-# the Icechunk Python package and hands the session bytes to the child, where
-# that package is made unimportable, so every line checked is rustytree's.
+# A bare level applies only to rustytree's allowlist (`icechunk*` and
+# `rustytree`); every other crate is logged only when the value names it.
+# These cases serve `tiny_icechunk_repo` through a read-only S3 stand-in on
+# 127.0.0.1 with marker secrets in every place a dependency crate has been
+# seen to print one, and check that no marker, and no line from a crate
+# outside the allowlist, reaches rustytree's stderr. The parent opens the
+# repository with the Icechunk Python package and hands the session bytes to
+# the child, where that package is made unimportable, so every line checked
+# is rustytree's.
 
 SESSION_TOKEN = "SESSIONTOKENMARKER7f3a"
 SECRET_KEY = "SECRETKEYMARKER7f3a"
 ACCESS_KEY_ID = "AKIDMARKER7f3a"
+# Values of custom headers passed with `headers=` and `read_headers=`;
+# icechunk_s3's `mk_client` span records them (review round 2).
+HEADER_VALUE = "Bearer HEADERMARKER7f3a"
+READ_HEADER_VALUE = "Bearer READHEADERMARKER7f3a"
+# An ECS/EKS container authorization token, read from a file that ends in a
+# newline; aws-config 1.8.16 logs it at WARN as an invalid header value.
+CONTAINER_TOKEN = "CONTAINERTOKENMARKER7f3a"
+SECRET_MARKERS = (SESSION_TOKEN, SECRET_KEY, "HEADERMARKER7f3a", CONTAINER_TOKEN)
+
+ALLOWLIST = ("icechunk", "rustytree")
+BARE_LEVEL_CASES = [
+    {"RUSTYTREE_LOG": "warn"},
+    {"RUSTYTREE_LOG": "info"},
+    {"RUSTYTREE_LOG": "debug"},
+    {"RUSTYTREE_LOG": "trace"},
+    {"RUSTYTREE_LOG": "icechunk=trace"},
+    {"ICECHUNK_LOG": "trace"},
+]
+BARE_LEVEL_IDS = ["warn", "info", "debug", "trace", "icechunk=trace", "ICECHUNK_LOG=trace"]
+PROXY_VARIABLES = (
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+)
 
 # argv[1]: a file holding `PySession.as_bytes()` of the S3-backed session.
 S3_SNIPPET = """
@@ -295,55 +325,119 @@ class _S3StandIn(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def s3_session_bytes(tiny_icechunk_repo: Path) -> Iterator[Path]:
-    """Serve `tiny_icechunk_repo` over a localhost S3 stand-in.
+def s3_server(
+    tiny_icechunk_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[ThreadingHTTPServer]:
+    """Serve `tiny_icechunk_repo` as bucket ``bkt`` on a localhost S3 stand-in.
 
-    Yields a file holding the session bytes of a read-only session opened
-    through it with marker credentials (a session token, a secret key and an
-    access key id).
+    Proxy variables are removed for the test (and so for every child it
+    starts), so the loopback endpoint is reached directly whatever the
+    developer's environment sets.
     """
+    for name in PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
     handler = type("Handler", (_S3StandIn,), {"root": tiny_icechunk_repo.parent})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        storage = icechunk.s3_storage(
-            bucket="bkt",
-            prefix=tiny_icechunk_repo.name,
-            region="us-east-1",
-            endpoint_url=f"http://127.0.0.1:{server.server_address[1]}",
-            allow_http=True,
-            force_path_style=True,
-            access_key_id=ACCESS_KEY_ID,
-            secret_access_key=SECRET_KEY,
-            session_token=SESSION_TOKEN,
-        )
-        session = icechunk.Repository.open(storage).readonly_session("main")
-        path = tiny_icechunk_repo.parent / "session.bin"
-        path.write_bytes(session._session.as_bytes())
-        yield path
+        yield server
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
 
 
-def _open_s3(session_bytes: Path, env: dict[str, str]) -> str:
-    """Open the S3-backed session in a fresh interpreter; return its stderr.
+def _endpoint(server: ThreadingHTTPServer) -> str:
+    """Return the stand-in's endpoint URL."""
+    return f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def _write_session_bytes(storage: icechunk.Storage, path: Path) -> Path:
+    """Open `storage` read-only and write the session bytes to `path`."""
+    session = icechunk.Repository.open(storage).readonly_session("main")
+    path.write_bytes(session._session.as_bytes())
+    return path
+
+
+@pytest.fixture
+def s3_session_bytes(s3_server: ThreadingHTTPServer, tiny_icechunk_repo: Path) -> Path:
+    """Session bytes for the stand-in with static marker credentials and headers.
+
+    The session carries a session token, a secret key, an access key id and
+    the values of a `headers=` and a `read_headers=` entry, all markers.
+    """
+    storage = icechunk.s3_storage(
+        bucket="bkt",
+        prefix=tiny_icechunk_repo.name,
+        region="us-east-1",
+        endpoint_url=_endpoint(s3_server),
+        allow_http=True,
+        force_path_style=True,
+        access_key_id=ACCESS_KEY_ID,
+        secret_access_key=SECRET_KEY,
+        session_token=SESSION_TOKEN,
+        headers={"x-gateway-authorization": HEADER_VALUE},
+        read_headers={"x-read-authorization": READ_HEADER_VALUE},
+    )
+    return _write_session_bytes(storage, tiny_icechunk_repo.parent / "session.bin")
+
+
+@pytest.fixture
+def s3_from_env_session(
+    s3_server: ThreadingHTTPServer, tiny_icechunk_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, dict[str, str]]:
+    """Session bytes with `from_env` credentials, and a child environment.
+
+    The parent resolves throwaway credentials from the environment. The child
+    environment instead points the AWS default chain at the ECS/EKS container
+    provider, with an authorization token file that ends in a newline (what
+    `echo TOKEN > file` writes); the token is then not a valid header value,
+    which aws-config 1.8.16 logs at WARN with the token. No AWS variable of
+    the developer's environment reaches the child.
+    """
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDPARENT")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "SECRETPARENT")
+    storage = icechunk.s3_storage(
+        bucket="bkt",
+        prefix=tiny_icechunk_repo.name,
+        region="us-east-1",
+        endpoint_url=_endpoint(s3_server),
+        allow_http=True,
+        force_path_style=True,
+        from_env=True,
+    )
+    work = tiny_icechunk_repo.parent
+    session_bytes = _write_session_bytes(storage, work / "session-from-env.bin")
+    token_file = work / "container-token"
+    token_file.write_text(CONTAINER_TOKEN + "\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+    env.update(
+        AWS_CONFIG_FILE=str(work / "no-aws-config"),
+        AWS_SHARED_CREDENTIALS_FILE=str(work / "no-aws-credentials"),
+        AWS_EC2_METADATA_DISABLED="true",
+        AWS_CONTAINER_CREDENTIALS_FULL_URI=f"{_endpoint(s3_server)}/creds",
+        AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE=str(token_file),
+    )
+    return session_bytes, env
+
+
+def _run_s3(session_bytes: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Open the S3-backed session in a fresh interpreter.
 
     Parameters
     ----------
     session_bytes
-        The file written by the `s3_session_bytes` fixture.
+        A file written by one of the S3 session fixtures.
     env
         The child's environment.
 
     Returns
     -------
-    str
-        The child's stderr.
+    subprocess.CompletedProcess[str]
+        The finished child, with stdout and stderr captured.
     """
-    result = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-c", S3_SNIPPET, str(session_bytes)],
         capture_output=True,
         text=True,
@@ -351,36 +445,105 @@ def _open_s3(session_bytes: Path, env: dict[str, str]) -> str:
         timeout=120,
         check=False,
     )
+
+
+def _open_s3(session_bytes: Path, env: dict[str, str]) -> str:
+    """Open the S3-backed session in a fresh interpreter, check it succeeded.
+
+    Returns
+    -------
+    str
+        The child's stderr.
+    """
+    result = _run_s3(session_bytes, env)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok", result.stdout
     return result.stderr
 
 
-@pytest.mark.parametrize(
-    "variables",
-    [
-        {"RUSTYTREE_LOG": "trace"},
-        {"RUSTYTREE_LOG": "debug"},
-        {"RUSTYTREE_LOG": "icechunk=trace"},
-        {"ICECHUNK_LOG": "trace"},
-    ],
-    ids=["trace", "debug", "icechunk=trace", "ICECHUNK_LOG=trace"],
+def _without_braces(text: str) -> str:
+    """Drop every balanced ``{...}`` group (span fields) from `text`.
+
+    Quoted strings inside a group are skipped as a whole, so braces in a
+    field value do not unbalance the scan.
+    """
+    out, depth, i, quote = [], 0, 0, False
+    while i < len(text):
+        char = text[i]
+        if depth and quote:
+            if char == "\\":
+                i += 1
+            elif char == '"':
+                quote = False
+        elif depth and char == '"':
+            quote = True
+        elif char == "{":
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+        elif not depth:
+            out.append(char)
+        i += 1
+    return "".join(out)
+
+
+# After the level, the `fmt` format prints the span names (fields removed by
+# `_without_braces`), each followed by ":", then a space when there were
+# spans, then the target and ": ". Span names never contain "::".
+LINE_HEAD = re.compile(
+    r"^\S+Z\s+(?:TRACE|DEBUG|INFO|WARN|ERROR) ((?:[\w.]+:)+ )?([\w]+(?:::[\w]+)*): "
 )
-def test_s3_credentials_never_printed(variables: dict[str, str], s3_session_bytes: Path) -> None:
+
+
+def _line_targets(stderr: str) -> list[str]:
+    """Return the target of every line rustytree's subscriber printed."""
+    targets = []
+    for line in stderr.splitlines():
+        if FMT_LINE.match(line):
+            match = LINE_HEAD.match(_without_braces(line))
+            assert match, line
+            targets.append(match.group(2))
+    return targets
+
+
+@pytest.mark.parametrize("variables", BARE_LEVEL_CASES, ids=BARE_LEVEL_IDS)
+def test_s3_secrets_never_printed(variables: dict[str, str], s3_session_bytes: Path) -> None:
     stderr = _open_s3(s3_session_bytes, _child_env(**variables))
-    # Logging is on and the repository was read over S3 ...
-    assert SNAPSHOT_LINE.search(stderr) or "Downloading snapshot" in stderr, stderr
-    # ... and neither secret is printed.
-    assert SESSION_TOKEN not in stderr
-    assert SECRET_KEY not in stderr
+    for marker in SECRET_MARKERS:
+        assert marker not in stderr, marker
 
 
-def test_s3_naming_the_signing_crate_prints_the_canonical_request(
-    s3_session_bytes: Path,
+@pytest.mark.parametrize("variables", BARE_LEVEL_CASES, ids=BARE_LEVEL_IDS)
+def test_s3_container_token_never_printed(
+    variables: dict[str, str], s3_from_env_session: tuple[Path, dict[str, str]]
 ) -> None:
-    # Documented behaviour: the cap on `aws_sigv4` is lifted when the value
-    # names it, and its TRACE events then print the canonical request, session
-    # token included. This also shows the stand-in really exercises signing.
+    # The container provider rejects the token, so no credentials load and
+    # the open fails; only the log lines matter here.
+    session_bytes, env = s3_from_env_session
+    for name in VARIABLES:
+        env.pop(name, None)
+    result = _run_s3(session_bytes, {**env, **variables})
+    assert result.returncode != 0, result.stdout
+    assert CONTAINER_TOKEN not in result.stderr
+
+
+@pytest.mark.parametrize("variables", BARE_LEVEL_CASES, ids=BARE_LEVEL_IDS)
+def test_bare_level_prints_only_allowlisted_targets(
+    variables: dict[str, str], s3_session_bytes: Path
+) -> None:
+    targets = _line_targets(_open_s3(s3_session_bytes, _child_env(**variables)))
+    outside = sorted({t for t in targets if not t.startswith(ALLOWLIST)})
+    assert outside == [], outside
+    if variables != {"RUSTYTREE_LOG": "warn"} and variables != {"RUSTYTREE_LOG": "info"}:
+        # Logging is on: Icechunk's fetches over S3 are printed.
+        assert any(t.startswith("icechunk::") for t in targets), targets
+
+
+def test_naming_a_crate_prints_its_events(s3_session_bytes: Path) -> None:
+    # A crate outside the allowlist is logged only when the value names it,
+    # and then its events are printed as they are: `aws_sigv4` at TRACE
+    # prints the canonical request, session token included. This also shows
+    # the stand-in really exercises signing.
     stderr = _open_s3(s3_session_bytes, _child_env(RUSTYTREE_LOG="aws_sigv4=trace"))
     assert f"x-amz-security-token:{SESSION_TOKEN}" in stderr, stderr
-    assert SECRET_KEY not in stderr
+    assert set(_line_targets(stderr)) == {"aws_sigv4::http_request::sign"}
