@@ -490,16 +490,21 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   matching primitive type.
 
   `read_selection` (`src/array.rs`, also used by the walk's eager
-  pre-fetch) reads by chunk index: `async_retrieve_chunks` over exactly
-  the chunks the selection touches, then cuts the selection out of the
-  decoded block. zarrs reads whole chunks through a path that returns the
-  array's `fill_value` for a chunk that was never written; a read of part
-  of a chunk does not have that fallback, and on icechunk it raises
-  `ChunkNotFound` (#66). The block is the chunks' full extent, so where
-  the last chunk along a dimension is ragged it runs past the array edge
-  and the padding is cut off. When the padding is only at the end of the
-  first axis the selection is the block's leading run and is truncated
-  in place; otherwise it is copied out element by element.
+  pre-fetch) reads every chunk the selection touches whole, with one
+  request each, and no other chunk. zarrs reads a whole chunk through a
+  path that returns the array's `fill_value` for a chunk that was never
+  written; a read of part of a chunk does not have that fallback, and on
+  icechunk it raises `ChunkNotFound` (#66). When the touched chunks lie
+  wholly inside the selection, zarrs reads the selection directly and
+  decodes each chunk straight into the output. Otherwise (a selection
+  that cuts through a chunk, or reaches a ragged edge, where the last
+  chunk runs past the array) the output, the size of the selection,
+  starts out holding the fill value; the chunks are fetched concurrently
+  with the limits zarrs uses for its own multi-chunk reads, and each
+  chunk's overlap with the selection is copied in contiguous runs (from
+  zarrs's `contiguous_linearised_indices`). A chunk that was never written
+  is skipped. Peak memory is the selection plus the chunks being decoded
+  at once.
 
   Ranges must arrive **already normalised**: `0 <= start <= stop <=
   shape[i]`. Translating Python slice semantics — reversed, negative or

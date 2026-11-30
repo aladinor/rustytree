@@ -123,14 +123,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   which meant every read reaching the last chunk of a dimension whose length
   is not a multiple of its chunk length; a 1-D self-named coordinate with
   such a chunk made the open itself raise. Reads, and the walk's eager
-  pre-fetch, now fetch exactly the chunks a selection touches by chunk index,
-  whole, and cut the selection out. The same chunks are read as before;
-  compressed chunks fetch the same bytes, while an uncompressed or sharded
-  chunk on a ragged edge is now fetched whole rather than in part. A read
-  that reaches the end of a ragged axis other than the first now copies the
-  selection out of the decoded chunks, which roughly doubles a whole-array
-  read of such an array from local storage. Vanilla Zarr stores return the
-  same values as before.
+  pre-fetch, now read every chunk the selection touches whole (one request
+  each, the same chunks as before) and copy only its overlap with the
+  selection, in contiguous runs, into a buffer the size of the selection; a
+  chunk that was never written is skipped and its part keeps the fill value.
+  A selection made of whole chunks inside the array is still decoded straight
+  into the output. Peak memory is the selection plus the chunks being decoded
+  at once, as before. The run-wise copy replaces the element-by-element
+  `slice_nd` (issue #69). For an uncompressed or sharded chunk on a ragged edge the whole
+  stored chunk is now fetched rather than its in-bounds part, and a
+  whole-array read of an array ragged along a trailing axis takes about 15 %
+  longer on a local store. Vanilla Zarr stores return the same values as
+  before.
 
 ## [0.5.3] - 2026-11-16
 
