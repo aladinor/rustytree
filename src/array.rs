@@ -920,7 +920,7 @@ mod tests {
                 let empty = read_selection::<f64>(&array, &[(2, 2), (0, 5)])
                     .await
                     .expect("read");
-                assert!(empty.is_empty());
+                assert_eq!(empty, [] as [f64; 0]);
                 assert_eq!(
                     store.reads(),
                     0,
