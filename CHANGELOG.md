@@ -105,8 +105,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   measured on a 107-node tree (185 nodes as of 2026-11-29), and the
   credentials table in `docs/usage.md` uses words instead of emoji. No
   behaviour change.
-- Zarr v2 stores are now detected and refused ([#116]). A bare Zarr v2 store
-  that used to open now raises `NotImplementedError` at open, as does an
+- Zarr v2 metadata that the walk reaches is now detected and refused
+  ([#116]). A bare Zarr v2 store (a v2 group of arrays) that used to open
+  now raises `NotImplementedError` at open, as does an
   xarray-written v2 dataset (which used to fail with a `ValueError` about
   conflicting `dim_0` sizes) and a v2 group or array under a v3 root once the
   walk reaches it. The message uses the `zarr_format=2` guard's wording,
