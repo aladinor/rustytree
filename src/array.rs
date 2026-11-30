@@ -227,6 +227,21 @@ where
     E: Clone,
     Vec<E>: FromArrayBytes,
 {
+    // A step at least as long as its range selects `start` alone: read it as
+    // a one-element range, so every remaining step is shorter than its range
+    // and the step arithmetic below cannot overflow (#120 review).
+    let (ranges, steps): (Vec<(u64, u64)>, Vec<u64>) = ranges
+        .iter()
+        .zip(steps)
+        .map(|(&(start, stop), &step)| {
+            if step >= stop - start {
+                ((start, stop.min(start + 1)), 1)
+            } else {
+                ((start, stop), step)
+            }
+        })
+        .unzip();
+    let (ranges, steps) = (ranges.as_slice(), steps.as_slice());
     if steps.iter().all(|&step| step == 1) {
         return read_selection(array, ranges).await;
     }
@@ -337,7 +352,9 @@ fn axis_runs(
             count,
         });
         out_start += count;
-        position += count * step;
+        // Saturating: a step past `u64::MAX - position` (only reachable by a
+        // direct `read_subset` call) ends the walk instead of wrapping.
+        position = position.saturating_add(count.saturating_mul(step));
     }
     Ok(runs)
 }
@@ -1515,6 +1532,31 @@ mod tests {
                     let selected = (a..b).step_by(as_usize(k)).count();
                     assert_eq!(store.reads(), selected, "range({a}, {b}, {k})");
                 }
+            });
+        }
+
+        /// A step past `u64::MAX - start`, which only a direct `read_subset`
+        /// call can pass, selects `start` alone: one request, one element,
+        /// no wrap-around (#120 review).
+        #[test]
+        fn a_step_near_u64_max_selects_the_start_alone() {
+            crate::runtime::handle().block_on(async {
+                let (store, array) = array(&[10], &[3]).await;
+                for step in [u64::MAX, u64::MAX - 5, u64::MAX - 4, 5] {
+                    store.reset();
+                    let actual = read_stepped_selection::<i32>(&array, &[(5, 10)], &[step])
+                        .await
+                        .expect("read");
+                    assert_eq!(actual, vec![5], "step {step}");
+                    assert_eq!(store.reads(), 1, "step {step}");
+                }
+                // Two axes, one of them with the huge step.
+                let (_, array) = self::array(&[4, 6], &[2, 3]).await;
+                let actual =
+                    read_stepped_selection::<i32>(&array, &[(1, 4), (2, 6)], &[2, u64::MAX])
+                        .await
+                        .expect("read");
+                assert_eq!(actual, vec![6 + 2, 3 * 6 + 2]);
             });
         }
 

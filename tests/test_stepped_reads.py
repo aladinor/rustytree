@@ -275,8 +275,9 @@ print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
 """
 
 #: Peak-memory growth allowed for the stepped read below, whose result is
-#: 1.25 MB over a covering range of 61 MB. Measured locally: about 2 MB;
-#: reading the covering range, as before #118, grew about 120 MB.
+#: 1.25 MiB (20 scans) over a covering range of 59.4 MiB (951 scans of
+#: 128 x 128 float32). Measured locally: about 2 MiB; reading the covering
+#: range, as before #118, grew about 119 MiB.
 _PEAK_LIMIT_MB = 16
 
 

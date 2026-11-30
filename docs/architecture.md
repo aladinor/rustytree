@@ -549,9 +549,11 @@ indexing protocol to the handle:
   `explicit_indexing_adapter` which decomposes it into a sequence of
   basic reads.
 - `_raw_indexing_method` translates xarray's tuple-of-(slice|int)
-  into `(start, stop)` ranges, calls `handle.read_subset(ranges)`,
-  reshapes, and squeezes axes selected by integer indexers. This is
-  the normalisation layer for the contract above: `slice.indices()`
+  into a `(start, stop)` range and a positive step per entry, calls
+  `handle.read_subset(ranges)` or, when any step is not 1,
+  `handle.read_subset(ranges, steps)`, then reshapes, flips the axes of
+  negative-step slices and squeezes axes selected by integer indexers.
+  This is the normalisation layer for the contract above: `slice.indices()`
   clamps the endpoints, and a reversed slice (`v[5:3]`) is folded to
   an empty range here rather than reaching Rust.
 - Slices can arrive with any step: `explicit_indexing_adapter` passes
