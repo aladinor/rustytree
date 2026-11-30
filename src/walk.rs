@@ -21,12 +21,12 @@ use icechunk::format::Path as IcePath;
 use icechunk::format::snapshot::NodeData as IceNodeData;
 use icechunk::session::Session;
 use tokio::sync::{RwLock, Semaphore};
-use zarrs::array::{Array, ArrayMetadata, ArraySubset, data_type};
+use zarrs::array::{Array, ArrayMetadata, data_type};
 use zarrs::group::{Group, GroupCreateError, GroupMetadata};
 use zarrs::node::NodeMetadata;
 use zarrs_storage::{AsyncReadableListableStorage, AsyncReadableListableStorageTraits};
 
-use crate::array::{zarrs_dtype_to_numpy_str, zarrs_dtype_zarr_name};
+use crate::array::{read_selection, zarrs_dtype_to_numpy_str, zarrs_dtype_zarr_name};
 use crate::dtype_dispatch::for_each_supported_dtype;
 use crate::error::{Result, RustytreeError};
 use crate::glob::GlobPredicate;
@@ -739,15 +739,17 @@ fn is_self_named_1d(var: &VarMeta) -> bool {
 async fn fetch_all_elements(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
 ) -> Result<EagerElements> {
-    let subset = ArraySubset::new_with_shape(array.shape().to_vec());
+    // The whole array, read by chunk index through the lazy path's
+    // `read_selection`, so an unwritten chunk reads as `fill_value` here too
+    // (issue #66) rather than failing the pre-fetch.
+    let whole: Vec<(u64, u64)> = array.shape().iter().map(|&n| (0, n)).collect();
     // `String` is handled outside `for_each_supported_dtype!` (numeric-only,
     // `Vec<T: Copy>`-shaped) — same split `array.rs::read_string_subset`
     // already uses for the lazy path. Checked before the macro so `Bytes`
     // (also declared `object`, not implemented here) falls through cleanly
     // to the macro's `other` arm below with no I/O attempted.
     if array.data_type().is::<data_type::StringDataType>() {
-        let strings: Vec<String> = array
-            .async_retrieve_array_subset::<Vec<String>>(&subset)
+        let strings: Vec<String> = read_selection::<String>(array, &whole)
             .await
             .map_err(|err| RustytreeError::Other(format!("eager fetch failed: {err}")))?;
         // Count cap (`should_eager_fetch`) is coarse; bound the actual
@@ -763,8 +765,7 @@ async fn fetch_all_elements(
         return Ok(EagerElements::Str(strings));
     }
     for_each_supported_dtype!(array.data_type(), T => {
-        let elements: Vec<T> = array
-            .async_retrieve_array_subset::<Vec<T>>(&subset)
+        let elements: Vec<T> = read_selection::<T>(array, &whole)
             .await
             .map_err(|err| {
                 RustytreeError::Other(format!("eager fetch failed: {err}"))

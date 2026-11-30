@@ -106,8 +106,10 @@ def utf32_icechunk_repo(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def string_2d_zarr_store(tmp_path: Path) -> Path:
-    """2-D vlen `string` with real chunking — exercises the multi-axis
-    `slice_nd` stride path + object-array reshape/squeeze (1-D can't)."""
+    """2-D vlen `string` with real chunking (2x2 chunks, ragged along `x`) —
+    a selection that cuts through chunks takes the chunk-by-chunk read, so it
+    exercises `copy_overlap`'s multi-axis run-wise copy on `String` +
+    object-array reshape/squeeze (1-D can't)."""
     path = tmp_path / "s2d.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     arr = root.create_array(
@@ -175,7 +177,8 @@ def test_vlen_1d_read_full_and_slice(vlen_zarr_store: Path) -> None:
     assert full.dtype == STRING_DTYPE
     assert [str(x) for x in full] == LABELS
 
-    # A non-chunk-aligned sub-rectangle exercises slice_nd on a non-Copy type.
+    # A sub-rectangle covering part of the single chunk takes the chunk-by-chunk
+    # read: `copy_overlap` copies the overlap on a non-Copy type (`String`).
     sliced = rusty[indexing.BasicIndexer((slice(1, 3),))]
     assert [str(x) for x in sliced] == LABELS[1:3]
 
@@ -255,8 +258,9 @@ def test_identical_to_zarr_engine(fixture: str, request: pytest.FixtureRequest) 
 
 
 def test_2d_chunked_string_slicing(string_2d_zarr_store: Path) -> None:
-    """Multi-axis `slice_nd` + object-array reshape/squeeze on a 2-D string
-    array: a non-chunk-aligned sub-rectangle and an integer-index squeeze."""
+    """Multi-axis `copy_overlap` (the chunk-by-chunk read) + object-array
+    reshape/squeeze on a 2-D string array: a sub-rectangle that cuts through
+    chunks and reaches the ragged edge, and an integer-index squeeze."""
     rusty = RustyBackendArray(_handle(string_2d_zarr_store, "grid"))
 
     sub = rusty[indexing.BasicIndexer((slice(1, 4), slice(1, 3)))]

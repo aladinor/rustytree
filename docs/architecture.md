@@ -495,9 +495,26 @@ calls (to populate `VarMeta`); the handle keeps the resulting
 - `shape`, `dtype` (canonical NumPy string), `chunks`
 - `read_subset(ranges)` where `ranges = list[tuple[int, int]]` (one
   `(start, stop)` per dim, exclusive stop). Runs
-  `runtime.block_on(array.async_retrieve_array_subset::<Vec<T>>(...))`
-  with the GIL released via `Python::detach`. Returns a 1-D NumPy
-  array of the matching primitive type.
+  `runtime.block_on(read_selection::<T>(&array, &ranges))` with the GIL
+  released via `Python::detach`. Returns a 1-D NumPy array of the
+  matching primitive type.
+
+  `read_selection` (`src/array.rs`, also used by the walk's eager
+  pre-fetch) reads every chunk the selection touches whole, with one
+  request each, and no other chunk. zarrs reads a whole chunk through a
+  path that returns the array's `fill_value` for a chunk that was never
+  written; a read of part of a chunk does not have that fallback, and on
+  icechunk it raises `ChunkNotFound` (#66). When the touched chunks lie
+  wholly inside the selection, zarrs reads the selection directly and
+  decodes each chunk straight into the output. Otherwise (a selection
+  that cuts through a chunk, or reaches a ragged edge, where the last
+  chunk runs past the array) the output, the size of the selection,
+  starts out holding the fill value; the chunks are fetched concurrently
+  with the limits zarrs uses for its own multi-chunk reads, and each
+  chunk's overlap with the selection is copied in contiguous runs (from
+  zarrs's `contiguous_linearised_indices`). A chunk that was never written
+  is skipped. Peak memory is the selection plus the chunks being decoded
+  at once.
 
   Ranges must arrive **already normalised**: `0 <= start <= stop <=
   shape[i]`. Translating Python slice semantics — reversed, negative or

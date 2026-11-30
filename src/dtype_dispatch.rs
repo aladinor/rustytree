@@ -2,8 +2,7 @@
 //!
 //! `read_subset` (in `array.rs`) and the Phase C eager fanout (in
 //! `walk.rs`) both need to map a `zarrs::array::DataType` onto a
-//! concrete primitive type to call
-//! `async_retrieve_array_subset::<Vec<T>>(...)`. Without sharing, the
+//! concrete primitive type to call `read_selection::<T>(...)`. Without sharing, the
 //! 11-arm dispatch drifts between the two sites; with this macro the
 //! dtype→primitive-type mapping lives in one place. Naming a dtype for
 //! Python is a separate concern handled by

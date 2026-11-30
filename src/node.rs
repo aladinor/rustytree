@@ -4,8 +4,8 @@
 //! information for the Python side to assemble an `xr.Dataset`. `VarMeta`
 //! carries one entry per array (data variable or coordinate) inside the
 //! group, plus a live `Arc<zarrs::Array>` so the lazy chunk-read path
-//! (`ZarrsArrayHandle`) can call back through `async_retrieve_array_subset`
-//! without re-opening the array.
+//! (`ZarrsArrayHandle`) can read chunks through it without re-opening the
+//! array.
 //!
 //! `VarMeta::eager` carries already-materialised element values for vars
 //! that the walk pre-fetched in parallel during Phase C (1-D self-named
