@@ -269,7 +269,10 @@ its data object. Three small classes in `_index.py` do this:
   any step, or an array of size 0 of any number of dimensions, including a
   dask array of known shape) is applied to empty in-memory labels of the
   same dtype without a backend call, since xarray cannot read an empty
-  negative-step slice; a slice of any step stays lazy, since the backend
+  negative-step slice, and those labels are an empty `CFTimeIndex` when
+  xarray's CF time decoding declared cftime dates (`_reads_cftime`: an
+  `object` dtype on the `decode_cf_datetime` wrapper), as a default open's
+  are; a slice of any step stays lazy, since the backend
   reads a stepped slice (#111); any other key the backend cannot take, a
   multi-dimensional (vectorized) key or a dask array (one of unknown length
   included), reads the shared labels and selects in memory, as the base

@@ -182,6 +182,23 @@ whether it is empty is known only by computing it. Every other key
 (slices of any step, integers, lists, numpy arrays and masks, and a 1-D key
 along another dimension) reads nothing at the selection.
 
+An empty selection taken before the read has the index a default open gives
+it: an empty `CFTimeIndex` for a CF time coordinate that decodes to cftime
+dates (a non-standard calendar such as `noleap` or `360_day`,
+`use_cftime=True`, or a reference date `datetime64[ns]` cannot hold), an
+empty `DatetimeIndex` for one that decodes to `datetime64`. Which one is
+known without a read from the dtype xarray's time decoding declares at open,
+which this backend decides from the reference date of the units alone, not
+from the stored values. So stored dates on the other side of the
+`datetime64[ns]` range from the reference date are found only by the read:
+for `units="days since 2000-01-01"` with a value of 400000 (a date past
+2262) the coordinate reports `datetime64[ns]` and an empty selection is a
+`DatetimeIndex` until it is read, and a reference date out of range with
+every stored date in range reports `object` and gives a `CFTimeIndex`. A
+default open reads the coordinate at open and reports the type of the
+decoded dates. After the read, empty selections and the index follow the
+decoded dates, while `ds["x"].dtype` keeps the declared dtype.
+
 The keyword works on
 `xr.open_datatree` (including a literal `group=` subtree open) and on
 `xr.open_dataset`. The default (`lazy_indexes=False`) is unchanged.

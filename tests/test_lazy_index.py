@@ -89,7 +89,9 @@ def two_coord_store(multilevel_zarr_store: Path) -> Path:
 # one, which the walk pre-fetches even with `lazy_indexes=True`, so its labels
 # are in memory from the open; and a vlen one too large for that pre-fetch (over
 # 4096 values), which stays lazy and is declared `object` by the backend but read
-# as `StringDType`. The comparison matrix at the end of the file runs every kind.
+# as `StringDType`. The comparison matrix at the end of the file runs every kind,
+# including CF times in two non-standard calendars, which decode to cftime dates
+# and are skipped where cftime is not installed (`_kind_store`).
 
 # More values than the walk pre-fetches for a vlen string coordinate.
 _BIG_VLEN = np.array([f"s{i:04d}" for i in range(5000)], dtype=object)
@@ -98,6 +100,16 @@ _KINDS: dict[str, tuple[Any, Any, dict[str, str]]] = {
     "float64": ("float64", np.array([0.0, 1.0, 2.0, 3.0]), {}),
     "int32": ("int32", np.array([5, 6, 7, 8], dtype=np.int32), {}),
     "cf-datetime": ("int64", np.array([0, 1, 2, 3]), {"units": "hours since 2020-01-01"}),
+    "cftime-noleap": (
+        "int64",
+        np.array([0, 1, 2, 3]),
+        {"units": "days since 2000-01-01", "calendar": "noleap"},
+    ),
+    "cftime-360_day": (
+        "int64",
+        np.array([0, 1, 2, 3]),
+        {"units": "days since 2000-01-01", "calendar": "360_day"},
+    ),
     "fixed-width-str": ("<U3", np.array(["a", "bb", "ccc", "d"]), {}),
     "vlen-str": (str, np.array(["aa", "b", "ccc", "dd"], dtype=object), {}),
     "big-vlen-str": (str, _BIG_VLEN, {}),
@@ -110,7 +122,10 @@ _POSITIONAL_KINDS = ["float64", "fixed-width-str", "vlen-str", "big-vlen-str"]
 
 def _kind_store(tmp_path: Path, kind: str) -> Path:
     """A root `x` coordinate of ``kind`` (`_KINDS`) and a group `child` with a
-    float64 variable `v` along it, which the child inherits `x` for."""
+    float64 variable `v` along it, which the child inherits `x` for. A cftime
+    kind is skipped where cftime is not installed."""
+    if kind.startswith("cftime-"):
+        pytest.importorskip("cftime")
     dtype, values, attrs = _KINDS[kind]
     path = tmp_path / f"{kind}.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
@@ -541,7 +556,7 @@ _EMPTY = {
     "getitem-negative-step": lambda ds: ds["x"][1:3:-1],
     "variable-negative-step": lambda ds: xr.Dataset(coords={"x": ds.variables["x"][1:3:-1]}),
 }
-_EMPTY_KINDS = [*_POSITIONAL_KINDS, "length-0"]
+_EMPTY_KINDS = [*_POSITIONAL_KINDS, "length-0", "cftime-noleap", "cftime-360_day"]
 
 
 def _empty_cases() -> list[Any]:
@@ -569,12 +584,162 @@ def test_empty_selection_matches_a_default_open_and_reads_nothing(
             _try(lambda: str(sub["x"].values.dtype)),
             _try(lambda: sub.sel(x=slice(None))["x"].values.tolist()),
             _try(lambda: sub.load()["x"].values.tolist()),
+            _try(lambda: type(sub.indexes["x"]).__name__),
         )
         if lazy_indexes:
             assert track_raw_indexing_calls == []
 
     assert outcomes[True] == outcomes[False]
     assert outcomes[True][0] == []
+
+
+# -- an empty selection of a cftime coordinate is a CFTimeIndex -------------------
+#
+# Regression (review round 4): the empty labels of an unread coordinate are built
+# from one placeholder value of its dtype, which for cftime dates (`object`) is
+# None, so an empty selection taken before the read was a plain `pandas.Index`
+# where a default open, `engine="zarr"` and the lazy open after its read give a
+# `CFTimeIndex`. xarray's CF time decoding says, without a read, whether the
+# dates are cftime ones (`_reads_cftime`). The cases that decode to cftime are
+# skipped where cftime is not installed; the others run everywhere.
+
+_DAYS = "days since 2000-01-01"
+# name: (stored values, attrs, open kwargs, needs cftime, empty index type)
+_CF_TIMES: dict[str, tuple[list[int], dict[str, str], dict[str, Any], bool, str]] = {
+    "noleap": ([0, 1, 2, 3], {"units": _DAYS, "calendar": "noleap"}, {}, True, "CFTimeIndex"),
+    "360_day": ([0, 1, 2, 3], {"units": _DAYS, "calendar": "360_day"}, {}, True, "CFTimeIndex"),
+    "use_cftime": (
+        [0, 1, 2, 3],
+        {"units": _DAYS},
+        {"decode_times": xr.coders.CFDatetimeCoder(use_cftime=True)},
+        True,
+        "CFTimeIndex",
+    ),
+    # A standard-calendar reference date `datetime64[ns]` cannot hold: the
+    # decode falls back to cftime, and the backend's dtype decision, made from
+    # the reference date (`_metadata_only_datetime_dtype`), says so.
+    "out-of-range-reference": (
+        [0, 1, 2, 3],
+        {"units": "days since 1000-01-01"},
+        {},
+        True,
+        "CFTimeIndex",
+    ),
+    "standard": (
+        [0, 1, 2, 3],
+        {"units": _DAYS, "calendar": "standard"},
+        {},
+        False,
+        "DatetimeIndex",
+    ),
+    "decode_times=False": (
+        [0, 1, 2, 3],
+        {"units": _DAYS, "calendar": "noleap"},
+        {"decode_times": False},
+        False,
+        "Index",
+    ),
+}
+
+
+def _cf_time_store(tmp_path: Path, values: list[int], attrs: dict[str, str]) -> Path:
+    """One group with an int64 CF time coordinate `x` and a float64 `v` along it."""
+    path = tmp_path / "times.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    coord = root.create_array("x", shape=(len(values),), dtype="int64", dimension_names=("x",))
+    coord[:] = np.array(values)
+    coord.attrs.update(attrs)
+    data = root.create_array("v", shape=(len(values),), dtype="float64", dimension_names=("x",))
+    data[:] = np.arange(len(values), dtype=np.float64)
+    return path
+
+
+def _cf_time_opens(store: Path, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Openers of ``store``: a default open, `engine="zarr"` and a lazy open."""
+    return {
+        "default": lambda: xr.open_dataset(str(store), engine="rustytree", **kwargs),
+        "zarr": lambda: xr.open_dataset(str(store), engine="zarr", consolidated=False, **kwargs),
+        "lazy": lambda: xr.open_dataset(
+            str(store), engine="rustytree", lazy_indexes=True, **kwargs
+        ),
+    }
+
+
+def _empty_indexes(ds: xr.Dataset) -> list[tuple[str, str]]:
+    """The index type and dtype of three empty selections of ``ds``'s `x`."""
+    keys = ([], slice(2, 2), np.array([], dtype=int))
+    return [
+        (type(index).__name__, str(index.dtype))
+        for index in (ds.isel(x=key).indexes["x"] for key in keys)
+    ]
+
+
+@pytest.mark.filterwarnings("ignore:Unable to decode time axis")
+@pytest.mark.parametrize("case", list(_CF_TIMES))
+def test_empty_selection_of_a_cf_time_coordinate_matches_default_and_engine_zarr(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], case: str
+) -> None:
+    values, attrs, kwargs, needs_cftime, index_type = _CF_TIMES[case]
+    if needs_cftime:
+        pytest.importorskip("cftime")
+    store = _cf_time_store(tmp_path, values, attrs)
+    outcomes = {}
+    for name, open_store in _cf_time_opens(store, kwargs).items():
+        ds = open_store()
+        # Cleared after the open: xarray's CF decoding reads the first and last
+        # values at open, on every engine and setting.
+        track_raw_indexing_calls.clear()
+        before = _empty_indexes(ds)
+        if name == "lazy":
+            assert track_raw_indexing_calls == []
+            assert not ds.xindexes["x"].loaded
+        _ = ds["x"].values  # the read
+        outcomes[name] = (before, _empty_indexes(ds))
+
+    assert outcomes["lazy"] == outcomes["default"] == outcomes["zarr"]
+    assert {kind for kind, _ in outcomes["lazy"][0]} == {index_type}
+
+
+@pytest.mark.parametrize("calendar", ["noleap", "360_day"])
+def test_empty_cftime_selection_shifts_and_slices_as_a_default_open(
+    tmp_path: Path, calendar: str
+) -> None:
+    pytest.importorskip("cftime")
+    store = _cf_time_store(tmp_path, [0, 1, 2, 3], {"units": _DAYS, "calendar": calendar})
+    outcomes = {}
+    for lazy_indexes in (False, True):
+        empty = xr.open_dataset(str(store), engine="rustytree", lazy_indexes=lazy_indexes).isel(
+            x=[]
+        )
+        outcomes[lazy_indexes] = (
+            _try(lambda: type(empty.indexes["x"].shift(1, "D")).__name__),
+            _try(lambda: empty.sel(x=slice("2000-01-01", "2000-01-03")).sizes["x"]),
+        )
+
+    assert outcomes[True] == outcomes[False] == ("CFTimeIndex", TypeError)
+
+
+@pytest.mark.filterwarnings("ignore:Unable to decode time axis")
+@pytest.mark.parametrize("values", [[0, 1, 2, 400000], [0, 400000, 400001, 3]])
+def test_out_of_range_dates_after_an_in_range_reference_are_found_by_the_read(
+    tmp_path: Path, values: list[int]
+) -> None:
+    # The documented limit: the backend decides the decoded dtype from the
+    # reference date alone (`_metadata_only_datetime_dtype`), so stored dates
+    # `datetime64[ns]` cannot hold, which make the decode fall back to cftime,
+    # are known only once the coordinate is read. A default open reads it at
+    # open; a lazy open follows the `datetime64` decision until its read.
+    pytest.importorskip("cftime")
+    store = _cf_time_store(tmp_path, values, {"units": _DAYS})
+    default = xr.open_dataset(str(store), engine="rustytree")
+    lazy = xr.open_dataset(str(store), engine="rustytree", lazy_indexes=True)
+    assert type(default.isel(x=[]).indexes["x"]).__name__ == "CFTimeIndex"
+    assert type(lazy.isel(x=[]).indexes["x"]).__name__ == "DatetimeIndex"
+    assert str(lazy["x"].dtype) == "datetime64[ns]"
+
+    _ = lazy["x"].values  # the read
+    assert type(lazy.isel(x=[]).indexes["x"]).__name__ == "CFTimeIndex"
+    assert lazy.indexes["x"].equals(default.indexes["x"])
 
 
 # -- AC 5: an inherited coordinate shares one index -----------------------------
@@ -1508,12 +1673,14 @@ _KEY_STATES = {
 
 def _select_outcome(obj: Any, label: Any) -> Any:
     """The dtype of ``obj``'s `x` before and after its values are read, those
-    values, whether it keeps an `x` index and that index's dtype, and the labels
-    of ``obj.sel(x=label)`` and ``obj.sel(x=slice(None))``."""
+    values, whether it keeps an `x` index and that index's type and dtype, and
+    the labels of ``obj.sel(x=label)`` and ``obj.sel(x=slice(None))``."""
     if isinstance(obj, type):  # the selection raised
         return obj
     return (
         str(obj["x"].dtype),  # before anything reads the labels
+        # The index type before the read; an empty selection must not read.
+        _try(lambda: type(obj.indexes["x"]).__name__) if "x" in obj.xindexes else None,
         _try(lambda: obj["x"].values.tolist()),
         _try(lambda: str(obj["x"].values.dtype)),
         "x" in obj.xindexes,
@@ -1532,6 +1699,10 @@ def test_every_positional_key_matches_a_default_open(tmp_path: Path, kind: str, 
     label = values[0] if values.size else 0.0
     if kind == "cf-datetime":
         label = np.datetime64("2020-01-01T00", "ns")
+    if kind.startswith("cftime-"):
+        import cftime
+
+        label = cftime.datetime(2000, 1, 1, calendar=_KINDS[kind][2]["calendar"])
     outcomes: dict[bool, dict[tuple[str, str], Any]] = {}
     for lazy_indexes in (False, True):
         outcomes[lazy_indexes] = {}
