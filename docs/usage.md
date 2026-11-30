@@ -150,18 +150,16 @@ coordinate alone read nothing. The coordinate read once is shared by the
 Dataset, its copies, the index and every node that inherits it: a
 coordinate inherited through the tree is one `LazyIndex` shared by the
 parent and every child, so it is read once. A slice taken before the read
-reads only its own labels when they are needed; a slice that keeps every
-label (which xarray takes internally in `rolling` and `cumulative`) shares
-the parent's read. Three kinds of positional selection taken before the
-read read the whole coordinate (the shared read, once) and select from it in
-memory, as a default open does, and the index they keep, if any, is built
-from that read:
+reads only its own labels when they are needed, whatever its step (so
+`ds.isel(x=slice(None, None, 2))`, `ds.thin(x=2)` and `ds["x"][::2]` read
+nothing at the selection, then read only the selected labels, once, through
+the backend's stepped read); a slice that keeps every label (which xarray
+takes internally in `rolling` and `cumulative`) shares the parent's read.
+Two kinds of positional selection taken before the read read the whole
+coordinate (the shared read, once) and select from it in memory, as a
+default open does, and the index they keep, if any, is built from that
+read:
 
-- a slice with a step other than 1 or -1, such as
-  `ds.isel(x=slice(None, None, 2))`, `ds.thin(x=2)` or `ds["x"][::2]`,
-  because the backend cannot read a stepped slice yet
-  ([#110](https://github.com/aladinor/rustytree/issues/110)); a step of -1
-  stays lazy;
 - a multi-dimensional (vectorized) key, such as
   `ds.isel(x=xr.Variable(("a", "b"), [[0, 1], [2, 3]]))`, whose result
   leaves the `IndexVariable` (as on a default open, it has no index);
@@ -176,8 +174,8 @@ all-`False` mask, or any other array of size 0 of any number of dimensions
 dask array whose shape is known. A dask indexer of unknown (NaN) length,
 such as the result of boolean indexing a dask array, still reads, since
 whether it is empty is known only by computing it. Every other key
-(unit-step and -1 slices, integers, lists, numpy arrays and masks, and a
-1-D key along another dimension) reads nothing at the selection.
+(slices of any step, integers, lists, numpy arrays and masks, and a 1-D key
+along another dimension) reads nothing at the selection.
 
 The keyword works on
 `xr.open_datatree` (including a literal `group=` subtree open) and on

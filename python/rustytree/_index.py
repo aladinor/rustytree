@@ -9,18 +9,18 @@ With ``lazy_indexes=True`` the backend attaches a `LazyIndex` to each
 dimension coordinate instead. The first operation that needs real labels
 (`.sel`, alignment, concat, `ds.indexes`, ``.values``) reads the coordinate
 once and builds the `PandasIndex` it stands for, which serves every later
-call. Positional selection (`.isel`), `copy`, `chunk`, pickling and `repr`
-never read, except three kinds of positional key the lazy path cannot take,
-which read the coordinate (the shared read) and select in memory, as a
-default open does: a slice with a step other than 1 or -1 (until issue
-#110), a multi-dimensional (vectorized) key, and a dask (or other non-numpy)
-array indexer. A key that selects nothing reads nothing, whatever its kind:
-an empty slice, or an array of size 0 of any number of dimensions, including
-a dask array whose shape is known; only a dask array of unknown (NaN) length
-is read for, since its emptiness is known only by computing it. A coordinate
-whose values are in memory at open (a vlen string coordinate small enough
-for the walk's pre-fetch, which runs on either setting) is never read again:
-its `LazyIndex` builds from those values.
+call. Positional selection (`.isel`, a slice of any step included), `copy`,
+`chunk`, pickling and `repr` never read, except two kinds of positional key
+the lazy path cannot take, which read the coordinate (the shared read) and
+select in memory, as a default open does: a multi-dimensional (vectorized)
+key and a dask (or other non-numpy) array indexer. A key that selects
+nothing reads nothing, whatever its kind: an empty slice, or an array of
+size 0 of any number of dimensions, including a dask array whose shape is
+known; only a dask array of unknown (NaN) length is read for, since its
+emptiness is known only by computing it. A coordinate whose values are in
+memory at open (a vlen string coordinate small enough for the walk's
+pre-fetch, which runs on either setting) is never read again: its
+`LazyIndex` builds from those values.
 
 A coordinate inherited through a DataTree shares one `LazyIndex`, so a
 parent's coordinate is read once for all its children. On a tree open, only a
@@ -236,16 +236,14 @@ class _LazyLabels:
 def _must_read_to_select(key: tuple[Any, ...]) -> bool:
     """Whether selecting ``key`` from unread labels has to read them first.
 
-    Three kinds of key cannot stay lazy. A multi-dimensional (vectorized) key
-    leaves the `IndexVariable`. A slice with a step other than 1 or -1 is one
-    the backend cannot read yet (issue #110): xarray hands it a stepped slice,
-    while it turns a step of -1 into a unit-step read reversed in memory. A
-    dask (or other non-numpy) array cannot index the backend array; a
-    default open indexes its in-memory labels with it, which computes it.
-    Such a key reads the whole coordinate (the shared read) and indexes it in
-    memory, as a default open does. Callers check `_selects_nothing` first,
-    so a key of these kinds that selects nothing (`_selects_nothing` says
-    which) reads nothing.
+    Two kinds of key cannot stay lazy. A multi-dimensional (vectorized) key
+    leaves the `IndexVariable`. A dask (or other non-numpy) array cannot
+    index the backend array; a default open indexes its in-memory labels with
+    it, which computes it. Such a key reads the whole coordinate (the shared
+    read) and indexes it in memory, as a default open does. Every slice stays
+    lazy, whatever its step: the backend reads a stepped slice (#111). Callers
+    check `_selects_nothing` first, so a key of these kinds that selects
+    nothing (`_selects_nothing` says which) reads nothing.
 
     Parameters
     ----------
@@ -259,10 +257,7 @@ def _must_read_to_select(key: tuple[Any, ...]) -> bool:
         True when the selection must read the labels.
     """
     for k in key:
-        if isinstance(k, slice):
-            if k.step not in (None, 1, -1):
-                return True
-        elif isinstance(k, np.ndarray):
+        if isinstance(k, np.ndarray):
             if k.ndim > 1:
                 return True
         elif is_duck_array(k) and not isinstance(k, np.generic):
@@ -624,14 +619,14 @@ class LazyIndex(Index):
         """Select positionally.
 
         While unloaded it reads nothing, except for a key the backend cannot
-        select lazily: a slice whose step is not None, 1 or -1, or a dask (or
-        other non-numpy) array indexer along this dimension. Such a key reads
-        the shared labels, unless they are in memory already, and builds the
-        index from them, as the coordinate variable does for the same key,
-        unless it selects nothing (`_selects_nothing`). A re-dimensioning key
-        (multi-dimensional, or along another dimension) and a scalar drop the
-        index, which reads nothing for them (the coordinate variable still
-        reads for a multi-dimensional key).
+        select lazily: a dask (or other non-numpy) array indexer along this
+        dimension. Such a key reads the shared labels, unless they are in
+        memory already, and builds the index from them, as the coordinate
+        variable does for the same key, unless it selects nothing
+        (`_selects_nothing`). A slice of any step stays lazy. A
+        re-dimensioning key (multi-dimensional, or along another dimension)
+        and a scalar drop the index, which reads nothing for them (the
+        coordinate variable still reads for a multi-dimensional key).
         """
         if self._real is not None:
             return _wrap(self._real.isel(indexers))

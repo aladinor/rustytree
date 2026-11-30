@@ -264,10 +264,11 @@ its data object. Three small classes in `_index.py` do this:
   any step, or an array of size 0 of any number of dimensions, including a
   dask array of known shape) is applied to empty in-memory labels of the
   same dtype without a backend call, since xarray cannot read an empty
-  negative-step slice; any other key the backend cannot take, a slice with
-  a step other than 1 or -1 (issue #110), a multi-dimensional (vectorized)
-  key or a dask array (one of unknown length included), reads the shared
-  labels and selects in memory, as the base class does),
+  negative-step slice; a slice of any step stays lazy, since the backend
+  reads a stepped slice; any other key the backend cannot take, a
+  multi-dimensional (vectorized) key or a dask array (one of unknown length
+  included), reads the shared labels and selects in memory, as the base
+  class does),
   `transpose` (the identity in 1-D), and `copy`, `__deepcopy__` and
   `__reduce__` (every copy and every pickle shares the `_LazyLabels`, since
   a `pandas.Index` is immutable).

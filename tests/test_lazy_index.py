@@ -326,16 +326,18 @@ def test_isel_after_load_returns_a_loaded_lazy_index(tmp_path: Path, kind: str) 
 
 # -- a stepped positional selection taken before the read -----------------------
 #
-# The backend cannot read a stepped slice yet (issue #110), so a step other
-# than 1 or -1 reads the whole coordinate (the shared read) and slices it in
-# memory. Only the root is compared: it holds no data variable, and a stepped
-# read of a data variable fails on a default open too (#110).
+# The backend reads a stepped slice (#111), so a selection with any step stays
+# lazy: it reads nothing at the selection, then reads only its own labels, once,
+# when they are used. Compared on `child`, which holds a data variable along `x`.
 
 _STEPS = {
     "every-2nd": slice(None, None, 2),
     "reversed": slice(None, None, -1),
     "reversed-every-2nd": slice(None, None, -2),
     "bounded-step": slice(0, 3, 2),
+    "negative-bounds": slice(-1, 0, -2),
+    "step-larger-than-the-dimension": slice(1, None, 10_000),
+    "negative-step-larger-than-the-dimension": slice(None, None, -10_000),
 }
 
 
@@ -347,13 +349,15 @@ def test_stepped_isel_before_the_read_matches_a_default_open(
     store = _kind_store(tmp_path, kind)
     outcomes = {}
     for lazy_indexes in (False, True):
-        ds = _open(store, lazy_indexes).to_dataset()
+        ds = _open(store, lazy_indexes)["child"].to_dataset()
         sub = ds.isel(x=_STEPS[key])
         first = sub["x"].values[0]
         left, right = xr.align(sub, ds.isel(x=slice(None, None, 2)), join="inner")
         outcomes[lazy_indexes] = (
             type(sub.xindexes["x"]) is (LazyIndex if lazy_indexes else PandasIndex),
+            str(sub["x"].dtype),
             sub["x"].values.tolist(),
+            sub["v"].values.tolist(),
             sub.sel(x=first)["x"].item(),
             left["x"].values.tolist(),
             right["x"].values.tolist(),
@@ -367,26 +371,35 @@ def test_stepped_isel_before_the_read_matches_a_default_open(
 
 
 @pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
-def test_stepped_isel_reads_the_coordinate_once(
+def test_stepped_isel_reads_nothing_until_its_labels_are_used(
     tmp_path: Path, track_raw_indexing_calls: list[tuple], kind: str
 ) -> None:
     ds = _open_lazy(_kind_store(tmp_path, kind)).to_dataset()  # the root: `x` only
     track_raw_indexing_calls.clear()
 
-    # A step of -1 stays lazy: xarray reads it as a unit-step slice, reversed.
-    reversed_ = ds.isel(x=slice(None, None, -1))
-    assert not reversed_.xindexes["x"].loaded
+    selections = [
+        ds.isel(x=slice(None, None, -1)),
+        ds.isel(x=slice(None, None, 2)),
+        ds.isel(x=slice(None, None, -2)),
+        ds.thin(x=2),
+        ds.isel(x=slice(1, None, 2)).isel(x=slice(None, None, -1)),
+    ]
+    for sub in selections:
+        assert type(sub.xindexes["x"]) is LazyIndex
+        assert not sub.xindexes["x"].loaded
     assert track_raw_indexing_calls == []
 
-    # Any other step reads the coordinate once, and the read is shared.
-    stepped = ds.isel(x=slice(None, None, 2))
-    assert stepped.xindexes["x"].loaded
-    assert ds.xindexes["x"].loaded
-    stepped.sel(x=stepped["x"].values[1])
+    # Each selection reads its own labels, once, when they are used; the parent
+    # stays unread. The walk pre-fetched the small vlen string coordinate at
+    # open, so it is never read here.
+    reads_per_use = 0 if kind == "vlen-str" else 1
+    for uses, sub in enumerate(selections, start=1):
+        sub.sel(x=sub["x"].values[0])
+        sub["x"].values
+        assert len(track_raw_indexing_calls) == uses * reads_per_use
     ds["x"][::2].values
-    ds.isel(x=slice(1, None, 2))["x"].values
-    # The walk pre-fetched the vlen string coordinate at open: never read here.
-    assert len(track_raw_indexing_calls) == (0 if kind == "vlen-str" else 1)
+    assert len(track_raw_indexing_calls) == (len(selections) + 1) * reads_per_use
+    assert not ds.xindexes["x"].loaded
 
 
 @pytest.mark.parametrize("kind", _POSITIONAL_KINDS)
@@ -412,18 +425,17 @@ def test_thin_and_stepped_tree_isel_match_a_default_open(tmp_path: Path, kind: s
 #
 # Regression (review round 2): the walk pre-fetches a vlen string coordinate, so
 # its labels are in memory at open, and a selection of it taken before the read
-# raised AttributeError as soon as its labels were used. Stepped selections run
-# on the root, which holds no data variable (#110, see above).
+# raised AttributeError as soon as its labels were used.
 
 _SELECTIONS = {
     "isel-slice": lambda dt: dt["child"].to_dataset().isel(x=slice(1, 3)),
     "isel-reversed": lambda dt: dt["child"].to_dataset().isel(x=slice(None, None, -1)),
-    "isel-stepped": lambda dt: dt.to_dataset().isel(x=slice(None, None, 2)),
+    "isel-stepped": lambda dt: dt["child"].to_dataset().isel(x=slice(None, None, 2)),
     "isel-list": lambda dt: dt["child"].to_dataset().isel(x=[0, 2]),
     "isel-ndarray": lambda dt: dt["child"].to_dataset().isel(x=np.array([3, 1])),
     "head": lambda dt: dt["child"].to_dataset().head(x=2),
     "tail": lambda dt: dt["child"].to_dataset().tail(x=2),
-    "thin": lambda dt: dt.to_dataset().thin(x=2),
+    "thin": lambda dt: dt["child"].to_dataset().thin(x=2),
     "getitem-slice": lambda dt: dt["child"].to_dataset()["x"][1:3],
     "getitem-list": lambda dt: dt["child"].to_dataset()["x"][[2, 0]],
     "datatree-isel": lambda dt: dt.isel(x=[0, 2])["child"].to_dataset(),
@@ -1523,7 +1535,8 @@ def _unknown_length_empty() -> Any:
 _READ_AT_SELECTION: dict[str, tuple[Any, int]] = {
     "slice": (lambda: slice(1, 3), 0),
     "reversed": (lambda: slice(None, None, -1), 0),
-    "stepped": (lambda: slice(None, None, 2), 1),
+    "stepped": (lambda: slice(None, None, 2), 0),
+    "stepped-negative": (lambda: slice(None, None, -2), 0),
     "list": (lambda: [0, 2], 0),
     "mask": (lambda: np.array([True, False, True, True]), 0),
     "other-dim": (lambda: xr.Variable("y", [0, 1]), 0),
