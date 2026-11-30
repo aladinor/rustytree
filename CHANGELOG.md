@@ -99,6 +99,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   masks) at `IndexingSupport.BASIC`, so `engine="rustytree"` now matches
   `engine="zarr"` for those selections. `test_empty_fancy_index_matches_zarr_engine`
   was an expected failure tracking that divergence and is now a normal test.
+- Comments and docs about the eager pre-fetch and the KLOT example now match
+  the code and the store ([#112]). The `tests/test_eager_fetch.py` docstring
+  says CF time-likes stay lazy, the KLOT headline numbers say they were
+  measured on a 107-node tree (185 nodes as of 2026-11-29), and the
+  credentials table in `docs/usage.md` uses words instead of emoji. No
+  behaviour change.
 
 ### Fixed
 
@@ -1144,3 +1150,4 @@ below.
 [#107]: https://github.com/aladinor/rustytree/pull/107
 [#108]: https://github.com/aladinor/rustytree/pull/108
 [#111]: https://github.com/aladinor/rustytree/pull/111
+[#112]: https://github.com/aladinor/rustytree/pull/112
