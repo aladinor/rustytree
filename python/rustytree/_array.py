@@ -34,7 +34,7 @@ class RustyBackendArray(BackendArray):
     The handle is opened once during the walk (so shape and dtype are
     cached cheaply); this wrapper only fetches chunk bytes when xarray
     indexes into it. We advertise ``IndexingSupport.BASIC`` because
-    `ZarrsArrayHandle.read_subset` accepts hyperrectangular slabs only;
+    `ZarrsArrayHandle.read_subset` accepts slabs only, stepped or not;
     fancy indexing (boolean masks, integer arrays) is handled by
     xarray's `explicit_indexing_adapter`, which translates fancy indices
     into a sequence of basic reads.
@@ -71,16 +71,18 @@ class RustyBackendArray(BackendArray):
         #            normally rewritten by xarray's `_decompose_slice` into
         #            a positive-step slice plus an in-memory reversal, but
         #            a direct caller may still pass one)
-        # Translate every entry into an exclusive (start, stop) range and
-        # remember which axes the int entries collapse so we can squeeze
-        # them back out after the read. A stepped slice reads the unit-step
-        # range covering its selected positions; the step is applied to the
-        # returned array (`post_key`), so `read_subset` keeps its
-        # `(start, stop)` contract and the gaps inside the range are read.
+        # Translate every entry into an exclusive (start, stop) range and a
+        # positive step, and remember which axes the int entries collapse so
+        # we can squeeze them back out after the read. A stepped slice becomes
+        # the range from its lowest to its highest selected position with the
+        # step's magnitude: `read_subset` reads only the selected positions,
+        # fetching only the chunks that hold one, so the gaps between them
+        # are neither fetched nor allocated. A negative step selects the same
+        # positions in reverse, so its axis is reversed after the read.
         ranges: list[tuple[int, int]] = []
-        post_key: list[slice] = []
+        steps: list[int] = []
+        reversed_axes: list[int] = []
         squeeze_axes: list[int] = []
-        stepped = False
         for axis, (entry, dim_size) in enumerate(zip(key, self.shape, strict=True)):
             if isinstance(entry, slice):
                 start, stop, step = entry.indices(dim_size)
@@ -90,24 +92,29 @@ class RustyBackendArray(BackendArray):
                     # stricter `start <= stop` contract so a malformed range
                     # from any other caller still raises.
                     ranges.append((start, max(start, stop)))
-                    post_key.append(slice(None))
+                    steps.append(1)
                     continue
                 selected = range(start, stop, step)
                 if not selected:
                     # Empty: `read_subset` answers a `start == stop` range
                     # without fetching a chunk.
                     ranges.append((0, 0))
-                    post_key.append(slice(None))
+                    steps.append(1)
                     continue
                 # `selected[0]` and `selected[-1]` are the first and last
-                # positions (descending for a negative step); the covering
-                # range spans both, and since its length minus one is a
-                # multiple of the step, `[::step]` on it lands exactly on
-                # every selected position in order.
+                # positions (descending for a negative step); the range spans
+                # both, and since its length minus one is a multiple of the
+                # step, `range(low, high + 1, abs(step))` is exactly the
+                # selected positions in ascending order. One position is a
+                # plain one-element range.
                 low, high = sorted((selected[0], selected[-1]))
                 ranges.append((low, high + 1))
-                post_key.append(slice(None, None, step))
-                stepped = True
+                if len(selected) == 1:
+                    steps.append(1)
+                    continue
+                steps.append(abs(step))
+                if step < 0:
+                    reversed_axes.append(axis)
             else:
                 # Integer index — clamp into a single-element slab and
                 # mark the axis for squeezing.
@@ -115,14 +122,21 @@ class RustyBackendArray(BackendArray):
                 if idx < 0:
                     idx += dim_size
                 ranges.append((idx, idx + 1))
-                post_key.append(slice(None))
+                steps.append(1)
                 squeeze_axes.append(axis)
 
-        flat = self._handle.read_subset(ranges)
-        out_shape = tuple(stop - start for start, stop in ranges)
+        if all(step == 1 for step in steps):
+            flat = self._handle.read_subset(ranges)
+        else:
+            flat = self._handle.read_subset(ranges, steps)
+        out_shape = tuple(
+            len(range(start, stop, step)) for (start, stop), step in zip(ranges, steps, strict=True)
+        )
         out = flat.reshape(out_shape)
-        if stepped:
-            out = out[tuple(post_key)]
+        if reversed_axes:
+            # A view: the read holds only the selected positions, so it pins
+            # no more memory than the result itself.
+            out = np.flip(out, axis=tuple(reversed_axes))
         if squeeze_axes:
             out = out.squeeze(axis=tuple(squeeze_axes))
         # String-like dtypes come back from Rust as an `object` array of Python
@@ -130,10 +144,4 @@ class RustyBackendArray(BackendArray):
         # dtype the read materialises — `StringDType` for `string`, `<U…` for
         # `fixed_length_utf32`. Numeric reads already match `_read_dtype`, so
         # this is a no-op copy-wise for them.
-        out = cast_to_read_dtype(out, self._read_dtype)
-        if stepped and np.may_share_memory(out, flat):
-            # Still a strided view of the read (every numeric dtype; the string
-            # casts above already built a new buffer): copy it, so the result
-            # does not pin the whole covering read, gaps included, in memory.
-            out = out.copy()
-        return out
+        return cast_to_read_dtype(out, self._read_dtype)

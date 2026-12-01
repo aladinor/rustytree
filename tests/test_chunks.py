@@ -341,37 +341,47 @@ def test_raw_indexing_matches_numpy(ragged_zarr_store: Path, var: str, key: tupl
 
 
 class _RecordingHandle:
-    """Wrap a `ZarrsArrayHandle`, recording the ranges and the returned
-    array of each `read_subset`."""
+    """Wrap a `ZarrsArrayHandle`, recording the ranges, the steps (`None`
+    when not passed) and the returned array of each `read_subset`."""
 
     def __init__(self, handle: object) -> None:
         self._handle = handle
         self.reads: list[list[tuple[int, int]]] = []
+        self.steps: list[list[int] | None] = []
         self.results: list[np.ndarray] = []
 
-    def read_subset(self, ranges: list[tuple[int, int]]) -> np.ndarray:
+    def read_subset(
+        self, ranges: list[tuple[int, int]], steps: list[int] | None = None
+    ) -> np.ndarray:
         self.reads.append(list(ranges))
-        out = self._handle.read_subset(ranges)
+        self.steps.append(None if steps is None else list(steps))
+        out = self._handle.read_subset(ranges, steps)
         self.results.append(out)
         return out
 
 
 @pytest.mark.parametrize(
-    ("key", "expected_ranges"),
+    ("key", "expected_ranges", "expected_steps"),
     [
-        ((slice(1, 6, 2), slice(None)), [(1, 6), (0, 5)]),  # positions 1, 3, 5
-        ((slice(5, 0, -2), slice(None)), [(1, 6), (0, 5)]),  # positions 5, 3, 1
-        ((slice(None, None, 3), 4), [(0, 7), (4, 5)]),  # positions 0, 3, 6
-        ((2, slice(None, None, 10)), [(2, 3), (0, 1)]),  # step past the dim: position 0
-        ((slice(None, None, -10), slice(1, 4)), [(6, 7), (1, 4)]),  # position 6
-        ((slice(5, 0, 2), slice(None)), [(0, 0), (0, 5)]),  # empty
+        ((slice(1, 6, 2), slice(None)), [(1, 6), (0, 5)], [2, 1]),  # positions 1, 3, 5
+        ((slice(5, 0, -2), slice(None)), [(1, 6), (0, 5)], [2, 1]),  # positions 5, 3, 1
+        ((slice(None, None, 3), 4), [(0, 7), (4, 5)], [3, 1]),  # positions 0, 3, 6
+        # Step past the dim: position 0 only, read as a unit-step slab.
+        ((2, slice(None, None, 10)), [(2, 3), (0, 1)], None),
+        ((slice(None, None, -10), slice(1, 4)), [(6, 7), (1, 4)], None),  # position 6
+        ((slice(5, 0, 2), slice(None)), [(0, 0), (0, 5)], None),  # empty
     ],
 )
 def test_stepped_read_covers_only_the_selected_span(
-    ragged_zarr_store: Path, key: tuple, expected_ranges: list[tuple[int, int]]
+    ragged_zarr_store: Path,
+    key: tuple,
+    expected_ranges: list[tuple[int, int]],
+    expected_steps: list[int] | None,
 ) -> None:
-    """One `read_subset` per selection, over the unit-step range from the
-    first to the last selected position -- never one read per element."""
+    """One `read_subset` per selection, from the lowest to the highest
+    selected position with the step's magnitude -- never one read per
+    element. A selection of at most one position per axis is a plain slab
+    read (#118)."""
     from rustytree._array import RustyBackendArray
 
     arr = RustyBackendArray(vars_by_name(open_datatree(str(ragged_zarr_store)))["g"]["handle"])
@@ -379,6 +389,7 @@ def test_stepped_read_covers_only_the_selected_span(
     arr._handle = recorder
     np.testing.assert_array_equal(arr._raw_indexing_method(key), _RAGGED_G[key])
     assert recorder.reads == [expected_ranges]
+    assert recorder.steps == [expected_steps]
 
 
 @pytest.mark.parametrize("var", ["g", "s"])
@@ -395,9 +406,9 @@ def test_stepped_read_covers_only_the_selected_span(
 def test_stepped_result_does_not_keep_the_read_alive(
     ragged_zarr_store: Path, var: str, key: tuple
 ) -> None:
-    """A stepped result shares no memory with the covering read. A strided
-    view of it would keep the whole read, gaps included, alive for as long
-    as the result lives."""
+    """A stepped read holds only the selected positions (#118), so a result
+    that is a view of it keeps no gap alive: the read is exactly as large as
+    the result."""
     from rustytree._array import RustyBackendArray
 
     arr = RustyBackendArray(vars_by_name(open_datatree(str(ragged_zarr_store)))[var]["handle"])
@@ -405,7 +416,7 @@ def test_stepped_result_does_not_keep_the_read_alive(
     arr._handle = recorder
     out = arr._raw_indexing_method(key)
     (read,) = recorder.results
-    assert not np.shares_memory(out, read)
+    assert read.size == out.size
 
 
 @pytest.mark.parametrize("chunks", [None, {}], ids=["lazy", "chunks={}"])

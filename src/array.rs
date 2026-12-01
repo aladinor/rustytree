@@ -7,7 +7,8 @@
 //! resulting `Array` is then handed out wrapped in a `ZarrsArrayHandle`
 //! so xarray can call back through `read_subset` whenever it needs data.
 //!
-//! `read_subset` runs `runtime.block_on(read_selection::<T>(&array, &ranges))`
+//! `read_subset` runs
+//! `runtime.block_on(read_stepped_selection::<T>(&array, &ranges, &steps))`
 //! with the GIL released (`Python::detach`) so concurrent loads from a
 //! Python thread pool overlap on the network rather than serialising
 //! through the GIL.
@@ -77,6 +78,7 @@ impl ZarrsArrayHandle {
         &self,
         py: Python<'py>,
         ranges: &[(u64, u64)],
+        steps: &[u64],
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let dtype = self.array.data_type();
         let is_string = dtype.is::<data_type::StringDataType>();
@@ -89,7 +91,7 @@ impl ZarrsArrayHandle {
         let strings = py.detach(|| -> PyResult<Vec<String>> {
             if is_string {
                 runtime
-                    .block_on(read_selection::<String>(&array, ranges))
+                    .block_on(read_stepped_selection::<String>(&array, ranges, steps))
                     .map_err(|err| read_failed(&err))
             } else {
                 // zarrs decodes `fixed_length_utf32` into one `Vec<char>`
@@ -100,7 +102,7 @@ impl ZarrsArrayHandle {
                 // `engine="zarr"` only for malformed Unicode; valid content
                 // round-trips exactly (see `test_utf32_lone_surrogate_dropped`).
                 let rows: Vec<Vec<char>> = runtime
-                    .block_on(read_selection::<Vec<char>>(&array, ranges))
+                    .block_on(read_stepped_selection::<Vec<char>>(&array, ranges, steps))
                     .map_err(|err| read_failed(&err))?;
                 Ok(rows
                     .into_iter()
@@ -176,10 +178,6 @@ where
 /// Assemble `request` from whole-chunk reads of `chunks` (the chunks it
 /// touches), copying each chunk's overlap with `request` into a buffer the
 /// size of `request`. See [`read_selection`].
-///
-/// The chunks are read concurrently, with the limits zarrs's own multi-chunk
-/// read derives from the default `CodecOptions` (rustytree sets none), so at
-/// most that many decoded chunks are held at once besides the output.
 async fn read_selection_by_chunk<E>(
     array: &Array<dyn AsyncReadableListableStorageTraits>,
     request: &ArraySubset,
@@ -190,34 +188,310 @@ where
     Vec<E>: FromArrayBytes,
 {
     let mut out = vec![fill_element::<E>(array)?; request.num_elements_usize()];
+    fetch_chunks_into(
+        array,
+        chunks.start(),
+        chunks.num_elements_usize(),
+        chunks.indices().into_iter(),
+        |indices, chunk| copy_overlap(&array.chunk_subset(indices)?, chunk, request, &mut out),
+    )
+    .await?;
+    Ok(out)
+}
 
+/// Read a stepped selection of `array` as a flat row-major `Vec`: along axis
+/// `i`, the positions `ranges[i].0, ranges[i].0 + steps[i], ...` below
+/// `ranges[i].1`.
+///
+/// `ranges` must be validated as for [`read_selection`], and every step must
+/// be at least 1. With every step 1 this is [`read_selection`]. Otherwise
+/// only the chunks that hold a selected position are fetched, each whole and
+/// with one request, and the selected elements of each are copied into an
+/// output the size of the selection that starts out holding the fill value;
+/// the chunks that lie wholly between selected positions are never
+/// requested. A chunk that was never written is skipped, as in
+/// [`read_selection`]. Peak memory is the selection plus the chunks being
+/// decoded at once: the covering range from the first to the last selected
+/// position is never allocated.
+///
+/// The chunks holding a selected position are found one axis at a time, so
+/// the chunk grid must be separable along the axes (the start and extent of
+/// a chunk along an axis depend only on its index along that axis), which
+/// holds for every chunk grid zarrs reads.
+pub(crate) async fn read_stepped_selection<E>(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    ranges: &[(u64, u64)],
+    steps: &[u64],
+) -> Result<Vec<E>, ArrayError>
+where
+    E: Clone,
+    Vec<E>: FromArrayBytes,
+{
+    // A step at least as long as its range selects `start` alone: read it as
+    // a one-element range, so every remaining step is shorter than its range
+    // and the step arithmetic below cannot overflow (#120 review).
+    let (ranges, steps): (Vec<(u64, u64)>, Vec<u64>) = ranges
+        .iter()
+        .zip(steps)
+        .map(|(&(start, stop), &step)| {
+            if step >= stop - start {
+                ((start, stop.min(start + 1)), 1)
+            } else {
+                ((start, stop), step)
+            }
+        })
+        .unzip();
+    let (ranges, steps) = (ranges.as_slice(), steps.as_slice());
+    if steps.iter().all(|&step| step == 1) {
+        return read_selection(array, ranges).await;
+    }
+    let out_shape: Vec<u64> = ranges
+        .iter()
+        .zip(steps)
+        .map(|(&(start, stop), &step)| (stop - start).div_ceil(step))
+        .collect();
+    if out_shape.contains(&0) {
+        return Ok(Vec::new());
+    }
+    // Per axis, the chunks along it that hold a selected position. The
+    // chunks fetched are every combination of one from each axis.
+    let runs = ranges
+        .iter()
+        .zip(steps)
+        .enumerate()
+        .map(|(axis, (&range, &step))| axis_runs(array, axis, range, step))
+        .collect::<Result<Vec<_>, _>>()?;
+    let first: Vec<u64> = runs.iter().map(|axis| axis[0].chunk).collect();
+    let num_chunks = runs.iter().map(Vec::len).product();
+    // The `flat`-th combination's chunk indices, in row-major order.
+    let chunks = (0..num_chunks).map(|flat| {
+        let mut rest = flat;
+        let mut indices: Vec<u64> = runs
+            .iter()
+            .rev()
+            .map(|axis| {
+                let chunk = axis[rest % axis.len()].chunk;
+                rest /= axis.len();
+                chunk
+            })
+            .collect();
+        indices.reverse();
+        indices
+    });
+
+    let out_len = ArraySubset::new_with_shape(out_shape.clone()).num_elements_usize();
+    let mut out = vec![fill_element::<E>(array)?; out_len];
+    fetch_chunks_into(array, &first, num_chunks, chunks, |indices, chunk| {
+        // The chunk indices of an axis's runs are distinct and ascending, so
+        // each index finds its run by bisection.
+        let picks: Vec<Pick> = indices
+            .iter()
+            .zip(&runs)
+            .zip(steps)
+            .map(|((&index, axis), &step)| {
+                let run = &axis[axis.partition_point(|run| run.chunk < index)];
+                Pick {
+                    first: run.first,
+                    out_start: run.out_start,
+                    count: run.count,
+                    step,
+                }
+            })
+            .collect();
+        let extent = array.chunk_subset(indices)?;
+        copy_stepped(chunk, extent.shape(), &picks, &mut out, &out_shape);
+        Ok(())
+    })
+    .await?;
+    Ok(out)
+}
+
+/// The selected positions of one axis that fall in one chunk along it.
+struct AxisRun {
+    /// The chunk's index along the axis.
+    chunk: u64,
+    /// The first selected position, relative to the chunk's start.
+    first: u64,
+    /// Its index in the output along the axis.
+    out_start: u64,
+    /// How many selected positions the chunk holds.
+    count: u64,
+}
+
+/// The selected positions `start, start + step, ...` below `end` along
+/// `axis`, grouped by the chunk that holds them, in order. Only chunks that
+/// hold a selected position appear. One chunk-grid lookup per run.
+fn axis_runs(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    axis: usize,
+    (start, end): (u64, u64),
+    step: u64,
+) -> Result<Vec<AxisRun>, ArrayError> {
+    let dims = array.dimensionality();
+    let mut runs = Vec::new();
+    let mut position = start;
+    let mut out_start = 0;
+    while position < end {
+        // The chunk holding `position`, with index 0 along every other axis.
+        let mut probe = vec![0..1; dims];
+        probe[axis] = position..position + 1;
+        let probe = ArraySubset::new_with_ranges(&probe);
+        let chunk = array
+            .chunks_in_array_subset(&probe)?
+            .ok_or_else(|| ArrayError::InvalidArraySubset(probe, array.shape().to_vec()))?
+            .start()[axis];
+        let mut indices = vec![0; dims];
+        indices[axis] = chunk;
+        let extent = array.chunk_subset(&indices)?;
+        let (chunk_start, chunk_end) = (extent.start()[axis], extent.end_exc()[axis]);
+        let count = (chunk_end.min(end) - position).div_ceil(step);
+        runs.push(AxisRun {
+            chunk,
+            first: position - chunk_start,
+            out_start,
+            count,
+        });
+        out_start += count;
+        // Saturating: a step past `u64::MAX - position` (only reachable by a
+        // direct `read_subset` call) ends the walk instead of wrapping.
+        position = position.saturating_add(count.saturating_mul(step));
+    }
+    Ok(runs)
+}
+
+/// The selected elements of one chunk along one axis: `count` elements at
+/// `first, first + step, ...` in the chunk go to `out_start, out_start + 1,
+/// ...` in the output.
+struct Pick {
+    first: u64,
+    out_start: u64,
+    count: u64,
+    step: u64,
+}
+
+/// Copy the selected elements of a decoded chunk into the output.
+///
+/// `chunk` is the whole chunk (row-major, its full extent `chunk_shape`, past
+/// the array edge for a ragged chunk); `out` is the selection (row-major,
+/// `out_shape`); `picks` says, per axis, which elements of the chunk are
+/// selected and where they go. Trailing unit-step axes are copied as one
+/// contiguous run per position of the leading axes, as far back as the
+/// trailing axes are whole in both buffers (the same runs
+/// [`copy_overlap`] copies); a stepped last axis is gathered element by
+/// element.
+fn copy_stepped<E: Clone>(
+    chunk: &[E],
+    chunk_shape: &[u64],
+    picks: &[Pick],
+    out: &mut [E],
+    out_shape: &[u64],
+) {
+    let as_usize = |n: u64| usize::try_from(n).expect("indexes an allocated buffer");
+    let strides = |shape: &[u64]| -> Vec<usize> {
+        let mut strides = vec![1; shape.len()];
+        for axis in (0..shape.len().saturating_sub(1)).rev() {
+            strides[axis] = strides[axis + 1] * as_usize(shape[axis + 1]);
+        }
+        strides
+    };
+    let (src_strides, dst_strides) = (strides(chunk_shape), strides(out_shape));
+
+    // Absorb trailing unit-step axes into one run; stop after the first one
+    // that is not whole in both buffers.
+    let mut inner = picks.len();
+    let mut run = 1;
+    while inner > 0 && picks[inner - 1].step == 1 {
+        inner -= 1;
+        let pick = &picks[inner];
+        run *= as_usize(pick.count);
+        if pick.count != chunk_shape[inner] || pick.count != out_shape[inner] {
+            break;
+        }
+    }
+    // With a stepped last axis there is no run: the last axis is gathered by
+    // the inner loop, and the leading axes are walked around it.
+    let gathered = inner == picks.len();
+    let outer = if gathered { inner - 1 } else { inner };
+    let offset = |axis: usize, j: usize| {
+        let pick = &picks[axis];
+        (
+            (as_usize(pick.first) + j * as_usize(pick.step)) * src_strides[axis],
+            (as_usize(pick.out_start) + j) * dst_strides[axis],
+        )
+    };
+    let (src_base, dst_base) = (outer..picks.len()).fold((0, 0), |(s, d), axis| {
+        let (ds, dd) = offset(axis, 0);
+        (s + ds, d + dd)
+    });
+    let outer_counts: Vec<usize> = picks[..outer].iter().map(|p| as_usize(p.count)).collect();
+    for flat in 0..outer_counts.iter().product() {
+        let (mut src, mut dst) = (src_base, dst_base);
+        let mut rest = flat;
+        for axis in (0..outer).rev() {
+            let (ds, dd) = offset(axis, rest % outer_counts[axis]);
+            rest /= outer_counts[axis];
+            src += ds;
+            dst += dd;
+        }
+        if gathered {
+            let last = &picks[outer];
+            let stride = as_usize(last.step) * src_strides[outer];
+            for j in 0..as_usize(last.count) {
+                out[dst + j].clone_from(&chunk[src + j * stride]);
+            }
+        } else {
+            out[dst..dst + run].clone_from_slice(&chunk[src..src + run]);
+        }
+    }
+}
+
+/// Fetch `chunks` (`num_chunks` of them, the first at `first`) whole, and
+/// hand each one that was written to `copy` with its indices. A chunk that
+/// was never written is not decoded or materialised, and `copy` never sees
+/// it.
+///
+/// The chunks are read concurrently, with the limits zarrs's own multi-chunk
+/// read derives from the default `CodecOptions` (rustytree sets none), so at
+/// most that many decoded chunks are held at once besides the output.
+async fn fetch_chunks_into<E, C, F>(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    first: &[u64],
+    num_chunks: usize,
+    chunks: impl Iterator<Item = C>,
+    mut copy: F,
+) -> Result<(), ArrayError>
+where
+    Vec<E>: FromArrayBytes,
+    C: AsRef<[u64]>,
+    F: FnMut(&[u64], &[E]) -> Result<(), ArrayError>,
+{
     let options = CodecOptions::default();
-    let chunk_shape = array.chunk_shape(chunks.start())?;
+    let chunk_shape = array.chunk_shape(first)?;
     let codec_concurrency = array
         .codecs()
         .recommended_concurrency(&chunk_shape, array.data_type())
         .map_err(ArrayError::CodecError)?;
     let (chunk_limit, options) = concurrency_chunks_and_codec(
         options.concurrent_target(),
-        chunks.num_elements_usize(),
+        num_chunks,
         &options,
         &codec_concurrency,
     );
 
     let options = &options;
-    let mut reads = futures::stream::iter(chunks.indices().into_iter().map(|indices| async move {
+    let mut reads = futures::stream::iter(chunks.map(|indices| async move {
         let chunk = array
-            .async_retrieve_chunk_if_exists_opt::<Vec<E>>(&indices, options)
+            .async_retrieve_chunk_if_exists_opt::<Vec<E>>(indices.as_ref(), options)
             .await?;
         Ok::<_, ArrayError>((indices, chunk))
     }))
     .buffer_unordered(chunk_limit);
     while let Some((indices, chunk)) = reads.try_next().await? {
         if let Some(chunk) = chunk {
-            copy_overlap(&array.chunk_subset(&indices)?, &chunk, request, &mut out)?;
+            copy(indices.as_ref(), &chunk)?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// One element holding the array's fill value, as `E`.
@@ -369,7 +643,8 @@ impl ZarrsArrayHandle {
         Ok((reconstructor, (PyBytes::new(py, &state),)))
     }
 
-    /// Read a hyperrectangular slab of the array.
+    /// Read a hyperrectangular slab of the array, or a stepped selection of
+    /// one.
     ///
     /// `ranges` is a list of already-normalised half-open `(start, stop)`
     /// tuples, one per dimension, satisfying
@@ -380,9 +655,16 @@ impl ZarrsArrayHandle {
     /// silently read as empty, so a malformed range from any other caller
     /// still surfaces.
     ///
-    /// Returns a 1-D `NumPy` array of length `prod(stop_i - start_i)`;
-    /// the Python adapter (`RustyBackendArray`) reshapes to the
-    /// requested shape.
+    /// `steps`, when given, holds one positive step per dimension: along
+    /// dimension `i` the read selects `range(start_i, stop_i, steps[i])`, and
+    /// fetches only the chunks that hold a selected position (see
+    /// [`read_stepped_selection`]). Omitted, or all 1, it reads the slab
+    /// exactly as without it. A negative step is the caller's to express as
+    /// a positive one plus a reversal.
+    ///
+    /// Returns a 1-D `NumPy` array of length `prod(len(range(start_i,
+    /// stop_i, step_i)))`; the Python adapter (`RustyBackendArray`) reshapes
+    /// to the requested shape.
     ///
     /// Releases the GIL while the chunk read is in flight so concurrent
     /// loads from a `concurrent.futures` thread pool actually overlap on
@@ -396,16 +678,31 @@ impl ZarrsArrayHandle {
         clippy::needless_pass_by_value,
         reason = "PyO3 argument extraction requires owned types; cannot take &[(u64, u64)]"
     )]
+    #[pyo3(signature = (ranges, steps=None))]
     fn read_subset<'py>(
         &self,
         py: Python<'py>,
         ranges: Vec<(u64, u64)>,
+        steps: Option<Vec<u64>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if ranges.len() != self.array.dimensionality() {
             return Err(PyIndexError::new_err(format!(
                 "expected {} ranges, got {}",
                 self.array.dimensionality(),
                 ranges.len()
+            )));
+        }
+        let steps = steps.unwrap_or_else(|| vec![1; ranges.len()]);
+        if steps.len() != ranges.len() {
+            return Err(PyIndexError::new_err(format!(
+                "expected {} steps, got {}",
+                ranges.len(),
+                steps.len()
+            )));
+        }
+        if let Some(i) = steps.iter().position(|&step| step == 0) {
+            return Err(PyValueError::new_err(format!(
+                "steps[{i}] must be positive"
             )));
         }
         let shape = self.array.shape();
@@ -426,7 +723,7 @@ impl ZarrsArrayHandle {
         // String-like dtypes (`string`, `fixed_length_utf32`) are handled ahead
         // of the numeric `for_each_supported_dtype!` macro (which is shared with
         // the eager-fetch path and stays numeric-only).
-        if let Some(result) = self.read_string_subset(py, &ranges)? {
+        if let Some(result) = self.read_string_subset(py, &ranges, &steps)? {
             return Ok(result);
         }
 
@@ -445,7 +742,7 @@ impl ZarrsArrayHandle {
             // would, from a single code path.
             let elements: Vec<T> = py.detach(|| -> PyResult<Vec<T>> {
                 runtime
-                    .block_on(read_selection::<T>(&array, &ranges))
+                    .block_on(read_stepped_selection::<T>(&array, &ranges, &steps))
                     .map_err(|err| read_failed(&err))
             })?;
             PyArray1::from_vec(py, elements).into_bound_py_any(py)
@@ -786,7 +1083,7 @@ mod tests {
             AsyncWritableStorageTraits, StoreKey,
         };
 
-        use super::super::read_selection;
+        use super::super::{read_selection, read_stepped_selection};
 
         const SHAPE: [usize; 2] = [7, 5];
         const CHUNK: [usize; 2] = [3, 2];
@@ -978,6 +1275,133 @@ mod tests {
             });
         }
 
+        /// A selection as `(start, stop)` per axis.
+        type Selection = [(u64, u64); 2];
+
+        /// Stepped selections as `(start, stop)` and a step per axis (#118):
+        /// a step on either axis and on both, with and without the ends, and
+        /// a step larger than the axis.
+        const STEPPED: [(Selection, [u64; 2]); 9] = [
+            ([(0, 7), (0, 5)], [2, 1]),
+            ([(0, 7), (0, 5)], [1, 2]),
+            ([(0, 7), (0, 5)], [3, 3]),
+            ([(1, 7), (0, 5)], [5, 4]), // rows 1, 6; columns 0, 4
+            ([(0, 7), (1, 5)], [7, 3]), // row 0; columns 1, 4
+            ([(2, 7), (0, 5)], [4, 1]), // rows 2, 6
+            ([(0, 7), (0, 5)], [6, 4]), // the four corners
+            ([(4, 5), (1, 4)], [3, 2]), // row 4; columns 1, 3
+            ([(6, 7), (0, 5)], [2, 2]), // the ragged last row
+        ];
+
+        /// The positions `range(start, stop, step)` of each axis.
+        fn positions(selection: [(u64, u64); 2], steps: [u64; 2]) -> [Vec<usize>; 2] {
+            [0, 1].map(|axis| {
+                let (start, stop) = selection[axis];
+                (start..stop)
+                    .step_by(usize::try_from(steps[axis]).expect("fits"))
+                    .map(|p| usize::try_from(p).expect("fits"))
+                    .collect()
+            })
+        }
+
+        fn expected_stepped(selection: [(u64, u64); 2], steps: [u64; 2]) -> Vec<f64> {
+            let full = &expected_full();
+            let [rows, cols] = positions(selection, steps);
+            rows.iter()
+                .flat_map(|&r| cols.iter().map(move |&c| full[r * SHAPE[1] + c]))
+                .collect()
+        }
+
+        /// The chunks that hold a selected position, counted directly.
+        fn chunks_holding(selection: [(u64, u64); 2], steps: [u64; 2]) -> usize {
+            let [rows, cols] = positions(selection, steps);
+            let chunks: std::collections::BTreeSet<_> = rows
+                .iter()
+                .flat_map(|&r| cols.iter().map(move |&c| (r / CHUNK[0], c / CHUNK[1])))
+                .collect();
+            chunks.len()
+        }
+
+        /// A stepped read returns the selected positions, fetches exactly the
+        /// chunks that hold one (an unwritten chunk is a request that finds
+        /// nothing and reads as the fill value), and none for an empty
+        /// selection. All steps 1 is the plain read.
+        #[test]
+        fn stepped_reads_fetch_only_the_chunks_holding_a_selected_position() {
+            crate::runtime::handle().block_on(async {
+                let store = Arc::new(PerformanceMetricsStorageAdapter::new(Arc::new(
+                    AsyncMemoryStore::new(),
+                )));
+                populate(store.clone()).await;
+                let array = open(store.clone()).await;
+                for (selection, steps) in STEPPED {
+                    store.reset();
+                    let actual = read_stepped_selection::<f64>(&array, &selection, &steps)
+                        .await
+                        .expect("read");
+                    let what = format!("{selection:?} by {steps:?}");
+                    assert_same(&actual, &expected_stepped(selection, steps), &what);
+                    assert_eq!(store.reads(), chunks_holding(selection, steps), "{what}");
+                }
+                // Rows 1 and 6 by columns 0 and 4 lie in four of the nine
+                // chunks: the chunks between them are skipped.
+                assert_eq!(chunks_holding([(1, 7), (0, 5)], [5, 4]), 4);
+                for (selection, chunks_touched) in
+                    SELECTIONS.into_iter().zip([1, 9, 1, 3, 3, 1, 9, 1])
+                {
+                    store.reset();
+                    let actual = read_stepped_selection::<f64>(&array, &selection, &[1, 1])
+                        .await
+                        .expect("read");
+                    assert_same(&actual, &expected(selection), &format!("{selection:?}"));
+                    assert_eq!(store.reads(), chunks_touched, "{selection:?}");
+                }
+                for (empty, steps) in [
+                    ([(3, 3), (0, 5)], [2, 1]),
+                    ([(0, 7), (5, 5)], [1, 3]),
+                    ([(7, 7), (5, 5)], [2, 2]),
+                ] {
+                    store.reset();
+                    let actual = read_stepped_selection::<f64>(&array, &empty, &steps)
+                        .await
+                        .expect("read");
+                    assert_eq!(actual, [] as [f64; 0], "{empty:?}");
+                    assert_eq!(store.reads(), 0, "{empty:?} must not reach the store");
+                }
+            });
+        }
+
+        /// The same stepped selections on icechunk, where an unwritten chunk
+        /// is the case that raised in #66.
+        #[test]
+        fn icechunk_stepped_reads_unwritten_chunks_as_fill_value() {
+            let tmp = temp_dir("icechunk-stepped");
+            crate::runtime::handle().block_on(async {
+                let storage = new_local_filesystem_storage(&tmp)
+                    .await
+                    .expect("create local storage");
+                let repo = Repository::create(storage)
+                    .execute()
+                    .await
+                    .expect("create repository");
+                let session = repo
+                    .writable_session("main")
+                    .await
+                    .expect("writable session");
+                let store = Arc::new(AsyncIcechunkStore::new(session));
+                populate(store.clone()).await;
+                let array = open(store).await;
+                for (selection, steps) in STEPPED {
+                    let what = format!("{selection:?} by {steps:?}");
+                    let actual = read_stepped_selection::<f64>(&array, &selection, &steps)
+                        .await
+                        .unwrap_or_else(|err| panic!("{what}: {err}"));
+                    assert_same(&actual, &expected_stepped(selection, steps), &what);
+                }
+            });
+            std::fs::remove_dir_all(&tmp).expect("cleanup");
+        }
+
         /// A 0-D array has no ranges and one element; unwritten, it reads as
         /// its fill value.
         #[test]
@@ -1005,6 +1429,229 @@ mod tests {
                     vec![-7]
                 );
             });
+        }
+    }
+
+    /// `read_stepped_selection` on fully written arrays (#118): the chunks it
+    /// fetches, by count, and the values it copies, against a direct walk of
+    /// the selected positions.
+    mod stepped {
+        use std::sync::Arc;
+
+        use zarrs::array::{Array, ArrayMetadata};
+        use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
+        use zarrs_storage::store::AsyncMemoryStore;
+        use zarrs_storage::{
+            AsyncReadableListableStorageTraits, AsyncReadableWritableListableStorageTraits,
+        };
+
+        use super::super::{Pick, copy_stepped, read_stepped_selection};
+
+        type Counted = PerformanceMetricsStorageAdapter<AsyncMemoryStore>;
+
+        fn as_usize(n: u64) -> usize {
+            usize::try_from(n).expect("small")
+        }
+
+        /// An `int32` array holding its own row-major linear index, written
+        /// whole, in a memory store that counts its requests.
+        async fn array(
+            shape: &[u64],
+            chunks: &[u64],
+        ) -> (Arc<Counted>, Array<dyn AsyncReadableListableStorageTraits>) {
+            let store = Arc::new(PerformanceMetricsStorageAdapter::new(Arc::new(
+                AsyncMemoryStore::new(),
+            )));
+            let metadata: ArrayMetadata = serde_json::from_str(&format!(
+                r#"{{"zarr_format": 3, "node_type": "array", "shape": {shape:?},
+                    "data_type": "int32",
+                    "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": {chunks:?}}}}},
+                    "chunk_key_encoding": {{"name": "default"}},
+                    "fill_value": -1,
+                    "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}"#,
+            ))
+            .expect("valid array metadata");
+            let writable: Arc<dyn AsyncReadableWritableListableStorageTraits> = store.clone();
+            let array = Array::new_with_metadata(writable, "/a", metadata).expect("create array");
+            array
+                .async_store_metadata()
+                .await
+                .expect("store array metadata");
+            let len: u64 = shape.iter().product();
+            let values: Vec<i32> = (0..i32::try_from(len).expect("small")).collect();
+            array
+                .async_store_array_subset(&array.subset_all(), values)
+                .await
+                .expect("store values");
+            let readable: Arc<dyn AsyncReadableListableStorageTraits> = store.clone();
+            let array = Array::async_open(readable, "/a").await.expect("open array");
+            (store, array)
+        }
+
+        /// The selected positions' linear indices, which are their values.
+        fn expected(shape: &[u64], ranges: &[(u64, u64)], steps: &[u64]) -> Vec<i32> {
+            let mut out = vec![0_u64];
+            for ((&(start, stop), &step), &n) in ranges.iter().zip(steps).zip(shape) {
+                out = out
+                    .iter()
+                    .flat_map(|&base| {
+                        (start..stop)
+                            .step_by(as_usize(step))
+                            .map(move |p| base * n + p)
+                    })
+                    .collect();
+            }
+            out.into_iter()
+                .map(|v| i32::try_from(v).expect("small"))
+                .collect()
+        }
+
+        /// The issue's acceptance criterion: with one chunk per position along
+        /// the stepped axis, `range(a, b, k)` costs `len(range(a, b, k))`
+        /// requests, not `b - a`.
+        #[test]
+        fn chunk_size_one_fetches_one_chunk_per_selected_position() {
+            crate::runtime::handle().block_on(async {
+                let shape = [60, 3, 4];
+                let (store, array) = array(&shape, &[1, 3, 4]).await;
+                for (a, b, k) in [(0, 60, 24), (5, 50, 7), (1, 59, 3), (59, 60, 2), (0, 60, 2)] {
+                    let ranges = [(a, b), (0, 3), (0, 4)];
+                    let steps = [k, 1, 1];
+                    store.reset();
+                    let actual = read_stepped_selection::<i32>(&array, &ranges, &steps)
+                        .await
+                        .expect("read");
+                    assert_eq!(actual, expected(&shape, &ranges, &steps), "{ranges:?}");
+                    let selected = (a..b).step_by(as_usize(k)).count();
+                    assert_eq!(store.reads(), selected, "range({a}, {b}, {k})");
+                }
+            });
+        }
+
+        /// A step past `u64::MAX - start`, which only a direct `read_subset`
+        /// call can pass, selects `start` alone: one request, one element,
+        /// no wrap-around (#120 review).
+        #[test]
+        fn a_step_near_u64_max_selects_the_start_alone() {
+            crate::runtime::handle().block_on(async {
+                let (store, array) = array(&[10], &[3]).await;
+                for step in [u64::MAX, u64::MAX - 5, u64::MAX - 4, 5] {
+                    store.reset();
+                    let actual = read_stepped_selection::<i32>(&array, &[(5, 10)], &[step])
+                        .await
+                        .expect("read");
+                    assert_eq!(actual, vec![5], "step {step}");
+                    assert_eq!(store.reads(), 1, "step {step}");
+                }
+                // Two axes, one of them with the huge step.
+                let (_, array) = self::array(&[4, 6], &[2, 3]).await;
+                let actual =
+                    read_stepped_selection::<i32>(&array, &[(1, 4), (2, 6)], &[2, u64::MAX])
+                        .await
+                        .expect("read");
+                assert_eq!(actual, vec![6 + 2, 3 * 6 + 2]);
+            });
+        }
+
+        /// Steps on two axes at once, each with one chunk per position:
+        /// one request per selected pair, none for the rest of the grid.
+        #[test]
+        fn steps_on_two_axes_fetch_one_chunk_per_selected_pair() {
+            crate::runtime::handle().block_on(async {
+                let shape = [12, 10];
+                let (store, array) = array(&shape, &[1, 1]).await;
+                let (ranges, steps) = ([(1, 12), (0, 10)], [5, 3]);
+                store.reset();
+                let actual = read_stepped_selection::<i32>(&array, &ranges, &steps)
+                    .await
+                    .expect("read");
+                assert_eq!(actual, expected(&shape, &ranges, &steps));
+                assert_eq!(store.reads(), 3 * 4);
+            });
+        }
+
+        /// Chunks longer than the step: every chunk of the covering range
+        /// holds a selected position, so all of them are fetched, as before.
+        /// Covers ragged edges, a step on the last axis and steps on all
+        /// three, and, last, steps longer than the chunks for contrast.
+        #[test]
+        fn chunks_longer_than_the_step_fetch_the_covering_range() {
+            crate::runtime::handle().block_on(async {
+                let shape = [23, 9, 7];
+                let (store, array) = array(&shape, &[5, 4, 3]).await;
+                for (ranges, steps, chunks) in [
+                    ([(0, 23), (0, 9), (0, 7)], [2, 1, 1], 5 * 3 * 3),
+                    ([(1, 23), (0, 9), (0, 7)], [3, 1, 1], 5 * 3 * 3),
+                    ([(0, 23), (2, 9), (1, 7)], [4, 3, 2], 5 * 3 * 2),
+                    ([(3, 4), (0, 9), (0, 7)], [1, 1, 2], 3 * 3),
+                    // Steps longer than the chunks: rows 0, 7, 14, 21 skip
+                    // chunk 3, columns 0 and 8 chunk 1, columns 0 and 6
+                    // chunk 1.
+                    ([(0, 23), (0, 9), (0, 7)], [7, 8, 6], 4 * 2 * 2),
+                ] {
+                    store.reset();
+                    let actual = read_stepped_selection::<i32>(&array, &ranges, &steps)
+                        .await
+                        .expect("read");
+                    assert_eq!(actual, expected(&shape, &ranges, &steps), "{ranges:?}");
+                    assert_eq!(store.reads(), chunks, "{ranges:?} by {steps:?}");
+                }
+            });
+        }
+
+        /// `copy_stepped` alone: a 3x4 chunk holding `0..12`, picked into a
+        /// wider output that starts at -1.
+        fn copied(picks: &[Pick], out_shape: &[u64]) -> Vec<i32> {
+            let chunk: Vec<i32> = (0..12).collect();
+            let mut out = vec![-1; as_usize(out_shape.iter().product())];
+            copy_stepped(&chunk, &[3, 4], picks, &mut out, out_shape);
+            out
+        }
+
+        fn pick(first: u64, out_start: u64, count: u64, step: u64) -> Pick {
+            Pick {
+                first,
+                out_start,
+                count,
+                step,
+            }
+        }
+
+        #[test]
+        fn copies_whole_rows_of_a_stepped_leading_axis() {
+            // Rows 0 and 2, whole: two runs of four.
+            assert_eq!(
+                copied(&[pick(0, 0, 2, 2), pick(0, 0, 4, 1)], &[2, 4]),
+                vec![0, 1, 2, 3, 8, 9, 10, 11]
+            );
+            // Into the second half of a taller output.
+            assert_eq!(
+                copied(&[pick(1, 1, 1, 2), pick(0, 0, 4, 1)], &[2, 4]),
+                vec![-1, -1, -1, -1, 4, 5, 6, 7]
+            );
+        }
+
+        #[test]
+        fn copies_part_rows_into_a_wider_output() {
+            // Rows 0 and 2, columns 1..3, into columns 2..4 of a 2x5 output.
+            assert_eq!(
+                copied(&[pick(0, 0, 2, 2), pick(1, 2, 2, 1)], &[2, 5]),
+                vec![-1, -1, 1, 2, -1, -1, -1, 9, 10, -1]
+            );
+        }
+
+        #[test]
+        fn gathers_a_stepped_last_axis() {
+            // Every row, columns 1 and 3.
+            assert_eq!(
+                copied(&[pick(0, 0, 3, 1), pick(1, 0, 2, 2)], &[3, 2]),
+                vec![1, 3, 5, 7, 9, 11]
+            );
+            // Rows 0 and 2, columns 0 and 3, at an offset in both axes.
+            assert_eq!(
+                copied(&[pick(0, 1, 2, 2), pick(0, 1, 2, 3)], &[3, 3]),
+                vec![-1, -1, -1, -1, 0, 3, -1, 8, 11]
+            );
         }
     }
 
