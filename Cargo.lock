@@ -3263,6 +3263,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing-subscriber",
  "typetag",
  "zarrs",
  "zarrs_icechunk",

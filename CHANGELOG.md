@@ -13,6 +13,31 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Added
 
+- Opt-in logging of the requests made by rustytree's own copy of Icechunk
+  ([#121], part of #119). Set `RUSTYTREE_LOG` (or, when it is unset or empty,
+  `ICECHUNK_LOG`) to a comma-separated list of entries, for example
+  `icechunk=debug`, and Icechunk's `tracing` events are printed to stderr:
+  `icechunk=debug` shows the repository file, snapshot and manifest fetches,
+  and `icechunk=trace` adds chunk fetches. Each entry is a level (`off`,
+  `error`, `warn`, `info`, `debug`, `trace`, any case; at most one per value)
+  or `target=level` with a Rust path as the target (each target at most
+  once); empty entries are skipped, and anything else (an empty target, a
+  misspelled level, a bare target, inner whitespace, `EnvFilter`'s span and
+  field directives) makes the value invalid, which prints one line naming the
+  variable and leaves logging off; the open still succeeds. A target applies
+  to itself and its `::` sub-paths only (`aws=trace` does not enable
+  `aws_sigv4`); `icechunk` stands for the Icechunk family (`icechunk` and the
+  `icechunk_*` crates), `rustytree` is an alias for the library's target
+  `_rustytree`, and the longest matching target decides. A bare level
+  applies only to those two, so `trace` means `icechunk=trace,rustytree=trace`;
+  any other crate (the AWS SDK, the HTTP stack) is logged only when the value
+  names it, because those crates can print credentials. The variable is read
+  once per process, when the compiled extension is first loaded.
+  `RUSTYTREE_LOG=off` silences rustytree while `ICECHUNK_LOG` stays set for
+  the Icechunk Python package. With neither variable set nothing is installed
+  or printed and opens behave as before. `tracing-subscriber` (already in
+  `Cargo.lock`) becomes a direct dependency with its `fmt` feature only; no
+  package is added to the lock.
 - `rustytree._rustytree.open_datatree` takes a keyword-only `eager_coords`
   argument (default `True`) ([#105]). With `eager_coords=False` the walk no
   longer pre-fetches numeric 1-D self-named coordinates, so they come back
@@ -1229,4 +1254,5 @@ below.
 [#115]: https://github.com/aladinor/rustytree/pull/115
 [#116]: https://github.com/aladinor/rustytree/pull/116
 [#117]: https://github.com/aladinor/rustytree/pull/117
+[#121]: https://github.com/aladinor/rustytree/pull/121
 [#122]: https://github.com/aladinor/rustytree/pull/122
