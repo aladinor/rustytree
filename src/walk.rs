@@ -12,7 +12,7 @@
 //! No chunk data is fetched at the metadata stage; the lazy chunk-read
 //! path lands alongside the `BackendArray` adapter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,11 +40,12 @@ use crate::store::WalkSource;
 /// Tunable later if profiles say so.
 const EAGER_FETCH_MAX_ELEMENTS: u64 = 1 << 20;
 
-/// Coarse element-count cap for eager pre-fetching `object`-dtype (vlen
-/// `string`) vars. Unlike the fixed-width numeric cap above, per-element
-/// size for strings is unbounded, so this alone doesn't bound memory — see
-/// [`EAGER_FETCH_MAX_OBJECT_BYTES`], the real guard, enforced in
-/// `fetch_all_elements` after retrieval.
+/// Coarse element-count cap for eager pre-fetching variable-length vars
+/// (vlen `string` self-named coords, and `object`-dtype `bytes` vars, which
+/// `fetch_all_elements` declines without I/O). Unlike the fixed-width numeric
+/// cap above, per-element size for strings is unbounded, so this alone
+/// doesn't bound memory — see [`EAGER_FETCH_MAX_OBJECT_BYTES`], the real
+/// guard, enforced in `fetch_all_elements` after retrieval.
 const EAGER_FETCH_MAX_OBJECT_ELEMENTS: u64 = 4096;
 
 /// Real memory bound for eager-fetched `string` payloads: total UTF-8 bytes
@@ -186,11 +187,17 @@ pub(crate) async fn open_single(
 /// matching, so this predicate is purely an optimisation.
 ///
 /// `eager_coords` (default `true` at the Python boundary) controls
-/// whether Phase C pre-fetches numeric 1-D self-named dim coords. With
-/// `false` they stay lazy; `object`-dtype scalars and self-named
-/// `object`-dtype coords (vlen `string`) are pre-fetched regardless,
-/// within their element caps. Fixed-width string coords (`<U`) are not
-/// pre-fetched on either setting. See [`should_eager_fetch`].
+/// whether Phase C pre-fetches 1-D self-named dim coords (numeric, and
+/// vlen `string` within their element caps). With `false` they stay
+/// lazy, and so does every vlen `string` var. Fixed-width string coords
+/// (`<U`) are not pre-fetched on either setting. See
+/// [`should_eager_fetch`].
+///
+/// `drop_variables` names vars Phase C never pre-fetches (xarray drops
+/// them from every group). With a `glob`, Phase C also skips every group
+/// the Python `_filter_by_glob` post-filter will drop (one that neither
+/// matches the pattern nor is an ancestor of a match), since the walk's
+/// conservative prune keeps some of those; see [`GlobPredicate::selects`].
 ///
 /// With `RUSTYTREE_TIMING` set, prints the `walk (metadata)` and
 /// `eager phase` spans (see [`crate::runtime::timing`]).
@@ -201,6 +208,7 @@ pub(crate) async fn walk_recursive(
     recursive: bool,
     glob: Option<&GlobPredicate>,
     eager_coords: bool,
+    drop_variables: &BTreeSet<String>,
 ) -> Result<Vec<NodeData>> {
     let semaphore = Arc::new(Semaphore::new(max_concurrency.unwrap_or(32).max(1)));
     let walk_start = Instant::now();
@@ -226,15 +234,23 @@ pub(crate) async fn walk_recursive(
     };
     crate::runtime::timing("walk (metadata)", walk_start);
 
-    // Phase C: eager-fetch values for vars that xarray's per-node CF
-    // decoders + Index construction will read anyway (1-D self-named
-    // numeric dim coords, unless `eager_coords` is false, and
-    // `object`-dtype scalars and self-named coords; CF time-likes stay
-    // lazy). Doing it here in parallel turns hundreds of serialised
-    // lazy-backend reads into one bounded `try_join_all` against the
-    // same tokio runtime. See `should_eager_fetch` for the predicate.
+    // Phase C: eager-fetch values for vars that xarray's Index
+    // construction will read anyway (1-D self-named dim coords, unless
+    // `eager_coords` is false; CF time-likes stay lazy). Doing it here in
+    // parallel turns hundreds of serialised lazy-backend reads into one
+    // bounded `try_join_all` against the same tokio runtime. See
+    // `should_eager_fetch` for the predicate. Groups the glob post-filter
+    // drops are left out.
+    let selected = glob.map(|g| g.selects(nodes.iter().map(|n| n.path.as_str())));
     let eager_start = Instant::now();
-    eager_phase(&semaphore, &mut nodes, eager_coords).await?;
+    eager_phase(
+        &semaphore,
+        &mut nodes,
+        eager_coords,
+        drop_variables,
+        selected.as_ref(),
+    )
+    .await?;
     crate::runtime::timing("eager phase", eager_start);
 
     Ok(nodes)
@@ -669,42 +685,56 @@ async fn open_array_meta(
 /// Decide whether a var's values should be pre-fetched during the walk
 /// rather than deferred to xarray's lazy backend.
 ///
-/// Triggers:
-///   - **1-D self-named dim coord** (`var.dims == [var.name]`): xarray
-///     promotes these into `Index` objects; index construction reads
-///     the values, which would otherwise hit our lazy backend
-///     once-per-coord-per-node. (CF time-likes are a related, formerly
-///     eager-fetched case — see the comment in the function body, they
-///     stay lazy today.)
-///   - **`object`-dtype scalar or self-named 1-D coord** (vlen `string`,
-///     and incidentally `Bytes`): xarray's `_contains_datetime_like_objects`
-///     samples one element of *every* `object`-dtype variable at decode
-///     time to rule out `cftime.datetime`, independently of the
-///     trigger above. Scoped to scalars/self-named coords (not arbitrary
-///     N-D object data vars) so an ordinary small string data variable
-///     doesn't lose its dask laziness just because it's small.
+/// The one trigger is a **1-D self-named dim coord**
+/// (`var.dims == [var.name]`), and only while `eager_coords` is true:
+/// xarray promotes these into `Index` objects, and index construction
+/// reads the values, which would otherwise hit our lazy backend
+/// once-per-coord-per-node. (CF time-likes are a related, formerly
+/// eager-fetched case — see the comment in the function body, they stay
+/// lazy today.) With `eager_coords=false` (`lazy_indexes=True`) nothing
+/// is pre-fetched for the index build.
+///
+/// A variable-length `string` var, decided from the stored data type
+/// alone, follows the same rule: a self-named 1-D one is pre-fetched for
+/// the default index build, and nothing else is. It is declared numpy-2
+/// `StringDType`, not `object`, so xarray's open-time check for cftime
+/// dates (which samples the first element of every `object`-dtype
+/// variable) never reads it. A `bytes` var is still declared `object` and
+/// keeps the older rule (scalar or self-named 1-D, on either setting),
+/// though `fetch_all_elements` has no `bytes` arm and declines it without
+/// I/O.
+///
+/// A var named in `drop_variables` is never pre-fetched: xarray drops it
+/// from the Dataset, so its values would be fetched for nothing.
 ///
 /// Skip if total elements > `EAGER_FETCH_MAX_ELEMENTS` (1 M) for numeric
-/// vars, or > `EAGER_FETCH_MAX_OBJECT_ELEMENTS` (4096) for `object`-dtype
-/// vars — guards against accidentally pulling a multi-GB array that just
-/// happens to match the heuristic. The object-dtype cap is coarse (count
-/// only); the real byte-size bound is enforced post-retrieval in
-/// `fetch_all_elements`.
-///
-/// `eager_coords=false` drops only the first trigger for numeric vars:
-/// numeric self-named 1-D coords stay lazy, while the `object`-dtype
-/// trigger is unaffected (xarray's CF decode would sample those at open
-/// anyway). A fixed-width string coord (`<U`) is not `object`, so it
-/// takes the numeric path: with `true` the fetch is attempted, but
-/// `fetch_all_elements` has no fixed-width string arm, so it stays lazy
-/// on either setting.
-fn should_eager_fetch(var: &VarMeta, eager_coords: bool) -> bool {
+/// vars, or > `EAGER_FETCH_MAX_OBJECT_ELEMENTS` (4096) for vlen `string`
+/// and `bytes` vars — guards against accidentally pulling a multi-GB
+/// array that just happens to match the heuristic. The variable-length
+/// cap is coarse (count only); the real byte-size bound is enforced
+/// post-retrieval in `fetch_all_elements`. A fixed-width string coord
+/// (`<U`) takes the numeric path: with `eager_coords` true the fetch is
+/// attempted, but `fetch_all_elements` has no fixed-width string arm, so
+/// it stays lazy on either setting.
+fn should_eager_fetch(
+    var: &VarMeta,
+    eager_coords: bool,
+    drop_variables: &BTreeSet<String>,
+) -> bool {
+    if drop_variables.contains(&var.name) {
+        return false;
+    }
     // `shape` is empty for 0-D scalars; `iter().product()` gives 1.
     let n_elements: u64 = if var.shape.is_empty() {
         1
     } else {
         var.shape.iter().product()
     };
+    if var.array.data_type().is::<data_type::StringDataType>() {
+        return eager_coords
+            && n_elements <= EAGER_FETCH_MAX_OBJECT_ELEMENTS
+            && is_self_named_1d(var);
+    }
     if var.dtype == "object" {
         if n_elements > EAGER_FETCH_MAX_OBJECT_ELEMENTS {
             return false;
@@ -731,9 +761,9 @@ fn is_self_named_1d(var: &VarMeta) -> bool {
 }
 
 /// Read the entire array's elements eagerly. Used by Phase C to
-/// materialise small coord and string arrays so xarray's CF decoders and
-/// `_contains_datetime_like_objects` sniff see resident numpy data instead
-/// of triggering chunk reads through our lazy backend. Bounded by the same
+/// materialise small self-named coords (numeric and vlen `string`) so
+/// xarray's index construction sees resident numpy data instead of
+/// triggering chunk reads through our lazy backend. Bounded by the same
 /// semaphore the walk uses, so this can't stampede the underlying
 /// `object_store` client.
 async fn fetch_all_elements(
@@ -746,7 +776,7 @@ async fn fetch_all_elements(
     // `String` is handled outside `for_each_supported_dtype!` (numeric-only,
     // `Vec<T: Copy>`-shaped) — same split `array.rs::read_string_subset`
     // already uses for the lazy path. Checked before the macro so `Bytes`
-    // (also declared `object`, not implemented here) falls through cleanly
+    // (declared `object`, not implemented here) falls through cleanly
     // to the macro's `other` arm below with no I/O attempted.
     if array.data_type().is::<data_type::StringDataType>() {
         let strings: Vec<String> = read_selection::<String>(array, &whole)
@@ -791,18 +821,25 @@ type EagerTask = (
 
 /// Run the eager fetch over every eligible (node, var) pair, in
 /// parallel, and assign the results back into `nodes` in place.
+/// `selected`, when given, holds the only group paths whose vars are
+/// eligible.
 async fn eager_phase(
     semaphore: &Arc<Semaphore>,
     nodes: &mut [NodeData],
     eager_coords: bool,
+    drop_variables: &BTreeSet<String>,
+    selected: Option<&BTreeSet<String>>,
 ) -> Result<()> {
     // Build the work list while still holding `&nodes` immutably; we
     // assign results via (node_idx, var_idx) so the borrow doesn't
     // need to outlive the await points.
     let mut work: Vec<EagerTask> = Vec::new();
     for (ni, node) in nodes.iter().enumerate() {
+        if selected.is_some_and(|paths| !paths.contains(&node.path)) {
+            continue;
+        }
         for (vi, var) in node.vars.iter().enumerate() {
-            if should_eager_fetch(var, eager_coords) {
+            if should_eager_fetch(var, eager_coords, drop_variables) {
                 work.push((ni, vi, var.array.clone()));
             }
         }
@@ -822,7 +859,7 @@ async fn eager_phase(
                 .await
                 .map_err(|_| RustytreeError::Other("eager phase: semaphore closed".into()))?;
             // Best-effort: ANY error here (unsupported dtype, over the
-            // object-dtype byte cap, a transient read failure, ...) just
+            // string byte cap, a transient read failure, ...) just
             // means the var stays lazy — `Err(_)` doesn't distinguish
             // causes. The open call itself only fails on a genuine
             // semaphore/task-join error, not on a per-var fetch failure.
@@ -877,37 +914,62 @@ impl_eager_element!(f64, F64);
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
-    use super::{map_group_open_err, normalize_path, parent_of, should_eager_fetch};
+    use super::{
+        eager_phase, map_group_open_err, normalize_path, parent_of, should_eager_fetch,
+        walk_recursive, walk_via_zarrs,
+    };
+    use crate::array::zarrs_dtype_to_numpy_str;
     use crate::error::RustytreeError;
-    use crate::node::VarMeta;
+    use crate::glob::GlobPredicate;
+    use crate::node::{NodeData, VarMeta};
+    use crate::store::WalkSource;
+    use tokio::sync::Semaphore;
     use zarrs::array::{Array, ArrayMetadata};
     use zarrs::group::GroupCreateError;
     use zarrs_object_store::AsyncObjectStore;
     use zarrs_object_store::object_store::memory::InMemory;
-    use zarrs_storage::{AsyncReadableListableStorage, StorageError};
+    use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
+    use zarrs_storage::store::AsyncMemoryStore;
+    use zarrs_storage::{
+        AsyncReadableListableStorage, AsyncWritableStorageTraits, StorageError, StoreKey,
+    };
 
-    /// Build a `VarMeta` without I/O. `should_eager_fetch` reads only
-    /// `name` / `dims` / `dtype` / `shape`, so the backing array is a
-    /// throwaway 1-element float64 array over an empty in-memory store.
-    fn var_meta(name: &str, dims: &[&str], dtype: &str, shape: &[u64]) -> VarMeta {
+    /// Zarr v3 array metadata for `data_type` (`"float64"`, `"string"`, ...)
+    /// with one chunk covering `shape` and the given dimension names.
+    fn array_metadata(data_type: &str, shape: &[u64], dims: &[&str]) -> ArrayMetadata {
+        let (fill, codec) = match data_type {
+            "string" => (r#""""#, r#"{"name": "vlen-utf8"}"#),
+            "variable_length_bytes" => ("[]", r#"{"name": "vlen-bytes"}"#),
+            _ => (
+                "0",
+                r#"{"name": "bytes", "configuration": {"endian": "little"}}"#,
+            ),
+        };
+        serde_json::from_str(&format!(
+            r#"{{"zarr_format": 3, "node_type": "array", "shape": {shape:?},
+                "data_type": "{data_type}",
+                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": {shape:?}}}}},
+                "chunk_key_encoding": {{"name": "default"}},
+                "fill_value": {fill},
+                "codecs": [{codec}],
+                "dimension_names": {dims:?}}}"#
+        ))
+        .expect("valid array metadata")
+    }
+
+    /// Build a `VarMeta` without I/O, over an empty in-memory store, with
+    /// the stored `data_type` and the `NumPy` dtype the walk derives from it.
+    fn var_meta(name: &str, dims: &[&str], data_type: &str, shape: &[u64]) -> VarMeta {
         let store: AsyncReadableListableStorage = Arc::new(AsyncObjectStore::new(InMemory::new()));
-        let metadata: ArrayMetadata = serde_json::from_str(
-            r#"{"zarr_format": 3, "node_type": "array", "shape": [1],
-                "data_type": "float64",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
-                "chunk_key_encoding": {"name": "default"},
-                "fill_value": 0.0,
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
-        )
-        .expect("valid array metadata");
+        let metadata = array_metadata(data_type, shape, dims);
         let array = Array::new_with_metadata(store, "/a", metadata).expect("array builds");
         VarMeta {
             name: name.to_string(),
             dims: dims.iter().map(|d| (*d).to_string()).collect(),
-            dtype: dtype.to_string(),
+            dtype: zarrs_dtype_to_numpy_str(array.data_type()),
             shape: shape.to_vec(),
             attrs: BTreeMap::new(),
             array: Arc::new(array),
@@ -915,20 +977,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn numeric_self_named_coord_follows_eager_coords() {
-        let x = var_meta("x", &["x"], "float64", &[10]);
-        assert!(should_eager_fetch(&x, true));
-        assert!(!should_eager_fetch(&x, false));
+    fn no_drops() -> BTreeSet<String> {
+        BTreeSet::new()
     }
 
     #[test]
-    fn object_vars_are_fetched_regardless_of_eager_coords() {
-        let scalar = var_meta("sweep_mode", &[], "object", &[]);
-        let coord = var_meta("label", &["label"], "object", &[4]);
+    fn numeric_self_named_coord_follows_eager_coords() {
+        let x = var_meta("x", &["x"], "float64", &[10]);
+        assert!(should_eager_fetch(&x, true, &no_drops()));
+        assert!(!should_eager_fetch(&x, false, &no_drops()));
+    }
+
+    #[test]
+    fn vlen_string_self_named_coord_follows_eager_coords() {
+        let coord = var_meta("label", &["label"], "string", &[4]);
+        assert_eq!(coord.dtype, "T");
+        assert!(should_eager_fetch(&coord, true, &no_drops()));
+        assert!(!should_eager_fetch(&coord, false, &no_drops()));
+    }
+
+    #[test]
+    fn vlen_string_scalars_and_data_vars_are_never_fetched() {
+        let scalar = var_meta("mode", &[], "string", &[]);
+        let data = var_meta("names", &["n"], "string", &[4]);
         for eager_coords in [true, false] {
-            assert!(should_eager_fetch(&scalar, eager_coords));
-            assert!(should_eager_fetch(&coord, eager_coords));
+            assert!(!should_eager_fetch(&scalar, eager_coords, &no_drops()));
+            assert!(!should_eager_fetch(&data, eager_coords, &no_drops()));
+        }
+    }
+
+    #[test]
+    fn bytes_vars_keep_the_object_rule() {
+        let scalar = var_meta("blob", &[], "variable_length_bytes", &[]);
+        let coord = var_meta("key", &["key"], "variable_length_bytes", &[4]);
+        assert_eq!(scalar.dtype, "object");
+        for eager_coords in [true, false] {
+            assert!(should_eager_fetch(&scalar, eager_coords, &no_drops()));
+            assert!(should_eager_fetch(&coord, eager_coords, &no_drops()));
         }
     }
 
@@ -937,9 +1022,164 @@ mod tests {
         let data = var_meta("temp", &["x"], "float64", &[10]);
         let scalar = var_meta("n", &[], "int64", &[]);
         for eager_coords in [true, false] {
-            assert!(!should_eager_fetch(&data, eager_coords));
-            assert!(!should_eager_fetch(&scalar, eager_coords));
+            assert!(!should_eager_fetch(&data, eager_coords, &no_drops()));
+            assert!(!should_eager_fetch(&scalar, eager_coords, &no_drops()));
         }
+    }
+
+    #[test]
+    fn dropped_vars_are_never_fetched() {
+        let drops: BTreeSet<String> = ["x".to_string(), "label".to_string()].into();
+        let x = var_meta("x", &["x"], "float64", &[10]);
+        let label = var_meta("label", &["label"], "string", &[4]);
+        let blob = var_meta("label", &[], "variable_length_bytes", &[]);
+        for eager_coords in [true, false] {
+            assert!(!should_eager_fetch(&x, eager_coords, &drops));
+            assert!(!should_eager_fetch(&label, eager_coords, &drops));
+            assert!(!should_eager_fetch(&blob, eager_coords, &drops));
+        }
+    }
+
+    /// Write `zarr.json` for a group at `path` (`""` for the root, else
+    /// `/a/b`).
+    async fn put_group(store: &AsyncMemoryStore, path: &str) {
+        let key = if path.is_empty() {
+            "zarr.json".to_string()
+        } else {
+            format!("{}/zarr.json", path.trim_start_matches('/'))
+        };
+        store
+            .set(
+                &StoreKey::new(&key).expect("valid key"),
+                r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#.into(),
+            )
+            .await
+            .expect("store group");
+    }
+
+    /// A group holding every kind of variable the eager predicate
+    /// distinguishes, each with its one chunk written: a 0-D vlen string,
+    /// a self-named 1-D vlen string coord, a 1-D vlen string data var, and
+    /// two self-named numeric coords.
+    async fn put_mixed_group(store: &Arc<AsyncMemoryStore>, group: &str) {
+        put_group(store, group).await;
+        let strings = [
+            ("mode", &[][..], &[][..]),
+            ("label", &[3][..], &["label"][..]),
+            ("names", &[3][..], &["n"][..]),
+        ];
+        for (name, shape, dims) in strings {
+            let array = Array::new_with_metadata(
+                store.clone(),
+                &format!("{group}/{name}"),
+                array_metadata("string", shape, dims),
+            )
+            .expect("create array");
+            array.async_store_metadata().await.expect("store metadata");
+            let n = usize::try_from(shape.iter().product::<u64>()).expect("fits");
+            let values: Vec<String> = (0..n).map(|i| format!("{name}{i}")).collect();
+            let chunk = vec![0; shape.len()];
+            array
+                .async_store_chunk(&chunk, values)
+                .await
+                .expect("store chunk");
+        }
+        for name in ["x", "y"] {
+            let array = Array::new_with_metadata(
+                store.clone(),
+                &format!("{group}/{name}"),
+                array_metadata("float64", &[3], &[name]),
+            )
+            .expect("create array");
+            array.async_store_metadata().await.expect("store metadata");
+            array
+                .async_store_chunk(&[0], vec![1.0_f64, 2.0, 3.0])
+                .await
+                .expect("store chunk");
+        }
+    }
+
+    /// The vars of `node` that the eager phase filled, by name.
+    fn eager_names(node: &NodeData) -> Vec<&str> {
+        node.vars
+            .iter()
+            .filter(|v| v.eager.is_some())
+            .map(|v| v.name.as_str())
+            .collect()
+    }
+
+    /// Issue #119 (P1, P8): count the store requests the eager phase makes.
+    /// No chunk of a vlen string variable is requested on either
+    /// `eager_coords` setting, except the self-named coord the default
+    /// index build needs; a dropped variable is never requested.
+    #[test]
+    fn eager_phase_requests_no_string_chunk_and_no_dropped_var() {
+        crate::runtime::handle().block_on(async {
+            let memory = Arc::new(AsyncMemoryStore::new());
+            put_mixed_group(&memory, "").await;
+            let store = Arc::new(PerformanceMetricsStorageAdapter::new(memory));
+            let walk_store: AsyncReadableListableStorage = store.clone();
+            let semaphore = Arc::new(Semaphore::new(4));
+            let drop_y: BTreeSet<String> = ["y".to_string()].into();
+            for (eager_coords, drops, expected) in [
+                (true, no_drops(), vec!["label", "x", "y"]),
+                (true, drop_y.clone(), vec!["label", "x"]),
+                (false, no_drops(), vec![]),
+                (false, drop_y, vec![]),
+            ] {
+                let mut nodes = walk_via_zarrs(&walk_store, "/", &semaphore, true, None)
+                    .await
+                    .expect("walk");
+                store.reset();
+                eager_phase(&semaphore, &mut nodes, eager_coords, &drops, None)
+                    .await
+                    .expect("eager phase");
+                let mut fetched = eager_names(&nodes[0]);
+                fetched.sort_unstable();
+                let case = format!("eager_coords={eager_coords} drops={drops:?}");
+                assert_eq!(fetched, expected, "{case}");
+                // One request per fetched variable (each is one chunk), so
+                // nothing else, no string scalar or data var, is requested.
+                assert_eq!(store.reads(), expected.len(), "{case}");
+            }
+        });
+    }
+
+    /// Issue #119 (P8): with a glob, the eager phase reads nothing in a
+    /// group the Python post-filter drops, including the groups the walk's
+    /// conservative prune keeps (a relative pattern prunes nothing).
+    #[test]
+    fn eager_phase_skips_groups_the_glob_filter_drops() {
+        crate::runtime::handle().block_on(async {
+            let memory = Arc::new(AsyncMemoryStore::new());
+            put_group(&memory, "").await;
+            for group in ["/A", "/A/sweep_0", "/A/sweep_1", "/B"] {
+                put_mixed_group(&memory, group).await;
+            }
+            for pattern in ["/*/sweep_0", "*/sweep_0", "/?/sweep_[0]"] {
+                let glob = GlobPredicate::parse(pattern);
+                let nodes = walk_recursive(
+                    WalkSource::Vanilla(memory.clone()),
+                    "/",
+                    None,
+                    true,
+                    Some(&glob),
+                    true,
+                    &no_drops(),
+                )
+                .await
+                .expect("walk");
+                for node in &nodes {
+                    let mut fetched = eager_names(node);
+                    fetched.sort_unstable();
+                    if ["/A", "/A/sweep_0"].contains(&node.path.as_str()) {
+                        assert_eq!(fetched, ["label", "x", "y"], "{pattern} {}", node.path);
+                    } else {
+                        assert_eq!(fetched, [] as [&str; 0], "{pattern} {}", node.path);
+                    }
+                }
+            }
+        });
     }
 
     #[test]

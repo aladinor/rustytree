@@ -1,16 +1,22 @@
 """Phase C eager-fetch correctness.
 
 The Rust walk's Phase C (`src/walk.rs::should_eager_fetch`) picks the
-vars that xarray's per-node CF decoders and Index construction read
-anyway and pre-fetches their full contents in parallel during the
-open. The Python entrypoint uses the resident numpy data directly so
-those reads don't go through our lazy backend. Pre-fetched today,
-within the element caps:
+vars that xarray's Index construction reads anyway and pre-fetches their
+full contents in parallel during the open. The Python entrypoint uses
+the resident numpy data directly so those reads don't go through our
+lazy backend. Pre-fetched today, within the element caps, and only while
+`eager_coords` is true (`lazy_indexes=True` sets it false):
 
   - 1-D self-named numeric coords (`var.dims == [var.name]`), up to
-    1 M elements. `eager_coords=False` leaves them lazy.
-  - `object`-dtype (vlen `string`) scalars and self-named coords, up
-    to 4096 elements, on either `eager_coords` setting.
+    1 M elements.
+  - 1-D self-named vlen `string` coords, up to 4096 elements and 8 MiB.
+
+No other vlen `string` var (a scalar or a data var) is pre-fetched on
+either setting (issue #119): it is declared `StringDType`, as with
+`engine="zarr"`, so xarray's open-time check for cftime dates, which
+samples `object`-dtype variables only, never reads it. A var named in
+`drop_variables` is never pre-fetched, and neither is anything in a group
+the `group_filter` post-filter drops.
 
 CF time-likes (`units` containing `" since "`) stay lazy: their
 datetime dtype is inferred from metadata alone
@@ -29,15 +35,16 @@ These tests exercise the predicate boundaries:
     through `RustyBackendArray._raw_indexing_method` for the
     self-named coord (pre-fetched) or the time var (its dtype comes
     from metadata).
-  - `eager_coords=False` drops `"data"` only from numeric self-named
-    coords, on both walkers: `object`-dtype scalars and coords keep
-    it, fixed-width (`<U`) coords carry it on neither setting, and a
-    lazy coord still reads the right values through its handle.
+  - `eager_coords=False` drops `"data"` from every self-named coord, on
+    both walkers; vlen `string` scalars and fixed-width (`<U`) coords
+    carry it on neither setting, and a lazy coord still reads the right
+    values through its handle.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import icechunk
 import numpy as np
@@ -189,8 +196,8 @@ def test_engine_rustytree_does_not_trigger_reads_for_eager_vars(
 
 
 def _write_object_scalar_layout(root: zarr.Group) -> None:
-    """A self-named numeric coord `x` beside a 0-D `object`-dtype scalar
-    `mode` (vlen `string`, the `sweep_mode` shape)."""
+    """A self-named numeric coord `x` beside a 0-D vlen `string` scalar
+    `mode`."""
     root.create_array("x", shape=(4,), dtype="float64", dimension_names=("x",))[:] = np.arange(4.0)
     root.create_array("mode", shape=(), dtype="string")[()] = "azimuth_surveillance"
 
@@ -263,11 +270,11 @@ def _write_mixed_layout(root: zarr.Group) -> None:
     dbz[:] = 0.0
 
 
-# Vars that carry `"data"` per group, pinned to the behaviour before #101:
-# numeric and vlen-string self-named coords plus the vlen-string scalar.
-# Fixed-width `<U` coords, plain data vars and numeric scalars stay lazy.
-_EAGER_BY_DEFAULT = {"/": {"x", "mode"}, "/sweep_0": {"azimuth", "range", "label"}}
-_EAGER_WITHOUT_COORDS = {"/": {"mode"}, "/sweep_0": {"label"}}
+# Vars that carry `"data"` per group: numeric and vlen-string self-named
+# coords, by default only. The vlen-string scalar (issue #119), fixed-width
+# `<U` coords, plain data vars and numeric scalars stay lazy.
+_EAGER_BY_DEFAULT = {"/": {"x"}, "/sweep_0": {"azimuth", "range", "label"}}
+_EAGER_WITHOUT_COORDS: dict[str, set[str]] = {"/": set(), "/sweep_0": set()}
 
 
 @pytest.mark.parametrize("walker", ["zarr", "icechunk"])
@@ -284,8 +291,8 @@ def test_eager_coords_data_keys_per_group(
     tmp_path: Path, walker: str, kwargs: dict[str, bool], expected: dict[str, set[str]]
 ) -> None:
     """The default and `eager_coords=True` keep the pinned set of
-    eager-fetched vars in every group; `False` drops only the numeric
-    self-named coords. Checked on both walkers."""
+    eager-fetched vars in every group; `False` drops every self-named
+    coord. Checked on both walkers."""
     if walker == "zarr":
         path = tmp_path / "mixed.zarr"
         _write_mixed_layout(zarr.create_group(store=str(path), zarr_format=3))
@@ -302,16 +309,18 @@ def test_eager_coords_data_keys_per_group(
 
 
 @pytest.mark.parametrize("fixture", ["object_scalar_zarr_store", "object_scalar_icechunk_repo"])
-def test_eager_coords_false_still_fetches_object_scalar(
+def test_vlen_string_scalar_is_never_prefetched(
     fixture: str, request: pytest.FixtureRequest
 ) -> None:
-    """`object`-dtype scalars stay eager under `eager_coords=False` on both
-    walkers, because xarray's CF decode samples them at open anyway."""
+    """A vlen `string` scalar is pre-fetched on neither `eager_coords`
+    setting, on both walkers (issue #119): it is declared `StringDType`, so
+    xarray's CF decode does not sample it at open."""
     path = request.getfixturevalue(fixture)
-    by_name = vars_by_name(open_datatree(str(path), eager_coords=False))
-    assert "data" in by_name["mode"], "object-dtype scalar must still be pre-fetched"
-    assert str(np.asarray(by_name["mode"]["data"]).item()) == "azimuth_surveillance"
-    assert "data" not in by_name["x"], "numeric coord must stay lazy"
+    for eager_coords in (True, False):
+        by_name = vars_by_name(open_datatree(str(path), eager_coords=eager_coords))
+        assert "data" not in by_name["mode"], "vlen string scalar must stay lazy"
+        assert by_name["mode"]["handle"].dtype == "T"
+        assert ("data" in by_name["x"]) is eager_coords
 
 
 def test_eager_coords_false_icechunk_walker(multilevel_icechunk_repo: Path) -> None:
@@ -331,3 +340,176 @@ def test_eager_coords_false_lazy_read_returns_values(time_zarr_store: Path) -> N
     out = var["handle"].read_subset([(0, 4)])
     np.testing.assert_array_equal(out, np.array([0.0, 1.0, 2.0, 3.0]))
     np.testing.assert_array_equal(var["handle"].read_subset([(1, 3)]), np.array([1.0, 2.0]))
+
+
+# --------------------------------------------------------------------------
+# issue #119 (P8): nothing the result drops is pre-fetched
+# --------------------------------------------------------------------------
+
+
+def _prefetched(tree: dict) -> dict[str, set[str]]:
+    """The vars that carry `"data"`, per group."""
+    return {path: {v["name"] for v in node["vars"] if "data" in v} for path, node in tree.items()}
+
+
+@pytest.mark.parametrize("walker", ["zarr", "icechunk"])
+@pytest.mark.parametrize(
+    "drop_variables", [["x", "label"], ("label", "x", "absent")], ids=["list", "tuple"]
+)
+def test_dropped_variables_are_not_prefetched(
+    tmp_path: Path, walker: str, drop_variables: list[str] | tuple[str, ...]
+) -> None:
+    """A var named in `drop_variables` is never pre-fetched, in any group, on
+    both walkers; the others are, as without it."""
+    if walker == "zarr":
+        path = tmp_path / "mixed.zarr"
+        _write_mixed_layout(zarr.create_group(store=str(path), zarr_format=3))
+    else:
+        path = tmp_path / "mixed_repo"
+        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+        session = repo.writable_session("main")
+        _write_mixed_layout(zarr.create_group(store=session.store, zarr_format=3))
+        session.commit("init")
+
+    got = _prefetched(open_datatree(str(path), drop_variables=list(drop_variables)))
+    assert got == {"/": set(), "/sweep_0": {"azimuth", "range"}}
+    # Dropped vars are still listed: xarray drops them itself.
+    assert "x" in vars_by_name(open_datatree(str(path), drop_variables=["x"]))
+
+
+# Each case makes its `drop_variables` afresh, so a one-shot iterable is new
+# for every open: a name, collections, None, and one-shot iterables (a
+# generator, `iter(list)`, `map`) naming a var of each group.
+_DROP_CASES: dict[str, tuple[Any, set[str]]] = {
+    # More than one character, so splitting a name into characters fails.
+    "str": (lambda: "temp", {"temp"}),
+    "list": (lambda: ["x", "label"], {"x", "label"}),
+    "set": (lambda: {"label"}, {"label"}),
+    "none": (lambda: None, set()),
+    "generator": (lambda: (n for n in ["temp", "dbz", "label"]), {"temp", "dbz", "label"}),
+    "iter": (lambda: iter(["temp", "dbz"]), {"temp", "dbz"}),
+    "map": (lambda: map(str, ["dbz", "label"]), {"dbz", "label"}),
+}
+
+
+@pytest.mark.parametrize("case", list(_DROP_CASES))
+def test_entrypoint_forwards_drop_variables(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    track_raw_indexing_calls: list[tuple],
+    case: str,
+) -> None:
+    """`open_datatree` and `open_dataset` pass xarray's `drop_variables` (a
+    name or an iterable of names, one-shot ones included) to the walk and to
+    xarray, so a dropped var is never fetched, at open or by the walk, in any
+    group, and the result equals `engine="zarr"`."""
+    import rustytree._rustytree as rust
+
+    make, dropped = _DROP_CASES[case]
+    path = tmp_path / "mixed.zarr"
+    _write_mixed_layout(zarr.create_group(store=str(path), zarr_format=3))
+    walks: list[dict] = []
+    original = rust.open_datatree
+
+    def recording(*args: Any, **kwargs: Any) -> dict:
+        tree = original(*args, **kwargs)
+        walks.append(tree)
+        return tree
+
+    monkeypatch.setattr(rust, "open_datatree", recording)
+
+    rst = xr.open_datatree(str(path), engine="rustytree", drop_variables=make())
+    rst_groups = {
+        group: xr.open_dataset(str(path), engine="rustytree", group=group, drop_variables=make())
+        for group in ("/", "sweep_0")
+    }
+    assert len(walks) == 3
+    for tree in walks:
+        for path_, names in _prefetched(tree).items():
+            assert not names & dropped, path_
+    assert {"azimuth", "range"} <= _prefetched(walks[0])["/sweep_0"]
+    assert ("label" in _prefetched(walks[2])["/sweep_0"]) is ("label" not in dropped)
+    # The only lazy reads at open are of the fixed-width `lab` coord, which the
+    # walk never pre-fetches; no dropped var is read.
+    assert {dtype.kind for _, dtype in track_raw_indexing_calls} == {"U"}
+
+    # `engine="zarr"` reads a one-shot iterable in its first group and drops
+    # nothing in the others (xarray 2026.9), so the tree is compared with its
+    # open of the same names as a list, which drops them in every group.
+    names = make()
+    names = names if names is None or isinstance(names, str) else list(names)
+    ref = xr.open_datatree(path, engine="zarr", consolidated=False, drop_variables=names)
+    xr.testing.assert_identical(rst, ref)
+    for node in rst.subtree:
+        assert not set(node.to_dataset(inherit=False).variables) & dropped, node.path
+    for group, ds in rst_groups.items():
+        ref_ds = xr.open_dataset(
+            path, engine="zarr", consolidated=False, group=group, drop_variables=make()
+        )
+        xr.testing.assert_identical(ds, ref_ds)
+        assert not set(ds.variables) & dropped, group
+
+
+def _write_glob_layout(root: zarr.Group) -> None:
+    """A self-named float64 coord `x` in every group but the root.
+
+    Layout::
+
+        /A, /A/sweep_0, /A/sweep_1, /B     x (x=3) float64 coord
+    """
+    for group in ("A", "A/sweep_0", "A/sweep_1", "B"):
+        grp = root.require_group(group)
+        grp.create_array("x", shape=(3,), dtype="float64", dimension_names=("x",))[:] = [1, 2, 3]
+
+
+@pytest.mark.parametrize("walker", ["zarr", "icechunk"])
+@pytest.mark.parametrize(
+    "pattern",
+    ["/*/sweep_0", "*/sweep_0", "/?/sweep_[0]", "sweep_0", "/A/./sweep_0", "./A/sweep_0"],
+)
+def test_groups_the_filter_drops_are_not_prefetched(
+    tmp_path: Path, walker: str, pattern: str
+) -> None:
+    """With `group_filter`, the walk pre-fetches only in the groups
+    `_filter_by_glob` keeps (the matches and their ancestors), though its
+    conservative prune walks more of them (all of them for a relative
+    pattern or one with `?` or `[`)."""
+    from rustytree.backend import _filter_by_glob
+
+    if walker == "zarr":
+        path = tmp_path / "glob.zarr"
+        _write_glob_layout(zarr.create_group(store=str(path), zarr_format=3))
+    else:
+        path = tmp_path / "glob_repo"
+        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+        session = repo.writable_session("main")
+        _write_glob_layout(zarr.create_group(store=session.store, zarr_format=3))
+        session.commit("init")
+
+    tree = open_datatree(str(path), glob=pattern)
+    kept = set(_filter_by_glob(tree, pattern))
+    assert kept == {"/", "/A", "/A/sweep_0"}
+    got = {p for p, names in _prefetched(tree).items() if names}
+    assert got == {"/A", "/A/sweep_0"}
+
+
+@pytest.mark.parametrize("pattern", ["//A/sweep_0", "//*/*"])
+def test_double_slash_pattern_fetches_nothing(tmp_path: Path, pattern: str) -> None:
+    """A pattern starting with exactly `//` keeps no group (POSIX keeps `//`
+    as an anchor of its own), so the walk pre-fetches nothing."""
+    from rustytree.backend import _filter_by_glob
+
+    path = tmp_path / "glob.zarr"
+    _write_glob_layout(zarr.create_group(store=str(path), zarr_format=3))
+    tree = open_datatree(str(path), glob=pattern)
+    assert _filter_by_glob(tree, pattern) == {}
+    assert {p for p, names in _prefetched(tree).items() if names} == set()
+
+
+def test_literal_group_walks_only_its_subtree(tmp_path: Path) -> None:
+    """A literal `group=` walks only that group's subtree, so a group outside
+    it is never pre-fetched (nor listed)."""
+    path = tmp_path / "glob.zarr"
+    _write_glob_layout(zarr.create_group(store=str(path), zarr_format=3))
+    tree = open_datatree(str(path), group="/A")
+    assert set(tree) == {"/A", "/A/sweep_0", "/A/sweep_1"}
