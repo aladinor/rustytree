@@ -20,9 +20,10 @@ reads the coordinate at the selection and indexes it in memory, as a default
 open does. A key that selects nothing reads nothing, whatever its kind,
 except a dask array of unknown (NaN) length, whose emptiness is known only by
 computing it. A coordinate whose values are
-in memory at open (a vlen string coordinate small enough for the walk's
-pre-fetch, which runs on either setting) is never read again: its
-`LazyIndex` builds from those values.
+already in memory when the index is attached is never read again: its
+`LazyIndex` builds from those values. (No coordinate is in memory after a
+lazy open: the walk pre-fetches nothing with ``lazy_indexes=True``, vlen
+string coordinates included.)
 
 A coordinate inherited through a DataTree shares one `LazyIndex`, so a
 parent's coordinate is read once for all its children. On a tree open, only a
@@ -144,11 +145,12 @@ __all__ = ["LazyIndex", "attach_lazy_indexes", "to_pandas_indexes"]
 def _read_dtype(var: Variable) -> np.dtype:
     """The dtype a read of ``var`` produces, found without reading it.
 
-    That is ``var.dtype`` for every coordinate except an unread vlen string
-    one: `RustyBackendArray` declares ``object`` for it but reads
-    `numpy.dtypes.StringDType`, the dtype ``engine="zarr"`` and a default
-    open without ``chunks`` report for it. The backend array is
-    reached through the `LazilyIndexedArray` layers around it, which never
+    `RustyBackendArray` declares the dtype its read gives for every dtype
+    (a vlen string coordinate is declared and read as
+    `numpy.dtypes.StringDType`, as with ``engine="zarr"``), so this is
+    ``var.dtype``; the backend array's read dtype is looked up so that a
+    declared dtype that differs from it is never reported. The backend array
+    is reached through the `LazilyIndexedArray` layers around it, which never
     change the dtype; any other wrapper (a CF decoder) sets its own dtype, so
     ``var.dtype`` is kept.
 
@@ -856,10 +858,9 @@ class LazyIndex(Index):
         """Whether the real index has been built.
 
         Building it reads the coordinate unless its labels are in memory
-        already: read before, or in memory from the open, as a vlen string
-        coordinate the walk pre-fetched is. Such a coordinate reports False
-        until an operation builds the index, while its variable is in memory
-        and its repr shows the values.
+        already: read before, or in memory when the index was attached. Such
+        a coordinate reports False until an operation builds the index,
+        while its variable is in memory and its repr shows the values.
         """
         return self._real is not None
 
@@ -1061,8 +1062,7 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     ----------
     ds : Dataset
         A Dataset fresh from the backend, its dimension coordinates still
-        lazy, or in memory where the walk pre-fetched them (vlen strings
-        within its size limit).
+        lazy (a lazy open pre-fetches none of them), or in memory.
 
     Returns
     -------
@@ -1081,12 +1081,11 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     # `PandasIndexingAdapter`, so xarray itself keeps it immutable and
     # unchunked. xarray's backend post-processing adds its in-memory cache
     # only to un-indexed variables; `_LazyLabels` is that cache here, shared
-    # by the Dataset and the index. A coordinate the walk pre-fetched anyway
-    # (a vlen string one within its size limit) is already in memory:
-    # `_LazyLabels` takes it as read, so no lazy selection path is ever taken
-    # for it. The adapter gets the dtype the read produces, not the declared
-    # one (`_read_dtype`), so the coordinate reports, before its read, the
-    # dtype of `engine="zarr"` and of a default open without chunks, and is
+    # by the Dataset and the index. A coordinate already in memory is taken
+    # as read by `_LazyLabels`, so no lazy selection path is ever taken for
+    # it. The adapter gets the dtype the read produces (`_read_dtype`), so
+    # the coordinate reports, before its read, the dtype of `engine="zarr"`
+    # and of a default open, and is
     # told whether the read is predicted to give cftime dates
     # (`_reads_cftime`), so an empty selection taken before the read is a
     # `CFTimeIndex`, as after it. Both are predictions from metadata; once

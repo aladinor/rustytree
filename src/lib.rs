@@ -7,7 +7,7 @@
 //! recursive and parallel; each variable carries a `ZarrsArrayHandle`
 //! that defers chunk reads until xarray asks for them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use numpy::PyArray1;
 use pyo3::Bound;
@@ -81,16 +81,20 @@ use crate::url::StoreSpec;
 /// discards. Glob `group=` patterns require `recursive=true`.
 ///
 /// `eager_coords` (default `true`) controls whether the walk pre-fetches
-/// the values of numeric 1-D self-named dimension coordinates (e.g. `x`
-/// with `dims == ["x"]`). With `eager_coords=false` those variables are
-/// left lazy: their var dicts carry no `"data"` key and are read on
-/// demand through their `handle`. `object`-dtype scalars and self-named
-/// `object`-dtype coords (vlen `string`) are still pre-fetched either
-/// way, because xarray's CF decode samples every `object`-dtype variable
-/// at open. Both pre-fetches are capped (1 Mi elements numeric; 4096
-/// elements and 8 MiB for `object`): a variable over its cap stays lazy,
-/// as does a vlen `bytes` variable. Fixed-width string coords (`<U`) are
-/// not pre-fetched on either setting.
+/// the values of 1-D self-named dimension coordinates (e.g. `x` with
+/// `dims == ["x"]`), numeric and vlen `string` (declared `StringDType`).
+/// With `eager_coords=false` those variables are left lazy: their var
+/// dicts carry no `"data"` key and are read on demand through their
+/// `handle`. No other vlen `string` variable is pre-fetched on either
+/// setting. The pre-fetch is capped (1 Mi elements numeric; 4096 elements
+/// and 8 MiB for vlen `string`): a variable over its cap stays lazy, as
+/// does a vlen `bytes` variable. Fixed-width string coords (`<U`) are not
+/// pre-fetched on either setting.
+///
+/// `drop_variables` (default none) names variables the walk never
+/// pre-fetches, in any group: the Python entrypoint passes xarray's
+/// `drop_variables`, so a variable xarray drops is never fetched. They
+/// are still listed in the result, as xarray drops them itself.
 ///
 /// Warning: with `eager_coords=false`, a caller that lets xarray build
 /// its default indexes triggers one serial read per coordinate (measured
@@ -109,7 +113,7 @@ use crate::url::StoreSpec;
 /// }
 /// ```
 #[pyfunction]
-#[pyo3(signature = (source, *, group = None, branch = None, storage_options = None, max_concurrency = None, recursive = None, glob = None, eager_coords = None))]
+#[pyo3(signature = (source, *, group = None, branch = None, storage_options = None, max_concurrency = None, recursive = None, glob = None, eager_coords = None, drop_variables = None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "PyO3 kwargs surface; bundling would change the user-facing signature."
@@ -124,11 +128,13 @@ fn open_datatree<'py>(
     recursive: Option<bool>,
     glob: Option<&str>,
     eager_coords: Option<bool>,
+    drop_variables: Option<Vec<String>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let group_path = group.unwrap_or("/").to_string();
     let max_concurrency_val = max_concurrency;
     let recursive_val = recursive.unwrap_or(true);
     let eager_coords_val = eager_coords.unwrap_or(true);
+    let drop_variables: BTreeSet<String> = drop_variables.unwrap_or_default().into_iter().collect();
     let glob_predicate = glob.map(crate::glob::GlobPredicate::parse);
 
     // Branch on input type: `bytes` = icechunk session handoff;
@@ -156,6 +162,7 @@ fn open_datatree<'py>(
                     recursive_val,
                     glob_predicate.as_ref(),
                     eager_coords_val,
+                    &drop_variables,
                 )
                 .await
             })
@@ -196,6 +203,7 @@ fn open_datatree<'py>(
                 recursive_val,
                 glob_predicate.as_ref(),
                 eager_coords_val,
+                &drop_variables,
             )
             .await
         })

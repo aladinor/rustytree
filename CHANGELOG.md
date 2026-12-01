@@ -119,6 +119,29 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- Variable-length string variables (Zarr v3 `string`) are now declared as
+  numpy 2's `StringDType`, with `encoding["dtype"]` set to it, and stay lazy,
+  as with `engine="zarr"` on xarray 2026.9 ([#122], part of #119). They were
+  declared `object` and read at open: the walk pre-fetched string scalars and
+  self-named string coordinates, and when `cftime` was importable xarray's
+  check for cftime dates read the first element of every other one. A default
+  open now returns `StringDType` (not `object`) for them, with values, attrs
+  and dtype equal to `engine="zarr"` on `open_datatree` and `open_dataset`,
+  with and without `lazy_indexes` and `chunks`. No chunk of one is read at
+  open, except a self-named 1-D one on a default open, which its index
+  needs; with `lazy_indexes=True` none is. Fixed-width strings and `bytes`
+  are unchanged.
+- `drop_variables` is applied before the walk's pre-fetch ([#122]): a dropped
+  variable is never fetched. With `group_filter`, the pre-fetch now also skips
+  every group the filter leaves out; the walk's conservative prune kept some
+  of those (all of them for a relative pattern or one with `?` or `[`) and
+  fetched their coordinates for nothing. A literal `group=` already walked
+  only its subtree. The private `_rustytree.open_datatree` takes a new
+  keyword-only `drop_variables` (a list of names). A one-shot iterable (a
+  generator, `iter(list)`, `map`) given as `drop_variables` now drops its
+  names in every group of an `open_datatree`, as the same names in a list
+  do; `engine="zarr"` and earlier releases drop them only in the first
+  group, because the iterator is used up by then.
 - The minimum supported xarray is now 2026.9.0, up from 2024.10 ([#100]).
   xarray 2026.9.0 handles an empty fancy index (`isel(n=[])`, all-False
   masks) at `IndexingSupport.BASIC`, so `engine="rustytree"` now matches
@@ -150,6 +173,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- `group_filter` patterns with a `.` segment now match as
+  `PurePosixPath.match` does ([#122]). `group_filter="/a/./b"` returned only
+  `/`, because the walk took `.` as a literal group name and pruned `/a/b`;
+  `.` segments are now dropped, as Python drops them.
 - A positional selection with a step other than 1 on a lazily read variable
   now returns data instead of raising `NotImplementedError` ([#111]). This
   covers `isel(t=slice(None, None, 2))`, `thin` and `ds.v[::2]`, on a default
@@ -1228,3 +1255,4 @@ below.
 [#116]: https://github.com/aladinor/rustytree/pull/116
 [#117]: https://github.com/aladinor/rustytree/pull/117
 [#121]: https://github.com/aladinor/rustytree/pull/121
+[#122]: https://github.com/aladinor/rustytree/pull/122

@@ -81,9 +81,8 @@ timings against `engine="zarr"`) is in
 [`notebooks/klot_demo.ipynb`](notebooks/klot_demo.ipynb).
 
 Pass `lazy_indexes=True` to open without reading the dimension coordinates
-(vlen `object`-dtype string ones of up to 4096 values and 8 MiB are still
-pre-fetched, larger ones and fixed-width `<U` ones are not, and on a tree
-open a child group's own copy of an ancestor's coordinate is read at open):
+(on a tree open a child group's own copy of an ancestor's coordinate is
+still read at open):
 each index then reads its coordinate on first use (see
 [`docs/usage.md`](docs/usage.md#lazy-indexes-lazy_indexestrue) for the
 alignment and `reindex` limitations, read-only coordinates (read-only

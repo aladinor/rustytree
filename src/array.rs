@@ -326,9 +326,9 @@ impl ZarrsArrayHandle {
     }
 
     /// The `NumPy` dtype the read materialises, which `RustyBackendArray` casts
-    /// the returned buffer to. Differs from [`Self::dtype`] only for vlen
-    /// `string` (declared `object`, read as numpy-2 `StringDType`), mirroring
-    /// `engine="zarr"`. See [`zarrs_dtype_read_numpy_str`].
+    /// the returned buffer to. Equal to [`Self::dtype`] for every dtype (vlen
+    /// `string` is declared and read as numpy-2 `StringDType`, as with
+    /// `engine="zarr"`). See [`zarrs_dtype_read_numpy_str`].
     #[getter]
     fn read_dtype(&self) -> String {
         zarrs_dtype_read_numpy_str(self.array.data_type())
@@ -541,15 +541,13 @@ pub(crate) fn reopen_array_handle(py: Python<'_>, state: &[u8]) -> PyResult<Zarr
 ///
 /// Two behaviours worth knowing:
 ///
-/// - `bytes` and variable-length `string` are both declared `object`.
-///   `np.dtype("bytes")` is `|S0` (fixed-width, zero itemsize), so passing the
-///   V3 name through would mislabel a vlen binary array. `string` is declared
-///   `object` *even though the read materialises numpy-2 `StringDType`*
-///   ([`zarrs_dtype_read_numpy_str`]): that mirrors `engine="zarr"`, whose
-///   variable is `object` while its values are `StringDType`. Declaring
-///   `object` up-front is load-bearing — xarray's CF-decode flattens a
-///   `StringDType`-declared variable's *values* to `object`, so declaring
-///   `object` is the only way to keep the values as `StringDType`.
+/// - `bytes` is declared `object`: `np.dtype("bytes")` is `|S0` (fixed-width,
+///   zero itemsize), so passing the V3 name through would mislabel a vlen
+///   binary array.
+/// - variable-length `string` is declared numpy-2 `StringDType` (`"T"`), as
+///   `engine="zarr"` declares it on xarray 2026.9. The Python backend also
+///   sets `encoding["dtype"]` to it, which is what keeps xarray's
+///   `Numpy2StringDTypeCoder` from converting the variable to `object`.
 /// - `fixed_length_utf32` (numpy `<U…`) → `"<U{n}"`, fixed-width unicode with
 ///   `n` = the element capacity in code points — matching what `engine="zarr"`
 ///   materialises for that dtype (declared and read alike).
@@ -557,8 +555,11 @@ pub(crate) fn reopen_array_handle(py: Python<'_>, state: &[u8]) -> PyResult<Zarr
 ///   pass through and make `np.dtype()` raise `TypeError` at open. That loud
 ///   failure is intended.
 pub(crate) fn zarrs_dtype_to_numpy_str(dtype: &DataType) -> String {
-    if dtype.is::<data_type::BytesDataType>() || dtype.is::<data_type::StringDataType>() {
+    if dtype.is::<data_type::BytesDataType>() {
         return "object".to_owned();
+    }
+    if dtype.is::<data_type::StringDataType>() {
+        return "T".to_owned();
     }
     if let Some(utf32) = dtype.downcast_ref::<data_type::FixedLengthUTF32DataType>() {
         return format!("<U{}", utf32.capacity_code_points().get());
@@ -567,16 +568,11 @@ pub(crate) fn zarrs_dtype_to_numpy_str(dtype: &DataType) -> String {
 }
 
 /// The `NumPy` dtype the *read* materialises — what `RustyBackendArray` casts the
-/// returned buffer to. Identical to [`zarrs_dtype_to_numpy_str`] except for
-/// variable-length `string`, which reads back as numpy-2 `StringDType` (`"T"`)
-/// while being *declared* `object`. This declared/read split is exactly how
-/// `engine="zarr"` surfaces vlen strings on numpy≥2 (numpy collapses a 0-D
-/// `StringDType` to `<U` by itself, matching zarr's scalar behaviour). This is
-/// why the package floor is `numpy>=2.0`: `StringDType` did not exist before.
+/// returned buffer to (string-like reads come back from Rust as an `object`
+/// array of `str`). It equals the declared [`zarrs_dtype_to_numpy_str`] for
+/// every dtype; variable-length `string` reads as numpy-2 `StringDType`
+/// (`"T"`), which is why the package floor is `numpy>=2.0`.
 pub(crate) fn zarrs_dtype_read_numpy_str(dtype: &DataType) -> String {
-    if dtype.is::<data_type::StringDataType>() {
-        return "T".to_owned();
-    }
     zarrs_dtype_to_numpy_str(dtype)
 }
 
@@ -722,21 +718,18 @@ mod tests {
             (data_type::complex64(), "complex64"),
             (data_type::complex128(), "complex128"),
             // `np.dtype("bytes")` is `|S0`, so the V3 name must not pass
-            // through; both `bytes` and vlen `string` are *declared* `object`
-            // (`string`'s values still read back as `StringDType` — see
-            // `zarrs_dtype_read_numpy_str`).
+            // through: `bytes` is declared `object`.
             (data_type::bytes(), "object"),
-            (data_type::string(), "object"),
+            // vlen `string` is declared numpy-2 `StringDType`, as
+            // `engine="zarr"` declares it.
+            (data_type::string(), "T"),
             // Readable-name-only fallthrough that numpy does accept.
             (data_type::float16(), "float16"),
         ] {
             assert_eq!(zarrs_dtype_to_numpy_str(&dtype), expected);
+            // Every dtype reads as the dtype it is declared.
+            assert_eq!(zarrs_dtype_read_numpy_str(&dtype), expected);
         }
-        // vlen `string` is *declared* `object` but *read* as numpy-2
-        // `StringDType` ("T"); every other dtype's read name equals its
-        // declared name.
-        assert_eq!(zarrs_dtype_read_numpy_str(&data_type::string()), "T");
-        assert_eq!(zarrs_dtype_read_numpy_str(&data_type::float64()), "float64");
     }
 
     /// The macro's marker→primitive pairings, pinned the same way. A
