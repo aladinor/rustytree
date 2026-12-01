@@ -107,9 +107,27 @@ chunks are not fetched until xarray asks for them (e.g.
 exception: 1-D self-named dim coords are **eagerly** fetched during
 the walk (the eager-fetch step) so xarray's `_maybe_create_default_indexes`
 doesn't fan out N serial chunk reads on open. With `lazy_indexes=True`
-(below) the numeric coordinates skip that step and are not read at open
+(below) the coordinates skip that step and are not read at open
 (except, on a tree open, a child group's own copy of an ancestor's
-coordinate, see below).
+coordinate, see below). A variable named in `drop_variables`, and every
+variable of a group that `group_filter` leaves out, is never fetched. A
+one-shot iterable (a generator, `iter(list)`, `map`) given as
+`drop_variables` drops its names in every group of a tree open, unlike
+`engine="zarr"` and earlier releases, which drop them only in the first
+group. (The walk decides which groups `group_filter` keeps as
+`PurePosixPath.match` does on Python 3.14; Python 3.12 matches a few relative
+patterns differently, for example one with `**` or one whose first segment is
+a character class. There a group that the filter leaves out can still have
+its coordinates fetched, and a group that Python 3.12's filter keeps but the
+walk's matcher does not, for example `/sweep_0` for `**/sweep_0`, is not
+pre-fetched by the walk, so xarray reads its coordinates at open.)
+
+Variable-length string variables (Zarr v3 `string`) are declared as numpy
+2's `StringDType`, with `encoding["dtype"]` set to it, as `engine="zarr"`
+declares them on xarray 2026.9, and they stay lazy: no chunk of one is read
+at open, whether or not `cftime` is installed, except a self-named 1-D one
+on a default open, whose index needs its values. Reads return `StringDType`
+arrays. Earlier releases declared them `object` and read them at open.
 
 ## Lazy indexes (`lazy_indexes=True`)
 
@@ -117,23 +135,10 @@ By default every dimension coordinate is read at open and indexed with a
 `PandasIndex`. On a large tree (hundreds of groups) that is most of the
 open time, although a session usually selects on one or two coordinates.
 `lazy_indexes=True` opens without reading the dimension coordinates (with
-one exception, below). Vlen string (`object`-dtype) dimension coordinates
-(up to 4096 values and 8 MiB) are still pre-fetched during the walk, as on a
-default open, because xarray's CF decode samples every `object`-dtype
-variable at open; they too get a `LazyIndex`, which then builds from the
-values already in memory. Nothing reads them again: every selection of them
-works on those values, their `repr` shows them as on a default open, and
-their `LazyIndex` reports `loaded` as `False` only until an operation builds
-it. A larger vlen string coordinate is not kept and stays lazy like a
-numeric one (one of up to 4096 values but over 8 MiB is fetched by the walk
-and then dropped, on either setting), except that when `cftime` is
-installed xarray's CF decode reads its first value at open (on either
-setting) to check for cftime dates.
-Before and after its read it reports `StringDType`, the dtype its read
-produces although the backend declares `object`, as `engine="zarr"` and a
-default open without `chunks` do (a default `chunks={}` open reports
-`object` for it). Fixed-width (`<U`) string coordinates are not pre-fetched
-on either setting and stay lazy like numeric ones.
+one exception, below), string ones included: a vlen string coordinate stays
+lazy like a numeric one and reports `StringDType` before and after its read,
+as `engine="zarr"` and a default open do, with or without `chunks`.
+Fixed-width (`<U`) string coordinates stay lazy too.
 
 ```python
 import xarray as xr
@@ -612,7 +617,7 @@ RUSTYTREE_TIMING=1 python my_open_script.py
 | --- | --- |
 | `session build` | Looking up the session in rustytree's session cache and, on a miss (or with `RUSTYTREE_NO_SESSION_CACHE` set), building a new one with `Session::from_bytes` (only for an icechunk `Session` or `session.store` input; no network I/O) |
 | `walk (metadata)` | The metadata walk over the groups and arrays being opened; on a new session it includes fetching the snapshot (see [Session cache](#session-cache)) |
-| `eager phase` | The parallel pre-fetch of the small values xarray reads at open (self-named 1-D coordinates and `object`-dtype scalars) |
+| `eager phase` | The parallel pre-fetch of the small values xarray reads at open (self-named 1-D coordinates, unless `lazy_indexes=True`) |
 | `marshal` | Converting the walk result into Python objects |
 
 The variable is read once per process, the first time an open reaches a

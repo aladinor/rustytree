@@ -92,15 +92,15 @@ def two_coord_store(multilevel_zarr_store: Path) -> Path:
 # -- coordinate kinds ------------------------------------------------------------
 #
 # The positional-selection tests run for a float64 coordinate and for every kind
-# of string coordinate: a fixed-width `<U` one, which stays lazy; a small vlen
-# one, which the walk pre-fetches even with `lazy_indexes=True`, so its labels
-# are in memory from the open; and a vlen one too large for that pre-fetch (over
-# 4096 values), which stays lazy and is declared `object` by the backend but read
-# as `StringDType`. The comparison matrix at the end of the file runs every kind,
+# of string coordinate: a fixed-width `<U` one; a small vlen one, which a default
+# open pre-fetches in the walk; and a vlen one too large for that pre-fetch (over
+# 4096 values). With `lazy_indexes=True` none of them is read at open, and both
+# vlen ones are declared and read as `StringDType`, as with `engine="zarr"`. The
+# comparison matrix at the end of the file runs every kind,
 # including CF times in two non-standard calendars, which decode to cftime dates
 # and are skipped where cftime is not installed (`_kind_store`).
 
-# More values than the walk pre-fetches for a vlen string coordinate.
+# More values than a default open pre-fetches for a vlen string coordinate.
 _BIG_VLEN = np.array([f"s{i:04d}" for i in range(5000)], dtype=object)
 
 _KINDS: dict[str, tuple[Any, Any, dict[str, str]]] = {
@@ -371,9 +371,7 @@ def test_isel_slices_labels_without_loading(
     store = _kind_store(tmp_path, kind)
     expected = _open_default(store).to_dataset()
     ds = _open_lazy(store).to_dataset()
-    # Cleared after the open: with cftime installed, xarray's CF decoding reads
-    # the first value of every unread `object` array at open (on either
-    # setting) to check for cftime dates, which the large vlen coordinate is.
+    # Cleared after the open, so only the selection's reads are counted.
     track_raw_indexing_calls.clear()
 
     sliced = ds.isel(x=slice(1, 3))
@@ -483,10 +481,8 @@ def test_stepped_isel_reads_nothing_until_its_labels_are_used(
     assert track_raw_indexing_calls == []
 
     # The first selection used reads the whole coordinate once; that read serves
-    # every other selection, taken before it, and the parent. The walk
-    # pre-fetched the small vlen string coordinate at open, so it is never read
-    # here.
-    reads = 0 if kind == "vlen-str" else 1
+    # every other selection, taken before it, and the parent.
+    reads = 1
     for sub in selections:
         sub.sel(x=sub["x"].values[0])
         sub["x"].values
@@ -518,9 +514,10 @@ def test_thin_and_stepped_tree_isel_match_a_default_open(tmp_path: Path, kind: s
 
 # -- positional selections of each kind, compared with a default open -----------
 #
-# Regression (review round 2): the walk pre-fetches a vlen string coordinate, so
-# its labels are in memory at open, and a selection of it taken before the read
-# raised AttributeError as soon as its labels were used.
+# Regression (review round 2): when the walk pre-fetched a vlen string
+# coordinate on a lazy open, its labels were in memory at open, and a selection
+# of it taken before the read raised AttributeError as soon as its labels were
+# used.
 
 _SELECTIONS = {
     "isel-slice": lambda dt: dt["child"].to_dataset().isel(x=slice(1, 3)),
@@ -573,31 +570,34 @@ def test_positional_selection_matches_a_default_open(
         outcomes[lazy_indexes] = _selection_outcome(obj, other, label)
 
     assert outcomes[True] == outcomes[False]
-    if not (kind == "big-vlen-str" and selection == "getitem-list"):
+    if not (kind in ("vlen-str", "big-vlen-str") and selection == "getitem-list"):
         # There the outer align of the coordinate's own `StringDType` DataArray
         # fills a missing label with NaN, which numpy cannot promote, on both
-        # opens.
+        # opens, as with `engine="zarr"`.
         assert not any(isinstance(item, type) for item in outcomes[False])
 
 
-def test_prefetched_vlen_string_coordinate_is_in_memory_and_says_so(
+def test_vlen_string_coordinate_is_not_read_at_a_lazy_open(
     tmp_path: Path, track_raw_indexing_calls: list[tuple]
 ) -> None:
     store = _kind_store(tmp_path, "vlen-str")
     default = _open_default(store).to_dataset()
+    track_raw_indexing_calls.clear()
     ds = _open_lazy(store).to_dataset()
     index = ds.xindexes["x"]
 
-    # The walk pre-fetched the labels: the coordinate is in memory and shows its
-    # values, as on a default open; the index is built on first use.
-    assert ds.variables["x"]._in_memory
-    assert "'aa' 'b' 'ccc' 'dd'" in repr(ds["x"]) and "'aa' 'b' 'ccc' 'dd'" in repr(default["x"])
+    # Issue #119: the walk no longer pre-fetches a vlen string coordinate on a
+    # lazy open, so it is unread, like a numeric one, and reports the
+    # `StringDType` of a default open; the index reads it on first use.
+    assert not ds.variables["x"]._in_memory
+    assert ds["x"].dtype == default["x"].dtype == np.dtypes.StringDType()
     assert not index.loaded
     assert "not loaded" in repr(index)
-
-    ds.sel(x="b")
-    assert index.loaded
     assert track_raw_indexing_calls == []
+
+    assert ds.sel(x="b")["x"].item() == default.sel(x="b")["x"].item() == "b"
+    assert index.loaded
+    assert len(track_raw_indexing_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -1129,9 +1129,8 @@ def test_selection_taken_before_the_read_shares_the_coordinates_one_read(
 
     users = [sub, ds] if order == "selection-first" else [ds, sub]
     got = {id(obj): use(obj) for obj in users}
-    # The walk pre-fetched the small vlen string coordinate at open. An empty
-    # selection used first has no labels to read.
-    reads = 0 if kind == "vlen-str" else 1
+    # An empty selection used first has no labels to read.
+    reads = 1
     assert len(_reads(track_raw_indexing_calls, shape)) == reads
     _take(ds, key)["x"].values
     sub.load()
@@ -2084,10 +2083,9 @@ def test_coordinate_dtype_matches_a_default_open(
 def test_large_vlen_string_coordinate_dtype_matches_engine_zarr(
     tmp_path: Path, chunks: dict | None
 ) -> None:
-    # Too large for the walk's pre-fetch, so it stays lazy: declared `object`
-    # by the backend, read as `StringDType`. A default `chunks={}` open reports
-    # `object` here, unlike `engine="zarr"` and its own unchunked open, so the
-    # lazy open is compared with `engine="zarr"`.
+    # Too large for a default open's pre-fetch, and not pre-fetched on a lazy
+    # open at all: declared and read as `StringDType`, with and without
+    # `chunks`, as with `engine="zarr"`.
     store = _kind_store(tmp_path, "big-vlen-str")
 
     def dtypes(ds: xr.Dataset) -> tuple[str, ...]:

@@ -18,12 +18,12 @@ from xarray.core import indexing
 
 
 def cast_to_read_dtype(arr: np.ndarray, read_dtype: np.dtype) -> np.ndarray:
-    """Cast `arr` to the dtype its read actually materialises, if it doesn't
-    already match. A no-op (`astype(..., copy=False)` skips the copy when the
-    dtype already matches) for every dtype except vlen `string` (declared
-    `object`, read as `StringDType`) — see `RustyBackendArray.__init__`.
-    Shared by the lazy read path below and the eager path in `backend.py`,
-    which both need the same declared-dtype/read-dtype reconciliation.
+    """Cast `arr` to the dtype its read materialises, if it doesn't already
+    match. A no-op (`astype(..., copy=False)` skips the copy when the dtype
+    already matches) for every numeric dtype; string-like reads come back
+    from Rust as an `object` array of `str` and are cast here to
+    `StringDType` (vlen `string`) or `<U…` (`fixed_length_utf32`). Shared by
+    the lazy read path below and the eager path in `backend.py`.
     """
     return arr.astype(read_dtype, copy=False)
 
@@ -46,11 +46,10 @@ class RustyBackendArray(BackendArray):
         self._handle = handle
         self.shape = tuple(handle.shape)
         # `dtype` is what the Variable declares; `_read_dtype` is what the read
-        # materialises. They differ only for variable-length `string`: declared
-        # `object`, read as numpy-2 `StringDType` — mirroring `engine="zarr"`,
-        # whose vlen-string variable is `object` while its values are
-        # `StringDType`. Declaring `object` is load-bearing: xarray's CF-decode
-        # flattens a `StringDType`-declared variable's values to `object`.
+        # materialises, the same dtype for every array. Variable-length `string`
+        # is declared and read as numpy-2 `StringDType`, as `engine="zarr"`
+        # declares it; `backend.py` sets `encoding["dtype"]` to it so xarray's
+        # CF decoding keeps it instead of converting it to `object`.
         self.dtype = np.dtype(handle.dtype)
         self._read_dtype = np.dtype(handle.read_dtype)
 
