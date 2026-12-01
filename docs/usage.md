@@ -629,6 +629,99 @@ open also opens each ancestor group (unless `include_ancestor_coords=False`),
 and each of those prints its own spans. `benchmarks/open_store.py` times repeated opens of a
 store on S3; see `benchmarks/README.md`.
 
+### Logging Icechunk requests (`RUSTYTREE_LOG`)
+
+rustytree links its own copy of Icechunk, so the requests it makes do not
+appear in the Icechunk Python package's `ICECHUNK_LOG` output. Set
+`RUSTYTREE_LOG` to have rustytree print Icechunk's events to stderr:
+
+```bash
+RUSTYTREE_LOG=icechunk=debug python my_open_script.py
+```
+
+`icechunk=debug` shows the repository file, snapshot and manifest fetches.
+Chunk fetches are logged at TRACE, so seeing them needs `icechunk=trace`.
+
+When `RUSTYTREE_LOG` is unset or empty, `ICECHUNK_LOG` is used instead, so
+`ICECHUNK_LOG=icechunk=debug` alone shows the requests of both packages. To
+keep `ICECHUNK_LOG` for the Icechunk Python package but silence rustytree,
+set `RUSTYTREE_LOG=off`. The rules below govern rustytree's output only: the
+Icechunk Python package reads `ICECHUNK_LOG` through its own filter, which
+applies a bare level to every crate, so on the usual `session.store` path
+`ICECHUNK_LOG=debug` or `ICECHUNK_LOG=trace` makes that package print AWS
+SDK lines, including the session token and custom header values. When the
+output may be shared, prefer `RUSTYTREE_LOG`, or `ICECHUNK_LOG=icechunk=<level>`.
+
+**Accepted values.** The value is a comma-separated list of entries; each
+entry is trimmed, and an empty entry (a trailing or doubled comma) is
+skipped. Every other entry must be one of:
+
+- a level: `off`, `error`, `warn`, `info`, `debug` or `trace`, in any case.
+  At most one per value (`debug,trace` is invalid).
+- `target=level`, where `level` is one of those words and `target` is a Rust
+  path: one or more identifiers (letters, digits and `_`, not starting with a
+  digit) joined by `::`, such as `icechunk`, `icechunk::asset_manager` or
+  `aws_sigv4`. Each target at most once per value.
+
+Anything else makes the whole value invalid: an empty target (`=trace`), a
+word that is not a level (a misspelled level such as `debgu`, a bare target
+such as `icechunk`, or a number), whitespace inside an entry
+(`icechunk =debug`), more than one `=`, or the span and field directives of
+`tracing-subscriber`'s `EnvFilter` (`[`, `]`, `{`, `}`). An invalid value
+prints one line naming the variable and the reason to stderr, and logging
+stays off; the open still succeeds. Icechunk's documented forms
+(`icechunk=info`, `trace`, `icechunk=trace`,
+`debug,icechunk=trace,rustls=info,h2=info,hyper=info`) are all valid.
+
+**Which crates are logged.** A target applies to its own events and to
+those of its `::` sub-paths, never to a crate whose name merely starts with
+it: `aws=trace` enables a crate named `aws` only, not `aws_sigv4`, and
+`aws_smithy_runtime=debug` does not enable `aws_smithy_runtime_api`. Two
+names are special:
+
+- `icechunk` stands for the Icechunk family: `icechunk` and every crate
+  whose name starts with `icechunk_` (`icechunk_s3`, `icechunk_storage`, ...).
+- `rustytree` is an alias for rustytree's own target, `_rustytree` (the name
+  the compiled library is built under).
+
+A bare level applies only to those two: `RUSTYTREE_LOG=trace` means
+`icechunk=trace,rustytree=trace` and nothing else, and the same holds for a
+bare level in `ICECHUNK_LOG` as far as rustytree's output goes. The Icechunk
+Python package applies a bare `ICECHUNK_LOG` level to every crate, so its
+own lines can include the session token and custom header values; prefer
+`RUSTYTREE_LOG`, or `ICECHUNK_LOG=icechunk=<level>`, when the output may be
+shared. A level written for one of them by name wins
+over the bare level (`debug,icechunk=trace` logs Icechunk at `trace`). When
+several entries apply to an event, the one with the longest target decides,
+so `trace,icechunk::asset_manager=info` or `icechunk=debug,icechunk_s3=off`
+narrow one part of Icechunk. Any other crate is logged only when the value
+names it, for example `aws_config=debug` or `hyper_util=debug`; rustytree
+then prints whatever that crate emits. Name such a crate only on purpose:
+the AWS SDK and HTTP crates can print credentials, such as the session token
+in a signed request (`aws_sigv4` at `trace`), an ECS/EKS container
+authorization token (`aws_config` at `warn`), or the values of custom
+headers passed with
+`icechunk.s3_storage(headers=..., read_headers=..., write_headers=...)`,
+which appear in the span context of their events. Do not share such output.
+
+To diagnose a slow or stalled request on S3, name the crates that report
+attempts, retries and connections next to Icechunk's own events:
+
+```bash
+# Prints AWS SDK and connection-pool lines too; they include request details
+# such as the access key id, and can include credentials. Do not share.
+RUSTYTREE_LOG=icechunk=trace,aws_smithy_runtime=debug,hyper_util=debug python my_open_script.py
+```
+
+The variable is read once per process, when rustytree's compiled extension
+is first loaded (the first open, or the first array unpickled on a dask
+worker); changing it later has no effect. A value that cannot be parsed
+prints one line naming the variable to stderr and leaves logging off; the
+open still succeeds. When neither variable is set (or both are empty),
+nothing is installed and nothing is printed. A log line that cannot be
+written (stderr closed or a broken pipe) is dropped. rustytree adds no
+fields to the lines it prints. `RUSTYTREE_TIMING` is separate and unchanged.
+
 ## Run the test suite
 
 ```bash

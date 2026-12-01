@@ -22,6 +22,7 @@ mod dtype_dispatch;
 mod error;
 mod glob;
 mod icechunk_store;
+mod logging;
 mod node;
 // No direct callers: the `#[typetag::serde]` impls in this module register
 // themselves into `inventory` at link time so icechunk's `Session` deserializer
@@ -390,6 +391,9 @@ fn clear_session_cache() {
 
 #[pymodule(name = "_rustytree")]
 fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Opt-in request logging (`RUSTYTREE_LOG` / `ICECHUNK_LOG`); does nothing
+    // when neither is set and never fails the import.
+    logging::init_from_env();
     m.add_function(wrap_pyfunction!(open_datatree, m)?)?;
     m.add_function(wrap_pyfunction!(clear_session_cache, m)?)?;
     // Pickle reconstructor for `ZarrsArrayHandle.__reduce__` (issue #44). Public

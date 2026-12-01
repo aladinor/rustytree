@@ -99,6 +99,7 @@ rustytree/
 ├── src/                      # Rust sources
 │   ├── lib.rs                # PyO3 module: registers open_datatree
 │   ├── runtime.rs            # Shared tokio multi-thread runtime (OnceLock)
+│   ├── logging.rs            # Opt-in stderr logging of icechunk requests (RUSTYTREE_LOG)
 │   ├── store.rs              # filename_or_obj → AsyncReadableListableStorage
 │   ├── icechunk_store.rs     # icechunk dispatch: unwrap Python Session, Repository::open
 │   ├── url.rs                # Parse `s3://` / path inputs
