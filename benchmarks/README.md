@@ -1,7 +1,8 @@
 # Benchmarks
 
 Standalone scripts for measuring rustytree. They are never run by CI or by
-`pytest`, and they only read.
+`pytest`. They only read, except `synthetic_tree.py`, which writes a local
+store into the directory it is given.
 
 ## `open_store.py`: time an open
 
@@ -54,3 +55,39 @@ connections already open. To make every open cold, set
 `RUSTYTREE_NO_SESSION_CACHE=1`: each open then builds a new session and
 fetches the snapshot again, though the one-off process costs are still paid
 only by the first. Report every open time, and say whether the cache was on.
+
+## `synthetic_tree.py`: a local store shaped like KLOT
+
+Writes a local tree with the layout of `s3://nexrad-arco/KLOT`, for timing the
+Python side of an open without the network: an empty root, top-level groups
+that each hold a CF time `vcp_time` coordinate, scalar numeric and vlen string
+coordinates and a 1-D variable, and under each of them sweep groups with 3-D
+`(vcp_time, azimuth, range)` moments, `azimuth` and `range` dimension
+coordinates and the other sweep variables, with KLOT's attributes (including
+the base64 `_FillValue` wire form). The coordinates are written; the moments
+are left unwritten, so the store stays small (about 11 MB as an Icechunk
+repository and 23 MB as a Zarr directory at 185 groups).
+
+```bash
+# Writes /tmp/synth/tree185.zarr and /tmp/synth/tree185.icechunk (185 groups,
+# as KLOT has: the root, 12 top-level groups and 172 sweeps).
+python benchmarks/synthetic_tree.py --groups 185 --out /tmp/synth
+
+# Time an open, one process per measurement so the first open is cold:
+python -c '
+import time, icechunk, xarray as xr
+repo = icechunk.Repository.open(icechunk.local_filesystem_storage("/tmp/synth/tree185.icechunk"))
+store = repo.readonly_session("main").store
+for i in range(6):
+    t = time.perf_counter()
+    xr.open_datatree(store, engine="rustytree", lazy_indexes=True)
+    print(f"open {i + 1}: {time.perf_counter() - t:.3f} s")
+'
+```
+
+An existing `tree<N>.zarr` or `tree<N>.icechunk` in `--out` is deleted and
+written again.
+
+Options: `--groups` (default 185, at least 3), `--out` (required), `--kind`
+(`zarr`, `icechunk` or `both`, the default), and the sizes `--ntime`
+(default 4), `--nazimuth` (360) and `--nrange` (64).
