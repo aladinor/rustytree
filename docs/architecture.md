@@ -413,8 +413,9 @@ this affects and the way out (`to_pandas_indexes`).
 Glob detection mirrors xarray PR #11302's `_is_glob_pattern`: any of
 `*`, `?`, `[` in `group=` triggers glob handling. Matching uses
 `pathlib.PurePosixPath.match` as the source of truth, with every
-ancestor of a matched path auto-included, because the tree builder
-(`_datatree_from_groups`) needs every parent present.
+ancestor of a matched path auto-included, so that each ancestor keeps its
+own data and attrs and the matched groups inherit its coordinates (a
+missing ancestor would become an empty node).
 
 The Rust `GlobPredicate` (`src/glob.rs`) is a *conservative* prefix
 predicate: it parses absolute `*`-only patterns into per-segment

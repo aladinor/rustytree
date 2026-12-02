@@ -358,8 +358,9 @@ def _filter_by_glob(tree: dict[str, Any], pattern: str) -> dict[str, Any]:
     """Filter ``{path: NodeData}`` by glob, mirroring xarray PR #11302.
 
     Uses ``PurePosixPath.match`` and auto-includes every ancestor of a
-    matched path, because the tree builder (``_datatree_from_groups``) needs
-    every parent present.
+    matched path, so that each ancestor keeps its own data and attrs and the
+    matched groups inherit its coordinates (a missing ancestor would become
+    an empty node).
     """
     matched = {p for p in tree if PurePosixPath(p).match(pattern)}
     keep: set[str] = set(matched)
@@ -424,11 +425,12 @@ def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
         # chained to this one. The Datasets are untouched (each node holds a
         # copy), and nothing has been closed yet.
         return datatree_from_dict_with_io_cleanup(groups)
-    # A node holds a shallow copy of its Dataset, without the closer; closing
-    # the node closes the Dataset, once, as `datatree_from_dict_with_io_cleanup`
-    # arranges it.
+    # A node holds a shallow copy of its Dataset, without the closer, so each
+    # node gets its Dataset's closer, or None, exactly as
+    # `datatree_from_dict_with_io_cleanup` does (private `Dataset._close`, read
+    # there too; `ds.close` would keep the backend Dataset reachable).
     for path, ds in groups.items():
-        nodes[path].set_close(ds.close)
+        nodes[path].set_close(ds._close)
     return nodes[ROOT]
 
 

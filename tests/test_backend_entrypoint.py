@@ -634,9 +634,10 @@ def test_open_dataset_glob_group_treated_as_literal(
     ],
 )
 def test_glob_group_matches(multilevel_zarr_store: Path, pattern: str, expected: list[str]) -> None:
-    """Glob filter result = matched paths + their ancestors so
-    `DataTree.from_dict` sees a well-formed hierarchy. Mirrors xarray
-    PR #11302's semantics."""
+    """Glob filter result = matched paths + their ancestors, so that each
+    ancestor keeps its own data and attrs and the matched groups inherit its
+    coordinates (a missing ancestor would become an empty node). Mirrors
+    xarray PR #11302's semantics."""
     dt = xr.open_datatree(str(multilevel_zarr_store), engine="rustytree", group_filter=pattern)
     assert sorted(n.path for n in dt.subtree) == expected
 
@@ -1203,8 +1204,72 @@ def test_two_misaligned_groups_out_of_pre_order_raise_from_dicts_error() -> None
     assert str(error.value) == str(from_dict_error.value)
     assert "/data-qc/s0" in str(error.value)
     # Raised as `from_dict` raises it, not chained to the first attempt's error.
-    assert type(error.value.__context__) is type(from_dict_error.value.__context__)
+    assert _exception_chain(error.value) == _exception_chain(from_dict_error.value)
     assert sorted(closed) == sorted(paths)
+
+
+def _exception_chain(exc: BaseException | None) -> list[tuple[type, str]]:
+    """``exc`` and every exception it was raised while handling."""
+    chain = []
+    while exc is not None:
+        chain.append((type(exc), str(exc)))
+        exc = exc.__context__
+    return chain
+
+
+def _backend_groups(store: Path, lazy_indexes: bool) -> dict[str, xr.Dataset]:
+    """The backend's unindexed Dataset of each group of ``store``, as
+    `open_datatree` builds them before the tree."""
+    from rustytree import _rustytree
+    from rustytree.backend import _node_to_dataset
+
+    decoding = {
+        "mask_and_scale": True,
+        "decode_times": True,
+        "concat_characters": True,
+        "decode_coords": True,
+        "drop_variables": None,
+        "use_cftime": None,
+        "decode_timedelta": None,
+    }
+    tree = _rustytree.open_datatree(str(store), eager_coords=not lazy_indexes)
+    return {
+        path: _node_to_dataset(node, **decoding, lazy_indexes=lazy_indexes)
+        for path, node in tree.items()
+    }
+
+
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
+def test_node_closers_are_the_helpers(multilevel_zarr_store: Path, lazy_indexes: bool) -> None:
+    """Each node gets its Dataset's closer, or None where the Dataset has none,
+    exactly as `datatree_from_dict_with_io_cleanup` gives them."""
+    from xarray.backends.common import datatree_from_dict_with_io_cleanup
+
+    from rustytree.backend import _datatree_from_groups
+
+    groups = _backend_groups(multilevel_zarr_store, lazy_indexes)
+    built = _datatree_from_groups(groups)
+    expected = datatree_from_dict_with_io_cleanup(groups)
+    closers = {node.path: node._close for node in built.subtree}
+    assert closers == {node.path: node._close for node in expected.subtree}
+    assert closers == {path: ds._close for path, ds in groups.items()}
+
+
+def test_tree_of_closer_less_groups_pickles_after_load(multilevel_zarr_store: Path) -> None:
+    """A node of a Dataset without a closer holds no closer, so it keeps no
+    reference to the unloaded backend Dataset (whose arrays on a local store
+    refuse to be pickled): the loaded tree pickles."""
+    import pickle
+
+    from rustytree.backend import _datatree_from_groups
+
+    groups = _backend_groups(multilevel_zarr_store, lazy_indexes=True)
+    for ds in groups.values():
+        ds.set_close(None)
+    dt = _datatree_from_groups(groups)
+    assert all(node._close is None for node in dt.subtree)
+    loaded = dt.load()
+    xr.testing.assert_identical(pickle.loads(pickle.dumps(loaded)), loaded)
 
 
 def test_open_attaches_each_node_without_copying_it(
