@@ -547,6 +547,10 @@ the icechunk **session** it was opened from and re-opens the store on the worker
 rustytree stores icechunk's own `Session` bytes verbatim and adds **no**
 credential handling of its own.
 
+Lazy arrays of a vanilla local or `s3://` store are not picklable (pickling
+one raises a `ValueError` that says so). A tree whose values are all in
+memory, after `.load()`, pickles from any store, as with `engine="zarr"`.
+
 Two requirements for a remote cluster:
 
 - **Workers must use the `spawn` start-method** (the `dask.distributed` default).
