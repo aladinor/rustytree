@@ -358,7 +358,8 @@ def _filter_by_glob(tree: dict[str, Any], pattern: str) -> dict[str, Any]:
     """Filter ``{path: NodeData}`` by glob, mirroring xarray PR #11302.
 
     Uses ``PurePosixPath.match`` and auto-includes every ancestor of a
-    matched path so ``DataTree.from_dict`` sees a well-formed hierarchy.
+    matched path, because the tree builder (``_datatree_from_groups``) needs
+    every parent present.
     """
     matched = {p for p in tree if PurePosixPath(p).match(pattern)}
     keep: set[str] = set(matched)
@@ -393,7 +394,9 @@ def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
     its ancestors exactly once, as in `from_dict`, and the children keep the
     order of ``groups``. A path whose parent is missing (the walk never
     produces one) falls back to that function, which creates the missing
-    nodes.
+    nodes. So does any failure: with more than one misaligned group, which
+    one an attach error names depends on the attach order, so the error is
+    left to `from_dict` (and the helper closes every Dataset once).
     """
     if ROOT not in groups or any(
         str(PurePosixPath(path).parent) not in groups for path in groups if path != ROOT
@@ -413,10 +416,14 @@ def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
             if parent in children:
                 nodes[parent].children = children[parent]
                 queue.extend(f"{parent.rstrip('/')}/{name}" for name in children[parent])
+        built = True
     except Exception:
-        for ds in groups.values():
-            ds.close()
-        raise
+        built = False
+    if not built:
+        # Outside the `except`, so `from_dict`'s error is raised as it is, not
+        # chained to this one. The Datasets are untouched (each node holds a
+        # copy), and nothing has been closed yet.
+        return datatree_from_dict_with_io_cleanup(groups)
     # A node holds a shallow copy of its Dataset, without the closer; closing
     # the node closes the Dataset, once, as `datatree_from_dict_with_io_cleanup`
     # arranges it.

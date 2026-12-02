@@ -1182,6 +1182,31 @@ def test_misaligned_group_raises_as_from_dict_and_closes_every_group() -> None:
     assert sorted(closed) == sorted(_PATHS)
 
 
+def test_two_misaligned_groups_out_of_pre_order_raise_from_dicts_error() -> None:
+    """With more than one misaligned group, which one the error names depends
+    on the attach order. An Icechunk walk lists groups in byte order, which is
+    not pre-order when a name holds a byte below `/` (`/data-qc` sorts before
+    `/data/s0`). The error is `from_dict`'s own, and every group is closed
+    once."""
+    from rustytree.backend import _datatree_from_groups
+
+    closed: list[str] = []
+    paths = ["/", "/data", "/data-qc", "/data-qc/s0", "/data/s0"]
+    groups = _closing_groups(paths, closed)
+    for path, size in (("/data/s0", 2), ("/data-qc/s0", 4)):  # against the root's 3
+        groups[path] = xr.Dataset({"v": ("x", np.arange(size))})
+        groups[path].set_close(lambda path=path: closed.append(path))
+    with pytest.raises(ValueError) as from_dict_error:
+        xr.DataTree.from_dict(groups)
+    with pytest.raises(type(from_dict_error.value)) as error:
+        _datatree_from_groups(groups)
+    assert str(error.value) == str(from_dict_error.value)
+    assert "/data-qc/s0" in str(error.value)
+    # Raised as `from_dict` raises it, not chained to the first attempt's error.
+    assert type(error.value.__context__) is type(from_dict_error.value.__context__)
+    assert sorted(closed) == sorted(paths)
+
+
 def test_open_attaches_each_node_without_copying_it(
     multilevel_zarr_store: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

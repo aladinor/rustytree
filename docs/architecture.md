@@ -205,7 +205,8 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
 8. _datatree_from_groups(groups)                     → xr.DataTree
      (one node per group, attached to its parent through the
      `children` setter; as `datatree_from_dict_with_io_cleanup`,
-     without its second copy of every node)
+     without its second copy of every node; on any error it rebuilds
+     with that helper, so the error is `from_dict`'s own)
 ```
 
 When the caller passes a literal `group=/foo`, the rust walk
@@ -412,8 +413,8 @@ this affects and the way out (`to_pandas_indexes`).
 Glob detection mirrors xarray PR #11302's `_is_glob_pattern`: any of
 `*`, `?`, `[` in `group=` triggers glob handling. Matching uses
 `pathlib.PurePosixPath.match` as the source of truth, with every
-ancestor of a matched path auto-included so `DataTree.from_dict` sees
-a well-formed hierarchy.
+ancestor of a matched path auto-included, because the tree builder
+(`_datatree_from_groups`) needs every parent present.
 
 The Rust `GlobPredicate` (`src/glob.rs`) is a *conservative* prefix
 predicate: it parses absolute `*`-only patterns into per-segment
