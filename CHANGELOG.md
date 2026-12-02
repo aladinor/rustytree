@@ -205,6 +205,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   kept it (the merged root of a literal `group=` subtree open has none, in
   either mode, as before). rustytree's store closer does nothing, so closing
   a tree behaves as before. Default opens and `open_dataset` are unchanged.
+- `docs/usage.md` (*Lazy indexes*) now recommends passing xarray's
+  `create_default_indexes=False` together with `lazy_indexes=True`
+  ([#127], part of #119). With lazy indexes every dimension coordinate is
+  already indexed, so xarray's default-index pass changes nothing but still
+  rebuilds every group; skipping it gives the same tree. Measured on
+  `s3://nexrad-arco/KLOT`: a repeat open takes 0.40 s instead of 0.54 s. The
+  section also says why not to pass it without `lazy_indexes=True`: no
+  dimension coordinate is indexed, child groups no longer inherit their
+  ancestors' coordinates, and the coordinates are still read at open. No
+  behaviour change.
 - `open_datatree` now builds the tree it hands to xarray with one copy of
   each node ([#126], part of #119). It went through xarray's
   `datatree_from_dict_with_io_cleanup`, whose `DataTree.from_dict` makes
@@ -1309,3 +1319,4 @@ below.
 [#122]: https://github.com/aladinor/rustytree/pull/122
 [#124]: https://github.com/aladinor/rustytree/pull/124
 [#126]: https://github.com/aladinor/rustytree/pull/126
+[#127]: https://github.com/aladinor/rustytree/pull/127
