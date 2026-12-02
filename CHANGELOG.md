@@ -264,6 +264,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   and a whole-array read of an array ragged along a trailing axis takes about
   15 % longer on a local store. Vanilla Zarr stores return the same values as
   before.
+- A loaded tree pickles again on every store and open mode ([#129], part of
+  #119). Each Dataset's closer, which xarray also keeps on every DataTree
+  node, was a method bound to the group's store adapter, so pickling a tree
+  pickled that adapter with all its array handles. Since [#124] every group
+  of a `lazy_indexes=True` open keeps that closer, so
+  `xr.open_datatree(local_store, engine="rustytree", lazy_indexes=True).load()`
+  then `pickle.dumps` raised `ValueError: rustytree: this array is not
+  picklable`, where it used to work. The closer is now a plain module-level
+  function that does nothing, as the old one did (rustytree opens nothing a
+  group would have to release). This also fixes a loaded tree from a default
+  open of a local store, which never pickled, and an Icechunk tree no longer
+  carries every array handle a second time in its pickle (a loaded lazy tree
+  of a three-group store: 5,463 bytes before, 1,919 after). An unloaded tree
+  of a local store still raises the same error, from its lazy arrays.
 
 ### Security
 
@@ -1320,3 +1334,4 @@ below.
 [#124]: https://github.com/aladinor/rustytree/pull/124
 [#126]: https://github.com/aladinor/rustytree/pull/126
 [#127]: https://github.com/aladinor/rustytree/pull/127
+[#129]: https://github.com/aladinor/rustytree/pull/129

@@ -435,11 +435,29 @@ def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
     return nodes[ROOT]
 
 
+def _close_nothing() -> None:
+    """The closer of every Dataset rustytree opens: there is nothing to close.
+
+    A group's arrays are handles to Rust objects that free themselves when
+    the last reference goes, and nothing else is opened per group. A plain
+    module-level function, so that a Dataset or DataTree holding it pickles
+    it by name instead of pickling the store and its array handles.
+    """
+
+
 class _RustyDataStore(AbstractDataStore):
     """Adapt a Rust ``NodeData`` dict to xarray's ``AbstractDataStore`` so
     ``StoreBackendEntrypoint.open_dataset`` can build the per-group Dataset."""
 
     __slots__ = ("_node",)
+
+    # xarray keeps `store.close` as each Dataset's closer (`set_close`), and
+    # every DataTree node built from it, for as long as the tree lives. A
+    # method bound to the store would keep the store's node dict, with its
+    # array handles and pre-fetched values, reachable from a loaded tree and
+    # put them into its pickle; on a local store the handles refuse to be
+    # pickled. As a static method, `store.close` is `_close_nothing` itself.
+    close = staticmethod(_close_nothing)
 
     def __init__(self, node: dict) -> None:
         self._node = node
