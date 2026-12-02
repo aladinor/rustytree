@@ -1264,6 +1264,50 @@ def test_time_dtype_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     assert backend._TIME_DTYPE_CACHE
 
 
+def test_time_dtype_cache_keeps_each_encoding_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One cache, never emptied between calls: the same units decoded with
+    another time unit, data dtype, calendar or `use_cftime` is its own entry
+    and gives xarray's own dtype."""
+    from xarray.coding import times
+
+    from rustytree import backend
+
+    monkeypatch.setattr(backend, "_TIME_DTYPE_CACHE", {})
+    encodings = [
+        ("int64", "standard", None, "ns"),
+        ("int64", "standard", None, "s"),
+        ("float64", "standard", None, "ns"),
+        ("float64", "standard", None, "ms"),
+        ("int64", "proleptic_gregorian", None, "us"),
+        ("int64", "standard", False, "s"),
+    ]
+    expected = [
+        times._decode_cf_datetime_dtype(np.arange(3, dtype=dtype), HOURS, cal, cft, unit)
+        for dtype, cal, cft, unit in encodings
+    ]
+    with backend._metadata_only_datetime_dtype():
+        for _ in range(2):  # the second round is served from the cache
+            got = [
+                times._decode_cf_datetime_dtype(np.arange(3, dtype=dtype), HOURS, cal, cft, unit)
+                for dtype, cal, cft, unit in encodings
+            ]
+            assert got == expected
+    assert len(backend._TIME_DTYPE_CACHE) == len(encodings)
+
+    # The same through opens of one store, against `engine="zarr"`.
+    store = str(_time_store(tmp_path / "t.zarr", {"a": HOURS}))
+    for decode_times in (True, xr.coders.CFDatetimeCoder(time_unit="s")):
+        dt = xr.open_datatree(
+            store, engine="rustytree", lazy_indexes=True, decode_times=decode_times
+        )
+        zarr_dt = xr.open_datatree(
+            store, engine="zarr", consolidated=False, decode_times=decode_times
+        )
+        assert dt["a"]["t"].dtype == zarr_dt["a"]["t"].dtype
+
+
 # ---- KTWX smoke (network-free) ----
 
 
