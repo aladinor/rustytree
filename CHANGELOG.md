@@ -116,6 +116,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `AttributeError`, and `Dataset.identical` is `False` against a default
   open; `rustytree.to_pandas_indexes` converts back. The default
   (`lazy_indexes=False`) is unchanged.
+- `benchmarks/synthetic_tree.py`, a script that writes a local store with the
+  layout of `s3://nexrad-arco/KLOT` (a Zarr v3 directory, an Icechunk
+  repository, or both; 185 groups by default) for timing the Python side of
+  an open without the network ([#124]). See `benchmarks/README.md`. It is not
+  run by CI or `pytest`.
 
 ### Changed
 
@@ -184,6 +189,22 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   step, the same chunks are fetched as before. `ZarrsArrayHandle.read_subset`
   takes an optional `steps` argument, one positive step per dimension; a
   call without it reads exactly as before.
+- With `lazy_indexes=True`, `open_datatree` now builds each group's Dataset
+  with its `LazyIndex` objects already in place ([#124], part of #119). It
+  used to build the Dataset through xarray's `StoreBackendEntrypoint` and
+  then attach the indexes with `Dataset.assign_coords`, which copies and
+  merges the whole Dataset once per group. The lazy path now repeats that
+  entrypoint's steps (`decode_cf_variables`, the data/coordinate split, the
+  `Dataset` constructor, the closer and the encoding) and gives the indexes
+  to the constructor. Measured on a local 185-group store shaped like
+  `s3://nexrad-arco/KLOT`: about 0.07 s less per open, first and repeat; on
+  KLOT itself the Python part of a repeat open went from 0.52 s to 0.43 s
+  (medians). The tree is the same as before for every decoding option, with
+  one difference: each group now keeps its store's closer exactly as on a
+  default open, where before only the groups without a dimension coordinate
+  kept it (the merged root of a literal `group=` subtree open has none, in
+  either mode, as before). rustytree's store closer does nothing, so closing
+  a tree behaves as before. Default opens and `open_dataset` are unchanged.
 - An open no longer imports `dask.array`, and a `lazy_indexes=True` open
   imports no dask at all ([#125], part of #119). The pre-fetched values of a
   default open now reach xarray inside xarray's own `NumpyIndexingAdapter`, so
@@ -1293,4 +1314,5 @@ below.
 [#120]: https://github.com/aladinor/rustytree/pull/120
 [#121]: https://github.com/aladinor/rustytree/pull/121
 [#122]: https://github.com/aladinor/rustytree/pull/122
+[#124]: https://github.com/aladinor/rustytree/pull/124
 [#125]: https://github.com/aladinor/rustytree/pull/125

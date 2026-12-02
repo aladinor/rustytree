@@ -38,6 +38,7 @@ from xarray.backends.common import (
 from xarray.backends.store import StoreBackendEntrypoint
 from xarray.backends.zarr import FillValueCoder
 from xarray.coding import times as _xtimes
+from xarray.conventions import decode_cf_variables
 from xarray.core import indexing
 from xarray import merge
 from xarray.core.dataset import Dataset
@@ -45,7 +46,7 @@ from xarray.core.datatree import DataTree
 from xarray.core.variable import Variable
 
 from rustytree._array import RustyBackendArray, cast_to_read_dtype
-from rustytree._index import attach_lazy_indexes
+from rustytree._index import attach_lazy_indexes, lazy_indexed_coordinates
 
 ROOT = "/"
 
@@ -507,20 +508,42 @@ def _node_to_dataset(
 
     With ``lazy_indexes`` every dimension coordinate gets a
     :class:`~rustytree._index.LazyIndex`, so xarray's default-index pass
-    finds them already indexed and reads nothing."""
+    finds them already indexed and reads nothing. That path repeats the
+    steps of ``StoreBackendEntrypoint.open_dataset`` instead of delegating,
+    so that the indexes go in when the Dataset is built."""
+    store = _RustyDataStore(node)
+    decode_kwargs: dict[str, Any] = {
+        "mask_and_scale": mask_and_scale,
+        "decode_times": decode_times,
+        "concat_characters": concat_characters,
+        "decode_coords": decode_coords,
+        "drop_variables": drop_variables,
+        "use_cftime": use_cftime,
+        "decode_timedelta": decode_timedelta,
+    }
+    if not lazy_indexes:
+        with _metadata_only_datetime_dtype():
+            return StoreBackendEntrypoint().open_dataset(store, **decode_kwargs)
+    # The steps of `StoreBackendEntrypoint.open_dataset` (xarray 2026.9), except
+    # that the coordinates get their `LazyIndex` objects when the Dataset is
+    # built. Giving them afterwards (`attach_lazy_indexes`) costs a
+    # `Dataset.assign_coords`, a copy and a merge of the whole Dataset, per
+    # group. Keep these lines in step with that method:
+    # `test_lazy_group_matches_the_store_entrypoint` compares the two.
+    variables, attrs = store.load()
+    encoding = store.get_encoding()
     with _metadata_only_datetime_dtype():
-        ds = StoreBackendEntrypoint().open_dataset(
-            _RustyDataStore(node),
-            mask_and_scale=mask_and_scale,
-            decode_times=decode_times,
-            concat_characters=concat_characters,
-            decode_coords=decode_coords,
-            drop_variables=drop_variables,
-            use_cftime=use_cftime,
-            decode_timedelta=decode_timedelta,
-        )
-    if lazy_indexes:
-        ds = attach_lazy_indexes(ds)
+        variables, attrs, coord_names = decode_cf_variables(variables, attrs, **decode_kwargs)
+    data_vars: dict[Any, Variable] = {}
+    coord_vars: dict[Any, Variable] = {}
+    for name, var in variables.items():
+        if name in coord_names or var.dims == (name,):
+            coord_vars[name] = var
+        else:
+            data_vars[name] = var
+    ds = Dataset(data_vars, coords=lazy_indexed_coordinates(coord_vars), attrs=attrs)
+    ds.set_close(store.close)
+    ds.encoding = encoding
     return ds
 
 
