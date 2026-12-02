@@ -192,8 +192,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   decode hands xarray its two synthesised values behind `__array__` alone, so
   it no longer imports `dask`; a `lazy_indexes=True` open has not imported
   `dask.array` since #122, but still imported `dask` there. A default open
-  still imports `dask` (not `dask.array`) when xarray decodes a CF time
-  coordinate's values for its index. The import is moved, not removed:
+  still imports `dask` (not `dask.array`): xarray's default-index pass
+  converts every dimension coordinate with `to_numpy`, which asks whether
+  it is a dask collection. The import is moved, not removed:
   xarray's own checks import `dask` at the first read of a coordinate and
   `dask.array` at the first label-based selection. The same metadata-only
   decode now runs once per process for each `(dtype, units, calendar,

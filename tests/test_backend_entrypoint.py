@@ -1148,9 +1148,9 @@ print(json.dumps(sorted(m for m in ("dask", "dask.array") if m in sys.modules)))
         # Nothing at all: no coordinate is read, and the time dtype is decoded
         # from metadata without asking whether anything is a dask array.
         ("lazy", []),
-        # The default index pass decodes the time coordinate's values, and
-        # xarray asks there whether they are a dask array (`dask`); but no
-        # eager value reaches xarray bare, so `dask.array` stays out.
+        # The default index pass converts each dimension coordinate with
+        # `to_numpy`, which asks whether it is a dask collection (`dask`); but
+        # no eager value reaches xarray bare, so `dask.array` stays out.
         ("default", ["dask"]),
     ],
 )

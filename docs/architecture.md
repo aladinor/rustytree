@@ -476,8 +476,9 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
   bare array in anyway), so xarray never asks whether one is a dask array,
   a check that imports `dask.array` when dask is installed. A
   `lazy_indexes=True` open imports no dask at all; a default open still
-  imports `dask` (not `dask.array`) where xarray decodes a CF time
-  coordinate's values for its index. xarray's own checks still import
+  imports `dask` (not `dask.array`), because xarray's default-index pass
+  converts every dimension coordinate with `to_numpy`, which asks whether
+  it is a dask collection. xarray's own checks still import
   dask later, at the first read of a coordinate (`dask`) or the first
   label-based selection (`dask.array`), so the import is moved out of the
   open, not removed.
