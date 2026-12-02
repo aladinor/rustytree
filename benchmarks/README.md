@@ -85,6 +85,9 @@ for i in range(6):
 '
 ```
 
-Options: `--groups` (default 185), `--out` (required), `--kind` (`zarr`,
-`icechunk` or `both`, the default), and the sizes `--ntime` (default 4),
-`--nazimuth` (360) and `--nrange` (64).
+An existing `tree<N>.zarr` or `tree<N>.icechunk` in `--out` is deleted and
+written again.
+
+Options: `--groups` (default 185, at least 3), `--out` (required), `--kind`
+(`zarr`, `icechunk` or `both`, the default), and the sizes `--ntime`
+(default 4), `--nazimuth` (360) and `--nrange` (64).

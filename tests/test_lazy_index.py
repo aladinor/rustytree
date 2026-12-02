@@ -1521,6 +1521,30 @@ def test_every_group_keeps_its_closer(
     assert sorted(closed) == paths
 
 
+def test_lazy_tree_open_reads_no_cf_time_variable(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    """The lazy path decodes CF times under the metadata-only dtype patch, so
+    no time variable is read at open: neither a dimension coordinate nor a
+    non-dimension variable (xarray's own decode peeks their first and last
+    values)."""
+    path = tmp_path / "times.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    for name in ("a", "b"):
+        group = root.create_group(name)
+        t = group.create_array("t", shape=(4,), dtype="int64", dimension_names=("t",))
+        t[:] = np.arange(4)
+        t.attrs["units"] = "hours since 2020-01-01"
+        scan = group.create_array("scan", shape=(4, 3), dtype="int64", dimension_names=("t", "r"))
+        scan[:] = np.arange(12).reshape(4, 3)
+        scan.attrs["units"] = "seconds since 2020-01-01"
+
+    dt = _open(path, True)
+    assert track_raw_indexing_calls == []
+    assert dt["a"]["t"].dtype.kind == dt["b"]["scan"].dtype.kind == "M"
+    assert isinstance(dt["a"].to_dataset().xindexes["t"], LazyIndex)
+
+
 # -- AC 9: pickle --------------------------------------------------------------
 
 

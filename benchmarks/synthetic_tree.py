@@ -36,8 +36,10 @@ MOMENTS_DOPPLER = ("DBZH", "VRADH", "WRADH")
 MOMENTS_FULL = ("WRADH", "PHIDP", "VRADH", "DBZH", "ZDR", "CCORH", "RHOHV")
 
 NAN64 = "AAAAAAAA+H8="  # float64 NaN, base64, as KLOT stores it
-FILL_M9999_32 = "AAAAAAA4j8A="  # KLOT's moment `_FillValue` wire form
-FILL_M9999_64 = "AAAAAICHw8A="
+# KLOT's moment `_FillValue` wire form: float64 -999.0, base64, which KLOT
+# stores this way on its float32 moments.
+FILL_M999_F64 = "AAAAAAA4j8A="
+FILL_M9999_F64 = "AAAAAICHw8A="  # float64 -9999.0, base64, as KLOT stores it
 
 MOMENT_ATTRS = {
     "DBZH": ("radar_equivalent_reflectivity_factor_h", "Equivalent reflectivity factor H", "dBZ"),
@@ -274,7 +276,7 @@ def build(store, groups: int, ntime: int, nazimuth: int, nrange: int) -> int:
                         "long_name": lng,
                         "units": units,
                         "coordinates": "elevation time",
-                        "_FillValue": FILL_M9999_32,
+                        "_FillValue": FILL_M999_F64,
                     },
                 )
             _arr(
@@ -339,7 +341,7 @@ def build(store, groups: int, ntime: int, nazimuth: int, nrange: int) -> int:
                     "units": "degrees",
                     "axis": "radial_elevation_coordinate",
                     "coordinates": "elevation time",
-                    "_FillValue": FILL_M9999_64,
+                    "_FillValue": FILL_M9999_F64,
                 },
             )
             _arr(
@@ -349,7 +351,7 @@ def build(store, groups: int, ntime: int, nazimuth: int, nrange: int) -> int:
                 dims=("vcp_time",),
                 chunks=(1,),
                 fill=np.nan,
-                attrs={"_FillValue": FILL_M9999_64},
+                attrs={"_FillValue": FILL_M9999_F64},
             )
             _arr(
                 sw,
@@ -358,7 +360,7 @@ def build(store, groups: int, ntime: int, nazimuth: int, nrange: int) -> int:
                 dims=("vcp_time",),
                 chunks=(1,),
                 fill=np.nan,
-                attrs={"_FillValue": FILL_M9999_64},
+                attrs={"_FillValue": FILL_M9999_F64},
             )
             t2 = vcp_time[:, None] + (np.arange(nazimuth, dtype=np.int64) * 50_000_000)[None, :]
             _arr(
@@ -381,12 +383,20 @@ def build(store, groups: int, ntime: int, nazimuth: int, nrange: int) -> int:
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--groups", type=int, default=185, help="groups in all (default: %(default)s)")
-    p.add_argument("--out", type=Path, required=True, help="output directory")
+    p.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="output directory; an existing tree<N>.zarr or tree<N>.icechunk in it is replaced",
+    )
     p.add_argument("--ntime", type=int, default=4)
     p.add_argument("--nazimuth", type=int, default=360)
     p.add_argument("--nrange", type=int, default=64)
     p.add_argument("--kind", choices=("zarr", "icechunk", "both"), default="both")
     a = p.parse_args(argv)
+    # Checked before anything is deleted: `layout` raises for too few groups.
+    if a.groups < 3:
+        p.error("--groups must be at least 3 (root, one top, one sweep)")
     a.out.mkdir(parents=True, exist_ok=True)
     if a.kind in ("zarr", "both"):
         path = a.out / f"tree{a.groups}.zarr"

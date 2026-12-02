@@ -587,8 +587,10 @@ around each `NodeData` and delegates to xarray's
 `StoreBackendEntrypoint.open_dataset`, which runs the standard
 `decode_cf_variables` + data/coord split + encoding/`set_close`
 plumbing — no decode logic is reimplemented in rustytree. With
-`lazy_indexes=True` it repeats those few steps of
-`StoreBackendEntrypoint.open_dataset` itself, calling the same
-`decode_cf_variables`, so that the `LazyIndex` objects go into the
-`Dataset` constructor (*Lazy indexes* above); a test compares the two for
-every decoding option.
+`lazy_indexes=True`, `open_datatree` repeats those few steps of
+`StoreBackendEntrypoint.open_dataset` itself for each group, calling the
+same `decode_cf_variables`, so that the `LazyIndex` objects go into the
+`Dataset` constructor; a test compares the two for every decoding option.
+`open_dataset(lazy_indexes=True)` and the merged root of a literal `group=`
+subtree open still delegate and then call `attach_lazy_indexes` (see *Lazy
+indexes* above).

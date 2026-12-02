@@ -200,10 +200,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `s3://nexrad-arco/KLOT`: about 0.07 s less per open, first and repeat; on
   KLOT itself the Python part of a repeat open went from 0.52 s to 0.43 s
   (medians). The tree is the same as before for every decoding option, with
-  one difference: every group now keeps its store's closer, as on a default
-  open, where before only the groups without a dimension coordinate kept it.
-  rustytree's store closer does nothing, so closing a tree behaves as
-  before. Default opens and `open_dataset` are unchanged.
+  one difference: each group now keeps its store's closer exactly as on a
+  default open, where before only the groups without a dimension coordinate
+  kept it (the merged root of a literal `group=` subtree open has none, in
+  either mode, as before). rustytree's store closer does nothing, so closing
+  a tree behaves as before. Default opens and `open_dataset` are unchanged.
 
 ### Fixed
 
