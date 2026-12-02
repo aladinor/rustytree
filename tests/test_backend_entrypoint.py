@@ -1268,33 +1268,41 @@ def test_time_dtype_cache_keeps_each_encoding_apart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One cache, never emptied between calls: the same units decoded with
-    another time unit, data dtype, calendar or `use_cftime` is its own entry
-    and gives xarray's own dtype."""
+    another time unit, data dtype, calendar or `use_cftime` is its own entry,
+    and each outcome (a dtype, or the exception raised) is xarray's own.
+
+    Each of those four differs from an earlier, cached encoding in that field
+    alone, with an outcome that differs from the cached one, so a cache key
+    missing any one field fails here."""
     from xarray.coding import times
 
     from rustytree import backend
 
+    def outcome(dtype: str, calendar: str, use_cftime: bool | None, time_unit: str) -> object:
+        data = np.zeros(3, dtype=dtype)
+        try:
+            return times._decode_cf_datetime_dtype(data, HOURS, calendar, use_cftime, time_unit)
+        except Exception as exc:  # compared with xarray's own exception
+            return type(exc)
+
     monkeypatch.setattr(backend, "_TIME_DTYPE_CACHE", {})
     encodings = [
-        ("int64", "standard", None, "ns"),
-        ("int64", "standard", None, "s"),
-        ("float64", "standard", None, "ns"),
+        ("int64", "standard", None, "ns"),  # cached first
+        ("int64", "standard", None, "s"),  # time unit
         ("float64", "standard", None, "ms"),
-        ("int64", "proleptic_gregorian", None, "us"),
+        ("<U3", "standard", None, "ns"),  # data dtype: xarray cannot decode it
+        ("int64", "proleptic_gregorian", None, "ns"),  # calendar, same dtype
+        ("int64", "noleap", None, "ns"),  # calendar: cftime dates, or cftime missing
+        ("int64", "standard", True, "ns"),  # use_cftime: idem
         ("int64", "standard", False, "s"),
     ]
-    expected = [
-        times._decode_cf_datetime_dtype(np.arange(3, dtype=dtype), HOURS, cal, cft, unit)
-        for dtype, cal, cft, unit in encodings
-    ]
+    expected = [outcome(*encoding) for encoding in encodings]
+    assert expected[3] is not expected[0] and expected[5] != expected[0] != expected[6]
     with backend._metadata_only_datetime_dtype():
         for _ in range(2):  # the second round is served from the cache
-            got = [
-                times._decode_cf_datetime_dtype(np.arange(3, dtype=dtype), HOURS, cal, cft, unit)
-                for dtype, cal, cft, unit in encodings
-            ]
-            assert got == expected
-    assert len(backend._TIME_DTYPE_CACHE) == len(encodings)
+            assert [outcome(*encoding) for encoding in encodings] == expected
+    cached = [e for e in expected if isinstance(e, np.dtype) and e.kind == "M"]
+    assert len(backend._TIME_DTYPE_CACHE) == len(cached) == 5
 
     # The same through opens of one store, against `engine="zarr"`.
     store = str(_time_store(tmp_path / "t.zarr", {"a": HOURS}))
