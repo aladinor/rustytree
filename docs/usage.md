@@ -251,6 +251,38 @@ The keyword works on
 `xr.open_datatree` (including a literal `group=` subtree open) and on
 `xr.open_dataset`. The default (`lazy_indexes=False`) is unchanged.
 
+**Pass `create_default_indexes=False` with it.** `create_default_indexes`
+is an xarray keyword of `xr.open_datatree` and `xr.open_dataset` (default
+`True`). After the backend returns, xarray goes over every group and gives
+each 1-D dimension coordinate that has no index yet a default
+`PandasIndex`. With `lazy_indexes=True` none is left without one: the
+backend has already given every such coordinate its `LazyIndex`. So that
+pass changes nothing, but it still costs time, because xarray rebuilds
+every group, and the tree, to run it. Skipping it gives the same tree:
+
+```python
+dt = xr.open_datatree(session.store, engine="rustytree",
+                      lazy_indexes=True, create_default_indexes=False)
+```
+
+It has the same `LazyIndex` objects on the same coordinates, the same
+inherited coordinates and the same variables, and `.sel` gives the same
+results. Measured on 2026-12-01 against `s3://nexrad-arco/KLOT` (185
+groups, anonymous, from a laptop; fresh processes, 3 with the keyword and
+5 without, each doing one first open and three repeat opens of one
+`session.store`; medians): a repeat open took 0.399 s with the keyword and
+0.535 s without it. On a local 185-group store with KLOT's layout: 0.404 s
+against 0.525 s.
+
+Do not pass it without `lazy_indexes=True` unless you want no indexes at
+all. On a default open it leaves every dimension coordinate without an
+index: `ds.xindexes` is empty, and a child group no longer inherits its
+ancestors' coordinates, because a DataTree inherits only indexed
+coordinates (in a tree shaped like KLOT, a sweep then has no `vcp_time`
+coordinate). It does not save the reads either: a default open still reads
+every dimension coordinate at open, for the indexes it then does not
+build.
+
 A few operations need the labels themselves and so read the coordinate
 (once; later operations reuse that read): `ds.equals(other)` and
 `Variable.equals` compare them, `dask.base.tokenize(ds)` hashes them, and

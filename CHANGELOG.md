@@ -184,6 +184,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   step, the same chunks are fetched as before. `ZarrsArrayHandle.read_subset`
   takes an optional `steps` argument, one positive step per dimension; a
   call without it reads exactly as before.
+- `docs/usage.md` (*Lazy indexes*) now recommends passing xarray's
+  `create_default_indexes=False` together with `lazy_indexes=True`
+  ([#127], part of #119). With lazy indexes every dimension coordinate is
+  already indexed, so xarray's default-index pass changes nothing but still
+  rebuilds every group; skipping it gives the same tree. Measured on
+  `s3://nexrad-arco/KLOT`: a repeat open takes 0.40 s instead of 0.54 s. The
+  section also says why not to pass it without `lazy_indexes=True`: no
+  dimension coordinate is indexed, child groups no longer inherit their
+  ancestors' coordinates, and the coordinates are still read at open. No
+  behaviour change.
 
 ### Fixed
 
@@ -1271,3 +1281,4 @@ below.
 [#120]: https://github.com/aladinor/rustytree/pull/120
 [#121]: https://github.com/aladinor/rustytree/pull/121
 [#122]: https://github.com/aladinor/rustytree/pull/122
+[#127]: https://github.com/aladinor/rustytree/pull/127
