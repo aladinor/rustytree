@@ -1255,6 +1255,32 @@ def test_node_closers_are_the_helpers(multilevel_zarr_store: Path, lazy_indexes:
     assert closers == {path: ds._close for path, ds in groups.items()}
 
 
+@pytest.mark.parametrize("group", [None, "volume_a"], ids=["full", "group"])
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
+def test_opened_node_closers_are_the_helpers(
+    multilevel_zarr_store: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lazy_indexes: bool,
+    group: str | None,
+) -> None:
+    """Through the backend's `open_datatree`, full tree and a literal `group=`
+    subtree (whose merged root has no closer), the nodes without a closer are
+    the ones `datatree_from_dict_with_io_cleanup` leaves without one."""
+    from xarray.backends.common import datatree_from_dict_with_io_cleanup
+
+    from rustytree import backend
+
+    def closer_less(dt: xr.DataTree) -> list[str]:
+        return [node.path for node in dt.subtree if node._close is None]
+
+    entrypoint = backend.RustytreeBackendEntrypoint()
+    kwargs = {"lazy_indexes": lazy_indexes, "group": group}
+    built = closer_less(entrypoint.open_datatree(str(multilevel_zarr_store), **kwargs))
+    monkeypatch.setattr(backend, "_datatree_from_groups", datatree_from_dict_with_io_cleanup)
+    assert built == closer_less(entrypoint.open_datatree(str(multilevel_zarr_store), **kwargs))
+    assert built == (["/"] if group else [])
+
+
 def test_tree_of_closer_less_groups_pickles_after_load(multilevel_zarr_store: Path) -> None:
     """A node of a Dataset without a closer holds no closer, so it keeps no
     reference to the unloaded backend Dataset (whose arrays on a local store
