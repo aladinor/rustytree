@@ -1344,6 +1344,183 @@ def test_group_subtree_open_with_lazy_indexes(
     assert index.loaded
 
 
+# -- the lazy path builds each group as the store entrypoint does ----------------
+#
+# With `lazy_indexes=True` the backend builds each group's Dataset itself,
+# repeating the steps of xarray's `StoreBackendEntrypoint.open_dataset`, so
+# that the `LazyIndex` objects go in when the Dataset is built. These tests
+# compare that path with the store entrypoint followed by
+# `attach_lazy_indexes` (what the lazy path did before) for every decoding
+# option.
+
+
+def _decoding_store(tmp_path: Path) -> Path:
+    """A root group exercising every CF decoding option, and a child group."""
+    path = tmp_path / "decoding.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    root.attrs.update({"title": "decoding"})
+
+    def arr(group: zarr.Group, name: str, values: Any, dims: tuple, **attrs: Any) -> None:
+        values = np.asarray(values)
+        a = group.create_array(name, shape=values.shape, dtype=values.dtype, dimension_names=dims)
+        a[...] = values
+        a.attrs.update(attrs)
+
+    hours = "hours since 2020-01-01"
+    arr(root, "time", np.arange(3), ("time",), units=hours, calendar="standard", bounds="time_bnds")
+    arr(root, "time_bnds", np.arange(6).reshape(3, 2), ("time", "nv"), units=hours)
+    arr(root, "x", np.array([0.5, 1.5]), ("x",), units="km")
+    arr(root, "lat", np.array([10.0, 20.0], dtype="float32"), ("x",), units="degrees_north")
+    arr(root, "crs", np.array(0, dtype="int32"), (), grid_mapping_name="latitude_longitude")
+    packed = np.array([[1, -1], [3, 4], [5, 6]], dtype="int16")
+    cf = {"scale_factor": 0.5, "add_offset": 10.0, "_FillValue": -1, "units": "K"}
+    arr(root, "temp", packed, ("time", "x"), coordinates="lat", grid_mapping="crs", **cf)
+    arr(root, "lag", np.array([60, 120, 180], dtype="int32"), ("time",), units="seconds")
+    arr(root, "lag_typed", np.arange(3), ("time",), units="hours", dtype="timedelta64[ns]")
+    arr(root, "flag", np.array(1, dtype="int8"), (), flag_values="0 1")
+    child = root.create_group("child")
+    arr(child, "v", np.array([1.0, 2.0, 3.0], dtype="float32"), ("time",), _FillValue=2.0)
+    arr(child, "y", np.array([7, 8, 9], dtype="int32"), ("y",))
+    return path
+
+
+_DECODING: dict[str, dict[str, Any]] = {
+    "defaults": {},
+    "mask_and_scale=False": {"mask_and_scale": False},
+    "decode_times=False": {"decode_times": False},
+    "decode_times-coder": {"decode_times": xr.coders.CFDatetimeCoder(time_unit="s")},
+    "use_cftime=False": {"use_cftime": False},
+    "use_cftime=True": {"use_cftime": True},
+    "decode_timedelta=True": {"decode_timedelta": True},
+    "decode_timedelta=False": {"decode_timedelta": False},
+    "decode_timedelta-coder": {"decode_timedelta": xr.coders.CFTimedeltaCoder(time_unit="s")},
+    "concat_characters=False": {"concat_characters": False},
+    "decode_coords=False": {"decode_coords": False},
+    "decode_coords=all": {"decode_coords": "all"},
+    "decode_coords=coordinates": {"decode_coords": "coordinates"},
+    "drop_variables-data": {"drop_variables": ["temp"]},
+    "drop_variables-coords": {"drop_variables": ["x", "time", "y"]},
+}
+
+_DECODE_DEFAULTS: dict[str, Any] = {
+    "mask_and_scale": True,
+    "decode_times": True,
+    "concat_characters": True,
+    "decode_coords": True,
+    "drop_variables": None,
+    "use_cftime": None,
+    "decode_timedelta": None,
+}
+
+
+def _wrapper_chain(data: Any) -> list[str]:
+    """The types of ``data`` and of the arrays it wraps, outermost first."""
+    chain = [type(data).__name__]
+    while isinstance(data, indexing.ExplicitlyIndexed) and not isinstance(
+        data, indexing.PandasIndexingAdapter
+    ):
+        data = getattr(data, "array", None)
+        if data is None:
+            break
+        chain.append(type(data).__name__)
+    return chain
+
+
+def _describe_dataset(ds: xr.Dataset) -> dict[str, Any]:
+    """Everything about ``ds`` that the open decides, without reading values."""
+    return {
+        "attrs": dict(ds.attrs),
+        "encoding": dict(ds.encoding),
+        "order": list(ds.variables),
+        "coords": list(ds.coords),
+        "indexes": {name: type(index).__name__ for name, index in ds.xindexes.items()},
+        "closer": ds._close is not None,
+        "vars": {
+            name: (
+                type(var).__name__,
+                var.dims,
+                var.dtype,
+                var.shape,
+                dict(var.attrs),
+                {k: repr(v) for k, v in var.encoding.items()},
+                var._in_memory,
+                _wrapper_chain(var._data),
+            )
+            for name, var in ds.variables.items()
+        },
+    }
+
+
+def _built_or_raised(build: Any) -> tuple[str, Any]:
+    """``build()`` described, values included, or the exception it raised."""
+    try:
+        ds = build()
+    except Exception as exc:  # compared, not swallowed
+        return ("raised", (type(exc), str(exc)))
+    description = _describe_dataset(ds)
+    values = {name: var.values for name, var in ds.variables.items()}
+    return ("built", (description, values))
+
+
+@pytest.mark.filterwarnings("ignore::FutureWarning")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("options", list(_DECODING))
+def test_lazy_group_matches_the_store_entrypoint(tmp_path: Path, options: str) -> None:
+    from xarray.backends.store import StoreBackendEntrypoint
+
+    from rustytree._index import attach_lazy_indexes
+    from rustytree.backend import _metadata_only_datetime_dtype, _node_to_dataset, _RustyDataStore
+
+    kwargs = {**_DECODE_DEFAULTS, **_DECODING[options]}
+    tree = _rustytree.open_datatree(str(_decoding_store(tmp_path)), eager_coords=False)
+    assert set(tree) == {"/", "/child"}
+
+    def store_entrypoint(node: dict) -> xr.Dataset:
+        with _metadata_only_datetime_dtype():
+            ds = StoreBackendEntrypoint().open_dataset(_RustyDataStore(node), **kwargs)
+        return attach_lazy_indexes(ds)
+
+    for path, node in tree.items():
+        actual = _built_or_raised(lambda: _node_to_dataset(node, **kwargs, lazy_indexes=True))
+        expected = _built_or_raised(lambda: store_entrypoint(node))
+        if expected[0] == "built":
+            # The one intended difference: `attach_lazy_indexes` returns a
+            # Dataset without the store's closer when it attaches an index.
+            expected[1][0]["closer"] = True
+        assert actual[0] == expected[0], path
+        if actual[0] == "raised":
+            assert actual[1] == expected[1], path
+            continue
+        (actual_desc, actual_values), (expected_desc, expected_values) = actual[1], expected[1]
+        assert actual_desc == expected_desc, path
+        assert actual_values.keys() == expected_values.keys()
+        for name, values in actual_values.items():
+            np.testing.assert_array_equal(values, expected_values[name], err_msg=f"{path}/{name}")
+            assert values.dtype == expected_values[name].dtype, f"{path}/{name}"
+
+
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
+def test_every_group_keeps_its_closer(
+    multilevel_zarr_store: Path, monkeypatch: pytest.MonkeyPatch, lazy_indexes: bool
+) -> None:
+    """Closing the tree closes each group's store once, on both opens.
+
+    Before the lazy path built its Datasets itself, `attach_lazy_indexes`
+    returned each indexed group without its closer.
+    """
+    from rustytree.backend import _RustyDataStore
+
+    closed: list[str] = []
+    monkeypatch.setattr(_RustyDataStore, "close", lambda self: closed.append(self._node["path"]))
+    dt = _open(multilevel_zarr_store, lazy_indexes)
+    paths = sorted(node.path for node in dt.subtree)
+    assert len(paths) == 4
+    dt.close()
+    assert sorted(closed) == paths
+    dt.close()
+    assert sorted(closed) == paths
+
+
 # -- AC 9: pickle --------------------------------------------------------------
 
 
