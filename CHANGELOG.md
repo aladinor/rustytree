@@ -252,6 +252,26 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   Closing the tree closes each group's store once, as before. Results are
   unchanged. Measured on a local 185-group store shaped like KLOT: about
   0.03 s less per repeat open, in both modes.
+- Bump the pinned `icechunk` from 2.3.1 to 2.4.1 and `zarrs_icechunk` from
+  0.6 to 0.7 (which requires `icechunk ~2.4.0`) ([#130]). The Python pin in
+  the `dev` extra moves to `icechunk>=2.4.0,<2.5` so the Python and Rust
+  icechunk keep sharing a minor; `typetag` stays at `=0.2.22` (icechunk 2.4.1
+  still accepts it) and the MSRV stays at 1.95. No Rust source changed.
+  icechunk-python's `PythonCredentialsFetcher` (`icechunk-python/src/config.rs`)
+  is byte-identical between 2.3.1 and 2.4.1, so the credential-fetcher shim
+  is unchanged. icechunk 2.4 requires newer AWS SDK crates (`aws-config`
+  1.8 → 1.13, `aws-sigv4` 1.4 → 1.6, `aws-sdk-s3` 1.131 → 1.163), which
+  print the session token of a signed request and an ECS/EKS container
+  authorization token as a length only where the older ones printed the
+  values; with every AWS and HTTP crate named at `trace` neither value
+  appears in rustytree's output any more, while custom header values and the
+  access key id still do. The two logging controls that expected the raw
+  values now check the redacted event and that the value is absent
+  (`test_naming_a_crate_prints_its_events`,
+  `test_naming_aws_config_prints_the_container_token_event`), and
+  `docs/usage.md` and the `src/logging.rs` module docs describe the new
+  behaviour. Version references are updated in the README support table,
+  `docs/usage.md` and `docs/architecture.md`.
 
 ### Fixed
 
@@ -1358,3 +1378,4 @@ below.
 [#126]: https://github.com/aladinor/rustytree/pull/126
 [#127]: https://github.com/aladinor/rustytree/pull/127
 [#129]: https://github.com/aladinor/rustytree/pull/129
+[#130]: https://github.com/aladinor/rustytree/pull/130

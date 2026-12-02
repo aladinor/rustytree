@@ -556,7 +556,7 @@ Two requirements for a remote cluster:
 - **Workers must use the `spawn` start-method** (the `dask.distributed` default).
   rustytree's tokio runtime is not fork-safe.
 - **Workers need `rustytree` and a matching `icechunk` installed** — the same
-  icechunk minor as the client (currently 2.3; the session-bytes format is
+  icechunk minor as the client (currently 2.4; the session-bytes format is
   version-coupled). On Coiled, put both in the cluster's software environment.
 
 ### Credentials — don't ship secrets to workers
@@ -685,7 +685,8 @@ set `RUSTYTREE_LOG=off`. The rules below govern rustytree's output only: the
 Icechunk Python package reads `ICECHUNK_LOG` through its own filter, which
 applies a bare level to every crate, so on the usual `session.store` path
 `ICECHUNK_LOG=debug` or `ICECHUNK_LOG=trace` makes that package print AWS
-SDK lines, including the session token and custom header values. When the
+SDK lines, including custom header values and, depending on its AWS SDK
+version, the session token. When the
 output may be shared, prefer `RUSTYTREE_LOG`, or `ICECHUNK_LOG=icechunk=<level>`.
 
 **Accepted values.** The value is a comma-separated list of entries; each
@@ -724,7 +725,8 @@ A bare level applies only to those two: `RUSTYTREE_LOG=trace` means
 `icechunk=trace,rustytree=trace` and nothing else, and the same holds for a
 bare level in `ICECHUNK_LOG` as far as rustytree's output goes. The Icechunk
 Python package applies a bare `ICECHUNK_LOG` level to every crate, so its
-own lines can include the session token and custom header values; prefer
+own lines can include custom header values and, depending on its AWS SDK
+version, the session token; prefer
 `RUSTYTREE_LOG`, or `ICECHUNK_LOG=icechunk=<level>`, when the output may be
 shared. A level written for one of them by name wins
 over the bare level (`debug,icechunk=trace` logs Icechunk at `trace`). When
@@ -733,12 +735,15 @@ so `trace,icechunk::asset_manager=info` or `icechunk=debug,icechunk_s3=off`
 narrow one part of Icechunk. Any other crate is logged only when the value
 names it, for example `aws_config=debug` or `hyper_util=debug`; rustytree
 then prints whatever that crate emits. Name such a crate only on purpose:
-the AWS SDK and HTTP crates can print credentials, such as the session token
-in a signed request (`aws_sigv4` at `trace`), an ECS/EKS container
-authorization token (`aws_config` at `warn`), or the values of custom
-headers passed with
+the AWS SDK and HTTP crates can print credentials, such as the values of
+custom headers passed with
 `icechunk.s3_storage(headers=..., read_headers=..., write_headers=...)`,
-which appear in the span context of their events. Do not share such output.
+which appear in the span context of their events. The AWS SDK crates linked
+since the Icechunk 2.4 bump print the session token of a signed request
+(`aws_sigv4` at `trace`) and an ECS/EKS container authorization token
+(`aws_config` at `warn`) as a length only, where earlier versions printed
+the values; that redaction is the SDK's, not rustytree's, and other crates
+or later versions may differ. Do not share such output.
 
 To diagnose a slow or stalled request on S3, name the crates that report
 attempts, retries and connections next to Icechunk's own events:
