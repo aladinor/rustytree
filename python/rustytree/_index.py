@@ -1092,9 +1092,40 @@ def attach_lazy_indexes(ds: Dataset) -> Dataset:
     # the coordinate is read the read decides (`_LazyIndexingAdapter.dtype`),
     # for it and for every selection of it, which takes its labels from that
     # read (`_LazyLabels.select`).
-    lazy = {name: _lazy_index_variable(var) for name, var in variables.items()}
-    indexes = {name: LazyIndex(var, name) for name, var in lazy.items()}
-    return ds.assign_coords(Coordinates(coords=lazy, indexes=indexes))
+    return ds.assign_coords(lazy_indexed_coordinates(variables))
+
+
+def lazy_indexed_coordinates(coord_vars: Mapping[Hashable, Variable]) -> Coordinates:
+    """``coord_vars`` as coordinates, with a `LazyIndex` on each 1-D dimension coordinate.
+
+    The coordinate variables and indexes `attach_lazy_indexes` gives a
+    Dataset, built before the Dataset exists. A backend passes them to the
+    `Dataset` constructor and so skips the `Dataset.assign_coords` (a copy and
+    a merge of the whole Dataset) that `attach_lazy_indexes` costs afterwards.
+
+    Parameters
+    ----------
+    coord_vars : mapping of Hashable to Variable
+        The coordinate variables of one group, fresh from the backend, in the
+        order the Dataset keeps them.
+
+    Returns
+    -------
+    Coordinates
+        The coordinates in the same order: each ``name`` whose variable has
+        ``dims == (name,)`` as a lazily indexed `IndexVariable` with a
+        `LazyIndex` (see `attach_lazy_indexes`), every other one unchanged and
+        unindexed.
+    """
+    variables: dict[Hashable, Variable] = {}
+    indexes: dict[Hashable, Index] = {}
+    for name, var in coord_vars.items():
+        if var.dims == (name,):
+            variables[name] = _lazy_index_variable(var)
+            indexes[name] = LazyIndex(variables[name], name)
+        else:
+            variables[name] = var
+    return Coordinates(coords=variables, indexes=indexes)
 
 
 def to_pandas_indexes(ds: Dataset) -> Dataset:
