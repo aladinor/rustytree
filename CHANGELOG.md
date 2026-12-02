@@ -272,6 +272,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `docs/usage.md` and the `src/logging.rs` module docs describe the new
   behaviour. Version references are updated in the README support table,
   `docs/usage.md` and `docs/architecture.md`.
+  Verified: `cargo test --locked --no-default-features` (108/108) and the
+  full `pytest` suite (1829 passed, 186 skipped, of which 182 need `cftime`
+  and the rest local KTWX data or arraylake) against a `maturin develop`
+  build linked to icechunk-python 2.4.1 on Python 3.12, including the
+  network-gated anonymous-S3 smoke (`RUSTYTREE_S3_SMOKE=1`), plus the
+  arraylake refreshable-credentials smoke (`RUSTYTREE_ARRAYLAKE_SMOKE=1`,
+  arraylake 1.10.0).
 
 ### Fixed
 
