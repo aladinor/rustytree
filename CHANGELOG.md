@@ -215,6 +215,28 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   dimension coordinate is indexed, child groups no longer inherit their
   ancestors' coordinates, and the coordinates are still read at open. No
   behaviour change.
+- An open no longer imports `dask.array`, and a `lazy_indexes=True` open
+  imports no dask at all ([#125], part of #119). The pre-fetched values of a
+  default open now reach xarray inside xarray's own `NumpyIndexingAdapter`, so
+  xarray no longer asks whether they are dask arrays, which imported
+  `dask.array` on the first open of a process. The metadata-only CF time dtype
+  decode hands xarray its two synthesised values behind `__array__` alone, so
+  it no longer imports `dask`; a `lazy_indexes=True` open has not imported
+  `dask.array` since #122, but still imported `dask` there. A default open
+  still imports `dask` (not `dask.array`): xarray's default-index pass
+  converts every dimension coordinate with `to_numpy`, which asks whether
+  it is a dask collection. The import is moved, not removed:
+  xarray's own checks import `dask` at the first read of a coordinate and
+  `dask.array` at the first label-based selection. The same metadata-only
+  decode now runs once per process for each `(dtype, units, calendar,
+  use_cftime, time_unit)` instead of once per time variable, kept in a cache
+  of at most 256 entries, and only when it gives `datetime64` from a reference
+  date with a four-digit year; anything else, including every case where
+  xarray warns (a padded reference year, a fallback to cftime dates) or fails,
+  is decoded on every call as before. Results are unchanged. Measured on a
+  local 185-group store shaped like KLOT: first opens about 0.13 s (default)
+  and 0.07 s (`lazy_indexes=True`) faster, repeat opens 0.02 to 0.03 s
+  faster.
 - `open_datatree` now builds the tree it hands to xarray with one copy of
   each node ([#126], part of #119). It went through xarray's
   `datatree_from_dict_with_io_cleanup`, whose `DataTree.from_dict` makes
@@ -1332,6 +1354,7 @@ below.
 [#121]: https://github.com/aladinor/rustytree/pull/121
 [#122]: https://github.com/aladinor/rustytree/pull/122
 [#124]: https://github.com/aladinor/rustytree/pull/124
+[#125]: https://github.com/aladinor/rustytree/pull/125
 [#126]: https://github.com/aladinor/rustytree/pull/126
 [#127]: https://github.com/aladinor/rustytree/pull/127
 [#129]: https://github.com/aladinor/rustytree/pull/129

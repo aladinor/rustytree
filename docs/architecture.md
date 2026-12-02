@@ -478,7 +478,23 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
   manager monkey-patch swaps xarray's `_decode_cf_datetime_dtype`
   for a version that synthesises example values instead of peeking
   `arr[0]` and `arr[-1]`. Mirrors xarray PR #11304's idea;
-  removable once that lands upstream.
+  removable once that lands upstream. Since PR #125 it decodes the
+  synthesised values once per process for each `(dtype, units, calendar,
+  use_cftime, time_unit)` that gives `datetime64` with a four-digit
+  reference year (a bounded cache of 256 entries; anything else, which
+  can warn, is decoded on every call), and hands them to xarray behind
+  `__array__` alone, so the decode no longer imports dask.
+- **No `dask.array` import from eager values** (PR #125): eager values
+  reach xarray wrapped in `NumpyIndexingAdapter` (which xarray wraps a
+  bare array in anyway), so xarray never asks whether one is a dask array,
+  a check that imports `dask.array` when dask is installed. A
+  `lazy_indexes=True` open imports no dask at all; a default open still
+  imports `dask` (not `dask.array`), because xarray's default-index pass
+  converts every dimension coordinate with `to_numpy`, which asks whether
+  it is a dask collection. xarray's own checks still import
+  dask later, at the first read of a coordinate (`dask`) or the first
+  label-based selection (`dask.array`), so the import is moved out of the
+  open, not removed.
 - **icechunk snapshot fast path** ([#19]): for icechunk inputs,
   metadata is read from the session's snapshot (fetched on a new
   session's first `list_nodes`, in memory on a cached one) rather than via

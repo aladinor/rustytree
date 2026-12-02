@@ -227,7 +227,9 @@ def test_get_variables_numeric_eager_skips_astype_copy() -> None:
     }
 
     variables = _RustyDataStore(node).get_variables()
-    assert variables["v"].data is raw, "dtype match should short-circuit, not copy"
+    # The eager array reaches xarray inside the adapter xarray itself wraps
+    # numpy arrays in, so `.data` is a view of `raw`, not `raw`: no copy either way.
+    assert np.shares_memory(variables["v"].data, raw), "dtype match should short-circuit, not copy"
 
 
 def _one_var_store(dtype: str, fill_value: object) -> dict:
@@ -1111,6 +1113,208 @@ def test_subtree_via_group_kwarg_default_unchanged_paths(
         include_ancestor_coords=True,
     )
     assert {n.path for n in sub.subtree} == {"/", "/sweep_0", "/sweep_1"}
+
+
+# ---- no dask at open; CF time dtypes decoded once per encoding (#119) ----
+
+HOURS = "hours since 2020-01-01"
+DAYS = "days since 1970-01-01"
+
+
+def _time_store(path: Path, units: dict[str, str], calendar: str = "standard") -> Path:
+    """An empty root and, per entry of ``units``, a group holding a CF time
+    dimension coordinate `t` with those units and a variable along it."""
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    for name, group_units in units.items():
+        group = root.create_group(name)
+        t = group.create_array("t", shape=(3,), dtype="int64", dimension_names=("t",))
+        t[:] = np.arange(3)
+        t.attrs.update({"units": group_units, "calendar": calendar})
+        group.create_array("v", shape=(3,), dtype="float32", dimension_names=("t",))[:] = 1.0
+    return path
+
+
+_OPEN_AND_LIST_DASK = """
+import json, sys
+import xarray as xr
+dt = xr.open_datatree(sys.argv[1], engine="rustytree", lazy_indexes=sys.argv[2] == "lazy")
+assert dt["a"]["t"].dtype.kind == "M"
+print(json.dumps(sorted(m for m in ("dask", "dask.array") if m in sys.modules)))
+"""
+
+
+@pytest.mark.parametrize(
+    ("mode", "imported"),
+    [
+        # Nothing at all: no coordinate is read, and the time dtype is decoded
+        # from metadata without asking whether anything is a dask array.
+        ("lazy", []),
+        # The default index pass converts each dimension coordinate with
+        # `to_numpy`, which asks whether it is a dask collection (`dask`); but
+        # no eager value reaches xarray bare, so `dask.array` stays out.
+        ("default", ["dask"]),
+    ],
+)
+def test_open_does_not_import_dask(tmp_path: Path, mode: str, imported: list[str]) -> None:
+    """A first open in a fresh process imports no more of dask than xarray
+    itself needs (run in a child process: this one has dask imported)."""
+    import json
+    import subprocess
+    import sys
+
+    pytest.importorskip("dask")
+    store = _time_store(tmp_path / "t.zarr", {"a": HOURS, "b": HOURS})
+    child = subprocess.run(
+        [sys.executable, "-c", _OPEN_AND_LIST_DASK, str(store), mode],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert child.returncode == 0, child.stderr
+    assert json.loads(child.stdout) == imported
+
+
+def test_cf_time_dtype_is_decoded_once_per_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xarray.coding import times
+
+    from rustytree import backend
+
+    monkeypatch.setattr(backend, "_TIME_DTYPE_CACHE", {})
+    units_seen: list[str] = []
+    original = times.decode_cf_datetime
+
+    def counting(num_dates: object, units: str, *args: object, **kwargs: object) -> np.ndarray:
+        units_seen.append(units)
+        return original(num_dates, units, *args, **kwargs)
+
+    monkeypatch.setattr(times, "decode_cf_datetime", counting)
+    store = _time_store(tmp_path / "t.zarr", {"a": HOURS, "b": HOURS, "c": HOURS, "d": DAYS})
+
+    dt = xr.open_datatree(str(store), engine="rustytree", lazy_indexes=True)
+    assert sorted(units_seen) == [DAYS, HOURS]
+    units_seen.clear()
+    again = xr.open_datatree(str(store), engine="rustytree", lazy_indexes=True)
+    assert units_seen == []
+
+    expected = xr.open_datatree(str(store), engine="zarr", consolidated=False)
+    for group in "abcd":
+        assert dt[group]["t"].dtype == again[group]["t"].dtype == expected[group]["t"].dtype
+
+
+@pytest.mark.parametrize(
+    ("dtype", "units", "calendar", "time_unit"),
+    [
+        ("int64", HOURS, "standard", "ns"),
+        ("int32", DAYS, "proleptic_gregorian", "s"),
+        ("float64", "seconds since 2000-01-01T00:00:00", "gregorian", "ms"),
+        ("uint32", "minutes since 1950-01-01 00:00:00", None, "us"),
+    ],
+)
+def test_cached_time_dtype_is_xarrays(
+    monkeypatch: pytest.MonkeyPatch, dtype: str, units: str, calendar: str | None, time_unit: str
+) -> None:
+    from xarray.coding import times
+
+    from rustytree import backend
+
+    monkeypatch.setattr(backend, "_TIME_DTYPE_CACHE", {})
+    data = np.arange(3, dtype=dtype)
+    expected = times._decode_cf_datetime_dtype(data, units, calendar, None, time_unit)
+    with backend._metadata_only_datetime_dtype():
+        first = times._decode_cf_datetime_dtype(data, units, calendar, None, time_unit)
+        second = times._decode_cf_datetime_dtype(data, units, calendar, None, time_unit)
+    assert first == second == expected
+    assert list(backend._TIME_DTYPE_CACHE.values()) == [expected]
+
+
+def test_padded_reference_year_warns_on_every_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """xarray warns when it pads a reference year written with fewer than four
+    digits, even when the dates decode to `datetime64`: such a dtype is never
+    cached, so every open warns, as on `engine="zarr"`."""
+    from xarray.coding.common import SerializationWarning
+
+    from rustytree import backend
+
+    monkeypatch.setattr(backend, "_TIME_DTYPE_CACHE", {})
+    store = _time_store(tmp_path / "t.zarr", {"a": "hours since 10-01-01"}, "proleptic_gregorian")
+    decode_times = xr.coders.CFDatetimeCoder(time_unit="s")
+    for _ in range(2):
+        with pytest.warns(SerializationWarning, match="Ambiguous reference date"):
+            dt = xr.open_datatree(
+                str(store), engine="rustytree", lazy_indexes=True, decode_times=decode_times
+            )
+        assert dt["a"]["t"].dtype == np.dtype("datetime64[s]")
+    assert backend._TIME_DTYPE_CACHE == {}
+
+
+def test_time_dtype_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xarray.coding import times
+
+    from rustytree import backend
+
+    monkeypatch.setattr(backend, "_TIME_DTYPE_CACHE", {})
+    data = np.arange(3)
+    with backend._metadata_only_datetime_dtype():
+        for year in range(1700, 2000):
+            times._decode_cf_datetime_dtype(data, f"days since {year}-01-01", None, None, "ns")
+            assert len(backend._TIME_DTYPE_CACHE) <= backend._TIME_DTYPE_CACHE_SIZE
+    assert backend._TIME_DTYPE_CACHE
+
+
+def test_time_dtype_cache_keeps_each_encoding_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One cache, never emptied between calls: the same units decoded with
+    another time unit, data dtype, calendar or `use_cftime` is its own entry,
+    and each outcome (a dtype, or the exception raised) is xarray's own.
+
+    Each of those four differs from an earlier, cached encoding in that field
+    alone, with an outcome that differs from the cached one, so a cache key
+    missing any one field fails here."""
+    from xarray.coding import times
+
+    from rustytree import backend
+
+    def outcome(dtype: str, calendar: str, use_cftime: bool | None, time_unit: str) -> object:
+        data = np.zeros(3, dtype=dtype)
+        try:
+            return times._decode_cf_datetime_dtype(data, HOURS, calendar, use_cftime, time_unit)
+        except Exception as exc:  # compared with xarray's own exception
+            return type(exc)
+
+    monkeypatch.setattr(backend, "_TIME_DTYPE_CACHE", {})
+    encodings = [
+        ("int64", "standard", None, "ns"),  # cached first
+        ("int64", "standard", None, "s"),  # time unit
+        ("float64", "standard", None, "ms"),
+        ("<U3", "standard", None, "ns"),  # data dtype: xarray cannot decode it
+        ("int64", "proleptic_gregorian", None, "ns"),  # calendar, same dtype
+        ("int64", "noleap", None, "ns"),  # calendar: cftime dates, or cftime missing
+        ("int64", "standard", True, "ns"),  # use_cftime: idem
+        ("int64", "standard", False, "s"),
+    ]
+    expected = [outcome(*encoding) for encoding in encodings]
+    assert expected[3] is not expected[0] and expected[5] != expected[0] != expected[6]
+    with backend._metadata_only_datetime_dtype():
+        for _ in range(2):  # the second round is served from the cache
+            assert [outcome(*encoding) for encoding in encodings] == expected
+    cached = [e for e in expected if isinstance(e, np.dtype) and e.kind == "M"]
+    assert len(backend._TIME_DTYPE_CACHE) == len(cached) == 5
+
+    # The same through opens of one store, against `engine="zarr"`.
+    store = str(_time_store(tmp_path / "t.zarr", {"a": HOURS}))
+    for decode_times in (True, xr.coders.CFDatetimeCoder(time_unit="s")):
+        dt = xr.open_datatree(
+            store, engine="rustytree", lazy_indexes=True, decode_times=decode_times
+        )
+        zarr_dt = xr.open_datatree(
+            store, engine="zarr", consolidated=False, decode_times=decode_times
+        )
+        assert dt["a"]["t"].dtype == zarr_dt["a"]["t"].dtype
 
 
 # ---- the backend tree: one copy per node (#119) ----
