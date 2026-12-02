@@ -215,6 +215,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   dimension coordinate is indexed, child groups no longer inherit their
   ancestors' coordinates, and the coordinates are still read at open. No
   behaviour change.
+- `open_datatree` now builds the tree it hands to xarray with one copy of
+  each node ([#126], part of #119). It went through xarray's
+  `datatree_from_dict_with_io_cleanup`, whose `DataTree.from_dict` makes
+  each node from its Dataset and then attaches a second shallow copy of it.
+  The backend now makes each node once and attaches it to its parent through
+  the public `DataTree.children` setter, from the root down, so each node is
+  still checked for alignment against its ancestors once and children keep
+  their order. On any error, and for a group list that lacks a parent (the
+  walk never produces one), it builds the tree with xarray's helper
+  instead, so a misaligned group raises `from_dict`'s own `ValueError`,
+  naming the same group as before even when several are misaligned, and
+  every group's Dataset is closed once, as before.
+  Closing the tree closes each group's store once, as before. Results are
+  unchanged. Measured on a local 185-group store shaped like KLOT: about
+  0.03 s less per repeat open, in both modes.
 
 ### Fixed
 
@@ -1317,5 +1332,6 @@ below.
 [#121]: https://github.com/aladinor/rustytree/pull/121
 [#122]: https://github.com/aladinor/rustytree/pull/122
 [#124]: https://github.com/aladinor/rustytree/pull/124
+[#126]: https://github.com/aladinor/rustytree/pull/126
 [#127]: https://github.com/aladinor/rustytree/pull/127
 [#129]: https://github.com/aladinor/rustytree/pull/129

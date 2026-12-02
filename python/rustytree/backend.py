@@ -17,8 +17,8 @@ by:
   4. Splitting decoded variables into data_vars and coord_vars (mirroring
      ``StoreBackendEntrypoint.open_dataset``: a variable is a coord if
      CF flagged it, OR if its name matches its only dim).
-  5. Assembling a ``dict[str, xr.Dataset]`` and handing it to
-     ``xarray.backends.common.datatree_from_dict_with_io_cleanup``.
+  5. Assembling a ``dict[str, xr.Dataset]`` and building the tree from it
+     (``_datatree_from_groups``).
 """
 
 from __future__ import annotations
@@ -359,7 +359,9 @@ def _filter_by_glob(tree: dict[str, Any], pattern: str) -> dict[str, Any]:
     """Filter ``{path: NodeData}`` by glob, mirroring xarray PR #11302.
 
     Uses ``PurePosixPath.match`` and auto-includes every ancestor of a
-    matched path so ``DataTree.from_dict`` sees a well-formed hierarchy.
+    matched path, so that each ancestor keeps its own data and attrs and the
+    matched groups inherit its coordinates (a missing ancestor would become
+    an empty node).
     """
     matched = {p for p in tree if PurePosixPath(p).match(pattern)}
     keep: set[str] = set(matched)
@@ -381,6 +383,56 @@ def _reroot(groups: dict[str, Dataset], root: str) -> dict[str, Dataset]:
         elif path.startswith(prefix):
             out[ROOT + path[len(prefix) :]] = ds
     return out
+
+
+def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
+    """The DataTree of ``groups`` (absolute path -> Dataset), as
+    ``datatree_from_dict_with_io_cleanup`` builds it, with one copy per node.
+
+    `DataTree.from_dict` makes each node (a shallow copy of its Dataset) and
+    then attaches a second shallow copy of that node. Here each node is made
+    once and attached through the public ``children`` setter, one parent at a
+    time from the root down, so every node is checked for alignment against
+    its ancestors exactly once, as in `from_dict`, and the children keep the
+    order of ``groups``. A path whose parent is missing (the walk never
+    produces one) falls back to that function, which creates the missing
+    nodes. So does any failure: with more than one misaligned group, which
+    one an attach error names depends on the attach order, so the error is
+    left to `from_dict` (and the helper closes every Dataset once).
+    """
+    if ROOT not in groups or any(
+        str(PurePosixPath(path).parent) not in groups for path in groups if path != ROOT
+    ):
+        return datatree_from_dict_with_io_cleanup(groups)
+    try:
+        nodes = {path: DataTree(dataset=ds) for path, ds in groups.items()}
+        children: dict[str, dict[str, DataTree]] = {}
+        for path in groups:
+            if path != ROOT:
+                parent = PurePosixPath(path)
+                children.setdefault(str(parent.parent), {})[parent.name] = nodes[path]
+        # Breadth first, so that a node is in the tree before its own children
+        # are attached to it, and each attach checks one node.
+        queue = [ROOT]
+        for parent in queue:
+            if parent in children:
+                nodes[parent].children = children[parent]
+                queue.extend(f"{parent.rstrip('/')}/{name}" for name in children[parent])
+        built = True
+    except Exception:
+        built = False
+    if not built:
+        # Outside the `except`, so `from_dict`'s error is raised as it is, not
+        # chained to this one. The Datasets are untouched (each node holds a
+        # copy), and nothing has been closed yet.
+        return datatree_from_dict_with_io_cleanup(groups)
+    # A node holds a shallow copy of its Dataset, without the closer, so each
+    # node gets its Dataset's closer, or None, exactly as
+    # `datatree_from_dict_with_io_cleanup` does (private `Dataset._close`, read
+    # there too; `ds.close` would keep the backend Dataset reachable).
+    for path, ds in groups.items():
+        nodes[path].set_close(ds._close)
+    return nodes[ROOT]
 
 
 def _close_nothing() -> None:
@@ -687,7 +739,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             groups[ROOT] = merge([groups[ROOT], *ancestor_dses], compat="override")
             if lazy_indexes:
                 groups[ROOT] = attach_lazy_indexes(groups[ROOT])
-        return datatree_from_dict_with_io_cleanup(groups)
+        return _datatree_from_groups(groups)
 
     def open_dataset(
         self,
