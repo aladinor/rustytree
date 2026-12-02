@@ -636,9 +636,10 @@ def test_open_dataset_glob_group_treated_as_literal(
     ],
 )
 def test_glob_group_matches(multilevel_zarr_store: Path, pattern: str, expected: list[str]) -> None:
-    """Glob filter result = matched paths + their ancestors so
-    `DataTree.from_dict` sees a well-formed hierarchy. Mirrors xarray
-    PR #11302's semantics."""
+    """Glob filter result = matched paths + their ancestors, so that each
+    ancestor keeps its own data and attrs and the matched groups inherit its
+    coordinates (a missing ancestor would become an empty node). Mirrors
+    xarray PR #11302's semantics."""
     dt = xr.open_datatree(str(multilevel_zarr_store), engine="rustytree", group_filter=pattern)
     assert sorted(n.path for n in dt.subtree) == expected
 
@@ -1314,6 +1315,223 @@ def test_time_dtype_cache_keeps_each_encoding_apart(
             store, engine="zarr", consolidated=False, decode_times=decode_times
         )
         assert dt["a"]["t"].dtype == zarr_dt["a"]["t"].dtype
+
+
+# ---- the backend tree: one copy per node (#119) ----
+
+
+def _closing_groups(paths: list[str], closed: list[str]) -> dict[str, xr.Dataset]:
+    """A Dataset per path, in the given order, each with a closer that records
+    its path in ``closed``; every child inherits the root's `x`."""
+    groups: dict[str, xr.Dataset] = {}
+    for i, path in enumerate(paths):
+        if path == "/":
+            ds = xr.Dataset(coords={"x": [1, 2, 3]}, attrs={"node": path})
+        else:
+            ds = xr.Dataset({"v": ("x", np.arange(3) + i)}, attrs={"node": path})
+        ds.set_close(lambda path=path: closed.append(path))
+        groups[path] = ds
+    return groups
+
+
+def _shape(dt: xr.DataTree) -> list[tuple[str, str | None, list[str]]]:
+    return [(node.path, node.name, list(node.children)) for node in dt.subtree]
+
+
+_PATHS = ["/", "/b", "/a", "/b/z", "/a/y", "/b/w", "/a/y/deep"]
+
+
+def test_tree_matches_from_dict_and_closes_each_group_once() -> None:
+    from rustytree.backend import _datatree_from_groups
+
+    closed: list[str] = []
+    groups = _closing_groups(_PATHS, closed)
+    dt = _datatree_from_groups(groups)
+    expected = xr.DataTree.from_dict(groups)
+    assert _shape(dt) == _shape(expected)
+    assert dt.identical(expected)
+    for node in dt.subtree:
+        assert node.attrs["node"] == node.path
+
+    assert closed == []
+    dt.close()
+    assert sorted(closed) == sorted(_PATHS)
+    dt.close()
+    assert sorted(closed) == sorted(_PATHS)
+
+
+def test_missing_parent_falls_back_to_from_dict() -> None:
+    from rustytree.backend import _datatree_from_groups
+
+    closed: list[str] = []
+    groups = _closing_groups(["/", "/a/b"], closed)
+    dt = _datatree_from_groups(groups)
+    assert _shape(dt) == _shape(xr.DataTree.from_dict(groups))
+    assert [node.path for node in dt.subtree] == ["/", "/a", "/a/b"]
+    dt.close()
+    assert sorted(closed) == ["/", "/a/b"]
+
+
+def test_misaligned_group_raises_as_from_dict_and_closes_every_group() -> None:
+    from rustytree.backend import _datatree_from_groups
+
+    closed: list[str] = []
+    groups = _closing_groups(_PATHS, closed)
+    groups["/a/y"] = xr.Dataset({"v": ("x", [1, 2])})  # 2 labels against the root's 3
+    groups["/a/y"].set_close(lambda: closed.append("/a/y"))
+    with pytest.raises(ValueError) as from_dict_error:
+        xr.DataTree.from_dict(groups)
+    with pytest.raises(ValueError) as error:
+        _datatree_from_groups(groups)
+    assert str(error.value) == str(from_dict_error.value)
+    assert sorted(closed) == sorted(_PATHS)
+
+
+def test_two_misaligned_groups_out_of_pre_order_raise_from_dicts_error() -> None:
+    """With more than one misaligned group, which one the error names depends
+    on the attach order. An Icechunk walk lists groups in byte order, which is
+    not pre-order when a name holds a byte below `/` (`/data-qc` sorts before
+    `/data/s0`). The error is `from_dict`'s own, and every group is closed
+    once."""
+    from rustytree.backend import _datatree_from_groups
+
+    closed: list[str] = []
+    paths = ["/", "/data", "/data-qc", "/data-qc/s0", "/data/s0"]
+    groups = _closing_groups(paths, closed)
+    for path, size in (("/data/s0", 2), ("/data-qc/s0", 4)):  # against the root's 3
+        groups[path] = xr.Dataset({"v": ("x", np.arange(size))})
+        groups[path].set_close(lambda path=path: closed.append(path))
+    with pytest.raises(ValueError) as from_dict_error:
+        xr.DataTree.from_dict(groups)
+    with pytest.raises(type(from_dict_error.value)) as error:
+        _datatree_from_groups(groups)
+    assert str(error.value) == str(from_dict_error.value)
+    assert "/data-qc/s0" in str(error.value)
+    # Raised as `from_dict` raises it, not chained to the first attempt's error.
+    assert _exception_chain(error.value) == _exception_chain(from_dict_error.value)
+    assert sorted(closed) == sorted(paths)
+
+
+def _exception_chain(exc: BaseException | None) -> list[tuple[type, str]]:
+    """``exc`` and every exception it was raised while handling."""
+    chain = []
+    while exc is not None:
+        chain.append((type(exc), str(exc)))
+        exc = exc.__context__
+    return chain
+
+
+def _backend_groups(store: Path, lazy_indexes: bool) -> dict[str, xr.Dataset]:
+    """The backend's unindexed Dataset of each group of ``store``, as
+    `open_datatree` builds them before the tree."""
+    from rustytree import _rustytree
+    from rustytree.backend import _node_to_dataset
+
+    decoding = {
+        "mask_and_scale": True,
+        "decode_times": True,
+        "concat_characters": True,
+        "decode_coords": True,
+        "drop_variables": None,
+        "use_cftime": None,
+        "decode_timedelta": None,
+    }
+    tree = _rustytree.open_datatree(str(store), eager_coords=not lazy_indexes)
+    return {
+        path: _node_to_dataset(node, **decoding, lazy_indexes=lazy_indexes)
+        for path, node in tree.items()
+    }
+
+
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
+def test_node_closers_are_the_helpers(multilevel_zarr_store: Path, lazy_indexes: bool) -> None:
+    """Each node gets its Dataset's closer, or None where the Dataset has none,
+    exactly as `datatree_from_dict_with_io_cleanup` gives them."""
+    from xarray.backends.common import datatree_from_dict_with_io_cleanup
+
+    from rustytree.backend import _datatree_from_groups
+
+    groups = _backend_groups(multilevel_zarr_store, lazy_indexes)
+    built = _datatree_from_groups(groups)
+    expected = datatree_from_dict_with_io_cleanup(groups)
+    closers = {node.path: node._close for node in built.subtree}
+    assert closers == {node.path: node._close for node in expected.subtree}
+    assert closers == {path: ds._close for path, ds in groups.items()}
+
+
+@pytest.mark.parametrize("group", [None, "volume_a"], ids=["full", "group"])
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
+def test_opened_node_closers_are_the_helpers(
+    multilevel_zarr_store: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lazy_indexes: bool,
+    group: str | None,
+) -> None:
+    """Through the backend's `open_datatree`, full tree and a literal `group=`
+    subtree (whose merged root has no closer), the nodes without a closer are
+    the ones `datatree_from_dict_with_io_cleanup` leaves without one."""
+    from xarray.backends.common import datatree_from_dict_with_io_cleanup
+
+    from rustytree import backend
+
+    def closer_less(dt: xr.DataTree) -> list[str]:
+        return [node.path for node in dt.subtree if node._close is None]
+
+    entrypoint = backend.RustytreeBackendEntrypoint()
+    kwargs = {"lazy_indexes": lazy_indexes, "group": group}
+    built = closer_less(entrypoint.open_datatree(str(multilevel_zarr_store), **kwargs))
+    monkeypatch.setattr(backend, "_datatree_from_groups", datatree_from_dict_with_io_cleanup)
+    assert built == closer_less(entrypoint.open_datatree(str(multilevel_zarr_store), **kwargs))
+    assert built == (["/"] if group else [])
+
+
+def test_tree_of_closer_less_groups_pickles_after_load(multilevel_zarr_store: Path) -> None:
+    """A node of a Dataset without a closer holds no closer, so it keeps no
+    reference to the unloaded backend Dataset (whose arrays on a local store
+    refuse to be pickled): the loaded tree pickles."""
+    import pickle
+
+    from rustytree.backend import _datatree_from_groups
+
+    groups = _backend_groups(multilevel_zarr_store, lazy_indexes=True)
+    for ds in groups.values():
+        ds.set_close(None)
+    dt = _datatree_from_groups(groups)
+    assert all(node._close is None for node in dt.subtree)
+    loaded = dt.load()
+    xr.testing.assert_identical(pickle.loads(pickle.dumps(loaded)), loaded)
+
+
+def test_open_attaches_each_node_without_copying_it(
+    multilevel_zarr_store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The backend makes each node once: `DataTree.from_dict` attached a copy
+    of every node it had just made."""
+    from rustytree.backend import RustytreeBackendEntrypoint, _RustyDataStore
+
+    copies: list[str] = []
+    original = xr.DataTree.copy
+
+    def counting_copy(self: xr.DataTree, *args: object, **kwargs: object) -> xr.DataTree:
+        copies.append(self.path)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(xr.DataTree, "copy", counting_copy)
+    closed: list[str] = []
+    monkeypatch.setattr(_RustyDataStore, "close", lambda self: closed.append(self._node["path"]))
+
+    dt = RustytreeBackendEntrypoint().open_datatree(str(multilevel_zarr_store))
+    assert copies == []
+    paths = ["/", "/volume_a", "/volume_a/sweep_0", "/volume_a/sweep_1"]
+    assert [node.path for node in dt.subtree] == paths
+    dt.close()
+    assert sorted(closed) == paths
+    dt.close()
+    assert sorted(closed) == paths
+
+    opened = xr.open_datatree(str(multilevel_zarr_store), engine="rustytree")
+    expected = xr.open_datatree(str(multilevel_zarr_store), engine="zarr", consolidated=False)
+    xr.testing.assert_identical(opened, expected)
 
 
 # ---- KTWX smoke (network-free) ----
