@@ -24,6 +24,7 @@ by:
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
 from typing import Any
@@ -47,6 +48,30 @@ from rustytree._array import RustyBackendArray, cast_to_read_dtype
 from rustytree._index import attach_lazy_indexes
 
 ROOT = "/"
+
+#: The `datetime64` dtypes `_metadata_only_datetime_dtype` decoded, by
+#: ``(dtype, units, calendar, use_cftime, time_unit)``. Process-wide; emptied
+#: when it reaches `_TIME_DTYPE_CACHE_SIZE` entries.
+_TIME_DTYPE_CACHE: dict[tuple[Any, ...], np.dtype] = {}
+_TIME_DTYPE_CACHE_SIZE = 256
+
+
+class _ArrayOnly:
+    """A numpy array behind ``__array__`` alone.
+
+    Given to ``decode_cf_datetime`` in place of the array it holds: xarray's
+    ``to_numpy`` converts it with ``np.asarray`` (same values, same dtype)
+    without first asking whether it is a dask array, a question that imports
+    dask (``dask.base``) when dask is installed and not yet imported.
+    """
+
+    __slots__ = ("_array",)
+
+    def __init__(self, array: np.ndarray) -> None:
+        self._array = array
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
+        return self._array if dtype is None else self._array.astype(dtype)
 
 
 @contextlib.contextmanager
@@ -95,12 +120,28 @@ def _metadata_only_datetime_dtype() -> Iterator[None]:
         time_unit: Any = "ns",
     ) -> np.dtype:
         try:
-            data_dtype = getattr(data, "dtype", np.dtype("int64"))
-            example_value = np.array([0, 0], dtype=data_dtype)
+            data_dtype = np.dtype(getattr(data, "dtype", np.dtype("int64")))
+            # The values decoded are two zeros of `data_dtype`, so the result
+            # depends on these arguments alone and is decoded once per
+            # process. Only a `datetime64` result is kept, and only for a
+            # reference date with a four-digit year: such a decode warns about
+            # nothing, so a cached answer drops no warning. (xarray warns when
+            # it pads a shorter year, and when it falls back to cftime dates.)
+            # Anything else, errors included, is decoded on every call.
+            key = (data_dtype, units, calendar, use_cftime, time_unit)
+            cached = _TIME_DTYPE_CACHE.get(key)
+            if cached is not None:
+                return cached
+            example_value = _ArrayOnly(np.array([0, 0], dtype=data_dtype))
             result = _xtimes.decode_cf_datetime(
                 example_value, units, calendar, use_cftime, time_unit
             )
-            return getattr(result, "dtype", np.dtype("object"))
+            dtype = getattr(result, "dtype", np.dtype("object"))
+            if dtype.kind == "M" and re.search(r"\d{4}", units.rpartition(" since ")[2]):
+                if len(_TIME_DTYPE_CACHE) >= _TIME_DTYPE_CACHE_SIZE:
+                    _TIME_DTYPE_CACHE.clear()
+                _TIME_DTYPE_CACHE[key] = dtype
+            return dtype
         except Exception:
             return original(data, units, calendar, use_cftime, time_unit)
 
@@ -406,7 +447,16 @@ class _RustyDataStore(AbstractDataStore):
                 # entirely, so the cast of a string read (an `object` array of
                 # `str` from Rust) to its `StringDType` has to be applied here
                 # explicitly instead.
-                data: Any = cast_to_read_dtype(var["data"], np.dtype(handle.read_dtype))
+                #
+                # Wrapped in the adapter xarray puts around a bare numpy array
+                # itself (CF decoding and the in-memory cache wrap one in it),
+                # so the opened variable holds the same layers as before; but
+                # xarray takes a wrapped array as it is, where for a bare one
+                # it first asks whether it is a dask array, which imports
+                # `dask.array` when dask is installed.
+                data: Any = indexing.NumpyIndexingAdapter(
+                    cast_to_read_dtype(var["data"], np.dtype(handle.read_dtype))
+                )
             else:
                 data = indexing.LazilyIndexedArray(RustyBackendArray(handle))
             chunks = tuple(handle.chunks)

@@ -184,6 +184,27 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   step, the same chunks are fetched as before. `ZarrsArrayHandle.read_subset`
   takes an optional `steps` argument, one positive step per dimension; a
   call without it reads exactly as before.
+- An open no longer imports `dask.array`, and a `lazy_indexes=True` open
+  imports no dask at all ([#125], part of #119). The pre-fetched values of a
+  default open now reach xarray inside xarray's own `NumpyIndexingAdapter`, so
+  xarray no longer asks whether they are dask arrays, which imported
+  `dask.array` on the first open of a process. The metadata-only CF time dtype
+  decode hands xarray its two synthesised values behind `__array__` alone, so
+  it no longer imports `dask`; a `lazy_indexes=True` open has not imported
+  `dask.array` since #122, but still imported `dask` there. A default open
+  still imports `dask` (not `dask.array`) when xarray decodes a CF time
+  coordinate's values for its index. The import is moved, not removed:
+  xarray's own checks import `dask` at the first read of a coordinate and
+  `dask.array` at the first label-based selection. The same metadata-only
+  decode now runs once per process for each `(dtype, units, calendar,
+  use_cftime, time_unit)` instead of once per time variable, kept in a cache
+  of at most 256 entries, and only when it gives `datetime64` from a reference
+  date with a four-digit year; anything else, including every case where
+  xarray warns (a padded reference year, a fallback to cftime dates) or fails,
+  is decoded on every call as before. Results are unchanged. Measured on a
+  local 185-group store shaped like KLOT: first opens about 0.13 s (default)
+  and 0.07 s (`lazy_indexes=True`) faster, repeat opens 0.02 to 0.03 s
+  faster.
 
 ### Fixed
 
@@ -1271,3 +1292,4 @@ below.
 [#120]: https://github.com/aladinor/rustytree/pull/120
 [#121]: https://github.com/aladinor/rustytree/pull/121
 [#122]: https://github.com/aladinor/rustytree/pull/122
+[#125]: https://github.com/aladinor/rustytree/pull/125
