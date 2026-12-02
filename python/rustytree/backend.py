@@ -17,8 +17,8 @@ by:
   4. Splitting decoded variables into data_vars and coord_vars (mirroring
      ``StoreBackendEntrypoint.open_dataset``: a variable is a coord if
      CF flagged it, OR if its name matches its only dim).
-  5. Assembling a ``dict[str, xr.Dataset]`` and handing it to
-     ``xarray.backends.common.datatree_from_dict_with_io_cleanup``.
+  5. Assembling a ``dict[str, xr.Dataset]`` and building the tree from it
+     (``_datatree_from_groups``).
 """
 
 from __future__ import annotations
@@ -382,6 +382,49 @@ def _reroot(groups: dict[str, Dataset], root: str) -> dict[str, Dataset]:
     return out
 
 
+def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
+    """The DataTree of ``groups`` (absolute path -> Dataset), as
+    ``datatree_from_dict_with_io_cleanup`` builds it, with one copy per node.
+
+    `DataTree.from_dict` makes each node (a shallow copy of its Dataset) and
+    then attaches a second shallow copy of that node. Here each node is made
+    once and attached through the public ``children`` setter, one parent at a
+    time from the root down, so every node is checked for alignment against
+    its ancestors exactly once, as in `from_dict`, and the children keep the
+    order of ``groups``. A path whose parent is missing (the walk never
+    produces one) falls back to that function, which creates the missing
+    nodes.
+    """
+    if ROOT not in groups or any(
+        str(PurePosixPath(path).parent) not in groups for path in groups if path != ROOT
+    ):
+        return datatree_from_dict_with_io_cleanup(groups)
+    try:
+        nodes = {path: DataTree(dataset=ds) for path, ds in groups.items()}
+        children: dict[str, dict[str, DataTree]] = {}
+        for path in groups:
+            if path != ROOT:
+                parent = PurePosixPath(path)
+                children.setdefault(str(parent.parent), {})[parent.name] = nodes[path]
+        # Breadth first, so that a node is in the tree before its own children
+        # are attached to it, and each attach checks one node.
+        queue = [ROOT]
+        for parent in queue:
+            if parent in children:
+                nodes[parent].children = children[parent]
+                queue.extend(f"{parent.rstrip('/')}/{name}" for name in children[parent])
+    except Exception:
+        for ds in groups.values():
+            ds.close()
+        raise
+    # A node holds a shallow copy of its Dataset, without the closer; closing
+    # the node closes the Dataset, once, as `datatree_from_dict_with_io_cleanup`
+    # arranges it.
+    for path, ds in groups.items():
+        nodes[path].set_close(ds.close)
+    return nodes[ROOT]
+
+
 class _RustyDataStore(AbstractDataStore):
     """Adapt a Rust ``NodeData`` dict to xarray's ``AbstractDataStore`` so
     ``StoreBackendEntrypoint.open_dataset`` can build the per-group Dataset."""
@@ -646,7 +689,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             groups[ROOT] = merge([groups[ROOT], *ancestor_dses], compat="override")
             if lazy_indexes:
                 groups[ROOT] = attach_lazy_indexes(groups[ROOT])
-        return datatree_from_dict_with_io_cleanup(groups)
+        return _datatree_from_groups(groups)
 
     def open_dataset(
         self,

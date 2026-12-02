@@ -202,7 +202,10 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
      • _RustyDataStore(node) — AbstractDataStore shim
      • StoreBackendEntrypoint.open_dataset(store, ...)
         → decode_cf_variables, data/coord split, set_close, encoding
-8. datatree_from_dict_with_io_cleanup(groups)        → xr.DataTree
+8. _datatree_from_groups(groups)                     → xr.DataTree
+     (one node per group, attached to its parent through the
+     `children` setter; as `datatree_from_dict_with_io_cleanup`,
+     without its second copy of every node)
 ```
 
 When the caller passes a literal `group=/foo`, the rust walk
@@ -234,7 +237,8 @@ coordinate with the ancestor's, where the default open lets the child's
 copy win.
 
 Reads can remain at open from one place that compares coordinates by
-value: DataTree's parent/child alignment check in `DataTree.from_dict`.
+value: DataTree's parent/child alignment check, made when step 8 attaches
+each node to its parent (as in `DataTree.from_dict`).
 Each node gets its own `LazyIndex`, so when a child group stores its own
 copy of an ancestor's dimension coordinate, the check calls
 `LazyIndex.equals` on two different objects and both coordinates are read.

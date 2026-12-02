@@ -1112,6 +1112,108 @@ def test_subtree_via_group_kwarg_default_unchanged_paths(
     assert {n.path for n in sub.subtree} == {"/", "/sweep_0", "/sweep_1"}
 
 
+# ---- the backend tree: one copy per node (#119) ----
+
+
+def _closing_groups(paths: list[str], closed: list[str]) -> dict[str, xr.Dataset]:
+    """A Dataset per path, in the given order, each with a closer that records
+    its path in ``closed``; every child inherits the root's `x`."""
+    groups: dict[str, xr.Dataset] = {}
+    for i, path in enumerate(paths):
+        if path == "/":
+            ds = xr.Dataset(coords={"x": [1, 2, 3]}, attrs={"node": path})
+        else:
+            ds = xr.Dataset({"v": ("x", np.arange(3) + i)}, attrs={"node": path})
+        ds.set_close(lambda path=path: closed.append(path))
+        groups[path] = ds
+    return groups
+
+
+def _shape(dt: xr.DataTree) -> list[tuple[str, str | None, list[str]]]:
+    return [(node.path, node.name, list(node.children)) for node in dt.subtree]
+
+
+_PATHS = ["/", "/b", "/a", "/b/z", "/a/y", "/b/w", "/a/y/deep"]
+
+
+def test_tree_matches_from_dict_and_closes_each_group_once() -> None:
+    from rustytree.backend import _datatree_from_groups
+
+    closed: list[str] = []
+    groups = _closing_groups(_PATHS, closed)
+    dt = _datatree_from_groups(groups)
+    expected = xr.DataTree.from_dict(groups)
+    assert _shape(dt) == _shape(expected)
+    assert dt.identical(expected)
+    for node in dt.subtree:
+        assert node.attrs["node"] == node.path
+
+    assert closed == []
+    dt.close()
+    assert sorted(closed) == sorted(_PATHS)
+    dt.close()
+    assert sorted(closed) == sorted(_PATHS)
+
+
+def test_missing_parent_falls_back_to_from_dict() -> None:
+    from rustytree.backend import _datatree_from_groups
+
+    closed: list[str] = []
+    groups = _closing_groups(["/", "/a/b"], closed)
+    dt = _datatree_from_groups(groups)
+    assert _shape(dt) == _shape(xr.DataTree.from_dict(groups))
+    assert [node.path for node in dt.subtree] == ["/", "/a", "/a/b"]
+    dt.close()
+    assert sorted(closed) == ["/", "/a/b"]
+
+
+def test_misaligned_group_raises_as_from_dict_and_closes_every_group() -> None:
+    from rustytree.backend import _datatree_from_groups
+
+    closed: list[str] = []
+    groups = _closing_groups(_PATHS, closed)
+    groups["/a/y"] = xr.Dataset({"v": ("x", [1, 2])})  # 2 labels against the root's 3
+    groups["/a/y"].set_close(lambda: closed.append("/a/y"))
+    with pytest.raises(ValueError) as from_dict_error:
+        xr.DataTree.from_dict(groups)
+    with pytest.raises(ValueError) as error:
+        _datatree_from_groups(groups)
+    assert str(error.value) == str(from_dict_error.value)
+    assert sorted(closed) == sorted(_PATHS)
+
+
+def test_open_attaches_each_node_without_copying_it(
+    multilevel_zarr_store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The backend makes each node once: `DataTree.from_dict` attached a copy
+    of every node it had just made."""
+    from rustytree.backend import RustytreeBackendEntrypoint, _RustyDataStore
+
+    copies: list[str] = []
+    original = xr.DataTree.copy
+
+    def counting_copy(self: xr.DataTree, *args: object, **kwargs: object) -> xr.DataTree:
+        copies.append(self.path)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(xr.DataTree, "copy", counting_copy)
+    closed: list[str] = []
+    monkeypatch.setattr(_RustyDataStore, "close", lambda self: closed.append(self._node["path"]))
+
+    dt = RustytreeBackendEntrypoint().open_datatree(str(multilevel_zarr_store))
+    assert copies == []
+    paths = ["/", "/volume_a", "/volume_a/sweep_0", "/volume_a/sweep_1"]
+    assert [node.path for node in dt.subtree] == paths
+    dt.close()
+    assert sorted(closed) == paths
+    dt.close()
+    assert sorted(closed) == paths
+
+    opened = xr.open_datatree(str(multilevel_zarr_store), engine="rustytree")
+    expected = xr.open_datatree(str(multilevel_zarr_store), engine="zarr", consolidated=False)
+    xr.testing.assert_identical(opened, expected)
+
+
 # ---- KTWX smoke (network-free) ----
 
 

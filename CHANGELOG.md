@@ -184,6 +184,19 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   step, the same chunks are fetched as before. `ZarrsArrayHandle.read_subset`
   takes an optional `steps` argument, one positive step per dimension; a
   call without it reads exactly as before.
+- `open_datatree` now builds the tree it hands to xarray with one copy of
+  each node ([#126], part of #119). It went through xarray's
+  `datatree_from_dict_with_io_cleanup`, whose `DataTree.from_dict` makes
+  each node from its Dataset and then attaches a second shallow copy of it.
+  The backend now makes each node once and attaches it to its parent through
+  the public `DataTree.children` setter, from the root down, so each node is
+  still checked for alignment against its ancestors once, children keep
+  their order, a misaligned group raises the same `ValueError` as before and
+  every group's Dataset is then closed, as before. A group list that lacks a
+  parent (the walk never produces one) still goes through `from_dict`.
+  Closing the tree closes each group's store once, as before. Results are
+  unchanged. Measured on a local 185-group store shaped like KLOT: about
+  0.03 s less per repeat open, in both modes.
 
 ### Fixed
 
@@ -1271,3 +1284,4 @@ below.
 [#120]: https://github.com/aladinor/rustytree/pull/120
 [#121]: https://github.com/aladinor/rustytree/pull/121
 [#122]: https://github.com/aladinor/rustytree/pull/122
+[#126]: https://github.com/aladinor/rustytree/pull/126
