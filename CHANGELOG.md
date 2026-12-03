@@ -11,6 +11,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+A minor release because two changes can affect existing code:
+
+- Variable-length string variables are returned as numpy `StringDType`
+  instead of `object`, as `engine="zarr"` returns them ([#122]). Compare
+  values, not dtypes.
+- rustytree now links Icechunk 2.4 ([#130]). An `icechunk` session passed to
+  rustytree must come from the Python package `icechunk>=2.4.0,<2.5`; a
+  session from 2.3 is not readable.
+
 ### Added
 
 - Opt-in logging of the requests made by rustytree's own copy of Icechunk
@@ -1301,7 +1312,8 @@ below.
   intentionally not normalized — relative-vs-absolute glob
   semantics differ in `PurePosixPath.match`.
 
-[Unreleased]: https://github.com/aladinor/rustytree/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/aladinor/rustytree/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/aladinor/rustytree/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/aladinor/rustytree/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/aladinor/rustytree/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/aladinor/rustytree/compare/v0.5.0...v0.5.1
