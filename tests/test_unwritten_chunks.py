@@ -27,7 +27,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import vars_by_name
+from conftest import measurement_env, vars_by_name
 
 from rustytree._rustytree import open_datatree
 
@@ -373,6 +373,7 @@ def test_read_memory_follows_the_selection(tmp_path: Path, kind: str, name: str)
         capture_output=True,
         text=True,
         check=True,
+        env=measurement_env(),
     )
     growth_mb, result_mb = map(float, result.stdout.split())
     assert result_mb < 1.0

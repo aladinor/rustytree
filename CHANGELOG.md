@@ -159,6 +159,15 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   (9 interleaved opens each, on a laptop shared with other jobs), the median
   open took 849 ms before, 856 ms with the codec cache filled and 906 ms with
   it empty; the getter costs about 5 us per array.
+- The peak-memory tests no longer measure differently depending on whether
+  `tests/test_pickle.py` ran first ([#144], issue #142). Starting a
+  `dask.distributed` cluster writes `MALLOC_TRIM_THRESHOLD_=65536` and three
+  thread counts into the test process's `os.environ`, and every child started
+  later inherited them; `wide_chunks` grew about 12 MB after that test and
+  about 15 MB alone (12-CPU laptop). The children that measure memory now get
+  an environment without `MALLOC_*`, `GLIBC_TUNABLES` and those thread counts,
+  and an autouse fixture puts `os.environ` back after every test. Test-only;
+  no memory limit changed.
 
 ## [0.6.0] - 2026-12-02
 
@@ -1552,4 +1561,5 @@ below.
 [#139]: https://github.com/aladinor/rustytree/pull/139
 [#140]: https://github.com/aladinor/rustytree/pull/140
 [#141]: https://github.com/aladinor/rustytree/pull/141
+[#144]: https://github.com/aladinor/rustytree/pull/144
 [#145]: https://github.com/aladinor/rustytree/pull/145
