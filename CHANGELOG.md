@@ -11,6 +11,24 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Fixed
+
+- A local plain Zarr directory store now opens groups and arrays whose names
+  hold a non-ASCII character or one of `` % # [ ] { } ^ ~ * ? | < > " ` ``
+  ([#PRNUM], issue #123). `zarrs_object_store` percent-encodes those
+  characters in each key and `object_store`'s `LocalFileSystem` kept the
+  encoding in the file name it opened, so the key `é/zarr.json` looked for
+  `%C3%A9/zarr.json`, while zarr-python writes `é/zarr.json`. With
+  consolidated metadata at the root the open raised
+  `KeyError: 'not found: group /é not found in store'`; in every other case
+  (no consolidated metadata, a nested group, an array) the group or variable
+  was left out of the tree with no error. The local store now reads the file
+  whose name is the key itself, and the tree, `open_dataset(group=...)` and
+  the values match `engine="zarr"`. A name holding an ASCII control character
+  (tab, newline), which `LocalFileSystem` cannot address, raises
+  `RuntimeError` naming it instead of `KeyError`. Icechunk repositories were
+  not affected, and `s3://` stores are unchanged.
+
 ## [0.6.0] - 2026-12-02
 
 A minor release because two changes can affect existing code:
@@ -1398,3 +1416,4 @@ below.
 [#127]: https://github.com/aladinor/rustytree/pull/127
 [#129]: https://github.com/aladinor/rustytree/pull/129
 [#130]: https://github.com/aladinor/rustytree/pull/130
+[#PRNUM]: https://github.com/aladinor/rustytree/pull/PRNUM
