@@ -23,7 +23,7 @@ use zarrs_object_store::AsyncObjectStore;
 use zarrs_object_store::object_store::{
     self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, aws::AmazonS3Builder,
-    local::LocalFileSystem, path::Path as ObjPath,
+    local::LocalFileSystem, path::Path as ObjPath, prefix::PrefixStore,
 };
 use zarrs_storage::{AsyncReadableListableStorage, Bytes};
 
@@ -167,8 +167,7 @@ fn build_vanilla_local(path: &Path) -> Result<AsyncReadableListableStorage> {
 /// always "not found". A listing under a prefix `LocalFileSystem` cannot
 /// address is always the error naming the key.
 ///
-/// Only the local store is wrapped: `s3://` stores keep `object_store`'s own
-/// key mapping.
+/// `s3://` stores get the same decoding from [`LiteralKeys`] (issue #135).
 #[derive(Debug)]
 struct LiteralNames {
     fs: LocalFileSystem,
@@ -251,7 +250,7 @@ impl LiteralNames {
 fn read_only(operation: &str) -> object_store::Error {
     object_store::Error::NotImplemented {
         operation: operation.to_string(),
-        implementer: "rustytree's read-only local store".to_string(),
+        implementer: "rustytree's read-only store".to_string(),
     }
 }
 
@@ -351,19 +350,24 @@ impl ObjectStore for LiteralNames {
 /// `AmazonS3Builder::from_env()` is the base, so `AWS_REGION` /
 /// `AWS_ACCESS_KEY_ID` / etc. are picked up automatically; anything in
 /// `options` overrides.
+///
+/// `prefix` is the key of the store's root inside the bucket, used
+/// literally: `s3://bucket/a/é.zarr` reads the objects whose keys start with
+/// `a/é.zarr/`. A prefix `object_store` cannot represent (an empty segment as
+/// in `a//b`, a `.` or `..` segment, an ASCII control character) is refused
+/// with `InvalidInput`.
 pub(crate) fn build_vanilla_s3(
     bucket: &str,
     prefix: &str,
     options: &HashMap<String, String>,
 ) -> Result<AsyncReadableListableStorage> {
-    // Use `with_url` to lock both bucket and prefix in one call.
-    let url = if prefix.is_empty() {
-        format!("s3://{bucket}")
-    } else {
-        format!("s3://{bucket}/{prefix}")
-    };
+    let url = s3_url(bucket, prefix);
+    let prefix = store_prefix(&url, prefix)?;
 
-    let mut builder = AmazonS3Builder::from_env().with_url(&url);
+    // The URL names the bucket only. `AmazonS3Builder` takes the bucket from
+    // an `s3://` URL's host and ignores its path, so a prefix in the URL was
+    // dropped (issue #135); `remote_store` applies it instead.
+    let mut builder = AmazonS3Builder::from_env().with_url(format!("s3://{bucket}"));
     for (key, value) in options {
         builder = apply_s3_option(builder, key, value)?;
     }
@@ -371,7 +375,189 @@ pub(crate) fn build_vanilla_s3(
     let store = builder.build().map_err(|err| {
         RustytreeError::Other(format!("failed to build S3 store for {url}: {err}"))
     })?;
-    Ok(Arc::new(AsyncObjectStore::new(store)))
+    Ok(remote_store(Arc::new(store), prefix))
+}
+
+/// The `s3://` URL of a store, as the user would write it.
+fn s3_url(bucket: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        format!("s3://{bucket}")
+    } else {
+        format!("s3://{bucket}/{prefix}")
+    }
+}
+
+/// The store's root key inside its bucket, kept literal (`Path::parse`, not
+/// `Path::from`, which would percent-encode it the way issue #135 describes
+/// for node names). `None` for a store at the bucket root.
+fn store_prefix(url: &str, prefix: &str) -> Result<Option<ObjPath>> {
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    ObjPath::parse(prefix).map(Some).map_err(|err| {
+        RustytreeError::InvalidInput(format!(
+            "cannot open {url}: `{prefix}` is not a usable object key prefix ({err})"
+        ))
+    })
+}
+
+/// Wrap a remote object store as a Zarr store rooted at `prefix`.
+///
+/// [`LiteralKeys`] sits outside the [`PrefixStore`], so the prefix and the
+/// decoded key join as the literal strings they are, and listings come back
+/// relative to the store's root. A store at the bucket root has no
+/// `PrefixStore`, so its requests are the ones `object_store` sends for the
+/// key itself.
+fn remote_store(
+    inner: Arc<dyn ObjectStore>,
+    prefix: Option<ObjPath>,
+) -> AsyncReadableListableStorage {
+    let inner: Arc<dyn ObjectStore> = match prefix {
+        Some(prefix) => Arc::new(PrefixStore::new(inner, prefix)),
+        None => inner,
+    };
+    Arc::new(AsyncObjectStore::new(LiteralKeys(inner)))
+}
+
+/// A read-only remote store that addresses each Zarr key as the object of the
+/// same key (issue #135).
+///
+/// `zarrs_object_store` turns a key into an `object_store` [`ObjPath`] with
+/// `Path::from`, which percent-encodes every non-ASCII byte and the ASCII
+/// characters `object_store` reserves (see [`LiteralNames`]). The S3 client
+/// then percent-encodes the path again for the request, so S3 was asked for
+/// the key with the first encoding in it: `é/zarr.json` was sent as
+/// `%25C3%25A9/zarr.json`, the key `%C3%A9/zarr.json`, while zarr-python
+/// writes `é/zarr.json`. Listings report keys as they are, so such a node was
+/// listed but never found, as on local stores before #123.
+///
+/// Each path is decoded back to the key before it reaches the inner store,
+/// which encodes it once for the request. A literal `%41` in a name stays
+/// `%41`. A key `object_store` cannot represent (a segment holding an ASCII
+/// control character) is refused with an error naming the key, never
+/// reported as not found.
+#[derive(Debug)]
+struct LiteralKeys(Arc<dyn ObjectStore>);
+
+impl std::fmt::Display for LiteralKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LiteralKeys({})", self.0)
+    }
+}
+
+/// Undo the percent-encoding `Path::from` applied to a Zarr key, for a remote
+/// store. The error quotes the decoded key.
+fn literal_key(location: &ObjPath) -> object_store::Result<ObjPath> {
+    ObjPath::from_url_path(location.as_ref()).map_err(|source| object_store::Error::Generic {
+        store: "S3",
+        source: format!("an object store key cannot hold this Zarr key: {source}").into(),
+    })
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for LiteralKeys {
+    async fn put_opts(
+        &self,
+        _location: &ObjPath,
+        _payload: PutPayload,
+        _opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        Err(read_only("put"))
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _location: &ObjPath,
+        _opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        Err(read_only("put_multipart"))
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.0.get_opts(&literal_key(location)?, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &ObjPath,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.0.get_ranges(&literal_key(location)?, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+        locations.map(|_| Err(read_only("delete"))).boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        match prefix.map(literal_key).transpose() {
+            Ok(prefix) => self.0.list(prefix.as_ref()),
+            Err(err) => stream::once(async { Err(err) }).boxed(),
+        }
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&ObjPath>,
+        offset: &ObjPath,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        match (prefix.map(literal_key).transpose(), literal_key(offset)) {
+            (Ok(prefix), Ok(offset)) => self.0.list_with_offset(prefix.as_ref(), &offset),
+            (Err(err), _) | (_, Err(err)) => stream::once(async { Err(err) }).boxed(),
+        }
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> object_store::Result<ListResult> {
+        let prefix = prefix.map(literal_key).transpose()?;
+        self.0.list_with_delimiter(prefix.as_ref()).await
+    }
+
+    async fn copy_opts(
+        &self,
+        _from: &ObjPath,
+        _to: &ObjPath,
+        _options: CopyOptions,
+    ) -> object_store::Result<()> {
+        Err(read_only("copy"))
+    }
+}
+
+/// Name the store and the missing object in the walk's "not found" error of
+/// an `s3://` open. When the requested group itself is missing (the store is
+/// absent, or `group=` names no group), the message gives the full key of its
+/// metadata, `s3://bucket/prefix/group/zarr.json`.
+pub(crate) fn name_s3_not_found(
+    err: RustytreeError,
+    bucket: &str,
+    prefix: &str,
+    group: &str,
+) -> RustytreeError {
+    let RustytreeError::NotFound(message) = err else {
+        return err;
+    };
+    let url = s3_url(bucket, prefix);
+    if message != crate::walk::group_not_found_message(group) {
+        return RustytreeError::NotFound(format!("{message} {url}"));
+    }
+    let key = [prefix, group.trim_matches('/'), "zarr.json"]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    RustytreeError::NotFound(format!("{message} {url}: no object s3://{bucket}/{key}"))
 }
 
 /// Apply one fsspec/xarray-style S3 option to the builder.
@@ -557,5 +743,170 @@ mod tests {
             Err(other) => panic!("expected Io variant, got {other:?}"),
             Ok(_) => panic!("expected Err for non-existent dir"),
         }
+    }
+
+    /// Names whose keys `Path::from` percent-encodes, plus some it does not.
+    /// `%41` and `%C3%A9` are literal names, not encoded ones.
+    const REMOTE_NAMES: [&str; 12] = [
+        "é", "日本", "a[b", "q?", "x#1", "p%q", "t~", "c{d}", "%41", "%C3%A9", "a b", "u+v",
+    ];
+
+    /// An in-memory bucket holding `REMOTE_NAMES` as groups of a store under
+    /// `prefix`, plus objects outside it that must stay invisible. Like S3,
+    /// `InMemory` keys each object by the path's text, so `Path::parse` puts
+    /// it under the literal key zarr-python would write.
+    fn bucket_with_store(prefix: &str) -> Arc<dyn ObjectStore> {
+        use zarrs_object_store::object_store::{ObjectStoreExt, memory::InMemory};
+
+        let bucket = InMemory::new();
+        let under = |key: &str| {
+            if prefix.is_empty() {
+                key.to_string()
+            } else {
+                format!("{prefix}/{key}")
+            }
+        };
+        let mut objects = vec![(under("zarr.json"), "root".to_string())];
+        for name in REMOTE_NAMES {
+            objects.push((under(&format!("{name}/zarr.json")), name.to_string()));
+        }
+        // Siblings of the prefix: `{prefix}x` shares its first characters.
+        if !prefix.is_empty() {
+            objects.push((format!("{prefix}x/zarr.json"), "sibling".to_string()));
+            objects.push(("outside/zarr.json".to_string(), "outside".to_string()));
+        }
+        crate::runtime::handle().block_on(async {
+            for (key, value) in objects {
+                let path = ObjPath::parse(&key).expect("literal key");
+                bucket
+                    .put(&path, PutPayload::from(value.into_bytes()))
+                    .await
+                    .expect("put");
+            }
+        });
+        Arc::new(bucket)
+    }
+
+    /// Issue #135: the store honours its prefix, reads each name's object
+    /// under its literal key, lists relative to the store root, and serves
+    /// range reads, for a store at the bucket root and under prefixes of
+    /// one segment, several segments, and characters `Path::from` encodes.
+    #[test]
+    fn remote_store_reads_literal_keys_under_prefix() {
+        use zarrs_storage::byte_range::ByteRange;
+        use zarrs_storage::{
+            AsyncListableStorageTraits, AsyncReadableStorageTraits, StoreKey, StorePrefix,
+        };
+
+        for raw in ["", "store.zarr", "a/b/store.zarr", "dir é/%41/s[1]#x.zarr"] {
+            let prefix = store_prefix("s3://test", raw).expect("prefix");
+            let store = remote_store(bucket_with_store(raw), prefix);
+            crate::runtime::handle().block_on(async {
+                let root = store
+                    .get(&StoreKey::new("zarr.json").expect("key"))
+                    .await
+                    .expect("get root");
+                assert_eq!(root.as_deref(), Some(b"root".as_slice()), "{raw:?}");
+                for name in REMOTE_NAMES {
+                    let key = StoreKey::new(format!("{name}/zarr.json")).expect("key");
+                    let value = store.get(&key).await.expect("get");
+                    assert_eq!(value.as_deref(), Some(name.as_bytes()), "{raw:?} {name}");
+                    let tail = store
+                        .get_partial(&key, ByteRange::new(1..))
+                        .await
+                        .expect("range read");
+                    assert_eq!(
+                        tail.as_deref(),
+                        Some(&name.as_bytes()[1..]),
+                        "{raw:?} {name}"
+                    );
+                }
+                let listed = store
+                    .list_dir(&StorePrefix::root())
+                    .await
+                    .expect("list_dir");
+                let mut groups: Vec<&str> =
+                    listed.prefixes().iter().map(StorePrefix::as_str).collect();
+                groups.sort_unstable();
+                let mut expected: Vec<String> =
+                    REMOTE_NAMES.iter().map(|n| format!("{n}/")).collect();
+                expected.sort_unstable();
+                assert_eq!(groups, expected, "{raw:?}");
+                let keys: Vec<&str> = listed.keys().iter().map(StoreKey::as_str).collect();
+                assert_eq!(keys, ["zarr.json"], "{raw:?}");
+                let all = store.list().await.expect("list");
+                assert_eq!(all.len(), REMOTE_NAMES.len() + 1, "{raw:?}: {all:?}");
+            });
+        }
+    }
+
+    /// The defect `remote_store` fixes, shown on the same bucket: the store
+    /// `build_vanilla_s3` used to return asks for the encoded key, so `日本`
+    /// is missing and `é` reads the object of the literal name `%C3%A9`.
+    #[test]
+    fn unwrapped_remote_store_reads_encoded_keys() {
+        use zarrs_storage::{AsyncReadableStorageTraits, StoreKey};
+
+        let store = AsyncObjectStore::new(bucket_with_store(""));
+        crate::runtime::handle().block_on(async {
+            for (name, read) in [("日本", None), ("é", Some("%C3%A9")), ("a b", Some("a b"))] {
+                let key = StoreKey::new(format!("{name}/zarr.json")).expect("key");
+                let value = store.get(&key).await.expect("get");
+                assert_eq!(value.as_deref(), read.map(str::as_bytes), "{name}");
+            }
+        });
+    }
+
+    /// A key `object_store` cannot represent is an error naming the key, not
+    /// a missing object.
+    #[test]
+    fn remote_store_refuses_control_characters() {
+        use zarrs_storage::{AsyncReadableStorageTraits, StoreKey};
+
+        let store = remote_store(bucket_with_store(""), None);
+        let key = StoreKey::new("a\tb/zarr.json").expect("key");
+        let err = crate::runtime::handle()
+            .block_on(store.get(&key))
+            .expect_err("control character must be refused");
+        let message = err.to_string();
+        assert!(message.contains("cannot hold this Zarr key"), "{message}");
+        assert!(message.contains("a\tb"), "{message}");
+    }
+
+    #[test]
+    fn store_prefix_refuses_what_a_path_cannot_hold() {
+        assert!(store_prefix("s3://b", "").expect("empty").is_none());
+        for bad in ["a//b", "a/./b", "a/../b", "a\tb"] {
+            match store_prefix("s3://b/x", bad) {
+                Err(RustytreeError::InvalidInput(message)) => {
+                    assert!(message.contains("s3://b/x"), "{message}");
+                }
+                Err(other) => panic!("{bad:?}: expected InvalidInput, got {other:?}"),
+                Ok(_) => panic!("{bad:?}: expected an error"),
+            }
+        }
+    }
+
+    #[test]
+    fn s3_not_found_names_the_metadata_key() {
+        let not_found =
+            |path: &str| RustytreeError::NotFound(crate::walk::group_not_found_message(path));
+        let message = |err: RustytreeError| err.to_string();
+        assert_eq!(
+            message(name_s3_not_found(not_found("/"), "b", "a/s.zarr", "/")),
+            "not found: group / not found in store s3://b/a/s.zarr: \
+             no object s3://b/a/s.zarr/zarr.json"
+        );
+        assert_eq!(
+            message(name_s3_not_found(not_found("/g/é"), "b", "", "/g/é")),
+            "not found: group /g/é not found in store s3://b: no object s3://b/g/é/zarr.json"
+        );
+        // A descendant that went missing during the walk: the store, no key.
+        assert_eq!(
+            message(name_s3_not_found(not_found("/g/h"), "b", "p", "/")),
+            "not found: group /g/h not found in store s3://b/p"
+        );
+        let other = name_s3_not_found(RustytreeError::Other("boom".into()), "b", "p", "/");
+        assert!(matches!(other, RustytreeError::Other(m) if m == "boom"));
     }
 }

@@ -206,6 +206,12 @@ fn open_datatree<'py>(
                 &drop_variables,
             )
             .await
+            .map_err(|err| match &spec {
+                StoreSpec::S3 { bucket, prefix } => {
+                    store::name_s3_not_found(err, bucket, prefix, &group_path)
+                }
+                StoreSpec::Local(_) => err,
+            })
         })
     })?;
 
