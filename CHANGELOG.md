@@ -19,6 +19,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `encoding["preferred_chunks"]` stays the shard shape, so a `chunks={}` open
   gives the same dask chunks as before. Code that reads `encoding["chunks"]`
   of a sharded array sees a different value.
+- `to_zarr(..., zarr_format=2)` of a Dataset or DataTree opened with
+  rustytree now raises `ValueError`, as it does after an `engine="zarr"`
+  open ([#134], #128): the new codec keys in `encoding` are Zarr v3 codecs,
+  which a Zarr v2 array cannot take (``Zarr format 2 arrays do not support
+  `serializer` ``, or a `shard_shape` error for a sharded array). The same
+  holds for `to_zarr(..., mode="a")` adding a new variable to an existing
+  Zarr v2 store. Earlier releases wrote these with xarray's defaults. Drop
+  the encoding first: `ds.drop_encoding()`, or for a DataTree
+  `tree.map_over_datasets(lambda ds: ds.drop_encoding())`. Appends and
+  region writes onto existing stores, and `to_netcdf`, are unchanged; see
+  `docs/usage.md`, *Encoding*.
+
 ### Fixed
 
 - A local plain Zarr directory store now opens groups and arrays whose names

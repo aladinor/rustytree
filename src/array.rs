@@ -921,8 +921,12 @@ const SHARDING_CODEC: &str = "sharding_indexed";
 /// shape in the sharding codec). So arrays that share a codec setup share
 /// one string, whatever their shape and chunks, and zarr-python parses it
 /// once. Any other chunk grid keeps the real shape and grid. Map keys are
-/// sorted (`serde_json`'s map is a `BTreeMap`), so equal setups give equal
-/// strings.
+/// not sorted: zarrs enables `serde_json`'s `preserve_order`, so the
+/// top-level keys keep the order inserted here and each configuration keeps
+/// the key order of the stored metadata. Two arrays whose metadata writes
+/// the same configuration with its keys in a different order therefore get
+/// two strings; both describe the same codecs, and the setup is parsed once
+/// per string.
 pub(crate) fn codec_metadata_json(metadata: &ArrayMetadataV3) -> serde_json::Result<String> {
     let regular = metadata.chunk_grid.name() == "regular";
     let sharded = metadata.codecs.iter().any(|c| c.name() == SHARDING_CODEC);

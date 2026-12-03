@@ -312,6 +312,70 @@ def test_each_codec_setup_is_parsed_once(tmp_path: Path, monkeypatch: pytest.Mon
     assert len(calls) == 2
 
 
+def test_codec_encoding_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(backend, "_CODEC_ENCODING_CACHE", {})
+    monkeypatch.setattr(backend, "_CODEC_ENCODING_CACHE_SIZE", 4)
+    document = {
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [0],
+        "data_type": "float32",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": 0.0,
+    }
+    for level in range(10):
+        document["codecs"] = [
+            {"name": "bytes", "configuration": {"endian": "little"}},
+            {"name": "zstd", "configuration": {"level": level, "checksum": False}},
+        ]
+        described = backend._codec_encoding(json.dumps(document))
+        assert described is not None
+        assert described["compressors"] == (ZstdCodec(level=level),)
+        assert len(backend._CODEC_ENCODING_CACHE) <= 4
+    assert backend._CODEC_ENCODING_CACHE
+
+
+def _small_tree_store(path: Path) -> Path:
+    """A root with a coordinate and a zstd variable, and a child group with a
+    blosc variable along the root's coordinate."""
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    _array(root, "x", np.arange(8, dtype="i8"), ["x"])
+    _array(root, "v", np.arange(8, dtype="f8"), ["x"], compressors=ZstdCodec(level=3))
+    child = root.create_group("child")
+    _array(child, "c", np.ones(8, dtype="f4"), ["x"], compressors=BloscCodec())
+    return path
+
+
+def test_zarr_v2_write_needs_the_encoding_dropped(tmp_path: Path) -> None:
+    """With the codec keys in `encoding`, `to_zarr(zarr_format=2)` raises the
+    error `engine="zarr"` raises (zarr-python refuses v3 codecs for a v2
+    array), for a Dataset and a DataTree; after the documented workaround,
+    dropping the encoding, it writes the values."""
+    store = _small_tree_store(tmp_path / "src.zarr")
+    errors = {}
+    for engine, kwargs in (("zarr", {"consolidated": False}), ("rustytree", {})):
+        ds = xr.open_dataset(str(store), engine=engine, **kwargs)
+        with pytest.raises(ValueError) as raised:
+            ds.to_zarr(str(tmp_path / f"{engine}-ds.zarr"), zarr_format=2, consolidated=False)
+        tree = xr.open_datatree(str(store), engine=engine, **kwargs)
+        with pytest.raises(ValueError) as raised_tree:
+            tree.to_zarr(str(tmp_path / f"{engine}-dt.zarr"), zarr_format=2, consolidated=False)
+        errors[engine] = (type(raised.value), type(raised_tree.value))
+    assert errors["rustytree"] == errors["zarr"]
+
+    ds = xr.open_dataset(str(store), engine="rustytree")
+    ds.drop_encoding().to_zarr(str(tmp_path / "ds-v2.zarr"), zarr_format=2, consolidated=False)
+    back = xr.open_dataset(str(tmp_path / "ds-v2.zarr"), engine="zarr", consolidated=False)
+    xr.testing.assert_identical(back, ds.load())
+
+    tree = xr.open_datatree(str(store), engine="rustytree")
+    dropped = tree.map_over_datasets(lambda node: node.drop_encoding())
+    dropped.to_zarr(str(tmp_path / "dt-v2.zarr"), zarr_format=2, consolidated=False)
+    back_tree = xr.open_datatree(str(tmp_path / "dt-v2.zarr"), engine="zarr", consolidated=False)
+    xr.testing.assert_identical(back_tree, tree.load())
+
+
 def _packbits_store(path: Path) -> Path:
     """A group with a `packbits` array, which zarrs reads and zarr-python
     cannot describe (no chunk is written, so it reads as its fill value),
@@ -349,19 +413,33 @@ def test_codecs_zarr_python_cannot_describe_are_left_out(tmp_path: Path) -> None
 
 
 _OPEN_WITHOUT_ZARR = """
-import json, sys
+import builtins, json, sys
 sys.modules["zarr"] = None  # zarr-python is not importable in this process
+reached = []
+real_import = builtins.__import__
+
+
+def recording_import(name, *args, **kwargs):
+    # Record the imports of zarr that rustytree's codec lookup makes.
+    if name.split(".")[0] == "zarr" and sys._getframe(1).f_code.co_name == "_zarr_codec_encoding":
+        reached.append(name)
+    return real_import(name, *args, **kwargs)
+
+
+builtins.__import__ = recording_import
 import xarray as xr
 ds = xr.open_dataset(sys.argv[1], engine="rustytree")
 print(json.dumps({
     "values": ds["zstd"].values.tolist(),
     "keys": sorted(ds["zstd"].encoding),
-    "zarr": "zarr" in sys.modules and sys.modules["zarr"] is not None,
+    "reached": reached,
 }))
 """
 
 
 def test_open_without_zarr_leaves_the_codec_keys_out(matrix_store: Path, tmp_path: Path) -> None:
+    """The open reaches the zarr import of the codec lookup, finds zarr
+    missing, and goes on: values read, codec keys left out."""
     child = subprocess.run(
         [sys.executable, "-c", _OPEN_WITHOUT_ZARR, str(matrix_store)],
         capture_output=True,
@@ -373,7 +451,7 @@ def test_open_without_zarr_leaves_the_codec_keys_out(matrix_store: Path, tmp_pat
     assert result["values"] == list(range(N))
     assert not set(CODEC_KEYS) & set(result["keys"])
     assert {"chunks", "preferred_chunks"} <= set(result["keys"])
-    assert result["zarr"] is False
+    assert result["reached"] != []
 
 
 def test_dataset_with_codec_objects_pickles(matrix_store: Path) -> None:
