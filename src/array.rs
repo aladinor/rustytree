@@ -721,11 +721,13 @@ where
                     else {
                         return Ok((indices, None));
                     };
-                    let key = indices.as_ref().to_vec();
-                    let chunk = decoder
-                        .decode(move || decode_chunk::<E>(&array, &key, encoded, &options))
-                        .await?;
-                    Ok((indices, Some(chunk)))
+                    decoder
+                        .decode(move || {
+                            let chunk =
+                                decode_chunk::<E>(&array, indices.as_ref(), encoded, &options)?;
+                            Ok((indices, Some(chunk)))
+                        })
+                        .await
                 }
             },
             |(indices, chunk)| match chunk {

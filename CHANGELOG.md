@@ -39,12 +39,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `Cargo.lock` through zarrs, same version) becomes a direct dependency; no
   package is added to the lock. Measured on a 6-core, 12-thread laptop
   (median of 3 runs, one process each), one call reading 64 chunks of
-  (1, 720, 1832) `float32` + zstd from a local store: 615 to 3 737 MB/s on
-  Zarr v3 and 597 to 2 775 MB/s on Icechunk (zarr-python: 1 600 and
-  2 505); a one-chunk read is unchanged. Read anonymously from
-  `s3://nexrad-arco/KLOT` over the same laptop's network, the 64-chunk read
-  is network-bound and about the same: 135 MB/s before, 140 after,
-  zarr-python 141 (medians of 3, wide spread).
+  (1, 720, 1832) `float32` + zstd from a local store: 626 to 3 746 MB/s on
+  Zarr v3 and 588 to 2 807 MB/s on Icechunk (zarr-python, measured in the
+  same session: 1 600 and 2 505); a one-chunk read is unchanged. Read
+  anonymously from `s3://nexrad-arco/KLOT` over the same laptop's network,
+  the 64-chunk read is network-bound and about the same: 135 MB/s before,
+  140 after, zarr-python 141 (medians of 3, wide spread).
 
 ### Fixed
 
