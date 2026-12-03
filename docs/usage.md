@@ -637,9 +637,10 @@ The win profile depends on backend and workload:
   several chunks (`ds["x"].isel(time=slice(0, 64)).values`) fetches and
   decodes them in parallel on rustytree's runtime, up to 32 chunks at once
   per read, so a single read is no longer limited to one core (#97). That
-  limit is fixed; `max_concurrency=` bounds only the metadata requests of
-  the open and does not change reads. A read of one chunk runs on the
-  calling thread.
+  limit is fixed. `max_concurrency=` bounds the open (its metadata requests,
+  and how many eager coordinate pre-fetches run at once); it does not bound
+  lazy reads after the open, nor the chunks within one read. A read of one
+  chunk runs on the calling thread.
 
 A formal benchmark suite (with reproducible methodology, p95 timings,
 and side-by-side `engine="zarr"` baselines) is planned as a follow-up.

@@ -17,6 +17,9 @@ through chunks or reaches a ragged edge, and a stepped selection.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -192,7 +195,10 @@ def test_reads_match_zarr_engine_byte_for_byte(stores: tuple, name: str) -> None
 
 def test_handle_reads_match_numpy(stores: tuple) -> None:
     """The same selections through `read_subset` directly, against the
-    written values, so a read is checked below xarray's indexing too."""
+    written values, so a read is checked below xarray's indexing too: bytes,
+    dtype and shape. A read of several whole chunks hands NumPy the decoded
+    bytes as a view (its base is the `uint8` buffer); every other read
+    returns an array that owns a typed buffer."""
     source, _ = stores
     handles = {var["name"]: var["handle"] for var in open_datatree(source)["/"]["vars"]}
     for name in ("float32", "int16_big", "sharded", "uint8"):
@@ -212,7 +218,17 @@ def test_handle_reads_match_numpy(stores: tuple) -> None:
                 steps.append(step)
             flat = handles[name].read_subset(ranges, steps)
             expected = expected_all[key]
-            assert flat.tobytes() == np.ascontiguousarray(expected).tobytes(), (name, label)
+            what = (name, label)
+            assert flat.dtype == expected.dtype, what
+            assert flat.shape == (expected.size,), what
+            assert flat.tobytes() == np.ascontiguousarray(expected).tobytes(), what
+            # Several whole chunks (stored objects: shards for `sharded`, whose
+            # shard is two chunks long along the first axis).
+            zero_copy = label == "whole_chunks" or (
+                label == "two_whole_chunks" and "shards" not in spec.extra
+            )
+            viewed = isinstance(flat.base, np.ndarray) and flat.base.dtype == np.uint8
+            assert viewed == zero_copy, what
 
 
 def _corrupt_chunk(store: Path, name: str, chunk: tuple[int, ...]) -> None:
@@ -239,3 +255,77 @@ def test_a_failing_chunk_fails_the_read(tmp_path: Path, key: tuple) -> None:
     expected = _values("float32", ARRAYS["float32"])[0:4, :, 0:6].copy()
     expected[2:4, :, 3:6] = 3
     assert good.tobytes() == expected.tobytes()
+
+
+#: Peak RSS of one read in a fresh interpreter: growth over the read, and the
+#: result's size, in MiB.
+_PEAK_SCRIPT = """
+import sys
+import xarray as xr
+
+def status_kb(field):
+    with open("/proc/self/status") as f:
+        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
+
+ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False, mask_and_scale=False)
+var = ds[sys.argv[2]]
+with open("/proc/self/clear_refs", "w") as f:
+    f.write("5")
+before = status_kb("VmRSS")
+values = var.values
+print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
+"""
+
+
+def _write_large_layout(root: zarr.Group) -> None:
+    """192 whole 0.25 MiB chunks (48 MiB) of compressible `float32` data:
+    many chunks, each small next to the result, so what a read holds in
+    flight (a fixed number of chunks) stays small next to what it returns."""
+    rng = np.random.default_rng(97)
+    arr = root.create_array(
+        "big",
+        shape=(192, 256, 256),
+        chunks=(1, 256, 256),
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=("t", "y", "x"),
+    )
+    arr[...] = np.round(rng.normal(size=(192, 256, 256)) * 4).astype("float32") / 4
+
+
+@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@pytest.mark.parametrize("kind", ["vanilla", "icechunk"])
+def test_whole_chunk_read_memory_follows_the_result(tmp_path: Path, kind: str) -> None:
+    """A read of many whole chunks decodes them into the output and hands it
+    to NumPy without a copy, so peak memory is the result plus what is in
+    flight (encoded chunks waiting, one chunk being decoded per decode
+    slot), not a multiple of the result (the read before #97 held the
+    decoded bytes and a converted copy at once). Measured on a 12-CPU
+    laptop: about 1.25 times the result.
+
+    The child gets an environment without ``MALLOC_*`` variables, so an
+    allocator setting left in this process (``dask.distributed`` sets
+    ``MALLOC_TRIM_THRESHOLD_`` when it starts a cluster) cannot hide growth.
+    """
+    if kind == "vanilla":
+        source = str(tmp_path / "store.zarr")
+        _write_large_layout(zarr.create_group(store=source, zarr_format=3))
+    else:
+        source = str(tmp_path / "repo")
+        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(source))
+        session = repo.writable_session("main")
+        _write_large_layout(zarr.create_group(store=session.store, zarr_format=3))
+        session.commit("big")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MALLOC_")}
+    result = subprocess.run(
+        [sys.executable, "-c", _PEAK_SCRIPT, source, "big"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    growth_mb, result_mb = map(float, result.stdout.split())
+    assert result_mb == 48.0
+    assert growth_mb < 1.5 * result_mb, (
+        f"reading {result_mb:.0f} MiB of whole chunks grew peak RSS by {growth_mb:.0f} MiB"
+    )

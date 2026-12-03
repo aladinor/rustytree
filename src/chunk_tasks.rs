@@ -6,21 +6,23 @@
 //! `buffer_unordered` stream) fetches its chunks concurrently but decodes them
 //! one after another on the caller, and polls no fetch while it decodes. The
 //! read is then capped by one core. Here each chunk is fetched in its own
-//! runtime task and decoded on the runtime's blocking pool (so a decode never
-//! holds a worker thread), and the calling thread only waits and collects.
+//! runtime task and decoded on a runtime of its own (so a decode never holds
+//! a worker thread of the main runtime), and the calling thread only waits
+//! and collects.
 //!
 //! - [`run_chunk_tasks`] runs the tasks, at most [`READ_CONCURRENCY`] at once,
 //!   and turns the first failure into the read's result.
-//! - [`Decoder`] runs their decodes on the blocking pool, at most one per core
-//!   at once.
+//! - [`Decoder`] runs their decodes on [`decode_runtime`], at most one per
+//!   logical CPU at once.
 //! - [`OutputBytes`] is the output of a read whose chunks are decoded straight
 //!   into it, each task writing its own part through a zarrs
 //!   `ArrayBytesFixedDisjointView`.
 
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 use unsafe_cell_slice::UnsafeCellSlice;
@@ -29,10 +31,11 @@ use zarrs::array::ArrayError;
 /// How many chunks of one read are in flight (being fetched or decoded) at
 /// once, at most.
 ///
-/// A fixed constant, independent of the core count and of `max_concurrency`
-/// (which bounds the open's walk only). With fewer chunks in flight a remote
+/// A fixed constant, independent of the CPU count and of `max_concurrency`
+/// (which bounds the open, not reads). With fewer chunks in flight a remote
 /// read waits on the network between decodes; with more, each fetch shares
-/// the link with more others and memory grows by one decoded chunk per task.
+/// the link with more others and memory grows by one encoded chunk per task
+/// (decoded chunks are bounded by [`Decoder`] instead).
 /// 32 is the value measured for #97.
 pub(crate) const READ_CONCURRENCY: usize = 32;
 
@@ -42,7 +45,7 @@ pub(crate) const READ_CONCURRENCY: usize = 32;
 ///
 /// The first error, from a task or from `consume`, ends the read: the tasks
 /// still running are aborted and awaited, so none outlives this call, and the
-/// error is returned. (A decode a task already started on the blocking pool
+/// error is returned. (A decode a task already started on the decode runtime
 /// cannot be aborted; it finishes after the call and frees what it holds,
 /// see [`Decoder`].) A task that panics is awaited the same way and its
 /// panic is resumed here, on the calling thread, so it reaches Python as a
@@ -118,17 +121,43 @@ async fn drain<T: 'static>(
     panic
 }
 
-/// Where the chunk tasks of one read decode: on the runtime's blocking pool,
-/// at most `limit` decodes at once.
+/// The number of logical CPUs (`available_parallelism()`, which follows
+/// cgroup CPU quotas), at least 1.
+fn logical_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
+/// The threads every chunk decode runs on: a runtime of its own, with one
+/// worker thread per logical CPU, that runs nothing but decodes.
 ///
-/// A decode takes milliseconds of CPU per chunk. Run inline in a chunk task it
-/// would hold a worker thread that long, and with every worker decoding, the
-/// fetches of this read and the tasks of any other read on the runtime would
-/// wait for one to come free (#97). On the blocking pool the workers stay free
-/// to poll I/O. More decodes at once than the machine has cores would only
-/// share the cores and add a blocking-pool thread each, so
-/// [`Decoder::for_tasks`] allows one per core. The limit belongs to one read:
-/// a read never waits for another read's decodes.
+/// A decode takes milliseconds of CPU per chunk. On the main runtime's
+/// workers it would hold a worker that long, and with every worker decoding,
+/// the fetches of this read and the tasks of any other read would wait for
+/// one to come free (#97). On tokio's blocking pool the workers stay free, but
+/// the decodes spread over every pool thread (local file reads use the pool
+/// too), and each thread's allocator arena keeps the buffers of the last
+/// decode it ran: tens of megabytes after one read of many chunks. Here the
+/// decodes stay on a fixed set of threads, so at most one decode's buffers
+/// per logical CPU are kept, and the main runtime's workers stay free for
+/// I/O. Built on first use and never torn down; like the main runtime it is
+/// not fork-safe.
+fn decode_runtime() -> &'static Runtime {
+    static DECODE: OnceLock<Runtime> = OnceLock::new();
+    DECODE.get_or_init(|| {
+        Builder::new_multi_thread()
+            .worker_threads(logical_cpus())
+            .thread_name("rustytree-decode")
+            .build()
+            .expect("rustytree: failed to start the decode runtime")
+    })
+}
+
+/// Where the chunk tasks of one read decode: on [`decode_runtime`], at most
+/// `limit` decodes of this read at once.
+///
+/// [`Decoder::for_tasks`] allows one per logical CPU, as many as the decode
+/// runtime has threads; more queued at once would only make another read's
+/// decodes wait behind this one's.
 ///
 /// A decode cannot be interrupted: one that is running when its task is
 /// aborted finishes on its own and then frees what it holds, its slot
@@ -141,10 +170,9 @@ pub(crate) struct Decoder {
 
 impl Decoder {
     /// A decoder for a read running `tasks` chunk tasks at once: at most one
-    /// decode per core, and no more than there are tasks.
+    /// decode per logical CPU, and no more than there are tasks.
     pub(crate) fn for_tasks(tasks: usize) -> Self {
-        let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        Self::with_limit(cores.min(tasks))
+        Self::with_limit(logical_cpus().min(tasks))
     }
 
     fn with_limit(limit: usize) -> Self {
@@ -153,7 +181,8 @@ impl Decoder {
         }
     }
 
-    /// Run `decode` on the blocking pool once a slot is free, and wait for it.
+    /// Run `decode` on [`decode_runtime`] once a slot is free, and wait for
+    /// it.
     pub(crate) async fn decode<R: Send + 'static>(
         &self,
         decode: impl FnOnce() -> Result<R, ArrayError> + Send + 'static,
@@ -163,11 +192,12 @@ impl Decoder {
             .acquire_owned()
             .await
             .map_err(|err| ArrayError::Other(format!("rustytree: {err}")))?;
-        let decoded = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            decode()
-        })
-        .await;
+        let decoded = decode_runtime()
+            .spawn(async move {
+                let _slot = slot;
+                decode()
+            })
+            .await;
         match decoded {
             Ok(result) => result,
             Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),

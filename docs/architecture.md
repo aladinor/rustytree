@@ -141,30 +141,47 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   created in `runtime.rs` via `OnceLock`. Reused for both the discovery walk
   and lazy chunk reads.
 - A `tokio::sync::Semaphore` caps in-flight `Group::async_open` /
-  `Array::async_open` requests during the walk. Default permits = **32**.
-  Exposed as `max_concurrency=` kwarg on `xr.open_datatree`.
+  `Array::async_open` requests during the walk, and how many eager
+  pre-fetches of self-named coordinates run at once. Default permits =
+  **32**. Exposed as `max_concurrency=` kwarg on `xr.open_datatree`.
 - The whole walk is one `runtime.block_on(...)` from the PyO3 boundary;
   the GIL is held only for the final dict marshalling.
 - A lazy read (`read_subset`) is one `runtime.block_on(...)` on the calling
   Python thread, with the GIL released. A future polled by `block_on` runs
   on that thread, so a read of several chunks does not stay in that future:
   each chunk is fetched in its own runtime task (`src/chunk_tasks.rs`) and
-  decoded on the runtime's blocking pool (`spawn_blocking`), and the calling
-  thread only waits and collects (#97). Decoding on the blocking pool keeps
-  the worker threads free to poll I/O; decoded on the workers instead, a
-  busy read delayed a small read on another thread by tens of milliseconds.
-  At most `READ_CONCURRENCY` (**32**, a constant) chunks of one read are in
-  flight at once, fewer for a codec chain that zarrs decodes in parallel
-  within a chunk (sharding), and at most one decode per core of one read
-  runs at once (`Decoder`, a per-read semaphore: more would only share the
-  cores and add a blocking-pool thread each, and one read never waits for
-  another's decodes); each task holds one decoded chunk at most. A read of
-  one chunk, and a whole-chunk read of a variable-length dtype (vlen
-  `string`), run on the calling thread as before. `max_concurrency` does
-  not apply to reads: it bounds only the walk's metadata opens, and there is
-  no setting for the read limit. Before #97 every chunk of a read was
-  decoded on the calling thread, which capped one read at one core whatever
-  `max_concurrency` was.
+  decoded on a second runtime of rustytree's own, the decode runtime (one
+  worker thread per logical CPU, `rustytree-decode`, built on the first
+  read of several chunks), and the calling thread only waits and collects
+  (#97). The main runtime's workers never decode, so they stay free to poll
+  I/O: decoded on them instead, a busy read delayed a small read on another
+  thread by tens of milliseconds. Decoding on tokio's blocking pool kept the
+  workers free too, but spread the decodes over every pool thread, and each
+  thread's allocator arena kept its last decode's buffers (tens of
+  megabytes after one read); on the decode runtime they stay on a fixed set
+  of threads. At most `READ_CONCURRENCY` (**32**, a constant) chunks of one
+  read are in flight at once, fewer for a codec chain that zarrs decodes in
+  parallel within a chunk (sharding), and at most one decode per logical
+  CPU (`available_parallelism()`, which follows cgroup CPU quotas) of one
+  read is running or queued at once (`Decoder`, a per-read semaphore, so
+  one read's decodes never queue far ahead of another's).
+- What one read holds besides its output: the encoded bytes of the chunks
+  in flight (up to 32), and per decode slot one chunk being decoded with
+  its intermediate buffers. On the cut and stepped paths a decoded chunk
+  never leaves its decode thread: the elements the read selects are
+  gathered there, and only they go back to be copied into the output.
+  Measured on a 12-CPU laptop: reading 48 MiB as 192 whole chunks grew peak
+  RSS by about 60 MiB (`main`: 98 MiB, which holds the decoded bytes and a
+  converted copy at once); reading 0.9 MB cut from 200 chunks of 480 KB, by
+  11 to 17 MB (`main`: 3 MB, one decode at a time). The overhead scales with
+  the number of logical CPUs, not with the size of the read.
+- A read of one chunk, and a whole-chunk read of a variable-length dtype
+  (vlen `string`), run on the calling thread as before. `max_concurrency`
+  bounds the open (its metadata requests, and how many eager coordinate
+  pre-fetches run at once); it does not bound lazy reads after the open,
+  nor the chunks within one read, and there is no setting for the read
+  limit. Before #97 every chunk of a read was decoded on the calling
+  thread, which capped one read at one core whatever `max_concurrency` was.
 
 - A process-global session cache (`icechunk_store.rs`) keeps up to **8** live
   icechunk sessions, keyed by the exact session bytes, with least-recently-used
@@ -573,7 +590,7 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   icechunk it raises `ChunkNotFound` (#66). When the touched chunks lie
   wholly inside the selection, each chunk is decoded straight into its
   part of the output. For several chunks of a fixed-size dtype, each is
-  fetched by its own runtime task and decoded on the blocking pool, writing
+  fetched by its own runtime task and decoded on the decode runtime, writing
   through a zarrs `ArrayBytesFixedDisjointView` into the shared output
   bytes (`OutputBytes` in `src/chunk_tasks.rs`, freed only when the last
   task has let go of them), or the fill value for a chunk that was never
@@ -584,14 +601,15 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   Otherwise (a selection that cuts through a chunk, or reaches a ragged
   edge, where the last chunk runs past the array) the output, the size of
   the selection, starts out holding the fill value; the chunks are fetched
-  in runtime tasks and decoded on the blocking pool (one chunk: on the
-  calling thread), and each chunk's overlap with the selection is copied,
-  as it arrives, in contiguous runs (from zarrs's
-  `contiguous_linearised_indices`). A chunk that was never written is
-  skipped. Peak memory is the selection plus the chunks being decoded at
-  once. The first chunk that fails fails the read with its error: the other
+  in runtime tasks and decoded on the decode runtime (one chunk: on the
+  calling thread); there each chunk's overlap with the selection is
+  gathered, in contiguous runs (from zarrs's
+  `contiguous_linearised_indices`), and only that overlap goes back to be
+  copied into the output. A chunk that was never written is skipped. Peak
+  memory is the selection plus what is in flight (see *Concurrency
+  model*). The first chunk that fails fails the read with its error: the other
   tasks are aborted and awaited before the read returns (a decode already
-  running on the blocking pool cannot be interrupted; it finishes on its
+  running on the decode runtime cannot be interrupted; it finishes on its
   own and frees what it holds), and a panic in a task is resumed on the
   calling thread (a `PanicException` in Python). No partial output is
   returned.

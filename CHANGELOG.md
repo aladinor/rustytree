@@ -18,10 +18,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `block_on` on the calling Python thread, and every chunk of a multi-chunk
   read was decoded there, one after another, while no other fetch was
   polled, so one read used one core whatever `max_concurrency` was. Now each
-  chunk is fetched in its own task on rustytree's runtime and decoded on the
-  runtime's blocking pool, at most 32 chunks of one read in flight at once
-  (fewer for a sharded array, which zarrs also decodes in parallel within a
-  chunk) and at most one decode per core.
+  chunk is fetched in its own task on rustytree's runtime and decoded on a
+  second, decode-only runtime with one thread per logical CPU
+  (`available_parallelism()`, which follows cgroup CPU quotas), at most 32
+  chunks of one read in flight at once (fewer for a sharded array, which
+  zarrs also decodes in parallel within a chunk) and at most one decode per
+  logical CPU. On a read that cuts chunks or steps through them, only the
+  selected elements leave the decode thread. What a read holds besides its
+  output is the encoded bytes of the chunks in flight and one chunk being
+  decoded per logical CPU: more than the one chunk at a time of before for
+  small selections of large chunks, less for large reads of whole chunks,
+  which no longer hold a second, converted copy of the result.
   Whole chunks of a fixed-size dtype are decoded straight into their part of
   the output through zarrs's `ArrayBytesFixedDisjointView`, and NumPy gets
   those bytes as a view, without the copy zarrs's own read makes (`bool`
@@ -34,8 +41,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   local Zarr v3 store and a local Icechunk repository. The first chunk that
   fails fails the read with its error; the other chunk tasks are aborted and
   awaited first, and a panic in one reaches Python as a `PanicException`, as
-  before. `max_concurrency` still bounds only the open; the read limit is a
-  fixed constant with no setting. `unsafe_cell_slice` (already in
+  before. `max_concurrency` still bounds the open (its metadata requests
+  and how many eager coordinate pre-fetches run at once), not lazy reads;
+  the read limit is a fixed constant with no setting. `unsafe_cell_slice` (already in
   `Cargo.lock` through zarrs, same version) becomes a direct dependency; no
   package is added to the lock. Measured on a 6-core, 12-thread laptop
   (median of 3 runs, one process each), one call reading 64 chunks of

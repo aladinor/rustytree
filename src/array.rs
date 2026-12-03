@@ -16,7 +16,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt};
 use numpy::PyArray1;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyIndexError, PyNotImplementedError, PyValueError};
@@ -154,21 +153,24 @@ fn read_failed(err: &ArrayError) -> PyErr {
 ///   materialised: its overlap keeps the fill value.
 ///
 /// A read that touches more than one chunk fetches them in runtime tasks, up
-/// to [`READ_CONCURRENCY`] at once, and decodes them on the runtime's
-/// blocking pool, not on the calling thread (#97); a one-chunk read and a
+/// to [`READ_CONCURRENCY`] at once, and decodes them on rustytree's decode
+/// runtime ([`Decoder`]), not on the calling thread (#97); a one-chunk read and a
 /// whole-chunk read of a variable-length dtype run on the calling thread, as
 /// before.
 ///
-/// Either way peak memory is the selection plus the chunks being decoded at
-/// once. A selection much smaller than a chunk still fetches and decodes the
-/// whole chunk; for an uncompressed or sharded chunk that is more bytes than
-/// a partial read would fetch.
+/// Either way peak memory is the selection plus what is in flight: the
+/// encoded bytes of up to [`READ_CONCURRENCY`] chunks, and one chunk being
+/// decoded per [`Decoder`] slot (on the by-chunk path the decoded chunk stays
+/// on its decode thread; only the selected elements come back). A selection
+/// much smaller than a chunk still fetches and decodes the whole chunk; for
+/// an uncompressed or sharded chunk that is more bytes than a partial read
+/// would fetch.
 pub(crate) async fn read_selection<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     ranges: &[(u64, u64)],
 ) -> Result<Vec<E>, ArrayError>
 where
-    E: Clone + Send + 'static,
+    E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
     read_selection_output(array, ranges)
@@ -184,7 +186,7 @@ async fn read_selection_output<E>(
     ranges: &[(u64, u64)],
 ) -> Result<ReadOutput<E>, ArrayError>
 where
-    E: Clone + Send + 'static,
+    E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
     let request_ranges: Vec<std::ops::Range<u64>> = ranges.iter().map(|&(s, e)| s..e).collect();
@@ -243,7 +245,7 @@ where
 /// of an array with a fixed-size, non-optional dtype of `element_size` bytes.
 ///
 /// Each chunk is fetched in its own runtime task (see [`run_chunk_tasks`])
-/// and decoded on the blocking pool ([`Decoder`]), straight into
+/// and decoded on the decode runtime ([`Decoder`]), straight into
 /// its part of the output through a zarrs `ArrayBytesFixedDisjointView`, as
 /// zarrs's own multi-chunk read decodes on one thread; a chunk that was never
 /// written gets the fill value there. Returns the decoded bytes of the
@@ -402,16 +404,25 @@ async fn read_selection_by_chunk<E>(
     chunks: &ArraySubset,
 ) -> Result<Vec<E>, ArrayError>
 where
-    E: Clone + Send + 'static,
+    E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
     let mut out = vec![fill_element::<E>(array)?; request.num_elements_usize()];
+    let (grid, wanted) = (Arc::clone(array), request.clone());
+    let extract = move |indices: &[u64], chunk: &[E]| {
+        let chunk_subset = grid.chunk_subset(indices)?;
+        let place = chunk_subset.overlap(&wanted)?;
+        let elements = gather_overlap(&chunk_subset, chunk, &place)?;
+        Ok(Part { place, elements })
+    };
     fetch_chunks_into(
         array,
         chunks.start(),
         chunks.num_elements_usize(),
         chunks.indices().into_iter(),
-        |indices, chunk| copy_overlap(&array.chunk_subset(indices)?, chunk, request, &mut out),
+        extract,
+        request,
+        &mut out,
     )
     .await?;
     Ok(out)
@@ -428,9 +439,9 @@ where
 /// output the size of the selection that starts out holding the fill value;
 /// the chunks that lie wholly between selected positions are never
 /// requested. A chunk that was never written is skipped, as in
-/// [`read_selection`]. Peak memory is the selection plus the chunks being
-/// decoded at once: the covering range from the first to the last selected
-/// position is never allocated.
+/// [`read_selection`]. Peak memory is the selection plus what is in flight,
+/// as for [`read_selection`]: the covering range from the first to the last
+/// selected position is never allocated.
 ///
 /// The chunks holding a selected position are found one axis at a time, so
 /// the chunk grid must be separable along the axes (the start and extent of
@@ -442,7 +453,7 @@ pub(crate) async fn read_stepped_selection<E>(
     steps: &[u64],
 ) -> Result<Vec<E>, ArrayError>
 where
-    E: Clone + Send + 'static,
+    E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
     read_stepped_selection_output(array, ranges, steps)
@@ -458,7 +469,7 @@ async fn read_stepped_selection_output<E>(
     steps: &[u64],
 ) -> Result<ReadOutput<E>, ArrayError>
 where
-    E: Clone + Send + 'static,
+    E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
     // A step at least as long as its range selects `start` alone: read it as
@@ -497,10 +508,12 @@ where
         .collect::<Result<Vec<_>, _>>()?;
     let first: Vec<u64> = runs.iter().map(|axis| axis[0].chunk).collect();
     let num_chunks = runs.iter().map(Vec::len).product();
+    let runs = Arc::new(runs);
     // The `flat`-th combination's chunk indices, in row-major order.
-    let chunks = (0..num_chunks).map(|flat| {
+    let chunk_runs = Arc::clone(&runs);
+    let chunks = (0..num_chunks).map(move |flat| {
         let mut rest = flat;
-        let mut indices: Vec<u64> = runs
+        let mut indices: Vec<u64> = chunk_runs
             .iter()
             .rev()
             .map(|axis| {
@@ -513,29 +526,42 @@ where
         indices
     });
 
-    let out_len = ArraySubset::new_with_shape(out_shape.clone()).num_elements_usize();
-    let mut out = vec![fill_element::<E>(array)?; out_len];
-    fetch_chunks_into(array, &first, num_chunks, chunks, |indices, chunk| {
+    let fill = fill_element::<E>(array)?;
+    let out_subset = ArraySubset::new_with_shape(out_shape);
+    let mut out = vec![fill.clone(); out_subset.num_elements_usize()];
+    let (grid, steps) = (Arc::clone(array), steps.to_vec());
+    let extract = move |indices: &[u64], chunk: &[E]| {
         // The chunk indices of an axis's runs are distinct and ascending, so
-        // each index finds its run by bisection.
-        let picks: Vec<Pick> = indices
-            .iter()
-            .zip(&runs)
-            .zip(steps)
-            .map(|((&index, axis), &step)| {
-                let run = &axis[axis.partition_point(|run| run.chunk < index)];
-                Pick {
-                    first: run.first,
-                    out_start: run.out_start,
-                    count: run.count,
-                    step,
-                }
-            })
-            .collect();
-        let extent = array.chunk_subset(indices)?;
-        copy_stepped(chunk, extent.shape(), &picks, &mut out, &out_shape);
-        Ok(())
-    })
+        // each index finds its run by bisection. The chunk's selected
+        // elements form one box of the output: along each axis, `count`
+        // positions from its run's `out_start`.
+        let (mut picks, mut start, mut shape) = (Vec::new(), Vec::new(), Vec::new());
+        for ((&index, axis), &step) in indices.iter().zip(runs.iter()).zip(&steps) {
+            let run = &axis[axis.partition_point(|run| run.chunk < index)];
+            picks.push(Pick {
+                first: run.first,
+                out_start: 0,
+                count: run.count,
+                step,
+            });
+            start.push(run.out_start);
+            shape.push(run.count);
+        }
+        let extent = grid.chunk_subset(indices)?;
+        let place = ArraySubset::new_with_start_shape(start, shape)?;
+        let mut elements = vec![fill.clone(); place.num_elements_usize()];
+        copy_stepped(chunk, extent.shape(), &picks, &mut elements, place.shape());
+        Ok(Part { place, elements })
+    };
+    fetch_chunks_into(
+        array,
+        &first,
+        num_chunks,
+        chunks,
+        extract,
+        &out_subset,
+        &mut out,
+    )
     .await?;
     Ok(ReadOutput::Elements(out))
 }
@@ -679,32 +705,46 @@ fn copy_stepped<E: Clone>(
     }
 }
 
-/// Fetch `chunks` (`num_chunks` of them, the first at `first`) whole, and
-/// hand each one that was written to `copy` with its indices. A chunk that
-/// was never written is not decoded or materialised, and `copy` never sees
-/// it.
+/// One chunk's share of a by-chunk read: the elements of the chunk that the
+/// read selects, row-major and contiguous, and `place`, the box of the
+/// output (in the output's own index space) that they fill.
+struct Part<E> {
+    place: ArraySubset,
+    elements: Vec<E>,
+}
+
+/// Fetch `chunks` (`num_chunks` of them, the first at `first`) whole, take
+/// each one's [`Part`] with `extract`, and copy the part into `out` (the
+/// output, row-major over `out_subset`). A chunk that was never written is
+/// not decoded or materialised, and `extract` never sees it.
 ///
-/// Several chunks are fetched in runtime tasks and decoded on the blocking
-/// pool ([`Decoder`]), with the limits of [`chunk_concurrency`], so
-/// at most that many decoded chunks are held at once besides the output;
-/// `copy` runs on the calling future as each one arrives. One chunk is read
+/// Several chunks are fetched in runtime tasks, with the limits of
+/// [`chunk_concurrency`], and each is decoded and passed to `extract` on the
+/// decode runtime ([`Decoder`]). A whole decoded chunk therefore lives only
+/// inside its decode slot, on one decode thread, and at most as many exist at
+/// once as the [`Decoder`] allows; what comes back to the calling future is
+/// the part, no larger than the chunk's share of the output. One chunk is read
 /// on the calling thread, as before #97.
-async fn fetch_chunks_into<E, C, F>(
+async fn fetch_chunks_into<E, C, X>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     first: &[u64],
     num_chunks: usize,
     chunks: impl Iterator<Item = C>,
-    mut copy: F,
+    extract: X,
+    out_subset: &ArraySubset,
+    out: &mut [E],
 ) -> Result<(), ArrayError>
 where
-    E: Send + 'static,
+    E: Clone + Send + 'static,
     Vec<E>: FromArrayBytes,
     C: AsRef<[u64]> + Send + 'static,
-    F: FnMut(&[u64], &[E]) -> Result<(), ArrayError>,
+    X: Fn(&[u64], &[E]) -> Result<Part<E>, ArrayError> + Send + Sync + 'static,
 {
     let (chunk_limit, options) = chunk_concurrency(array, first, num_chunks)?;
+    let mut place = |part: Part<E>| copy_overlap(&part.place, &part.elements, out_subset, out);
     if num_chunks > 1 {
         let options = Arc::new(options);
+        let extract = Arc::new(extract);
         let decoder = Decoder::for_tasks(chunk_limit);
         return run_chunk_tasks(
             chunks,
@@ -712,6 +752,7 @@ where
             |indices| {
                 let array = Arc::clone(array);
                 let options = Arc::clone(&options);
+                let extract = Arc::clone(&extract);
                 let decoder = decoder.clone();
                 async move {
                     let Some(encoded) = array
@@ -719,39 +760,54 @@ where
                         .await
                         .map_err(ArrayError::StorageError)?
                     else {
-                        return Ok((indices, None));
+                        return Ok(None);
                     };
                     decoder
                         .decode(move || {
                             let chunk =
                                 decode_chunk::<E>(&array, indices.as_ref(), encoded, &options)?;
-                            Ok((indices, Some(chunk)))
+                            extract(indices.as_ref(), &chunk).map(Some)
                         })
                         .await
                 }
             },
-            |(indices, chunk)| match chunk {
-                Some(chunk) => copy(indices.as_ref(), &chunk),
-                None => Ok(()),
-            },
+            |part| part.map_or(Ok(()), &mut place),
         )
         .await;
     }
 
-    let options = &options;
-    let mut reads = futures::stream::iter(chunks.map(|indices| async move {
-        let chunk = array
-            .async_retrieve_chunk_if_exists_opt::<Vec<E>>(indices.as_ref(), options)
-            .await?;
-        Ok::<_, ArrayError>((indices, chunk))
-    }))
-    .buffer_unordered(chunk_limit);
-    while let Some((indices, chunk)) = reads.try_next().await? {
-        if let Some(chunk) = chunk {
-            copy(indices.as_ref(), &chunk)?;
+    for indices in chunks {
+        if let Some(chunk) = array
+            .async_retrieve_chunk_if_exists_opt::<Vec<E>>(indices.as_ref(), &options)
+            .await?
+        {
+            place(extract(indices.as_ref(), &chunk)?)?;
         }
     }
     Ok(())
+}
+
+/// The elements of `chunk` (row-major over `chunk_subset`) that lie in
+/// `subset`, row-major: the runs [`copy_overlap`] copies, gathered into a new
+/// buffer. `subset` must lie inside `chunk_subset`.
+fn gather_overlap<E: Clone>(
+    chunk_subset: &ArraySubset,
+    chunk: &[E],
+    subset: &ArraySubset,
+) -> Result<Vec<E>, ArrayError> {
+    if subset.is_empty() {
+        return Ok(Vec::new());
+    }
+    let runs = subset
+        .relative_to(chunk_subset.start())?
+        .contiguous_linearised_indices(chunk_subset.shape())
+        .map_err(|err| indexer_error(&err))?;
+    let run = runs.contiguous_elements_usize();
+    let mut elements = Vec::with_capacity(subset.num_elements_usize());
+    for start in run_starts(&runs, run) {
+        elements.extend_from_slice(&chunk[start..start + run]);
+    }
+    Ok(elements)
 }
 
 /// One element holding the array's fill value, as `E`.
@@ -1933,7 +1989,7 @@ mod tests {
     }
 
     /// Where a read requests its chunks (#97). A read of several chunks
-    /// fetches each in a runtime task (and decodes it on the blocking pool),
+    /// fetches each in a runtime task (and decodes it on the decode runtime),
     /// so no chunk is requested on the thread that called the read; a read
     /// of one chunk, and a whole-chunk read of a variable-length dtype, stay
     /// on the calling thread.
