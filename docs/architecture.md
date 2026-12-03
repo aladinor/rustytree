@@ -62,7 +62,7 @@ branch / credentials / cache via the icechunk Python API.
 | `icechunk.Session` directly | same path; `session._session.as_bytes()` |
 | Local path to an icechunk repo (auto-detected) | `Repository::open` → `readonly_session` → `AsyncIcechunkStore` |
 | Local path to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` over `LocalFileSystem`, wrapped in `LiteralNames` |
-| `s3://` URL to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` over `AmazonS3` |
+| `s3://` URL to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` over `AmazonS3`, wrapped in `LiteralKeys` and, under a prefix, `object_store::prefix::PrefixStore` |
 
 Detection cues:
 - **Python object**: `isinstance(obj, icechunk.{Session,IcechunkStore})` → bytes-roundtrip path.
@@ -91,7 +91,22 @@ zarr-python writes it (issue #123). `LocalFileSystem` cannot address a name
 holding an ASCII control character at all: a node with such a name that
 exists raises `RuntimeError` naming it, and the walk never drops it
 silently; a read of such a name that does not exist is "not found", so an
-absent `group=` stays a `KeyError`. `s3://` stores are not wrapped.
+absent `group=` stays a `KeyError`.
+
+`s3://bucket/prefix` stores (issue #135): `AmazonS3Builder` takes only the
+bucket from an `s3://` URL, so `build_vanilla_s3` gives it `s3://bucket` and
+applies the prefix with `PrefixStore`, built from the literal prefix
+(`Path::parse`). Listings come back relative to the store's root; a store at
+the bucket root has no `PrefixStore`. Names have the same `Path::from` problem
+as local ones, with a different last step: the S3 client percent-encodes the
+path again for the request, so S3 was asked for the key with the first
+encoding in it (`é/zarr.json` became the key `%C3%A9/zarr.json`).
+`LiteralKeys` decodes each path before it reaches `PrefixStore` and the S3
+client, which then encodes the literal key once. A key `object_store` cannot
+represent (an ASCII control character) raises `RuntimeError`, and a prefix it
+cannot represent (`a//b`, `.`, `..`, a control character) raises
+`ValueError`. When the requested group is missing, the `KeyError` names the
+object, `s3://bucket/prefix/<group>/zarr.json`.
 
 The cross-extension Session unwrap goes through `PySession.as_bytes()`
 (msgpack-serde) and, on a session-cache miss or with the cache bypassed,

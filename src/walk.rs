@@ -82,10 +82,17 @@ const EAGER_FETCH_MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 fn map_group_open_err(path: &str, ctx: &str, err: GroupCreateError) -> RustytreeError {
     match err {
         GroupCreateError::MissingMetadata => {
-            RustytreeError::NotFound(format!("group {path} not found in store"))
+            RustytreeError::NotFound(group_not_found_message(path))
         }
         other => RustytreeError::Other(format!("failed to open group {path}{ctx}: {other}")),
     }
+}
+
+/// The [`RustytreeError::NotFound`] message for a group with no metadata.
+/// The `s3://` open recognises its requested group's by this text, to add
+/// the store's URL and key (`store::name_s3_not_found`).
+pub(crate) fn group_not_found_message(path: &str) -> String {
+    format!("group {path} not found in store")
 }
 
 /// Refuse a group whose metadata zarrs read from Zarr v2 keys
