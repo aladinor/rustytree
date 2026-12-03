@@ -136,7 +136,8 @@ fn logical_cpus() -> usize {
 /// one to come free (#97). On tokio's blocking pool the workers stay free, but
 /// the decodes spread over every pool thread (local file reads use the pool
 /// too), and each thread's allocator arena keeps the buffers of the last
-/// decode it ran: tens of megabytes after one read of many chunks. Here the
+/// decode it ran (on a 12-CPU laptop, a 0.9 MB cut from 200 chunks of 480 KB
+/// grew peak RSS by 60 to 89 MB that way; see `docs/architecture.md`). Here the
 /// decodes stay on a fixed set of threads, so at most one decode's buffers
 /// per logical CPU are kept, and the main runtime's workers stay free for
 /// I/O. Built on first use and never torn down; like the main runtime it is
@@ -321,7 +322,16 @@ mod tests {
     /// guards have dropped by then.
     #[test]
     fn a_failure_aborts_and_awaits_the_others() {
+        /// Counts itself in `alive` from creation to drop. It is made when
+        /// the task is made and moved into its future, so a task aborted
+        /// before its first poll drops it too.
         struct Alive(Arc<AtomicUsize>);
+        impl Alive {
+            fn new(alive: &Arc<AtomicUsize>) -> Self {
+                alive.fetch_add(1, Ordering::SeqCst);
+                Self(Arc::clone(alive))
+            }
+        }
         impl Drop for Alive {
             fn drop(&mut self) {
                 self.0.fetch_sub(1, Ordering::SeqCst);
@@ -333,10 +343,9 @@ mod tests {
                 0..8_u32,
                 8,
                 |item| {
-                    let alive = alive.clone();
-                    alive.fetch_add(1, Ordering::SeqCst);
+                    let guard = Alive::new(&alive);
                     async move {
-                        let _guard = Alive(alive);
+                        let _guard = guard;
                         if item == 5 {
                             return Err(failed("chunk 5"));
                         }

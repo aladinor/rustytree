@@ -440,7 +440,7 @@ dt2 = xr.open_datatree(session.store, engine="rustytree")  # reuses the live ses
 rustytree.clear_session_cache()                             # next open starts cold
 ```
 
-Like the tokio runtime, cached sessions are not fork-safe: a process forked
+Like the tokio runtimes, cached sessions are not fork-safe: a process forked
 after an open must not reuse them (use the `spawn` start-method, as below).
 
 ## Dask and `chunks`
@@ -554,7 +554,10 @@ memory, after `.load()`, pickles from any store, as with `engine="zarr"`.
 Two requirements for a remote cluster:
 
 - **Workers must use the `spawn` start-method** (the `dask.distributed` default).
-  rustytree's tokio runtime is not fork-safe.
+  rustytree's tokio runtimes are not fork-safe. Since #97, in a process
+  forked after an open, a read of more than one chunk always hangs, also on
+  a local store, where such reads used to work; fork after an open remains
+  unsupported.
 - **Workers need `rustytree` and a matching `icechunk` installed** — the same
   icechunk minor as the client (currently 2.4; the session-bytes format is
   version-coupled). On Coiled, put both in the cluster's software environment.

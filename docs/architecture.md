@@ -15,8 +15,9 @@ for object-storage latency:
 
 xarray's PRs above all fight Python-side: `asyncio.gather` + thread-pool
 wrappers + `max_concurrency` semaphores reentering the GIL. `rustytree`
-collapses that stack by owning the read path in Rust: one tokio runtime,
-one FFI crossing with the GIL released, and `try_join_all` over async
+collapses that stack by owning the read path in Rust: one tokio runtime
+for I/O (plus a second one that only decodes chunks, see *Concurrency
+model*), one FFI crossing with the GIL released, and `try_join_all` over async
 store operations under the hood. The recursive multi-node walk, lazy
 chunk reads via `RustyBackendArray`, the icechunk snapshot fast-path,
 glob `group=` filtering with pre-discovery prune, and non-recursive
@@ -137,9 +138,12 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
 
 ## Concurrency model
 
-- One process-global `tokio::runtime::Runtime` (multi-thread, default workers)
-  created in `runtime.rs` via `OnceLock`. Reused for both the discovery walk
-  and lazy chunk reads.
+- Two process-global `tokio::runtime::Runtime`s, each created via
+  `OnceLock` and never torn down: the main runtime (`runtime.rs`,
+  multi-thread, default workers) runs the discovery walk and the I/O of
+  lazy chunk reads; the decode runtime (`chunk_tasks.rs`, one worker per
+  logical CPU) runs only chunk decodes and is built on the first read of
+  more than one chunk. Neither is fork-safe.
 - A `tokio::sync::Semaphore` caps in-flight `Group::async_open` /
   `Array::async_open` requests during the walk, and how many eager
   pre-fetches of self-named coordinates run at once. Default permits =
@@ -154,12 +158,15 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   worker thread per logical CPU, `rustytree-decode`, built on the first
   read of several chunks), and the calling thread only waits and collects
   (#97). The main runtime's workers never decode, so they stay free to poll
-  I/O: decoded on them instead, a busy read delayed a small read on another
-  thread by tens of milliseconds. Decoding on tokio's blocking pool kept the
-  workers free too, but spread the decodes over every pool thread, and each
-  thread's allocator arena kept its last decode's buffers (tens of
-  megabytes after one read); on the decode runtime they stay on a fixed set
-  of threads. At most `READ_CONCURRENCY` (**32**, a constant) chunks of one
+  I/O. Decoded on them instead, a busy read delayed a small read on another
+  thread (measured on a 12-CPU laptop: a 2-chunk read timed while 64-chunk
+  reads of a local store run on another thread, p95 32 to 37 ms, against
+  0.45 ms before #97). Decoding on tokio's blocking pool kept the workers
+  free too, but spread the decodes over every pool thread, and each
+  thread's allocator arena kept its last decode's buffers (measured on the
+  same laptop: reading 0.9 MB cut from 200 chunks of 480 KB grew peak RSS by
+  60 to 89 MB); on the decode runtime they stay on a fixed set of
+  threads. At most `READ_CONCURRENCY` (**32**, a constant) chunks of one
   read are in flight at once, fewer for a codec chain that zarrs decodes in
   parallel within a chunk (sharding), and at most one decode per logical
   CPU (`available_parallelism()`, which follows cgroup CPU quotas) of one
