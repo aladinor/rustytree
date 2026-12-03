@@ -32,6 +32,8 @@ class _Float32Handle:
     chunks = (2,)
     dtype = "float32"
     read_dtype = "float32"
+    # No codec setup: `get_variables` adds no codec keys (#128).
+    codec_metadata = None
 
 
 # ---- vanilla Zarr v3 ----
@@ -237,6 +239,7 @@ def _one_var_store(dtype: str, fill_value: object) -> dict:
 
     class _StubHandle:
         chunks = (2,)
+        codec_metadata = None
 
     handle = _StubHandle()
     handle.dtype = dtype

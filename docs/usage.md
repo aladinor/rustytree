@@ -132,6 +132,71 @@ at open, whether or not `cftime` is installed, except a self-named 1-D one
 on a default open, whose index needs its values. Reads return `StringDType`
 arrays. Earlier releases declared them `object` and read them at open.
 
+## Encoding
+
+Each variable's `encoding` holds what `engine="zarr"` reports for it, so
+`to_zarr` to a Zarr v3 store writes the source's codecs, fill values and
+shards (for a Zarr v2 store, see *Writing* below):
+
+- `chunks` and `preferred_chunks`; `dtype` for a variable-length string;
+  and the CF keys xarray's decoding moves there (`_FillValue`,
+  `scale_factor`, `add_offset`, `units`, `calendar`, `dtype`).
+- `compressors`, `filters`, `serializer`, `shards` and `fill_value`, as
+  zarr-python's own objects (for example `(ZstdCodec(level=3,
+  checksum=True),)`, `BytesCodec(endian='little')`, `np.float32(nan)`), equal
+  to those of `engine="zarr"` (#128). Earlier releases left these five out,
+  so `to_zarr` used xarray's default codecs.
+- For a sharded array, `chunks` is the inner chunk shape and `shards` the
+  shard shape, as with `engine="zarr"`. Earlier releases gave the shard
+  shape as `chunks`. `preferred_chunks` stays the shard shape, so
+  `chunks={}` gives one dask chunk per shard, as before (xarray's own
+  `engine="zarr"` does the same from xarray 2026.12; older xarray gives it
+  the inner chunk shape).
+
+The five keys come from zarr-python, which rustytree imports at the first
+open that has an array (an open already imports it when `icechunk` is
+installed, since `icechunk` imports it). zarr-python parses each distinct
+codec setup once per process, whatever the shape and chunks of the arrays
+that share it, and the variables share the resulting objects. They are left
+out, with no warning, where they cannot be described:
+
+- zarr-python is not installed (it is not a dependency of rustytree; xarray
+  needs it for `to_zarr` anyway);
+- zarr-python cannot parse an array's codecs, for example `packbits`, which
+  rustytree reads and zarr-python does not know (`engine="zarr"` cannot open
+  such an array at all).
+
+The open succeeds and reads work in both cases. `to_zarr` then writes that
+variable with xarray's defaults, unless you set its `encoding` yourself. A
+Dataset or DataTree that holds the codec objects pickles like one opened
+with `engine="zarr"`: unpickling it needs zarr-python.
+
+**Writing.** With these keys a write behaves as it does after an
+`engine="zarr"` open, which differs from earlier releases in these cases
+(measured with xarray 2026.12 and zarr-python 3.4.2):
+
+- `to_zarr(..., zarr_format=2)`, of a Dataset or a DataTree, raises
+  `ValueError` (for example ``Zarr format 2 arrays do not support
+  `serializer` `` or, for a sharded array, ``Zarr format 2 arrays can only
+  be created with `shard_shape` set to `None` ``), because Zarr v2 arrays
+  cannot take v3 codecs. So does `to_zarr(..., mode="a")` when it adds a new
+  variable to an existing Zarr v2 store. Earlier releases wrote these with
+  xarray's defaults. Drop the encoding first: `ds.drop_encoding()` for a
+  Dataset, and for a DataTree
+  `tree.map_over_datasets(lambda ds: ds.drop_encoding())`, which drops it on
+  every node. (To keep the other keys, remove `compressors`, `filters`,
+  `serializer`, `shards` and `fill_value` from each variable's `encoding`
+  instead.)
+- An `encoding=` argument of `to_zarr` replaces the whole encoding of each
+  variable it names, as xarray always does, so those variables are written
+  with the keys given there and xarray's defaults for the rest; every other
+  variable is written with its source's codecs.
+- `to_zarr` with `append_dim`, or `region`, onto an existing store keeps
+  writing with the codecs that store already has, as before.
+- `to_netcdf` (`netcdf4`, `h5netcdf` and `scipy` engines) ignores the five
+  keys and the sharded `chunks`: the files are the same as before and as
+  after an `engine="zarr"` open.
+
 ## Lazy indexes (`lazy_indexes=True`)
 
 By default every dimension coordinate is read at open and indexed with a

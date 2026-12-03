@@ -26,9 +26,11 @@ use zarrs::array::concurrency::concurrency_chunks_and_codec;
 use zarrs::array::iterators::ContiguousLinearisedIndices;
 use zarrs::array::{
     Array, ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArrayCodecTraits,
-    ArrayError, ArraySubset, ArrayToBytesCodecTraits, ChunkShapeTraits, CodecError, CodecOptions,
-    DataType, FromArrayBytes, IndexerError, copy_fill_value_into, data_type,
+    ArrayError, ArrayMetadata, ArrayMetadataV3, ArraySubset, ArrayToBytesCodecTraits,
+    ChunkShapeTraits, CodecError, CodecOptions, DataType, FromArrayBytes, IndexerError,
+    copy_fill_value_into, data_type,
 };
+use zarrs::metadata::v3::MetadataV3;
 use zarrs::plugin::ExtensionName;
 use zarrs_storage::AsyncReadableListableStorageTraits;
 
@@ -970,12 +972,13 @@ impl ZarrsArrayHandle {
         PyTuple::new(py, self.array.shape())
     }
 
-    /// The array's chunk shape as a tuple of `int` (one per dimension).
-    /// Used by the Python entrypoint to populate
-    /// `Variable.encoding["chunks"]` and `["preferred_chunks"]`, which
-    /// xarray reads when the user passes `chunks={}` to
-    /// `xr.open_datatree` so dask gets the on-disk chunk shape rather
-    /// than a single big chunk per array.
+    /// The array's chunk shape as a tuple of `int` (one per dimension); for a
+    /// sharded array, the shard shape. Used by the Python entrypoint to
+    /// populate `Variable.encoding["preferred_chunks"]`, which xarray reads
+    /// when the user passes `chunks={}` to `xr.open_datatree` so dask gets
+    /// the on-disk chunk shape rather than a single big chunk per array, and
+    /// `["chunks"]`, which a sharded array then takes from its sharding codec
+    /// instead (the inner chunk shape, as with `engine="zarr"`).
     #[getter]
     fn chunks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let chunk_shape = self
@@ -1006,6 +1009,22 @@ impl ZarrsArrayHandle {
     #[getter]
     fn read_dtype(&self) -> String {
         zarrs_dtype_read_numpy_str(self.array.data_type())
+    }
+
+    /// The array's codec setup as a JSON string of Zarr v3 array metadata,
+    /// or `None` for Zarr v2 metadata (which the walk refuses before any
+    /// handle is made). See [`codec_metadata_json`] for what it keeps. The
+    /// Python entrypoint uses it as a cache key and has zarr-python parse
+    /// each distinct string once to fill the codec keys of
+    /// `Variable.encoding`.
+    #[getter]
+    fn codec_metadata(&self) -> PyResult<Option<String>> {
+        match self.array.metadata() {
+            ArrayMetadata::V3(metadata) => codec_metadata_json(metadata).map(Some).map_err(|err| {
+                PyValueError::new_err(format!("codec metadata of {}: {err}", self.array.path()))
+            }),
+            ArrayMetadata::V2(_) => Ok(None),
+        }
     }
 
     /// Pickle support (issue #44): make the handle survive a `dask.distributed`
@@ -1300,6 +1319,87 @@ pub(crate) fn zarrs_dtype_zarr_name(dtype: &DataType) -> String {
     dtype
         .name_v3()
         .map_or_else(|| dtype.to_string(), Cow::into_owned)
+}
+
+/// The codec name zarr-python and zarrs give the sharding codec.
+const SHARDING_CODEC: &str = "sharding_indexed";
+
+/// The part of an array's metadata that decides its codec keys in xarray's
+/// `encoding` (`compressors`, `filters`, `serializer`, `shards`,
+/// `fill_value`, and `chunks` when sharded), as a JSON string of Zarr v3
+/// array metadata that zarr-python's `ArrayV3Metadata.from_dict` accepts.
+///
+/// Attributes and dimension names are left out. With a `regular` chunk grid
+/// the shape is zeroed and, unless the array is sharded, the chunk shape is
+/// set to 1 along every dimension: those keys depend on neither (an
+/// unsharded array has no shards, and a sharded one keeps its inner chunk
+/// shape in the sharding codec). So arrays that share a codec setup share
+/// one string, whatever their shape and chunks, and zarr-python parses it
+/// once. Any other chunk grid keeps the real shape and grid. Map keys are
+/// not sorted: zarrs enables `serde_json`'s `preserve_order`, so the
+/// top-level keys keep the order inserted here and each configuration keeps
+/// the key order of the stored metadata. Two arrays whose metadata writes
+/// the same configuration with its keys in a different order therefore get
+/// two strings; both describe the same codecs, and the setup is parsed once
+/// per string.
+pub(crate) fn codec_metadata_json(metadata: &ArrayMetadataV3) -> serde_json::Result<String> {
+    let regular = metadata.chunk_grid.name() == "regular";
+    let sharded = metadata.codecs.iter().any(|c| c.name() == SHARDING_CODEC);
+    let ndim = metadata.shape.len();
+    let shape = if regular {
+        vec![0u64; ndim]
+    } else {
+        metadata.shape.clone()
+    };
+    let chunk_grid = if regular && !sharded {
+        serde_json::json!({"name": "regular", "configuration": {"chunk_shape": vec![1u64; ndim]}})
+    } else {
+        named_object(&metadata.chunk_grid)?
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("zarr_format".into(), 3.into());
+    out.insert("node_type".into(), "array".into());
+    out.insert("shape".into(), shape.into());
+    out.insert(
+        "data_type".into(),
+        serde_json::to_value(&metadata.data_type)?,
+    );
+    out.insert("chunk_grid".into(), chunk_grid);
+    out.insert(
+        "chunk_key_encoding".into(),
+        named_object(&metadata.chunk_key_encoding)?,
+    );
+    out.insert(
+        "fill_value".into(),
+        serde_json::to_value(&metadata.fill_value)?,
+    );
+    out.insert("codecs".into(), named_objects(&metadata.codecs)?);
+    if !metadata.storage_transformers.is_empty() {
+        out.insert(
+            "storage_transformers".into(),
+            named_objects(&metadata.storage_transformers)?,
+        );
+    }
+    serde_json::to_string(&out)
+}
+
+/// `metadata` as a `{"name": ...}` object. zarrs writes an entry without a
+/// configuration as its bare name (`"bytes"`), a short form the Zarr v3
+/// spec allows and zarr-python's `ArrayV3Metadata.from_dict` refuses.
+fn named_object(metadata: &MetadataV3) -> serde_json::Result<serde_json::Value> {
+    match serde_json::to_value(metadata)? {
+        serde_json::Value::String(name) => Ok(serde_json::json!({ "name": name })),
+        other => Ok(other),
+    }
+}
+
+/// [`named_object`] of each entry.
+fn named_objects(metadata: &[MetadataV3]) -> serde_json::Result<serde_json::Value> {
+    metadata
+        .iter()
+        .map(named_object)
+        .collect::<serde_json::Result<Vec<_>>>()
+        .map(serde_json::Value::Array)
 }
 
 #[cfg(test)]
@@ -2317,5 +2417,107 @@ mod tests {
     #[test]
     fn zarrs_display_is_not_a_numpy_dtype_string() {
         assert_eq!(data_type::float64().to_string(), "float64 / <f8");
+    }
+
+    /// `codec_metadata_json`: the key the Python side caches zarr-python's
+    /// codec description under (#128).
+    mod codec_metadata {
+        use super::super::codec_metadata_json;
+        use serde_json::{Value, json};
+        use zarrs::array::ArrayMetadataV3;
+
+        fn metadata(shape: &[u64], chunk_grid: &Value, codecs: &Value, extra: &Value) -> String {
+            let mut doc = json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": shape,
+                "data_type": "float32",
+                "chunk_grid": chunk_grid,
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": codecs,
+            });
+            if let (Value::Object(doc), Value::Object(extra)) = (&mut doc, extra) {
+                doc.extend(extra.clone());
+            }
+            let parsed: ArrayMetadataV3 = serde_json::from_value(doc).expect("valid metadata");
+            codec_metadata_json(&parsed).expect("serialisable")
+        }
+
+        fn regular(chunk_shape: &[u64]) -> Value {
+            json!({"name": "regular", "configuration": {"chunk_shape": chunk_shape}})
+        }
+
+        fn zstd(level: i64) -> Value {
+            json!([
+                {"name": "bytes", "configuration": {"endian": "little"}},
+                {"name": "zstd", "configuration": {"level": level, "checksum": false}},
+            ])
+        }
+
+        #[test]
+        fn ignores_shape_chunks_attributes_and_dimension_names() {
+            let a = metadata(&[10, 4], &regular(&[5, 4]), &zstd(3), &json!({}));
+            let b = metadata(
+                &[300, 7],
+                &regular(&[300, 1]),
+                &zstd(3),
+                &json!({"attributes": {"units": "m"}, "dimension_names": ["x", "y"]}),
+            );
+            assert_eq!(a, b);
+            let doc: Value = serde_json::from_str(&a).expect("JSON");
+            assert_eq!(doc["shape"], json!([0, 0]));
+            assert_eq!(doc["chunk_grid"], regular(&[1, 1]));
+            assert_eq!(doc["fill_value"], json!("NaN"));
+            assert!(doc.get("attributes").is_none());
+            assert!(doc.get("dimension_names").is_none());
+        }
+
+        #[test]
+        fn writes_every_codec_as_a_name_object() {
+            // zarrs reads `{"name": "bytes"}` and would write it back as the
+            // bare string, which zarr-python refuses.
+            let codecs =
+                json!([{"name": "bytes"}, {"name": "zstd", "configuration": {"level": 0}}]);
+            let doc: Value =
+                serde_json::from_str(&metadata(&[4], &regular(&[4]), &codecs, &json!({})))
+                    .expect("JSON");
+            assert_eq!(doc["codecs"][0], json!({"name": "bytes"}));
+            assert_eq!(
+                doc["codecs"][1],
+                json!({"name": "zstd", "configuration": {"level": 0}})
+            );
+            assert_eq!(
+                doc["chunk_key_encoding"],
+                json!({"name": "default", "configuration": {"separator": "/"}})
+            );
+        }
+
+        #[test]
+        fn keeps_the_codecs_apart() {
+            let a = metadata(&[10], &regular(&[5]), &zstd(3), &json!({}));
+            let b = metadata(&[10], &regular(&[5]), &zstd(4), &json!({}));
+            assert_ne!(a, b);
+        }
+
+        #[test]
+        fn keeps_the_shard_grid_of_a_sharded_array() {
+            let sharded = json!([{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [5],
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_location": "end",
+                },
+            }]);
+            let a = metadata(&[40], &regular(&[20]), &sharded, &json!({}));
+            let b = metadata(&[80], &regular(&[20]), &sharded, &json!({}));
+            let c = metadata(&[40], &regular(&[10]), &sharded, &json!({}));
+            assert_eq!(a, b);
+            assert_ne!(a, c);
+            let doc: Value = serde_json::from_str(&a).expect("JSON");
+            assert_eq!(doc["chunk_grid"], regular(&[20]));
+        }
     }
 }
