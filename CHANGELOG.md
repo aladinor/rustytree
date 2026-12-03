@@ -24,10 +24,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   (no consolidated metadata, a nested group, an array) the group or variable
   was left out of the tree with no error. The local store now reads the file
   whose name is the key itself, and the tree, `open_dataset(group=...)` and
-  the values match `engine="zarr"`. A name holding an ASCII control character
-  (tab, newline), which `LocalFileSystem` cannot address, raises
-  `RuntimeError` naming it instead of `KeyError`. Icechunk repositories were
-  not affected, and `s3://` stores are unchanged.
+  the values match `engine="zarr"`. A group or array that exists and whose
+  name holds an ASCII control character (tab, newline), which
+  `LocalFileSystem` cannot address, raises `RuntimeError` naming it; a child
+  of a root with consolidated metadata used to raise a misleading `KeyError`.
+  A `group=` name that does not exist is still a `KeyError`, whatever it
+  holds. Icechunk repositories were not affected, and `s3://` stores are
+  unchanged.
 
 ## [0.6.0] - 2026-12-02
 
