@@ -27,6 +27,7 @@ use zarrs::node::NodeMetadata;
 use zarrs_storage::{AsyncReadableListableStorage, AsyncReadableListableStorageTraits};
 
 use crate::array::{read_selection, zarrs_dtype_to_numpy_str, zarrs_dtype_zarr_name};
+use crate::chunk_tasks::Decoder;
 use crate::dtype_dispatch::for_each_supported_dtype;
 use crate::error::{Result, RustytreeError};
 use crate::glob::GlobPredicate;
@@ -397,14 +398,20 @@ async fn walk_icechunk_session_snapshot(
         }
     }
 
-    // Build VarMetas in parallel, batched by parent group.
-    // `Array::new_with_metadata` is synchronous CPU work
-    // (codec/chunk-grid construction); for 1300+ arrays in a
-    // multi-VCP radar tree it's the dominant cost of the fast-path.
-    // Spawning one blocking task per array drowned in scheduling
-    // overhead (μs of work per task vs μs of spawn cost) — batching
-    // by group amortises the spawn while still letting up to N_cores
-    // groups build concurrently.
+    // Build VarMetas in parallel, one job per parent group.
+    // `Array::new_with_metadata` is synchronous CPU work with no I/O
+    // (codec/chunk-grid construction); for a tree of 1300+ arrays it is
+    // the dominant cost of the fast-path. One job per array drowned in
+    // scheduling overhead (μs of work per job vs μs of spawn cost), so
+    // the jobs are batched by group. They run on the decode runtime
+    // (`chunk_tasks`), at most one per logical CPU (and 16) at once:
+    // its threads already exist or are started once per process. Run
+    // as one `spawn_blocking` job per group instead, as before #137,
+    // tokio's blocking pool started a thread for nearly every group (about
+    // 240 threads in the process after an open of a 185-group tree).
+    // Built inline on the calling thread instead, the walk of a local
+    // 200-group tree of 1200 arrays took 14 to 17 ms against 6 to 9 ms
+    // here (medians of 8 fresh processes on a 12-CPU laptop).
     let mut by_parent: BTreeMap<String, Vec<icechunk::format::snapshot::NodeSnapshot>> =
         BTreeMap::new();
     for snap in arrays {
@@ -415,10 +422,11 @@ async fn walk_icechunk_session_snapshot(
             .push(snap);
     }
 
+    let decoder = Decoder::for_tasks(by_parent.len());
     let group_jobs: Vec<(String, Vec<VarMeta>)> =
         try_join_all(by_parent.into_iter().map(|(parent_path, snaps)| {
             let store = store.clone();
-            tokio::task::spawn_blocking(move || -> Result<(String, Vec<VarMeta>)> {
+            decoder.run(move || -> Result<(String, Vec<VarMeta>)> {
                 let mut vars = Vec::with_capacity(snaps.len());
                 for snap in snaps {
                     let array_path = ice_path_to_string(&snap.path);

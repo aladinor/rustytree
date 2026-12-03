@@ -4,9 +4,10 @@
 //! process. This one, the main runtime, runs the hierarchy walk and the I/O
 //! of lazy chunk reads triggered by indexing into a `BackendArray`. The
 //! decode runtime (`chunk_tasks::decode_runtime`, one worker per logical CPU,
-//! at most 16) runs nothing but chunk decodes, and is built on the first read
-//! of more than one chunk. The `PyO3` entry points cross the FFI boundary once
-//! per call, releasing the GIL via
+//! at most 16) runs nothing but CPU work (chunk decodes, and the icechunk
+//! walk's array builds), and is built on the first read of more than one
+//! chunk or the first icechunk open of a group holding arrays. The `PyO3`
+//! entry points cross the FFI boundary once per call, releasing the GIL via
 //! `Python::allow_threads(...)` before invoking `runtime.block_on(...)`.
 //!
 //! Initialised on first access via `OnceLock`; never torn down.
