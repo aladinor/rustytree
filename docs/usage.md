@@ -55,6 +55,9 @@ dt = xr.open_datatree("/path/to/repo", engine="rustytree", branch="main")
 # (c) Vanilla Zarr v3 (path or s3:// URL). Zarr v2 metadata the walk
 #     reaches is refused at open with NotImplementedError (a store whose
 #     root is a bare v2 array raises KeyError instead); use engine="zarr".
+#     The path of an s3:// URL is the store's key prefix in the bucket,
+#     used literally: "s3://bucket/a/é.zarr" reads the keys under
+#     "a/é.zarr/". Node names are read as the keys zarr-python writes.
 dt = xr.open_datatree("s3://bucket/store.zarr", engine="rustytree",
                       storage_options={"region": "us-east-1"})
 
@@ -604,12 +607,14 @@ a remote cluster.
 | Condition | Error |
 |---|---|
 | `group=` literal path not present in the store | `KeyError` |
+| `s3://bucket/prefix` with no Zarr group at `prefix` (or at `group=` below it) | `KeyError` naming the missing object, `s3://bucket/prefix/zarr.json` |
+| `s3://` URL whose prefix an object key path cannot hold (`a//b`, a `.` or `..` segment, an ASCII control character) | `ValueError` |
 | `open_dataset(group=)` with a glob pattern | `NotImplementedError` |
 | `zarr_format=2` (any value other than 3) or `consolidated=True` | `NotImplementedError` |
 | Zarr v2 metadata (`.zgroup` / `.zarray`) reached by the walk | `NotImplementedError` naming the path |
 | `s3://` URL with malformed `storage_options` (unknown key) | `ValueError` |
 | `bytes` input that's not a valid icechunk session blob | `ValueError` |
-| Local plain Zarr store with a group or array name holding an ASCII control character (tab, newline, ...) | `RuntimeError` naming the name |
+| Local or `s3://` plain Zarr store with a group or array name holding an ASCII control character (tab, newline, ...) | `RuntimeError` naming the name |
 | Filesystem / network I/O failure | `OSError` |
 | Other Rust-side failure (catch-all) | `RuntimeError` |
 
