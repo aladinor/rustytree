@@ -43,16 +43,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   awaited first, and a panic in one reaches Python as a `PanicException`, as
   before. `max_concurrency` still bounds the open (its metadata requests
   and how many eager coordinate pre-fetches run at once), not lazy reads;
-  the read limit is a fixed constant with no setting. `unsafe_cell_slice` (already in
-  `Cargo.lock` through zarrs, same version) becomes a direct dependency; no
-  package is added to the lock. Measured on a 6-core, 12-thread laptop
-  (median of 3 runs, one process each), one call reading 64 chunks of
-  (1, 720, 1832) `float32` + zstd from a local store: 626 to 3 746 MB/s on
-  Zarr v3 and 588 to 2 807 MB/s on Icechunk (zarr-python, measured in the
-  same session: 1 600 and 2 505); a one-chunk read is unchanged. Read
-  anonymously from `s3://nexrad-arco/KLOT` over the same laptop's network,
-  the 64-chunk read is network-bound and about the same: 135 MB/s before,
-  140 after, zarr-python 141 (medians of 3, wide spread).
+  the read limit is a fixed constant with no setting. `unsafe_cell_slice`
+  (already in `Cargo.lock` through zarrs, same version) becomes a direct
+  dependency; no package is added to the lock. Measured on a 6-core, 12-thread
+  laptop against `main` (medians of 3 runs, one process each), one call
+  reading 64 chunks of (1, 720, 1832) `float32` + zstd from a local store:
+  whole chunks 477 to 2 837 MB/s on Zarr v3 and 489 to 2 212 MB/s on Icechunk
+  (zarr-python: 717 and 1 062); a selection cutting every chunk 559 to 1 137
+  and 540 to 1 035 MB/s; every second element of the last axis 325 to 733 and
+  294 to 654 MB/s; a one-chunk read unchanged. A default open of a local store
+  of 61 groups with multi-chunk coordinates, which pre-fetches them through
+  the same read, takes 0.349 s instead of 0.387 s (Icechunk: 0.392 s instead
+  of 0.449 s). Read anonymously from `s3://nexrad-arco/KLOT` over the same
+  laptop's network, a 64-chunk read was network-bound and about the same: 135
+  MB/s before, 140 after, zarr-python 141 (an earlier build of this change;
+  medians of 3, wide spread).
 
 ### Fixed
 

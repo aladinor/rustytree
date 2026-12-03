@@ -408,19 +408,16 @@ where
     Vec<E>: FromArrayBytes,
 {
     let mut out = vec![fill_element::<E>(array)?; request.num_elements_usize()];
-    let (grid, wanted) = (Arc::clone(array), request.clone());
-    let extract = move |indices: &[u64], chunk: &[E]| {
-        let chunk_subset = grid.chunk_subset(indices)?;
-        let place = chunk_subset.overlap(&wanted)?;
-        let elements = gather_overlap(&chunk_subset, chunk, &place)?;
-        Ok(Part { place, elements })
+    let selection = CutSelection {
+        array: Arc::clone(array),
+        request: request.clone(),
     };
     fetch_chunks_into(
         array,
         chunks.start(),
         chunks.num_elements_usize(),
         chunks.indices().into_iter(),
-        extract,
+        selection,
         request,
         &mut out,
     )
@@ -529,36 +526,19 @@ where
     let fill = fill_element::<E>(array)?;
     let out_subset = ArraySubset::new_with_shape(out_shape);
     let mut out = vec![fill.clone(); out_subset.num_elements_usize()];
-    let (grid, steps) = (Arc::clone(array), steps.to_vec());
-    let extract = move |indices: &[u64], chunk: &[E]| {
-        // The chunk indices of an axis's runs are distinct and ascending, so
-        // each index finds its run by bisection. The chunk's selected
-        // elements form one box of the output: along each axis, `count`
-        // positions from its run's `out_start`.
-        let (mut picks, mut start, mut shape) = (Vec::new(), Vec::new(), Vec::new());
-        for ((&index, axis), &step) in indices.iter().zip(runs.iter()).zip(&steps) {
-            let run = &axis[axis.partition_point(|run| run.chunk < index)];
-            picks.push(Pick {
-                first: run.first,
-                out_start: 0,
-                count: run.count,
-                step,
-            });
-            start.push(run.out_start);
-            shape.push(run.count);
-        }
-        let extent = grid.chunk_subset(indices)?;
-        let place = ArraySubset::new_with_start_shape(start, shape)?;
-        let mut elements = vec![fill.clone(); place.num_elements_usize()];
-        copy_stepped(chunk, extent.shape(), &picks, &mut elements, place.shape());
-        Ok(Part { place, elements })
+    let selection = SteppedSelection {
+        array: Arc::clone(array),
+        runs,
+        steps: steps.to_vec(),
+        out_shape: out_subset.shape().to_vec(),
+        fill,
     };
     fetch_chunks_into(
         array,
         &first,
         num_chunks,
         chunks,
-        extract,
+        selection,
         &out_subset,
         &mut out,
     )
@@ -713,24 +693,125 @@ struct Part<E> {
     elements: Vec<E>,
 }
 
-/// Fetch `chunks` (`num_chunks` of them, the first at `first`) whole, take
-/// each one's [`Part`] with `extract`, and copy the part into `out` (the
-/// output, row-major over `out_subset`). A chunk that was never written is
-/// not decoded or materialised, and `extract` never sees it.
+/// What a by-chunk read takes from each decoded chunk.
+trait ChunkSelection<E>: Send + Sync + 'static {
+    /// The chunk's [`Part`], gathered into a new buffer. Runs on a decode
+    /// thread, so the whole decoded chunk never leaves it.
+    fn part(&self, indices: &[u64], chunk: &[E]) -> Result<Part<E>, ArrayError>;
+
+    /// Copy the chunk's selected elements straight into `out`, the whole
+    /// output, row-major. Runs on the calling thread when the read touches
+    /// one chunk, which saves the copy through a [`Part`].
+    fn copy_into(&self, indices: &[u64], chunk: &[E], out: &mut [E]) -> Result<(), ArrayError>;
+}
+
+/// A selection that cuts through chunks or reaches a ragged edge: each
+/// chunk's overlap with `request`. The output is `request`.
+struct CutSelection {
+    array: Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    request: ArraySubset,
+}
+
+impl<E: Clone> ChunkSelection<E> for CutSelection {
+    fn part(&self, indices: &[u64], chunk: &[E]) -> Result<Part<E>, ArrayError> {
+        let chunk_subset = self.array.chunk_subset(indices)?;
+        let place = chunk_subset.overlap(&self.request)?;
+        let elements = gather_overlap(&chunk_subset, chunk, &place)?;
+        Ok(Part { place, elements })
+    }
+
+    fn copy_into(&self, indices: &[u64], chunk: &[E], out: &mut [E]) -> Result<(), ArrayError> {
+        copy_overlap(
+            &self.array.chunk_subset(indices)?,
+            chunk,
+            &self.request,
+            out,
+        )
+    }
+}
+
+/// A stepped selection: the positions of `runs` (per axis, the chunks
+/// holding a selected position) in each chunk. The output has `out_shape`.
+struct SteppedSelection<E> {
+    array: Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    runs: Arc<Vec<Vec<AxisRun>>>,
+    steps: Vec<u64>,
+    out_shape: Vec<u64>,
+    /// The fill value, which a part's buffer starts out holding.
+    fill: E,
+}
+
+impl<E> SteppedSelection<E> {
+    /// The selected elements of the chunk at `indices`, per axis, with their
+    /// place in the output. The chunk indices of an axis's runs are distinct
+    /// and ascending, so each index finds its run by bisection.
+    fn picks(&self, indices: &[u64]) -> Vec<Pick> {
+        indices
+            .iter()
+            .zip(self.runs.iter())
+            .zip(&self.steps)
+            .map(|((&index, axis), &step)| {
+                let run = &axis[axis.partition_point(|run| run.chunk < index)];
+                Pick {
+                    first: run.first,
+                    out_start: run.out_start,
+                    count: run.count,
+                    step,
+                }
+            })
+            .collect()
+    }
+}
+
+impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E> {
+    fn part(&self, indices: &[u64], chunk: &[E]) -> Result<Part<E>, ArrayError> {
+        // The chunk's selected elements form one box of the output: along
+        // each axis, `count` positions from `out_start`. Gather them into a
+        // buffer of that box's shape.
+        let mut picks = self.picks(indices);
+        let start: Vec<u64> = picks.iter().map(|pick| pick.out_start).collect();
+        let shape: Vec<u64> = picks.iter().map(|pick| pick.count).collect();
+        for pick in &mut picks {
+            pick.out_start = 0;
+        }
+        let extent = self.array.chunk_subset(indices)?;
+        let place = ArraySubset::new_with_start_shape(start, shape)?;
+        let mut elements = vec![self.fill.clone(); place.num_elements_usize()];
+        copy_stepped(chunk, extent.shape(), &picks, &mut elements, place.shape());
+        Ok(Part { place, elements })
+    }
+
+    fn copy_into(&self, indices: &[u64], chunk: &[E], out: &mut [E]) -> Result<(), ArrayError> {
+        let extent = self.array.chunk_subset(indices)?;
+        copy_stepped(
+            chunk,
+            extent.shape(),
+            &self.picks(indices),
+            out,
+            &self.out_shape,
+        );
+        Ok(())
+    }
+}
+
+/// Fetch `chunks` (`num_chunks` of them, the first at `first`) whole, and
+/// copy what `selection` takes from each into `out` (the output, row-major
+/// over `out_subset`). A chunk that was never written is not decoded or
+/// materialised, and `selection` never sees it.
 ///
 /// Several chunks are fetched in runtime tasks, with the limits of
-/// [`chunk_concurrency`], and each is decoded and passed to `extract` on the
-/// decode runtime ([`Decoder`]). A whole decoded chunk therefore lives only
+/// [`chunk_concurrency`], and each is decoded and reduced to its [`Part`] on
+/// the decode runtime ([`Decoder`]). A whole decoded chunk therefore lives only
 /// inside its decode slot, on one decode thread, and at most as many exist at
 /// once as the [`Decoder`] allows; what comes back to the calling future is
 /// the part, no larger than the chunk's share of the output. One chunk is read
-/// on the calling thread, as before #97.
-async fn fetch_chunks_into<E, C, X>(
+/// on the calling thread and copied straight into `out`, as before #97.
+async fn fetch_chunks_into<E, C, S>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     first: &[u64],
     num_chunks: usize,
     chunks: impl Iterator<Item = C>,
-    extract: X,
+    selection: S,
     out_subset: &ArraySubset,
     out: &mut [E],
 ) -> Result<(), ArrayError>
@@ -738,13 +819,12 @@ where
     E: Clone + Send + 'static,
     Vec<E>: FromArrayBytes,
     C: AsRef<[u64]> + Send + 'static,
-    X: Fn(&[u64], &[E]) -> Result<Part<E>, ArrayError> + Send + Sync + 'static,
+    S: ChunkSelection<E>,
 {
     let (chunk_limit, options) = chunk_concurrency(array, first, num_chunks)?;
-    let mut place = |part: Part<E>| copy_overlap(&part.place, &part.elements, out_subset, out);
     if num_chunks > 1 {
         let options = Arc::new(options);
-        let extract = Arc::new(extract);
+        let selection = Arc::new(selection);
         let decoder = Decoder::for_tasks(chunk_limit);
         return run_chunk_tasks(
             chunks,
@@ -752,7 +832,7 @@ where
             |indices| {
                 let array = Arc::clone(array);
                 let options = Arc::clone(&options);
-                let extract = Arc::clone(&extract);
+                let selection = Arc::clone(&selection);
                 let decoder = decoder.clone();
                 async move {
                     let Some(encoded) = array
@@ -766,12 +846,16 @@ where
                         .decode(move || {
                             let chunk =
                                 decode_chunk::<E>(&array, indices.as_ref(), encoded, &options)?;
-                            extract(indices.as_ref(), &chunk).map(Some)
+                            selection.part(indices.as_ref(), &chunk).map(Some)
                         })
                         .await
                 }
             },
-            |part| part.map_or(Ok(()), &mut place),
+            |part: Option<Part<E>>| {
+                part.map_or(Ok(()), |part| {
+                    copy_overlap(&part.place, &part.elements, out_subset, out)
+                })
+            },
         )
         .await;
     }
@@ -781,7 +865,7 @@ where
             .async_retrieve_chunk_if_exists_opt::<Vec<E>>(indices.as_ref(), &options)
             .await?
         {
-            place(extract(indices.as_ref(), &chunk)?)?;
+            selection.copy_into(indices.as_ref(), &chunk, out)?;
         }
     }
     Ok(())
