@@ -28,4 +28,4 @@ def clear_session_cache() -> None:
 
 
 __all__ = ["LazyIndex", "RustytreeBackendEntrypoint", "clear_session_cache", "to_pandas_indexes"]
-__version__ = "0.5.3"
+__version__ = "0.6.0"
