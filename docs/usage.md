@@ -612,7 +612,7 @@ a remote cluster.
 | Zarr v2 metadata (`.zgroup` / `.zarray`) reached by the walk | `NotImplementedError` naming the path |
 | `s3://` URL with malformed `storage_options` (unknown key) | `ValueError` |
 | `bytes` input that's not a valid icechunk session blob | `ValueError` |
-| Local plain Zarr store with a group or array name holding an ASCII control character (tab, newline, ...) | `RuntimeError` naming the name |
+| Local plain Zarr store holding a group or array whose name has an ASCII control character (tab, newline, ...) | `RuntimeError` naming the name (a `group=` name that does not exist is a `KeyError`, as above) |
 | Filesystem / network I/O failure | `OSError` |
 | Other Rust-side failure (catch-all) | `RuntimeError` |
 

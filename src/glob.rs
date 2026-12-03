@@ -29,9 +29,10 @@
 //! to match the anchor `/`). A disagreement with Python changes only
 //! which coordinates are read during the walk instead of by xarray at
 //! open, never the result. Group names that are non-ASCII or contain
-//! `*`, `?`, `[`, `]` or `^` are reachable only through the icechunk
-//! walker for now: the vanilla walker omits them on a local directory
-//! store.
+//! `*`, `?`, `[`, `]` or `^` are walked like any other on icechunk and
+//! on local directory stores (issue #123). On an `s3://` plain store
+//! they are, from reading `object_store`'s key encoding, likely still
+//! omitted or reported missing; that is untested.
 
 use std::collections::BTreeSet;
 
