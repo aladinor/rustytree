@@ -1,0 +1,441 @@
+//! Running the chunks of one read as runtime tasks (#97).
+//!
+//! `read_subset` runs its read with `runtime.block_on` on the calling thread.
+//! A future polled by `block_on` runs on that thread, so a multi-chunk read
+//! that is one future (zarrs's own `async_retrieve_array_subset`, or a
+//! `buffer_unordered` stream) fetches its chunks concurrently but decodes them
+//! one after another on the caller, and polls no fetch while it decodes. The
+//! read is then capped by one core. Here each chunk is fetched in its own
+//! runtime task and decoded on the runtime's blocking pool (so a decode never
+//! holds a worker thread), and the calling thread only waits and collects.
+//!
+//! - [`run_chunk_tasks`] runs the tasks, at most [`READ_CONCURRENCY`] at once,
+//!   and turns the first failure into the read's result.
+//! - [`Decoder`] runs their decodes on the blocking pool, at most one per core
+//!   at once.
+//! - [`OutputBytes`] is the output of a read whose chunks are decoded straight
+//!   into it, each task writing its own part through a zarrs
+//!   `ArrayBytesFixedDisjointView`.
+
+use std::future::Future;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use tokio::sync::Semaphore;
+use tokio::task::{JoinError, JoinSet};
+use unsafe_cell_slice::UnsafeCellSlice;
+use zarrs::array::ArrayError;
+
+/// How many chunks of one read are in flight (being fetched or decoded) at
+/// once, at most.
+///
+/// A fixed constant, independent of the core count and of `max_concurrency`
+/// (which bounds the open's walk only). With fewer chunks in flight a remote
+/// read waits on the network between decodes; with more, each fetch shares
+/// the link with more others and memory grows by one decoded chunk per task.
+/// 32 is the value measured for #97.
+pub(crate) const READ_CONCURRENCY: usize = 32;
+
+/// Run `task(item)` for every item of `items` as a runtime task, at most
+/// `limit` at once, and hand each task's result to `consume`, in the order
+/// the tasks finish.
+///
+/// The first error, from a task or from `consume`, ends the read: the tasks
+/// still running are aborted and awaited, so none outlives this call, and the
+/// error is returned. (A decode a task already started on the blocking pool
+/// cannot be aborted; it finishes after the call and frees what it holds,
+/// see [`Decoder`].) A task that panics is awaited the same way and its
+/// panic is resumed here, on the calling thread, so it reaches Python as a
+/// `PanicException`, as a panic in a read on the calling thread always has.
+/// Nothing is returned as a success unless every task succeeded.
+///
+/// Must run inside the runtime (under `block_on` or in a task): the tasks
+/// are spawned on the current runtime.
+pub(crate) async fn run_chunk_tasks<I, T, Fut>(
+    items: impl IntoIterator<Item = I>,
+    limit: usize,
+    mut task: impl FnMut(I) -> Fut,
+    mut consume: impl FnMut(T) -> Result<(), ArrayError>,
+) -> Result<(), ArrayError>
+where
+    Fut: Future<Output = Result<T, ArrayError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut items = items.into_iter();
+    let mut tasks = JoinSet::new();
+    for item in items.by_ref().take(limit.max(1)) {
+        tasks.spawn(task(item));
+    }
+    while let Some(joined) = tasks.join_next().await {
+        let outcome = match joined {
+            Ok(result) => result.and_then(&mut consume),
+            Err(err) => Err(task_failure(err, &mut tasks).await),
+        };
+        if let Err(err) = outcome {
+            tasks.abort_all();
+            if let Some(panic) = drain(&mut tasks).await {
+                std::panic::resume_unwind(panic);
+            }
+            return Err(err);
+        }
+        if let Some(item) = items.next() {
+            tasks.spawn(task(item));
+        }
+    }
+    Ok(())
+}
+
+/// A task that did not return: resume its panic once the others are done, or
+/// report it cancelled. Only this module aborts a task, after the read has
+/// already failed, so a cancelled task here means the runtime is shutting
+/// down.
+async fn task_failure<T: 'static>(
+    err: JoinError,
+    tasks: &mut JoinSet<Result<T, ArrayError>>,
+) -> ArrayError {
+    if err.is_panic() {
+        tasks.abort_all();
+        drain(tasks).await;
+        std::panic::resume_unwind(err.into_panic());
+    }
+    ArrayError::Other(format!("rustytree: a chunk read was cancelled: {err}"))
+}
+
+/// Await every task left in `tasks`, discarding results, and return the
+/// payload of the first that panicked, if any.
+async fn drain<T: 'static>(
+    tasks: &mut JoinSet<Result<T, ArrayError>>,
+) -> Option<Box<dyn std::any::Any + Send>> {
+    let mut panic = None;
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(err) = joined
+            && err.is_panic()
+            && panic.is_none()
+        {
+            panic = Some(err.into_panic());
+        }
+    }
+    panic
+}
+
+/// Where the chunk tasks of one read decode: on the runtime's blocking pool,
+/// at most `limit` decodes at once.
+///
+/// A decode takes milliseconds of CPU per chunk. Run inline in a chunk task it
+/// would hold a worker thread that long, and with every worker decoding, the
+/// fetches of this read and the tasks of any other read on the runtime would
+/// wait for one to come free (#97). On the blocking pool the workers stay free
+/// to poll I/O. More decodes at once than the machine has cores would only
+/// share the cores and add a blocking-pool thread each, so
+/// [`Decoder::for_tasks`] allows one per core. The limit belongs to one read:
+/// a read never waits for another read's decodes.
+///
+/// A decode cannot be interrupted: one that is running when its task is
+/// aborted finishes on its own and then frees what it holds, its slot
+/// included. A panic in a decode is resumed in its task, and from there on
+/// the caller (see [`run_chunk_tasks`]).
+#[derive(Clone)]
+pub(crate) struct Decoder {
+    slots: Arc<Semaphore>,
+}
+
+impl Decoder {
+    /// A decoder for a read running `tasks` chunk tasks at once: at most one
+    /// decode per core, and no more than there are tasks.
+    pub(crate) fn for_tasks(tasks: usize) -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        Self::with_limit(cores.min(tasks))
+    }
+
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(limit.max(1))),
+        }
+    }
+
+    /// Run `decode` on the blocking pool once a slot is free, and wait for it.
+    pub(crate) async fn decode<R: Send + 'static>(
+        &self,
+        decode: impl FnOnce() -> Result<R, ArrayError> + Send + 'static,
+    ) -> Result<R, ArrayError> {
+        // The semaphore is never closed, so this cannot fail.
+        let slot = Arc::clone(&self.slots)
+            .acquire_owned()
+            .await
+            .map_err(|err| ArrayError::Other(format!("rustytree: {err}")))?;
+        let decoded = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            decode()
+        })
+        .await;
+        match decoded {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => Err(ArrayError::Other(format!(
+                "rustytree: a chunk decode was cancelled: {err}"
+            ))),
+        }
+    }
+}
+
+/// The output bytes of a read whose chunks are decoded straight into it by
+/// several tasks at once, each into its own part.
+///
+/// Each task holds an `Arc<OutputBytes>` and writes through a zarrs
+/// `ArrayBytesFixedDisjointView` made from [`OutputBytes::cells`]; the views'
+/// subsets must not overlap (the `unsafe` contract of
+/// `ArrayBytesFixedDisjointView::new`). The allocation belongs to this value
+/// and is freed when the last `Arc` drops, so a task that is still running
+/// when the read gives up (an aborted task finishing its decode, a read that
+/// unwinds) never writes into freed memory.
+pub(crate) struct OutputBytes {
+    /// The whole allocation. Its lifetime is really that of `self`;
+    /// [`OutputBytes::cells`] hands it out tied to `&self`.
+    cells: UnsafeCellSlice<'static, u8>,
+}
+
+impl OutputBytes {
+    /// `len` zero bytes. A large zeroed allocation usually comes from the
+    /// allocator as fresh, already zeroed pages, with no pass over the bytes.
+    pub(crate) fn zeroed(len: usize) -> Self {
+        Self {
+            cells: UnsafeCellSlice::new(Box::leak(vec![0; len].into_boxed_slice())),
+        }
+    }
+
+    /// The bytes, for making disjoint views into them.
+    pub(crate) fn cells(&self) -> UnsafeCellSlice<'_, u8> {
+        self.cells
+    }
+
+    /// The bytes as a `Vec`. Taking `self` by value proves no task holds it,
+    /// so no view into it is left.
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        let mut this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: called once (`this` is never dropped), with `self` owned
+        // here, so no other reference to the bytes exists.
+        unsafe { this.take_allocation() }.into_vec()
+    }
+
+    /// Reclaim the allocation leaked in [`OutputBytes::zeroed`].
+    ///
+    /// # Safety
+    /// At most once per value, and only when no view into the bytes is left.
+    unsafe fn take_allocation(&mut self) -> Box<[u8]> {
+        // SAFETY: the caller guarantees no other reference into the bytes,
+        // so this exclusive one is the only one.
+        let bytes: &mut [u8] = unsafe { self.cells.index_mut(..) };
+        // SAFETY: `bytes` spans exactly the boxed slice leaked in `zeroed`,
+        // whose ownership `self` held until now.
+        unsafe { Box::from_raw(std::ptr::from_mut(bytes)) }
+    }
+}
+
+impl Drop for OutputBytes {
+    fn drop(&mut self) {
+        // SAFETY: drop runs once, when the last owner lets go, so no task and
+        // no view holds the bytes any more.
+        drop(unsafe { self.take_allocation() });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zarrs::array::ArrayError;
+
+    use super::{Decoder, OutputBytes, run_chunk_tasks};
+
+    fn failed(what: &str) -> ArrayError {
+        ArrayError::Other(what.to_owned())
+    }
+
+    /// Every task runs, at most `limit` at once, and every result is
+    /// consumed.
+    #[test]
+    fn runs_every_item_within_the_limit() {
+        crate::runtime::handle().block_on(async {
+            let running = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let mut seen = Vec::new();
+            run_chunk_tasks(
+                0..40_u32,
+                3,
+                |item| {
+                    let (running, peak) = (running.clone(), peak.clone());
+                    async move {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        Ok(item)
+                    }
+                },
+                |item| {
+                    seen.push(item);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("all succeed");
+            seen.sort_unstable();
+            assert_eq!(seen, (0..40).collect::<Vec<_>>());
+            assert!(peak.load(Ordering::SeqCst) <= 3);
+        });
+    }
+
+    /// The first failure is the result, and no task is left running when
+    /// the call returns: the slow tasks are aborted and awaited, so their
+    /// guards have dropped by then.
+    #[test]
+    fn a_failure_aborts_and_awaits_the_others() {
+        struct Alive(Arc<AtomicUsize>);
+        impl Drop for Alive {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        crate::runtime::handle().block_on(async {
+            let alive = Arc::new(AtomicUsize::new(0));
+            let err = run_chunk_tasks(
+                0..8_u32,
+                8,
+                |item| {
+                    let alive = alive.clone();
+                    alive.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let _guard = Alive(alive);
+                        if item == 5 {
+                            return Err(failed("chunk 5"));
+                        }
+                        // Never finishes on its own: only the abort ends it.
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                },
+                |()| Ok(()),
+            )
+            .await
+            .expect_err("chunk 5 fails");
+            assert_eq!(err.to_string(), "chunk 5");
+            assert_eq!(alive.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    /// A failure in `consume` ends the read the same way.
+    #[test]
+    fn a_consume_failure_is_the_result() {
+        crate::runtime::handle().block_on(async {
+            let err = run_chunk_tasks(
+                0..4_u32,
+                2,
+                |item| async move { Ok(item) },
+                |_| Err(failed("copy")),
+            )
+            .await
+            .expect_err("consume fails");
+            assert_eq!(err.to_string(), "copy");
+        });
+    }
+
+    /// A panic in a task is not swallowed: it is resumed on the caller.
+    #[test]
+    fn a_panic_in_a_task_reaches_the_caller() {
+        let result = std::panic::catch_unwind(|| {
+            crate::runtime::handle().block_on(async {
+                run_chunk_tasks(
+                    0..4_u32,
+                    4,
+                    |item| async move {
+                        assert!(item != 2, "chunk task panicked");
+                        Ok(())
+                    },
+                    |()| Ok(()),
+                )
+                .await
+            })
+        });
+        let payload = result.expect_err("the panic propagates");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied());
+        assert_eq!(message, Some("chunk task panicked"));
+    }
+
+    /// No items, no tasks.
+    #[test]
+    fn no_items_is_a_success() {
+        crate::runtime::handle().block_on(async {
+            run_chunk_tasks(
+                std::iter::empty::<u32>(),
+                4,
+                |_| async { Ok(()) },
+                |()| Ok(()),
+            )
+            .await
+            .expect("nothing to do");
+        });
+    }
+
+    /// Decodes run off the calling thread, at most `limit` at once, and a
+    /// panic in one reaches the caller.
+    #[test]
+    fn decoder_runs_at_most_limit_decodes_at_once() {
+        let caller = std::thread::current().id();
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        crate::runtime::handle().block_on(async {
+            let decoder = Decoder::with_limit(2);
+            run_chunk_tasks(
+                0..12_u32,
+                12,
+                |_| {
+                    let (decoder, running, peak) = (decoder.clone(), running.clone(), peak.clone());
+                    async move {
+                        decoder
+                            .decode(move || {
+                                assert_ne!(std::thread::current().id(), caller);
+                                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak.fetch_max(now, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                                running.fetch_sub(1, Ordering::SeqCst);
+                                Ok(())
+                            })
+                            .await
+                    }
+                },
+                |()| Ok(()),
+            )
+            .await
+            .expect("all decode");
+        });
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+
+        let result = std::panic::catch_unwind(|| {
+            crate::runtime::handle().block_on(async {
+                Decoder::with_limit(1)
+                    .decode(|| -> Result<(), ArrayError> { panic!("decode panicked") })
+                    .await
+            })
+        });
+        let payload = result.expect_err("the panic propagates");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"decode panicked"));
+    }
+
+    /// Writes through `cells` from several tasks land in the `Vec`.
+    #[test]
+    fn output_bytes_round_trip() {
+        let output = OutputBytes::zeroed(6);
+        // SAFETY: the two ranges are disjoint.
+        unsafe {
+            output.cells().index_mut(0..2).copy_from_slice(&[1, 2]);
+            output.cells().index_mut(4..6).copy_from_slice(&[5, 6]);
+        }
+        assert_eq!(output.into_vec(), vec![1, 2, 0, 0, 5, 6]);
+        // Dropped without `into_vec`: freed by `Drop`.
+        drop(OutputBytes::zeroed(1 << 20));
+    }
+}

@@ -60,6 +60,7 @@ serde = { version = "1", features = ["derive"] }
 # crc32c) come from zarrs's default features, which we keep enabled.
 zarrs = { version = "0.23", features = ["async", "zlib"] }
 zarrs_storage = { version = "0.4", features = ["async"] }
+unsafe_cell_slice = "0.2.2" # zarrs's disjoint-view output buffer (#97); already in Cargo.lock via zarrs
 zarrs_object_store = { version = "0.7", features = ["fs", "aws"] }
 serde_json = "1"
 

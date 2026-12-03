@@ -133,6 +133,26 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   Exposed as `max_concurrency=` kwarg on `xr.open_datatree`.
 - The whole walk is one `runtime.block_on(...)` from the PyO3 boundary;
   the GIL is held only for the final dict marshalling.
+- A lazy read (`read_subset`) is one `runtime.block_on(...)` on the calling
+  Python thread, with the GIL released. A future polled by `block_on` runs
+  on that thread, so a read of several chunks does not stay in that future:
+  each chunk is fetched in its own runtime task (`src/chunk_tasks.rs`) and
+  decoded on the runtime's blocking pool (`spawn_blocking`), and the calling
+  thread only waits and collects (#97). Decoding on the blocking pool keeps
+  the worker threads free to poll I/O; decoded on the workers instead, a
+  busy read delayed a small read on another thread by tens of milliseconds.
+  At most `READ_CONCURRENCY` (**32**, a constant) chunks of one read are in
+  flight at once, fewer for a codec chain that zarrs decodes in parallel
+  within a chunk (sharding), and at most one decode per core of one read
+  runs at once (`Decoder`, a per-read semaphore: more would only share the
+  cores and add a blocking-pool thread each, and one read never waits for
+  another's decodes); each task holds one decoded chunk at most. A read of
+  one chunk, and a whole-chunk read of a variable-length dtype (vlen
+  `string`), run on the calling thread as before. `max_concurrency` does
+  not apply to reads: it bounds only the walk's metadata opens, and there is
+  no setting for the read limit. Before #97 every chunk of a read was
+  decoded on the calling thread, which capped one read at one core whatever
+  `max_concurrency` was.
 
 - A process-global session cache (`icechunk_store.rs`) keeps up to **8** live
   icechunk sessions, keyed by the exact session bytes, with least-recently-used
@@ -539,16 +559,30 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   path that returns the array's `fill_value` for a chunk that was never
   written; a read of part of a chunk does not have that fallback, and on
   icechunk it raises `ChunkNotFound` (#66). When the touched chunks lie
-  wholly inside the selection, zarrs reads the selection directly and
-  decodes each chunk straight into the output. Otherwise (a selection
-  that cuts through a chunk, or reaches a ragged edge, where the last
-  chunk runs past the array) the output, the size of the selection,
-  starts out holding the fill value; the chunks are fetched concurrently
-  with the limits zarrs uses for its own multi-chunk reads, and each
-  chunk's overlap with the selection is copied in contiguous runs (from
-  zarrs's `contiguous_linearised_indices`). A chunk that was never written
-  is skipped. Peak memory is the selection plus the chunks being decoded
-  at once.
+  wholly inside the selection, each chunk is decoded straight into its
+  part of the output. For several chunks of a fixed-size dtype, each is
+  fetched by its own runtime task and decoded on the blocking pool, writing
+  through a zarrs `ArrayBytesFixedDisjointView` into the shared output
+  bytes (`OutputBytes` in `src/chunk_tasks.rs`, freed only when the last
+  task has let go of them), or the fill value for a chunk that was never
+  written; `read_subset` hands those bytes to NumPy as a view of the
+  array's dtype, without a copy (a `bool` array goes through zarrs's
+  conversion, which checks every byte is 0 or 1). For one chunk, or a
+  variable-length dtype, zarrs's own read runs on the calling thread.
+  Otherwise (a selection that cuts through a chunk, or reaches a ragged
+  edge, where the last chunk runs past the array) the output, the size of
+  the selection, starts out holding the fill value; the chunks are fetched
+  in runtime tasks and decoded on the blocking pool (one chunk: on the
+  calling thread), and each chunk's overlap with the selection is copied,
+  as it arrives, in contiguous runs (from zarrs's
+  `contiguous_linearised_indices`). A chunk that was never written is
+  skipped. Peak memory is the selection plus the chunks being decoded at
+  once. The first chunk that fails fails the read with its error: the other
+  tasks are aborted and awaited before the read returns (a decode already
+  running on the blocking pool cannot be interrupted; it finishes on its
+  own and frees what it holds), and a panic in a task is resumed on the
+  calling thread (a `PanicException` in Python). No partial output is
+  returned.
 
   Ranges must arrive **already normalised**: `0 <= start <= stop <=
   shape[i]`. Translating Python slice semantics — reversed, negative or

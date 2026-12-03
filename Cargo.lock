@@ -3299,6 +3299,7 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "typetag",
+ "unsafe_cell_slice",
  "zarrs",
  "zarrs_icechunk",
  "zarrs_object_store",

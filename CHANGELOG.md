@@ -11,6 +11,41 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Changed
+
+- A read that touches several chunks now fetches and decodes them in
+  parallel ([#PRNUM], part of #97). `read_subset` runs its read with
+  `block_on` on the calling Python thread, and every chunk of a multi-chunk
+  read was decoded there, one after another, while no other fetch was
+  polled, so one read used one core whatever `max_concurrency` was. Now each
+  chunk is fetched in its own task on rustytree's runtime and decoded on the
+  runtime's blocking pool, at most 32 chunks of one read in flight at once
+  (fewer for a sharded array, which zarrs also decodes in parallel within a
+  chunk) and at most one decode per core.
+  Whole chunks of a fixed-size dtype are decoded straight into their part of
+  the output through zarrs's `ArrayBytesFixedDisjointView`, and NumPy gets
+  those bytes as a view, without the copy zarrs's own read makes (`bool`
+  keeps the copy, which checks each byte). A read of one chunk, and a
+  whole-chunk read of a variable-length `string` array, still run on the
+  calling thread. Values, dtypes and shapes are unchanged: the new tests
+  compare every numeric dtype, big-endian and uncompressed chunks, unwritten
+  and ragged edge chunks, sharding, 0-D arrays and both string dtypes, read
+  whole, by chunk, cut and stepped, byte for byte with `engine="zarr"`, on a
+  local Zarr v3 store and a local Icechunk repository. The first chunk that
+  fails fails the read with its error; the other chunk tasks are aborted and
+  awaited first, and a panic in one reaches Python as a `PanicException`, as
+  before. `max_concurrency` still bounds only the open; the read limit is a
+  fixed constant with no setting. `unsafe_cell_slice` (already in
+  `Cargo.lock` through zarrs, same version) becomes a direct dependency; no
+  package is added to the lock. Measured on a 6-core, 12-thread laptop
+  (median of 3 runs, one process each), one call reading 64 chunks of
+  (1, 720, 1832) `float32` + zstd from a local store: 615 to 3 737 MB/s on
+  Zarr v3 and 597 to 2 775 MB/s on Icechunk (zarr-python: 1 600 and
+  2 505); a one-chunk read is unchanged. Read anonymously from
+  `s3://nexrad-arco/KLOT` over the same laptop's network, the 64-chunk read
+  is network-bound and about the same: 135 MB/s before, 140 after,
+  zarr-python 141 (medians of 3, wide spread).
+
 ## [0.6.0] - 2026-12-02
 
 A minor release because two changes can affect existing code:

@@ -631,10 +631,14 @@ The win profile depends on backend and workload:
   concurrently in async; `engine="zarr"`'s sequential per-group open
   is the bottleneck we collapse.
 
-- **Lazy chunk reads** (post-open data fetches) inherit zarrs's
-  internal chunk-decode parallelism and release the GIL inside
-  `block_on`, so concurrent loads from a thread pool actually
-  overlap.
+- **Lazy chunk reads** (post-open data fetches) release the GIL, so
+  concurrent loads from a thread pool overlap. One read that touches
+  several chunks (`ds["x"].isel(time=slice(0, 64)).values`) fetches and
+  decodes them in parallel on rustytree's runtime, up to 32 chunks at once
+  per read, so a single read is no longer limited to one core (#97). That
+  limit is fixed; `max_concurrency=` bounds only the metadata requests of
+  the open and does not change reads. A read of one chunk runs on the
+  calling thread.
 
 A formal benchmark suite (with reproducible methodology, p95 timings,
 and side-by-side `engine="zarr"` baselines) is planned as a follow-up.

@@ -18,6 +18,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use serde_json::Value as JsonValue;
 
 mod array;
+mod chunk_tasks;
 mod dtype_dispatch;
 mod error;
 mod glob;
