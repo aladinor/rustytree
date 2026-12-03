@@ -61,7 +61,8 @@ branch / credentials / cache via the icechunk Python API.
 | `icechunk.IcechunkStore` (i.e. `session.store`) | `PySession.as_bytes()` → session cache (equal bytes reuse a live session; `Session::from_bytes` on a miss or when bypassed) → `AsyncIcechunkStore` |
 | `icechunk.Session` directly | same path; `session._session.as_bytes()` |
 | Local path to an icechunk repo (auto-detected) | `Repository::open` → `readonly_session` → `AsyncIcechunkStore` |
-| Local path / `s3://` URL to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` |
+| Local path to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` over `LocalFileSystem`, wrapped in `LiteralNames` |
+| `s3://` URL to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` over `AmazonS3` |
 
 Detection cues:
 - **Python object**: `isinstance(obj, icechunk.{Session,IcechunkStore})` → bytes-roundtrip path.
@@ -78,6 +79,17 @@ zarrs has already read, so a v3 store pays no extra request. icechunk cannot
 hold v2 metadata, so its snapshot path has no such check. A store whose root
 is a bare v2 array has no root group for the walk to open and raises
 `KeyError` instead.
+
+Node names on a local plain store: `zarrs_object_store` turns a key into an
+`object_store` path with `Path::from`, which percent-encodes non-ASCII bytes
+and the characters `object_store` reserves (`` % # [ ] { } ^ ~ * ? | < > " ` ``,
+the backslash, control characters), and `LocalFileSystem` keeps that
+encoding in the file name it opens, while its listings report names as they
+are on disk. `LiteralNames` (`src/store.rs`) decodes each path before it
+reaches `LocalFileSystem`, so a key reads the file of the same name, as
+zarr-python writes it (issue #123). A name `LocalFileSystem` cannot address at
+all, one holding an ASCII control character, raises `RuntimeError`; the
+walk never drops it silently. `s3://` stores are not wrapped.
 
 The cross-extension Session unwrap goes through `PySession.as_bytes()`
 (msgpack-serde) and, on a session-cache miss or with the cache bypassed,

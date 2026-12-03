@@ -1144,7 +1144,7 @@ print(json.dumps(sorted(m for m in ("dask", "dask.array") if m in sys.modules)))
 
 
 @pytest.mark.parametrize(
-    ("mode", "imported"),
+    ("mode", "allowed"),
     [
         # Nothing at all: no coordinate is read, and the time dtype is decoded
         # from metadata without asking whether anything is a dask array.
@@ -1152,12 +1152,16 @@ print(json.dumps(sorted(m for m in ("dask", "dask.array") if m in sys.modules)))
         # The default index pass converts each dimension coordinate with
         # `to_numpy`, which asks whether it is a dask collection (`dask`); but
         # no eager value reaches xarray bare, so `dask.array` stays out.
+        # xarray 2026.12 no longer makes that check, and then nothing is
+        # imported, so `dask` is allowed here, not required.
         ("default", ["dask"]),
     ],
 )
-def test_open_does_not_import_dask(tmp_path: Path, mode: str, imported: list[str]) -> None:
+def test_open_does_not_import_dask(tmp_path: Path, mode: str, allowed: list[str]) -> None:
     """A first open in a fresh process imports no more of dask than xarray
-    itself needs (run in a child process: this one has dask imported)."""
+    itself needs (run in a child process: this one has dask imported).
+    ``allowed`` is the most that may be imported; which of it is imported
+    depends on the xarray version."""
     import json
     import subprocess
     import sys
@@ -1171,7 +1175,7 @@ def test_open_does_not_import_dask(tmp_path: Path, mode: str, imported: list[str
         cwd=tmp_path,
     )
     assert child.returncode == 0, child.stderr
-    assert json.loads(child.stdout) == imported
+    assert set(json.loads(child.stdout)) <= set(allowed)
 
 
 def test_cf_time_dtype_is_decoded_once_per_encoding(
