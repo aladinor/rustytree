@@ -1,22 +1,29 @@
 //! Process-global Tokio runtime.
 //!
-//! rustytree owns one multi-threaded runtime for the lifetime of the process.
-//! It's reused for the (future) async hierarchy walk and for lazy chunk reads
-//! triggered by indexing into a `BackendArray`. The `PyO3` entry points cross
-//! the FFI boundary once per call, releasing the GIL via
+//! rustytree owns two multi-threaded runtimes for the lifetime of the
+//! process. This one, the main runtime, runs the hierarchy walk and the I/O
+//! of lazy chunk reads triggered by indexing into a `BackendArray`. The
+//! decode runtime (`chunk_tasks::decode_runtime`, one worker per logical CPU,
+//! at most 16) runs nothing but chunk decodes, and is built on the first read
+//! of more than one chunk. The `PyO3` entry points cross the FFI boundary once
+//! per call, releasing the GIL via
 //! `Python::allow_threads(...)` before invoking `runtime.block_on(...)`.
 //!
 //! Initialised on first access via `OnceLock`; never torn down.
 //!
 //! **Not fork-safe.** A tokio runtime's worker/IO-driver threads do not survive
 //! `fork()`, so a process that inherited an already-built runtime would hang on
-//! `block_on`. `dask.distributed` uses the `spawn` start-method by default (a
+//! `block_on`. A read of more than one chunk needs the workers of both
+//! runtimes (its chunks are tasks), so in a forked child it always hangs, even
+//! on a local store. `dask.distributed` uses the `spawn` start-method by default (a
 //! fresh interpreter per worker), which sidesteps this entirely and is the
 //! supported path for issue #44. Fork-based multiprocessing (e.g.
 //! `multiprocessing` / `ProcessPoolExecutor` with the Linux-default `fork`
 //! start-method) after a store has been opened is unsupported. Making the
-//! runtime survive fork (rebuild-on-PID-change + route `read_subset` through
-//! `handle()` instead of a cached `Handle`) is tracked as a follow-up.
+//! runtimes survive fork (rebuild both this runtime and
+//! `chunk_tasks::decode_runtime` on a PID change, and route `read_subset`
+//! through `handle()` instead of a cached `Handle`) is tracked as a
+//! follow-up.
 
 use std::io::Write;
 use std::sync::OnceLock;

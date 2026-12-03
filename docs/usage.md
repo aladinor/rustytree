@@ -508,7 +508,7 @@ dt2 = xr.open_datatree(session.store, engine="rustytree")  # reuses the live ses
 rustytree.clear_session_cache()                             # next open starts cold
 ```
 
-Like the tokio runtime, cached sessions are not fork-safe: a process forked
+Like the tokio runtimes, cached sessions are not fork-safe: a process forked
 after an open must not reuse them (use the `spawn` start-method, as below).
 
 ## Dask and `chunks`
@@ -622,7 +622,10 @@ memory, after `.load()`, pickles from any store, as with `engine="zarr"`.
 Two requirements for a remote cluster:
 
 - **Workers must use the `spawn` start-method** (the `dask.distributed` default).
-  rustytree's tokio runtime is not fork-safe.
+  rustytree's tokio runtimes are not fork-safe. Since #97, in a process
+  forked after an open, a read of more than one chunk always hangs, also on
+  a local store, where such reads used to work; fork after an open remains
+  unsupported.
 - **Workers need `rustytree` and a matching `icechunk` installed** — the same
   icechunk minor as the client (currently 2.4; the session-bytes format is
   version-coupled). On Coiled, put both in the cluster's software environment.
@@ -703,10 +706,16 @@ The win profile depends on backend and workload:
   concurrently in async; `engine="zarr"`'s sequential per-group open
   is the bottleneck we collapse.
 
-- **Lazy chunk reads** (post-open data fetches) inherit zarrs's
-  internal chunk-decode parallelism and release the GIL inside
-  `block_on`, so concurrent loads from a thread pool actually
-  overlap.
+- **Lazy chunk reads** (post-open data fetches) release the GIL, so
+  concurrent loads from a thread pool overlap. One read that touches
+  several chunks (`ds["x"].isel(time=slice(0, 64)).values`) fetches and
+  decodes them in parallel on rustytree's runtime, up to 32 chunks in
+  flight and one decode per logical CPU (at most 16) at once per read, so a
+  single read is no longer limited to one core (#97). Those limits are
+  fixed. `max_concurrency=` bounds the open (its metadata requests,
+  and how many eager coordinate pre-fetches run at once); it does not bound
+  lazy reads after the open, nor the chunks within one read. A read of one
+  chunk runs on the calling thread.
 
 A formal benchmark suite (with reproducible methodology, p95 timings,
 and side-by-side `engine="zarr"` baselines) is planned as a follow-up.

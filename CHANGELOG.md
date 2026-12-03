@@ -30,6 +30,59 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `tree.map_over_datasets(lambda ds: ds.drop_encoding())`. Appends and
   region writes onto existing stores, and `to_netcdf`, are unchanged; see
   `docs/usage.md`, *Encoding*.
+- A read that touches several chunks now fetches and decodes them in parallel
+  ([#140], part of #97). `read_subset` runs its read with `block_on` on the
+  calling Python thread, and every chunk of a multi-chunk read was decoded
+  there, one after another, while no other fetch was polled, so one read used
+  one core whatever `max_concurrency` was. Now each chunk is fetched in its
+  own task on rustytree's runtime and decoded on a second, decode-only runtime
+  with one thread per logical CPU (`available_parallelism()`, which follows
+  cgroup CPU quotas) and never more than 16, at most 32 chunks of one read in
+  flight at once (fewer for a sharded array, which zarrs also decodes in
+  parallel within a chunk) and at most that many decodes at once. On a read
+  that cuts chunks or steps through them, only the selected elements leave the
+  decode thread. What a read holds besides its output is the encoded bytes of
+  the chunks in flight and one chunk being decoded per decoder: more than the
+  one chunk at a time of before for small selections of large chunks (a 0.9 MB
+  cut from 200 chunks of 480 KB grew peak RSS by 11 to 17 MB on a 12-CPU
+  laptop, about 1 MB per decoder, so about 19 MB at the cap of 16,
+  extrapolated, not measured on a larger host), less for large reads of whole
+  chunks, which no longer hold a second, converted copy of the result. The cap
+  bounds this on any host; it costs nothing on the 12-CPU laptop, and its cost
+  above 16 CPUs was not measured.
+  Whole chunks of a fixed-size dtype are decoded straight into their part of
+  the output through zarrs's `ArrayBytesFixedDisjointView`, and NumPy gets
+  those bytes as a view, without the copy zarrs's own read makes (`bool` keeps
+  the copy, which checks each byte). A read of one chunk, and a whole-chunk
+  read of a variable-length `string` array, still run on the calling thread.
+  Values, dtypes and shapes are unchanged: the new tests compare every numeric
+  dtype, big-endian and uncompressed chunks, unwritten and ragged edge chunks,
+  sharding, 0-D arrays and both string dtypes, read whole, by chunk, cut and
+  stepped, byte for byte with `engine="zarr"`, on a local Zarr v3 store and a
+  local Icechunk repository. The first chunk that fails fails the read with
+  its error; the other chunk tasks are aborted and awaited first, and a panic
+  in one reaches Python as a `PanicException`, as before. One behaviour
+  change: in a process forked after an open, a read of more than one chunk now
+  always hangs, also on a local store, where such reads used to work, because
+  its chunks run on runtime threads that a forked child does not have; fork
+  after an open remains unsupported (`spawn` and `forkserver` work).
+  `max_concurrency` still bounds the open (its metadata requests and how many
+  eager coordinate pre-fetches run at once), not lazy reads; the read limit is
+  a fixed constant with no setting. `unsafe_cell_slice` (already in
+  `Cargo.lock` through zarrs, same version) becomes a direct dependency; no
+  package is added to the lock. Measured on a 6-core, 12-thread laptop against
+  `main` (medians of 3 runs, one process each), one call reading 64 chunks of
+  (1, 720, 1832) `float32` + zstd from a local store: whole chunks 477 to 2
+  837 MB/s on Zarr v3 and 489 to 2 212 MB/s on Icechunk (zarr-python: 717 and
+  1 062); a selection cutting every chunk 559 to 1 137 and 540 to 1 035 MB/s;
+  every second element of the last axis 325 to 733 and 294 to 654 MB/s; a
+  one-chunk read unchanged. A default open of a local store of 61 groups with
+  multi-chunk coordinates, which pre-fetches them through the same read, takes
+  0.349 s instead of 0.387 s (Icechunk: 0.392 s instead of 0.449 s). Read
+  anonymously from `s3://nexrad-arco/KLOT` over the same laptop's network, a
+  64-chunk read was network-bound and about the same: 135 MB/s before, 140
+  after, zarr-python 141 (an earlier build of this change; medians of 3, wide
+  spread).
 
 ### Fixed
 
@@ -1480,4 +1533,5 @@ below.
 [#132]: https://github.com/aladinor/rustytree/pull/132
 [#134]: https://github.com/aladinor/rustytree/pull/134
 [#139]: https://github.com/aladinor/rustytree/pull/139
+[#140]: https://github.com/aladinor/rustytree/pull/140
 [#141]: https://github.com/aladinor/rustytree/pull/141
