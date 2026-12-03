@@ -21,11 +21,14 @@ starts more threads when its threads are busy: with two such coordinates per
 group, the open of 150 groups added up to 99 blocking threads on one or two
 CPUs or on busy CPUs, with this fix in place. Without them, the per-group
 array build is the only per-group work of the open, which is what is
-measured. The child's
-environment has no ``MALLOC_*`` variables and no variable that sets a thread
-count (``RAYON_NUM_THREADS``, ``TOKIO_WORKER_THREADS``, ``OMP_NUM_THREADS``
-and the like), so neither this process nor the developer's shell can change
-what it counts. The repositories are opened by path, not through an
+measured.
+
+The child's environment is ``measurement_env()`` (no allocator settings,
+none of the thread counts ``dask.distributed`` leaves behind) without any
+other variable whose name holds ``THREADS`` either: ``RAYON_NUM_THREADS``
+and ``TOKIO_WORKER_THREADS`` from the developer's shell would size rayon's
+pool and the tokio runtimes, so without them the child starts the pools a
+default process starts. The repositories are opened by path, not through an
 icechunk-python ``session.store``: with a session made in Python, threads of
 icechunk-python's own runtime (named ``tokio-rt-worker``) appeared during
 the open, 6 to 95 of them from one run to the next, while rustytree's call
@@ -35,7 +38,6 @@ No test here touches the network.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -43,6 +45,7 @@ from pathlib import Path
 import icechunk
 import pytest
 import zarr
+from conftest import measurement_env
 
 #: Groups holding arrays in the large repository. Each is one job of the
 #: walk; before #137 each started a blocking thread.
@@ -115,12 +118,8 @@ def _repo(path: Path, groups: int) -> Path:
 
 
 def _child_env() -> dict[str, str]:
-    """This environment without allocator settings or thread counts."""
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith("MALLOC_") and "THREADS" not in key
-    }
+    """``measurement_env()`` without any thread-count variable."""
+    return {key: value for key, value in measurement_env().items() if "THREADS" not in key}
 
 
 @pytest.mark.skipif(not Path("/proc/self/task").exists(), reason="needs Linux /proc")
