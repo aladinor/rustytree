@@ -94,18 +94,25 @@ def measurement_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith(_MEASUREMENT_ENV_DROP)}
 
 
+#: Left to pytest by `restored_environ`: pytest sets it at the start of each
+#: test phase and removes it after teardown, so restoring the "(setup)" value
+#: during teardown would be stale.
+_PYTEST_PHASE_VARIABLE = "PYTEST_CURRENT_TEST"
+
+
 @contextmanager
 def restored_environ() -> Iterator[None]:
     """Put `os.environ` back as it was when the block began.
 
     Variables the block added are removed; changed or removed ones get their
-    old value back. Variables the block left alone are not touched.
+    old value back. Variables the block left alone are not touched, and
+    neither is `PYTEST_CURRENT_TEST`, which pytest manages itself.
     """
-    saved = dict(os.environ)
+    saved = {k: v for k, v in os.environ.items() if k != _PYTEST_PHASE_VARIABLE}
     try:
         yield
     finally:
-        for name in os.environ.keys() - saved.keys():
+        for name in os.environ.keys() - saved.keys() - {_PYTEST_PHASE_VARIABLE}:
             del os.environ[name]
         for name, value in saved.items():
             if os.environ.get(name) != value:
