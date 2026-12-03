@@ -15,8 +15,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 - A local plain Zarr directory store now opens groups and arrays whose names
   hold a non-ASCII character or one of `` % # [ ] { } ^ ~ * ? | < > " ` ``
-  ([#132], issue #123). `zarrs_object_store` percent-encodes those
-  characters in each key and `object_store`'s `LocalFileSystem` kept the
+  ([#132], [#139], issue #123). `zarrs_object_store` percent-encodes
+  those characters in each key and `object_store`'s `LocalFileSystem` kept the
   encoding in the file name it opened, so the key `é/zarr.json` looked for
   `%C3%A9/zarr.json`, while zarr-python writes `é/zarr.json`. With
   consolidated metadata at the root the open raised
@@ -24,10 +24,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   (no consolidated metadata, a nested group, an array) the group or variable
   was left out of the tree with no error. The local store now reads the file
   whose name is the key itself, and the tree, `open_dataset(group=...)` and
-  the values match `engine="zarr"`. A name holding an ASCII control character
-  (tab, newline), which `LocalFileSystem` cannot address, raises
-  `RuntimeError` naming it instead of `KeyError`. Icechunk repositories were
-  not affected, and `s3://` stores are unchanged.
+  the values match `engine="zarr"`. A group or array that exists and whose
+  name holds an ASCII control character (tab, newline), which
+  `LocalFileSystem` cannot address, raises `RuntimeError` naming it; a child
+  of a root with consolidated metadata used to raise a misleading `KeyError`.
+  A `group=` name that does not exist is still a `KeyError`, whatever it
+  holds. Icechunk repositories were not affected, and `s3://` stores are
+  unchanged.
 - A plain Zarr store opened by `s3://` URL now honours the prefix and reads
   node names literally ([#141], issue #135). The prefix of
   `s3://bucket/prefix` was dropped, because `object_store`'s S3 builder takes
@@ -1436,4 +1439,5 @@ below.
 [#129]: https://github.com/aladinor/rustytree/pull/129
 [#130]: https://github.com/aladinor/rustytree/pull/130
 [#132]: https://github.com/aladinor/rustytree/pull/132
+[#139]: https://github.com/aladinor/rustytree/pull/139
 [#141]: https://github.com/aladinor/rustytree/pull/141

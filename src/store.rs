@@ -133,7 +133,10 @@ fn build_vanilla_local(path: &Path) -> Result<AsyncReadableListableStorage> {
             path.display()
         )))
     })?;
-    Ok(Arc::new(AsyncObjectStore::new(LiteralNames(local))))
+    Ok(Arc::new(AsyncObjectStore::new(LiteralNames {
+        fs: local,
+        root: path.to_path_buf(),
+    })))
 }
 
 /// A read-only `LocalFileSystem` that maps each Zarr key to the file of the
@@ -152,28 +155,95 @@ fn build_vanilla_local(path: &Path) -> Result<AsyncReadableListableStorage> {
 ///
 /// Each path is decoded back to the key before it reaches `LocalFileSystem`.
 /// `Path::from` encodes every `%` it is given, so decoding is the exact
-/// inverse and a literal `%41` in a name stays `%41`. A key segment that
-/// `LocalFileSystem` cannot address at all (`.`, `..`, or one holding an
-/// ASCII control character) is refused with an error naming the key, never
-/// reported as not found.
+/// inverse and a literal `%41` in a name stays `%41`.
+///
+/// `LocalFileSystem` cannot address a key segment holding an ASCII control
+/// character. A read of a key with such a segment is "not found" when no
+/// file of that name exists, so an absent group raises `KeyError` as with
+/// `engine="zarr"`; when the file does exist, the read is an error naming
+/// the key, so the node is never dropped or reported missing. A key with a
+/// NUL byte, or with an empty, `.` or `..` segment (which Zarr forbids), is
+/// never looked up on disk: no file can have that name, so its read is
+/// always "not found". A listing under a prefix `LocalFileSystem` cannot
+/// address is always the error naming the key.
 ///
 /// `s3://` stores get the same decoding from [`LiteralKeys`] (issue #135).
 #[derive(Debug)]
-struct LiteralNames(LocalFileSystem);
+struct LiteralNames {
+    fs: LocalFileSystem,
+    /// The store's directory, to look for a file `fs` cannot address.
+    root: std::path::PathBuf,
+}
 
 impl std::fmt::Display for LiteralNames {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "LiteralNames({})", self.0)
+        write!(f, "LiteralNames({})", self.fs)
     }
 }
 
-/// Undo the percent-encoding `Path::from` applied to a Zarr key. The error
-/// `object_store` returns for an unusable segment quotes the decoded key.
-fn literal_path(location: &ObjPath) -> object_store::Result<ObjPath> {
-    ObjPath::from_url_path(location.as_ref()).map_err(|source| object_store::Error::Generic {
+/// The error for a key `LocalFileSystem` cannot address; quotes the key.
+fn unaddressable(source: &object_store::path::Error) -> object_store::Error {
+    object_store::Error::Generic {
         store: "LocalFileSystem",
         source: format!("a local directory store cannot hold this Zarr key: {source}").into(),
-    })
+    }
+}
+
+/// Undo the percent-encoding `Path::from` applied to a Zarr prefix, for a
+/// listing. The error quotes the decoded key.
+fn literal_path(location: &ObjPath) -> object_store::Result<ObjPath> {
+    ObjPath::from_url_path(location.as_ref()).map_err(|source| unaddressable(&source))
+}
+
+impl LiteralNames {
+    /// The path to read for `location`: the decoded key when
+    /// `LocalFileSystem` can address it. Otherwise "not found", except for a
+    /// key whose unaddressable segment is a control character and whose file
+    /// exists on disk, which is an error naming the key. A key with a NUL
+    /// byte or an empty, `.` or `..` segment is never looked up and is always
+    /// "not found".
+    async fn read_path(&self, location: &ObjPath) -> object_store::Result<ObjPath> {
+        let source = match ObjPath::from_url_path(location.as_ref()) {
+            Ok(path) => return Ok(path),
+            Err(source) => source,
+        };
+        // `BadSegment` carries the decoded key. No file name holds a NUL
+        // byte, so such a key cannot exist (and `try_exists` would refuse
+        // it). An empty, `.` or `..` segment is never a Zarr key, and joining
+        // it would name another file.
+        let file = match &source {
+            object_store::path::Error::BadSegment { path, .. } if !path.contains('\0') => {
+                let segments: Vec<&str> = path.split('/').collect();
+                let addressable = !segments
+                    .iter()
+                    .any(|s| s.is_empty() || *s == "." || *s == "..");
+                addressable.then(|| {
+                    segments
+                        .iter()
+                        .fold(self.root.clone(), |dir, s| dir.join(s))
+                })
+            }
+            _ => None,
+        };
+        let exists = match file {
+            Some(file) => tokio::task::spawn_blocking(move || file.try_exists())
+                .await
+                .map_err(|err| object_store::Error::JoinError { source: err })?
+                .map_err(|err| object_store::Error::Generic {
+                    store: "LocalFileSystem",
+                    source: Box::new(err),
+                })?,
+            None => false,
+        };
+        if exists {
+            Err(unaddressable(&source))
+        } else {
+            Err(object_store::Error::NotFound {
+                path: location.to_string(),
+                source: Box::new(source),
+            })
+        }
+    }
 }
 
 /// The error every write method returns: rustytree only reads stores.
@@ -208,7 +278,9 @@ impl ObjectStore for LiteralNames {
         location: &ObjPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.0.get_opts(&literal_path(location)?, options).await
+        self.fs
+            .get_opts(&self.read_path(location).await?, options)
+            .await
     }
 
     async fn get_ranges(
@@ -216,7 +288,9 @@ impl ObjectStore for LiteralNames {
         location: &ObjPath,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        self.0.get_ranges(&literal_path(location)?, ranges).await
+        self.fs
+            .get_ranges(&self.read_path(location).await?, ranges)
+            .await
     }
 
     fn delete_stream(
@@ -231,7 +305,7 @@ impl ObjectStore for LiteralNames {
         prefix: Option<&ObjPath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         match prefix.map(literal_path).transpose() {
-            Ok(prefix) => self.0.list(prefix.as_ref()),
+            Ok(prefix) => self.fs.list(prefix.as_ref()),
             Err(err) => stream::once(async { Err(err) }).boxed(),
         }
     }
@@ -242,7 +316,7 @@ impl ObjectStore for LiteralNames {
         offset: &ObjPath,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         match (prefix.map(literal_path).transpose(), literal_path(offset)) {
-            (Ok(prefix), Ok(offset)) => self.0.list_with_offset(prefix.as_ref(), &offset),
+            (Ok(prefix), Ok(offset)) => self.fs.list_with_offset(prefix.as_ref(), &offset),
             (Err(err), _) | (_, Err(err)) => stream::once(async { Err(err) }).boxed(),
         }
     }
@@ -252,7 +326,7 @@ impl ObjectStore for LiteralNames {
         prefix: Option<&ObjPath>,
     ) -> object_store::Result<ListResult> {
         let prefix = prefix.map(literal_path).transpose()?;
-        self.0.list_with_delimiter(prefix.as_ref()).await
+        self.fs.list_with_delimiter(prefix.as_ref()).await
     }
 
     async fn copy_opts(
@@ -616,22 +690,48 @@ mod tests {
     }
 
     /// Issue #123: a key `LocalFileSystem` cannot address (a control
-    /// character) is an error that quotes the key, not a missing key.
+    /// character) reads as missing when no such file exists, and is an error
+    /// that quotes the key when one does, never a missing key.
     #[test]
-    fn vanilla_local_refuses_control_characters() {
-        use zarrs_storage::{AsyncReadableStorageTraits, StoreKey};
+    fn vanilla_local_control_characters_missing_or_refused() {
+        use zarrs_storage::{
+            AsyncListableStorageTraits, AsyncReadableStorageTraits, StoreKey, StorePrefix,
+        };
 
         let tmp = std::env::temp_dir().join("rustytree-control-char-test");
         let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).expect("create dir");
+        std::fs::create_dir_all(tmp.join("a\tb")).expect("create dir");
+        std::fs::write(tmp.join("a\tb").join("zarr.json"), "{}").expect("write file");
         let store = build_vanilla_local(&tmp).expect("open store");
-        let key = StoreKey::new("a\tb/zarr.json").expect("key");
-        let err = crate::runtime::handle()
-            .block_on(store.get(&key))
-            .expect_err("control character must be refused");
-        let message = err.to_string();
-        assert!(message.contains("cannot hold this Zarr key"), "{message}");
-        assert!(message.contains("a\tb"), "{message}");
+        crate::runtime::handle().block_on(async {
+            // A NUL byte is never looked up: no file name can hold one.
+            for absent in [
+                "nope\tx/zarr.json",
+                "a\tb/c/0",
+                "a\tb/../a\tb/zarr.json",
+                "nope\0x/zarr.json",
+                "a\tb/\0/zarr.json",
+            ] {
+                let key = StoreKey::new(absent).expect("key");
+                assert_eq!(store.get(&key).await.expect(absent), None, "{absent:?}");
+            }
+            let key = StoreKey::new("a\tb/zarr.json").expect("key");
+            let err = store
+                .get(&key)
+                .await
+                .expect_err("an existing file must be refused");
+            let message = err.to_string();
+            assert!(message.contains("cannot hold this Zarr key"), "{message}");
+            assert!(message.contains("a\tb"), "{message}");
+            // A listing under a prefix with a NUL byte is the same error,
+            // never a panic.
+            let prefix = StorePrefix::new("nope\0x/").expect("prefix");
+            let err = store.list_dir(&prefix).await.expect_err("NUL prefix");
+            assert!(
+                err.to_string().contains("cannot hold this Zarr key"),
+                "{err}"
+            );
+        });
         std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 

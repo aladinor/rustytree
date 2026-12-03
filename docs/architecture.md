@@ -87,9 +87,11 @@ the backslash, control characters), and `LocalFileSystem` keeps that
 encoding in the file name it opens, while its listings report names as they
 are on disk. `LiteralNames` (`src/store.rs`) decodes each path before it
 reaches `LocalFileSystem`, so a key reads the file of the same name, as
-zarr-python writes it (issue #123). A name `LocalFileSystem` cannot address at
-all, one holding an ASCII control character, raises `RuntimeError`; the
-walk never drops it silently.
+zarr-python writes it (issue #123). `LocalFileSystem` cannot address a name
+holding an ASCII control character at all: a node with such a name that
+exists raises `RuntimeError` naming it, and the walk never drops it
+silently; a read of such a name that does not exist is "not found", so an
+absent `group=` stays a `KeyError`.
 
 `s3://bucket/prefix` stores (issue #135): `AmazonS3Builder` takes only the
 bucket from an `s3://` URL, so `build_vanilla_s3` gives it `s3://bucket` and
