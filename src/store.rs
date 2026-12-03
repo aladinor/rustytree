@@ -13,14 +13,19 @@
 //! (`gs://`, `az://`, `http(s)://`) are not yet supported.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use futures::stream::{self, BoxStream, StreamExt};
 use serde::{Deserialize, Serialize};
 use zarrs_object_store::AsyncObjectStore;
-use zarrs_object_store::object_store::aws::AmazonS3Builder;
-use zarrs_object_store::object_store::local::LocalFileSystem;
-use zarrs_storage::AsyncReadableListableStorage;
+use zarrs_object_store::object_store::{
+    self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, aws::AmazonS3Builder,
+    local::LocalFileSystem, path::Path as ObjPath,
+};
+use zarrs_storage::{AsyncReadableListableStorage, Bytes};
 
 use crate::error::{Result, RustytreeError};
 use crate::icechunk_store::{
@@ -118,6 +123,9 @@ pub(crate) async fn build_local_store(path: &Path, branch: Option<&str>) -> Resu
 }
 
 /// Open a directory as a vanilla Zarr v3 store via `LocalFileSystem`.
+///
+/// The filesystem is wrapped in [`LiteralNames`] so a store key reaches the
+/// disk as the same file name the directory listing reports (issue #123).
 fn build_vanilla_local(path: &Path) -> Result<AsyncReadableListableStorage> {
     let local = LocalFileSystem::new_with_prefix(path).map_err(|err| {
         RustytreeError::Io(std::io::Error::other(format!(
@@ -125,7 +133,137 @@ fn build_vanilla_local(path: &Path) -> Result<AsyncReadableListableStorage> {
             path.display()
         )))
     })?;
-    Ok(Arc::new(AsyncObjectStore::new(local)))
+    Ok(Arc::new(AsyncObjectStore::new(LiteralNames(local))))
+}
+
+/// A read-only `LocalFileSystem` that maps each Zarr key to the file of the
+/// same name (issue #123).
+///
+/// `zarrs_object_store` turns a key into an `object_store` [`ObjPath`] with
+/// `Path::from`, which percent-encodes every non-ASCII byte and the ASCII
+/// characters `object_store` reserves (`` % # [ ] { } ^ ~ * ? | < > " ` ``,
+/// the backslash, and control characters). `LocalFileSystem` keeps that
+/// encoding in the file name it opens, so the key `é/zarr.json` opens
+/// `%C3%A9/zarr.json`, while its listings report names as they are on disk
+/// (`é`). zarr-python names directories literally, so a group or array whose
+/// name holds such a character was listed but never found: with consolidated
+/// metadata at the root the open raised `KeyError`, otherwise the node was
+/// left out of the tree with no error.
+///
+/// Each path is decoded back to the key before it reaches `LocalFileSystem`.
+/// `Path::from` encodes every `%` it is given, so decoding is the exact
+/// inverse and a literal `%41` in a name stays `%41`. A key segment that
+/// `LocalFileSystem` cannot address at all (`.`, `..`, or one holding an
+/// ASCII control character) is refused with an error naming the key, never
+/// reported as not found.
+///
+/// Only the local store is wrapped: `s3://` stores keep `object_store`'s own
+/// key mapping.
+#[derive(Debug)]
+struct LiteralNames(LocalFileSystem);
+
+impl std::fmt::Display for LiteralNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LiteralNames({})", self.0)
+    }
+}
+
+/// Undo the percent-encoding `Path::from` applied to a Zarr key. The error
+/// `object_store` returns for an unusable segment quotes the decoded key.
+fn literal_path(location: &ObjPath) -> object_store::Result<ObjPath> {
+    ObjPath::from_url_path(location.as_ref()).map_err(|source| object_store::Error::Generic {
+        store: "LocalFileSystem",
+        source: format!("a local directory store cannot hold this Zarr key: {source}").into(),
+    })
+}
+
+/// The error every write method returns: rustytree only reads stores.
+fn read_only(operation: &str) -> object_store::Error {
+    object_store::Error::NotImplemented {
+        operation: operation.to_string(),
+        implementer: "rustytree's read-only local store".to_string(),
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for LiteralNames {
+    async fn put_opts(
+        &self,
+        _location: &ObjPath,
+        _payload: PutPayload,
+        _opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        Err(read_only("put"))
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _location: &ObjPath,
+        _opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        Err(read_only("put_multipart"))
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.0.get_opts(&literal_path(location)?, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &ObjPath,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.0.get_ranges(&literal_path(location)?, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+        locations.map(|_| Err(read_only("delete"))).boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        match prefix.map(literal_path).transpose() {
+            Ok(prefix) => self.0.list(prefix.as_ref()),
+            Err(err) => stream::once(async { Err(err) }).boxed(),
+        }
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&ObjPath>,
+        offset: &ObjPath,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        match (prefix.map(literal_path).transpose(), literal_path(offset)) {
+            (Ok(prefix), Ok(offset)) => self.0.list_with_offset(prefix.as_ref(), &offset),
+            (Err(err), _) | (_, Err(err)) => stream::once(async { Err(err) }).boxed(),
+        }
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> object_store::Result<ListResult> {
+        let prefix = prefix.map(literal_path).transpose()?;
+        self.0.list_with_delimiter(prefix.as_ref()).await
+    }
+
+    async fn copy_opts(
+        &self,
+        _from: &ObjPath,
+        _to: &ObjPath,
+        _options: CopyOptions,
+    ) -> object_store::Result<()> {
+        Err(read_only("copy"))
+    }
 }
 
 /// Build a vanilla Zarr v3 store rooted at an S3 bucket + prefix.
@@ -251,6 +389,64 @@ mod tests {
     fn vanilla_local_succeeds_for_existing_dir() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert!(build_vanilla_local(path).is_ok());
+    }
+
+    /// Issue #123: a key whose segment `object_store` would percent-encode
+    /// reads the file of the same name, and a listing reports it under the
+    /// same key. `%C3%A9` is a literal name too, not an encoded `é`.
+    #[test]
+    fn vanilla_local_reads_and_lists_literal_names() {
+        use zarrs_storage::{
+            AsyncListableStorageTraits, AsyncReadableStorageTraits, StoreKey, StorePrefix,
+        };
+
+        let names = [
+            "é", "日本", "a[b", "x#1", "p%q", "%41", "%C3%A9", "k{l}", "a b",
+        ];
+        let tmp = std::env::temp_dir().join("rustytree-literal-names-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        for name in names {
+            std::fs::create_dir_all(tmp.join(name)).expect("create dir");
+            std::fs::write(tmp.join(name).join("zarr.json"), name).expect("write file");
+        }
+        let store = build_vanilla_local(&tmp).expect("open store");
+        crate::runtime::handle().block_on(async {
+            for name in names {
+                let key = StoreKey::new(format!("{name}/zarr.json")).expect("key");
+                let value = store.get(&key).await.expect("get");
+                assert_eq!(value.as_deref(), Some(name.as_bytes()), "{name}");
+            }
+            let listed = store
+                .list_dir(&StorePrefix::root())
+                .await
+                .expect("list_dir");
+            let mut listed: Vec<&str> = listed.prefixes().iter().map(StorePrefix::as_str).collect();
+            listed.sort_unstable();
+            let mut expected: Vec<String> = names.iter().map(|n| format!("{n}/")).collect();
+            expected.sort_unstable();
+            assert_eq!(listed, expected);
+        });
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
+    }
+
+    /// Issue #123: a key `LocalFileSystem` cannot address (a control
+    /// character) is an error that quotes the key, not a missing key.
+    #[test]
+    fn vanilla_local_refuses_control_characters() {
+        use zarrs_storage::{AsyncReadableStorageTraits, StoreKey};
+
+        let tmp = std::env::temp_dir().join("rustytree-control-char-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create dir");
+        let store = build_vanilla_local(&tmp).expect("open store");
+        let key = StoreKey::new("a\tb/zarr.json").expect("key");
+        let err = crate::runtime::handle()
+            .block_on(store.get(&key))
+            .expect_err("control character must be refused");
+        let message = err.to_string();
+        assert!(message.contains("cannot hold this Zarr key"), "{message}");
+        assert!(message.contains("a\tb"), "{message}");
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]

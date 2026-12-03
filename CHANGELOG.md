@@ -19,9 +19,23 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `encoding["preferred_chunks"]` stays the shard shape, so a `chunks={}` open
   gives the same dask chunks as before. Code that reads `encoding["chunks"]`
   of a sharded array sees a different value.
-
 ### Fixed
 
+- A local plain Zarr directory store now opens groups and arrays whose names
+  hold a non-ASCII character or one of `` % # [ ] { } ^ ~ * ? | < > " ` ``
+  ([#132], issue #123). `zarrs_object_store` percent-encodes those
+  characters in each key and `object_store`'s `LocalFileSystem` kept the
+  encoding in the file name it opened, so the key `é/zarr.json` looked for
+  `%C3%A9/zarr.json`, while zarr-python writes `é/zarr.json`. With
+  consolidated metadata at the root the open raised
+  `KeyError: 'not found: group /é not found in store'`; in every other case
+  (no consolidated metadata, a nested group, an array) the group or variable
+  was left out of the tree with no error. The local store now reads the file
+  whose name is the key itself, and the tree, `open_dataset(group=...)` and
+  the values match `engine="zarr"`. A name holding an ASCII control character
+  (tab, newline), which `LocalFileSystem` cannot address, raises
+  `RuntimeError` naming it instead of `KeyError`. Icechunk repositories were
+  not affected, and `s3://` stores are unchanged.
 - Each variable's `encoding` now holds `compressors`, `filters`,
   `serializer`, `shards` and `fill_value`, equal to what `engine="zarr"`
   reports: zarr-python's own codec objects and fill-value scalars ([#134],
@@ -1429,4 +1443,5 @@ below.
 [#127]: https://github.com/aladinor/rustytree/pull/127
 [#129]: https://github.com/aladinor/rustytree/pull/129
 [#130]: https://github.com/aladinor/rustytree/pull/130
+[#132]: https://github.com/aladinor/rustytree/pull/132
 [#134]: https://github.com/aladinor/rustytree/pull/134
