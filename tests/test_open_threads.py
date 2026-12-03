@@ -11,8 +11,17 @@ Each case runs in a fresh interpreter so that the runtimes and thread pools
 rustytree and its dependencies start lazily are started by that process
 alone. The child first opens a one-group repository, which starts all of
 them, then opens a repository of many groups and reports how many threads it
-added at its peak. The difference does not depend on the host's CPU count:
-the pools sized by it already exist before the second open. The child's
+added at its peak. The pools sized by the host's CPU count already exist
+before the second open, so they are not counted.
+
+The groups hold data variables only, no self-named coordinate. A default
+open pre-fetches self-named coordinates, and on local disk every file read
+runs on tokio's blocking pool (``object_store``'s ``LocalFileSystem``), which
+starts more threads when its threads are busy: with two such coordinates per
+group, the open of 150 groups added up to 99 blocking threads on one or two
+CPUs or on busy CPUs, with this fix in place. Without them, the per-group
+array build is the only per-group work of the open, which is what is
+measured. The child's
 environment has no ``MALLOC_*`` variables and no variable that sets a thread
 count (``RAYON_NUM_THREADS``, ``TOKIO_WORKER_THREADS``, ``OMP_NUM_THREADS``
 and the like), so neither this process nor the developer's shell can change
@@ -32,7 +41,6 @@ import sys
 from pathlib import Path
 
 import icechunk
-import numpy as np
 import pytest
 import zarr
 
@@ -41,12 +49,12 @@ import zarr
 GROUPS = 150
 
 #: The most threads the open of the large repository may add over the open
-#: of the one-group repository. With ``max_concurrency=4`` the eager
-#: pre-fetch reads at most four coordinates at once, and a local file read
-#: runs on tokio's blocking pool, so a handful of blocking threads are
-#: expected; the rest is margin. Before #137 the walk alone added one thread
-#: per group (about ``GROUPS``).
-MAX_ADDED_THREADS = 24
+#: of the one-group repository. The open reads a few files (the repository's
+#: and the snapshot), each on tokio's blocking pool: measured 0 to 2 added
+#: threads pinned to 1, 2 or 4 CPUs, with 4 CPUs kept busy, and unpinned (10
+#: runs each); the rest is margin. Before #137 the walk added about one thread
+#: per group (75 to 149 in the same settings).
+MAX_ADDED_THREADS = 12
 
 CHILD = """
 import os
@@ -62,7 +70,7 @@ def threads():
 
 
 small, large = sys.argv[1], sys.argv[2]
-xr.open_datatree(small, engine="rustytree", max_concurrency=4)
+xr.open_datatree(small, engine="rustytree")
 before = peak = threads()
 done = threading.Event()
 
@@ -77,7 +85,7 @@ def sample():
 sampler = threading.Thread(target=sample, daemon=True)
 sampler.start()
 try:
-    tree = xr.open_datatree(large, engine="rustytree", max_concurrency=4)
+    tree = xr.open_datatree(large, engine="rustytree")
     peak = max(peak, threads())
 finally:
     done.set()
@@ -90,21 +98,18 @@ print(peak - before - 1)
 
 def _repo(path: Path, groups: int) -> Path:
     """An icechunk repository with ``groups`` groups under the root, each
-    holding two one-chunk coordinates and a data variable."""
+    holding two data variables over dimensions ``y`` and ``x``, which have no
+    coordinate arrays (so a default open pre-fetches nothing)."""
     repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
     session = repo.writable_session("main")
     root = zarr.create_group(store=session.store, zarr_format=3)
     for i in range(groups):
         group = root.create_group(f"g{i}")
-        for name, size in (("y", 4), ("x", 3)):
-            coord = group.create_array(
-                name, shape=(size,), chunks=(size,), dtype="int64", dimension_names=(name,)
+        for name in ("v", "w"):
+            data = group.create_array(
+                name, shape=(4, 3), chunks=(4, 3), dtype="float32", dimension_names=("y", "x")
             )
-            coord[:] = np.arange(size) + i
-        data = group.create_array(
-            "v", shape=(4, 3), chunks=(4, 3), dtype="float32", dimension_names=("y", "x")
-        )
-        data[:] = i
+            data[:] = i
     session.commit("groups")
     return path
 

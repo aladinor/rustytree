@@ -191,8 +191,9 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   each chunk is fetched in its own runtime task (`src/chunk_tasks.rs`) and
   decoded on a second runtime of rustytree's own, the decode runtime (one
   worker thread per logical CPU up to `MAX_DECODERS` = 16,
-  `rustytree-decode`, built on the first read of several chunks), and the calling thread only waits and collects
-  (#97). The main runtime's workers never decode, so they stay free to poll
+  `rustytree-decode`, built on the first read of several chunks or the
+  first icechunk open of a group holding arrays, see above), and the
+  calling thread only waits and collects (#97). The main runtime's workers never decode, so they stay free to poll
   I/O. Decoded on them instead, a busy read delayed a small read on another
   thread (measured on a 12-CPU laptop: a 2-chunk read timed while 64-chunk
   reads of a local store run on another thread, p95 32 to 37 ms, against
