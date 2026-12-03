@@ -15,7 +15,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 - A local plain Zarr directory store now opens groups and arrays whose names
   hold a non-ASCII character or one of `` % # [ ] { } ^ ~ * ? | < > " ` ``
-  ([#PRNUM], issue #123). `zarrs_object_store` percent-encodes those
+  ([#132], issue #123). `zarrs_object_store` percent-encodes those
   characters in each key and `object_store`'s `LocalFileSystem` kept the
   encoding in the file name it opened, so the key `é/zarr.json` looked for
   `%C3%A9/zarr.json`, while zarr-python writes `é/zarr.json`. With
@@ -1416,4 +1416,4 @@ below.
 [#127]: https://github.com/aladinor/rustytree/pull/127
 [#129]: https://github.com/aladinor/rustytree/pull/129
 [#130]: https://github.com/aladinor/rustytree/pull/130
-[#PRNUM]: https://github.com/aladinor/rustytree/pull/PRNUM
+[#132]: https://github.com/aladinor/rustytree/pull/132
