@@ -28,6 +28,25 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   (tab, newline), which `LocalFileSystem` cannot address, raises
   `RuntimeError` naming it instead of `KeyError`. Icechunk repositories were
   not affected, and `s3://` stores are unchanged.
+- A plain Zarr store opened by `s3://` URL now honours the prefix and reads
+  node names literally ([#141], issue #135). The prefix of
+  `s3://bucket/prefix` was dropped, because `object_store`'s S3 builder takes
+  only the bucket from the URL, so every key was read from the bucket root
+  and a store opened only at the root of a bucket; it is now applied to every
+  read and stripped from listings. Names holding a non-ASCII character or one
+  of `` % # [ ] { } ^ ~ * ? | < > " ` `` were percent-encoded twice on the way
+  to S3 (`é/zarr.json` was requested as the key `%C3%A9/zarr.json`), so with
+  consolidated metadata at the root the open raised `KeyError`, and otherwise
+  the group or variable was left out of the tree with no error. Each key is
+  now sent encoded once, and the tree, `open_dataset(group=...)` and the
+  values match `engine="zarr"`. When the store or `group=` is missing, the
+  `KeyError` names the object it looked for
+  (`s3://bucket/prefix/zarr.json`). A prefix `object_store` cannot represent
+  (`a//b`, a `.` or `..` segment, a control character) raises `ValueError`
+  instead of opening the bucket root, and a name holding a control character
+  raises `RuntimeError` naming it. A store at the bucket root with ordinary
+  names sends the same requests as before. Checked against a local S3
+  emulator, not AWS.
 
 ## [0.6.0] - 2026-12-02
 
@@ -1417,3 +1436,4 @@ below.
 [#129]: https://github.com/aladinor/rustytree/pull/129
 [#130]: https://github.com/aladinor/rustytree/pull/130
 [#132]: https://github.com/aladinor/rustytree/pull/132
+[#141]: https://github.com/aladinor/rustytree/pull/141
