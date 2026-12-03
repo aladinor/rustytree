@@ -126,16 +126,26 @@ def test_existing_control_character_name_is_a_clear_error(
 
 
 @pytest.mark.parametrize("consolidated", [True, False], ids=["consolidated", "unconsolidated"])
-@pytest.mark.parametrize("name", ["nope\tx", "a\nb", "é-absent", "a[b-absent"])
-def test_absent_name_is_a_key_error(tmp_path: Path, name: str, consolidated: bool) -> None:
+@pytest.mark.parametrize(
+    "group",
+    ["/nope\tx", "/a\nb", "/é-absent", "/a[b-absent", "/nope\x00x", "/ok/a\x00b"],
+)
+def test_absent_name_is_a_key_error(tmp_path: Path, group: str, consolidated: bool) -> None:
     """A group that does not exist is a `KeyError`, as with `engine="zarr"`,
     whatever characters its name holds."""
     tree = {"/": _dataset(), "/ok": _dataset()}
     path = _write_plain(tmp_path / "store.zarr", tree, consolidated)
-    with pytest.raises(KeyError):
-        xr.open_dataset(path, engine="zarr", group=f"/{name}")
+    if "\x00" in group and not consolidated:
+        # zarr-python's local store raises `ValueError: embedded null byte`
+        # for a NUL in a key, so `engine="zarr"` gives no `KeyError` to
+        # compare with here; rustytree still reports the group missing.
+        with pytest.raises(ValueError, match="null byte"):
+            xr.open_dataset(path, engine="zarr", group=group)
+    else:
+        with pytest.raises(KeyError):
+            xr.open_dataset(path, engine="zarr", group=group)
 
     with pytest.raises(KeyError):
-        xr.open_dataset(str(path), engine="rustytree", group=f"/{name}")
+        xr.open_dataset(str(path), engine="rustytree", group=group)
     with pytest.raises(KeyError):
-        xr.open_datatree(str(path), engine="rustytree", group=f"/{name}")
+        xr.open_datatree(str(path), engine="rustytree", group=group)
