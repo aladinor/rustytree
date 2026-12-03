@@ -554,6 +554,22 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   xarray's `Numpy2StringDTypeCoder` then keeps it instead of converting it
   to `object`, and xarray's open-time check for cftime dates, which samples
   the first element of every `object`-dtype variable, never reads it.
+- `codec_metadata` (#128): the array's Zarr v3 metadata as a JSON string,
+  without attributes and dimension names, with the shape zeroed and, unless
+  the array is sharded, a unit chunk grid (a non-`regular` grid keeps the
+  real shape and grid). Arrays that share a codec setup share the string.
+  `_RustyDataStore` uses it as a cache key: `_zarr_codec_encoding`, the one
+  place that uses zarr-python classes outside its public API
+  (`ArrayV3Metadata.from_dict`, `AsyncArray`, `StorePath`, `MemoryStore`),
+  parses each distinct string once per process and reads `compressors`,
+  `filters`, `serializer`, `shards` and `fill_value` (and, when sharded,
+  the inner `chunks`) from a `zarr.Array` over it, the properties
+  `engine="zarr"` reads, so the values are equal to that engine's. No store
+  is read. Where zarr-python is not importable, or raises one of the errors
+  an unknown codec, an unsupported chunk grid or a changed API raises, the
+  keys are left out (`docs/usage.md`, *Encoding*);
+  `test_ordinary_codecs_are_described` fails if that happens for an
+  ordinary codec setup.
 - `read_subset(ranges, steps=None)` where `ranges = list[tuple[int, int]]`
   (one `(start, stop)` per dim, exclusive stop) and `steps`, when given, is
   one positive step per dim. Runs

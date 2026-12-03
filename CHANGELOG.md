@@ -11,6 +11,26 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Changed
+
+- For a sharded array, `encoding["chunks"]` is now the inner chunk shape,
+  as `engine="zarr"` reports it, instead of the shard shape ([#134], #128).
+  The shard shape is in the new `encoding["shards"]`.
+  `encoding["preferred_chunks"]` stays the shard shape, so a `chunks={}` open
+  gives the same dask chunks as before. Code that reads `encoding["chunks"]`
+  of a sharded array sees a different value.
+- `to_zarr(..., zarr_format=2)` of a Dataset or DataTree opened with
+  rustytree now raises `ValueError`, as it does after an `engine="zarr"`
+  open ([#134], #128): the new codec keys in `encoding` are Zarr v3 codecs,
+  which a Zarr v2 array cannot take (``Zarr format 2 arrays do not support
+  `serializer` ``, or a `shard_shape` error for a sharded array). The same
+  holds for `to_zarr(..., mode="a")` adding a new variable to an existing
+  Zarr v2 store. Earlier releases wrote these with xarray's defaults. Drop
+  the encoding first: `ds.drop_encoding()`, or for a DataTree
+  `tree.map_over_datasets(lambda ds: ds.drop_encoding())`. Appends and
+  region writes onto existing stores, and `to_netcdf`, are unchanged; see
+  `docs/usage.md`, *Encoding*.
+
 ### Fixed
 
 - A local plain Zarr directory store now opens groups and arrays whose names
@@ -50,6 +70,25 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   raises `RuntimeError` naming it. A store at the bucket root with ordinary
   names sends the same requests as before. Checked against a local S3
   emulator, not AWS.
+- Each variable's `encoding` now holds `compressors`, `filters`,
+  `serializer`, `shards` and `fill_value`, equal to what `engine="zarr"`
+  reports: zarr-python's own codec objects and fill-value scalars ([#134],
+  #128). Earlier releases left them out, so `to_zarr` on a tree opened with
+  rustytree wrote xarray's default codecs instead of the source's; it now
+  writes the source's codecs, fill values and shards. The Rust array handle
+  gains a `codec_metadata` getter (the array's metadata without attributes,
+  dimension names, shape and, unless sharded, chunk shape), and zarr-python
+  parses each distinct codec setup once per process. zarr-python is imported
+  at the first open that has an array; an open already imported it whenever
+  `icechunk` is installed, and without `icechunk` the first open of a process
+  takes about 100 ms longer (117-136 ms instead of 18-25 ms for a one-array
+  local store). The keys are left out, with no warning, where zarr-python is
+  not importable or cannot parse the codecs (for example `packbits`, which
+  rustytree reads and zarr-python does not know); the open and the reads
+  are unaffected. On a local plain Zarr store of 200 groups and 4,000 arrays
+  (9 interleaved opens each, on a laptop shared with other jobs), the median
+  open took 849 ms before, 856 ms with the codec cache filled and 906 ms with
+  it empty; the getter costs about 5 us per array.
 
 ## [0.6.0] - 2026-12-02
 
@@ -1439,5 +1478,6 @@ below.
 [#129]: https://github.com/aladinor/rustytree/pull/129
 [#130]: https://github.com/aladinor/rustytree/pull/130
 [#132]: https://github.com/aladinor/rustytree/pull/132
+[#134]: https://github.com/aladinor/rustytree/pull/134
 [#139]: https://github.com/aladinor/rustytree/pull/139
 [#141]: https://github.com/aladinor/rustytree/pull/141

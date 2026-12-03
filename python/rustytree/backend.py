@@ -24,6 +24,7 @@ by:
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
@@ -55,6 +56,81 @@ ROOT = "/"
 #: when it reaches `_TIME_DTYPE_CACHE_SIZE` entries.
 _TIME_DTYPE_CACHE: dict[tuple[Any, ...], np.dtype] = {}
 _TIME_DTYPE_CACHE_SIZE = 256
+
+#: The codec keys `_zarr_codec_encoding` gave for each codec setup, by the
+#: string `ZarrsArrayHandle.codec_metadata` returns for it; None where they
+#: could not be described. Process-wide; emptied when it reaches
+#: `_CODEC_ENCODING_CACHE_SIZE` entries. The values are immutable (zarr-python
+#: codecs are frozen dataclasses, the rest tuples and numpy scalars), so every
+#: variable with that setup shares them.
+_CODEC_ENCODING_CACHE: dict[str, dict[str, Any] | None] = {}
+_CODEC_ENCODING_CACHE_SIZE = 256
+
+
+def _zarr_codec_encoding(codec_metadata: str) -> dict[str, Any] | None:
+    """The codec keys xarray's zarr backend puts in ``encoding`` for an array
+    with this codec setup, from zarr-python itself, or None if zarr-python
+    cannot describe it.
+
+    ``codec_metadata`` is the JSON string `ZarrsArrayHandle.codec_metadata`
+    returns. Its document is parsed with ``ArrayV3Metadata.from_dict`` and the
+    keys are read from a ``zarr.Array`` over it, through the same properties
+    ``engine="zarr"`` reads (``compressors``, ``filters``, ``serializer``,
+    ``shards``, ``fill_value``), so the values are zarr-python's codec objects
+    and compare equal to ``engine="zarr"``'s. For a sharded array ``chunks``,
+    the inner chunk shape, is added. No store is read: the array sits on an
+    empty in-memory store.
+
+    The only use of zarr-python classes outside its public API is here. None
+    when zarr-python is not importable, and when the parse or a property
+    raises one of the errors an unknown codec (``UnknownCodecError`` is a
+    ``ValueError``; older zarr-python raised ``KeyError``), an unsupported
+    chunk grid (``NotImplementedError``) or a
+    changed zarr-python API (``ImportError``, ``AttributeError``,
+    ``TypeError``) raises: the variable then gets no codec keys, as documented
+    in ``docs/usage.md``. ``test_ordinary_codecs_are_described`` fails if
+    that happens for an ordinary codec setup.
+    """
+    try:
+        from zarr import Array
+        from zarr.core.array import AsyncArray
+        from zarr.core.metadata.v3 import ArrayV3Metadata
+        from zarr.storage import MemoryStore, StorePath
+    except ImportError:
+        return None
+    document = json.loads(codec_metadata)
+    try:
+        metadata = ArrayV3Metadata.from_dict(document)
+        array = Array(AsyncArray(metadata=metadata, store_path=StorePath(MemoryStore())))
+        encoding: dict[str, Any] = {
+            "compressors": array.compressors,
+            "filters": array.filters,
+            "serializer": array.serializer,
+            "shards": array.shards,
+            "fill_value": array.fill_value,
+        }
+        if encoding["shards"] is not None:
+            encoding["chunks"] = tuple(array.chunks)
+    except (AttributeError, KeyError, NotImplementedError, TypeError, ValueError):
+        return None
+    return encoding
+
+
+def _codec_encoding(codec_metadata: str | None) -> dict[str, Any] | None:
+    """`_zarr_codec_encoding` of ``codec_metadata``, made once per process for
+    each codec setup (see `_CODEC_ENCODING_CACHE`). None for None (Zarr v2
+    metadata, which the walk refuses anyway)."""
+    if codec_metadata is None:
+        return None
+    try:
+        return _CODEC_ENCODING_CACHE[codec_metadata]
+    except KeyError:
+        pass
+    encoding = _zarr_codec_encoding(codec_metadata)
+    if len(_CODEC_ENCODING_CACHE) >= _CODEC_ENCODING_CACHE_SIZE:
+        _CODEC_ENCODING_CACHE.clear()
+    _CODEC_ENCODING_CACHE[codec_metadata] = encoding
+    return encoding
 
 
 class _ArrayOnly:
@@ -552,6 +628,14 @@ class _RustyDataStore(AbstractDataStore):
                 # needs no read of it (xarray's check for cftime dates samples
                 # `object` variables only).
                 encoding["dtype"] = dtype
+            # The codec keys `engine="zarr"` reports (`compressors`, `filters`,
+            # `serializer`, `shards`, `fill_value`; for a sharded array also
+            # `chunks`, the inner chunk shape, while `preferred_chunks` keeps
+            # the shard shape), so `to_zarr` writes the same codecs. Left out
+            # where zarr-python cannot describe them.
+            codecs = _codec_encoding(handle.codec_metadata)
+            if codecs is not None:
+                encoding.update(codecs)
             out[var["name"]] = Variable(dims=dims, data=data, attrs=attrs, encoding=encoding)
         return out
 
