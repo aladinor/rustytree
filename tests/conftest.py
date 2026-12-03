@@ -9,6 +9,8 @@ shared between them.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import icechunk
@@ -53,6 +55,77 @@ def vars_by_name(tree: dict, group: str = "/") -> dict[str, dict]:
     their own copy.
     """
     return {var["name"]: var for var in tree[group]["vars"]}
+
+
+# ---- Process environment ---------------------------------------------
+#
+# Starting a `dask.distributed` cluster writes the settings of its
+# `distributed.nanny.pre-spawn-environ` option (`MALLOC_TRIM_THRESHOLD_` and
+# three thread counts) and a few private variables into this process's
+# `os.environ`, and leaves them there (#142). Every child process a later test
+# starts inherits them. `MALLOC_TRIM_THRESHOLD_` makes glibc hand freed memory
+# back sooner, so a peak-memory test measured less growth after
+# `test_pickle.py` than when it ran alone.
+
+#: Prefixes of the variables `measurement_env` leaves out: glibc's allocator
+#: settings, and the thread counts `dask.distributed` sets for its workers.
+_MEASUREMENT_ENV_DROP = (
+    "MALLOC_",
+    "GLIBC_TUNABLES",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+)
+
+
+def measurement_env() -> dict[str, str]:
+    """Return the environment for a child process that measures memory.
+
+    It is this process's environment without glibc's allocator settings
+    (`MALLOC_*`, `GLIBC_TUNABLES`) and the thread counts `dask.distributed`
+    sets, so what the child measures depends neither on the tests that ran
+    before it nor on such settings in the developer's shell.
+
+    Returns
+    -------
+    dict[str, str]
+        The environment to pass as ``subprocess.run(..., env=...)``.
+    """
+    return {k: v for k, v in os.environ.items() if not k.startswith(_MEASUREMENT_ENV_DROP)}
+
+
+#: Left to pytest by `restored_environ`: pytest sets it at the start of each
+#: test phase and removes it after teardown, so restoring the "(setup)" value
+#: during teardown would be stale.
+_PYTEST_PHASE_VARIABLE = "PYTEST_CURRENT_TEST"
+
+
+@contextmanager
+def restored_environ() -> Iterator[None]:
+    """Put `os.environ` back as it was when the block began.
+
+    Variables the block added are removed; changed or removed ones get their
+    old value back. Variables the block left alone are not touched, and
+    neither is `PYTEST_CURRENT_TEST`, which pytest manages itself.
+    """
+    saved = {k: v for k, v in os.environ.items() if k != _PYTEST_PHASE_VARIABLE}
+    try:
+        yield
+    finally:
+        for name in os.environ.keys() - saved.keys() - {_PYTEST_PHASE_VARIABLE}:
+            del os.environ[name]
+        for name, value in saved.items():
+            if os.environ.get(name) != value:
+                os.environ[name] = value
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ() -> Iterator[None]:
+    """Undo whatever a test leaves in `os.environ`, so it cannot reach the
+    child processes of later tests (a `dask.distributed` cluster leaves its
+    worker settings there; see `measurement_env`)."""
+    with restored_environ():
+        yield
 
 
 @pytest.fixture

@@ -17,7 +17,6 @@ through chunks or reaches a ragged edge, and a stepped selection.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +27,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
+from conftest import measurement_env
 from zarr.codecs import BytesCodec
 
 from rustytree._rustytree import open_datatree
@@ -303,9 +303,9 @@ def test_whole_chunk_read_memory_follows_the_result(tmp_path: Path, kind: str) -
     decoded bytes and a converted copy at once). Measured on a 12-CPU
     laptop: about 1.25 times the result.
 
-    The child gets an environment without ``MALLOC_*`` variables, so an
-    allocator setting left in this process (``dask.distributed`` sets
-    ``MALLOC_TRIM_THRESHOLD_`` when it starts a cluster) cannot hide growth.
+    The child gets `measurement_env()`, without allocator settings, so one
+    left in this process (``dask.distributed`` sets ``MALLOC_TRIM_THRESHOLD_``
+    when it starts a cluster) cannot hide growth.
     """
     if kind == "vanilla":
         source = str(tmp_path / "store.zarr")
@@ -316,13 +316,12 @@ def test_whole_chunk_read_memory_follows_the_result(tmp_path: Path, kind: str) -
         session = repo.writable_session("main")
         _write_large_layout(zarr.create_group(store=session.store, zarr_format=3))
         session.commit("big")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("MALLOC_")}
     result = subprocess.run(
         [sys.executable, "-c", _PEAK_SCRIPT, source, "big"],
         capture_output=True,
         text=True,
         check=True,
-        env=env,
+        env=measurement_env(),
     )
     growth_mb, result_mb = map(float, result.stdout.split())
     assert result_mb == 48.0
