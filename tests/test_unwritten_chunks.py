@@ -329,9 +329,12 @@ print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
 """
 
 #: Peak-memory growth allowed for a read whose result is at most about 1 MB.
-#: Measured locally: about 3 MB here and on main (the decoded chunks in
-#: flight); reading the chunks' whole padded extent, as the first version of
-#: the #66 fix did, grew 183 MB for `wide_chunks` and 488 MB for `huge_chunk`.
+#: Measured locally on a 12-CPU laptop: about 3 MB before #97, which decoded
+#: one chunk at a time, and 11 to 17 MB for `wide_chunks` since #97, which
+#: decodes one chunk per logical CPU at once (at most 16: about 19 MB at the
+#: cap, extrapolated); reading the chunks' whole padded extent, as the first
+#: version of the #66 fix did, grew 183 MB for `wide_chunks` and 488 MB for
+#: `huge_chunk`.
 _PEAK_LIMIT_MB = 32
 
 

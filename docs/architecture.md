@@ -159,8 +159,8 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   `OnceLock` and never torn down: the main runtime (`runtime.rs`,
   multi-thread, default workers) runs the discovery walk and the I/O of
   lazy chunk reads; the decode runtime (`chunk_tasks.rs`, one worker per
-  logical CPU) runs only chunk decodes and is built on the first read of
-  more than one chunk. Neither is fork-safe.
+  logical CPU, at most 16) runs only chunk decodes and is built on the
+  first read of more than one chunk. Neither is fork-safe.
 - A `tokio::sync::Semaphore` caps in-flight `Group::async_open` /
   `Array::async_open` requests during the walk, and how many eager
   pre-fetches of self-named coordinates run at once. Default permits =
@@ -172,8 +172,8 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   on that thread, so a read of several chunks does not stay in that future:
   each chunk is fetched in its own runtime task (`src/chunk_tasks.rs`) and
   decoded on a second runtime of rustytree's own, the decode runtime (one
-  worker thread per logical CPU, `rustytree-decode`, built on the first
-  read of several chunks), and the calling thread only waits and collects
+  worker thread per logical CPU up to `MAX_DECODERS` = 16,
+  `rustytree-decode`, built on the first read of several chunks), and the calling thread only waits and collects
   (#97). The main runtime's workers never decode, so they stay free to poll
   I/O. Decoded on them instead, a busy read delayed a small read on another
   thread (measured on a 12-CPU laptop: a 2-chunk read timed while 64-chunk
@@ -186,9 +186,12 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   threads. At most `READ_CONCURRENCY` (**32**, a constant) chunks of one
   read are in flight at once, fewer for a codec chain that zarrs decodes in
   parallel within a chunk (sharding), and at most one decode per logical
-  CPU (`available_parallelism()`, which follows cgroup CPU quotas) of one
-  read is running or queued at once (`Decoder`, a per-read semaphore, so
-  one read's decodes never queue far ahead of another's).
+  CPU (`available_parallelism()`, which follows cgroup CPU quotas), and
+  never more than 16, of one read is running or queued at once (`Decoder`,
+  a per-read semaphore, so one read's decodes never queue far ahead of
+  another's). The cap of 16 bounds what a read holds in decoded form on
+  any host; on a 12-CPU laptop, under the cap, it costs nothing, and its
+  cost above 16 CPUs was not measured.
 - What one read holds besides its output: the encoded bytes of the chunks
   in flight (up to 32), and per decode slot one chunk being decoded with
   its intermediate buffers. On the cut and stepped paths a decoded chunk
@@ -198,7 +201,10 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   RSS by about 60 MiB (`main`: 98 MiB, which holds the decoded bytes and a
   converted copy at once); reading 0.9 MB cut from 200 chunks of 480 KB, by
   11 to 17 MB (`main`: 3 MB, one decode at a time). The overhead scales with
-  the number of logical CPUs, not with the size of the read.
+  the number of decoders (one per logical CPU, at most 16), not with the
+  size of the read: about 1 MB per decoder for that cut, so about 19 MB at
+  the cap (extrapolated from the 12-CPU runs, not measured on a larger
+  host).
 - A read of one chunk, and a whole-chunk read of a variable-length dtype
   (vlen `string`), run on the calling thread as before. `max_concurrency`
   bounds the open (its metadata requests, and how many eager coordinate

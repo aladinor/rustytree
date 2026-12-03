@@ -644,9 +644,10 @@ The win profile depends on backend and workload:
 - **Lazy chunk reads** (post-open data fetches) release the GIL, so
   concurrent loads from a thread pool overlap. One read that touches
   several chunks (`ds["x"].isel(time=slice(0, 64)).values`) fetches and
-  decodes them in parallel on rustytree's runtime, up to 32 chunks at once
-  per read, so a single read is no longer limited to one core (#97). That
-  limit is fixed. `max_concurrency=` bounds the open (its metadata requests,
+  decodes them in parallel on rustytree's runtime, up to 32 chunks in
+  flight and one decode per logical CPU (at most 16) at once per read, so a
+  single read is no longer limited to one core (#97). Those limits are
+  fixed. `max_concurrency=` bounds the open (its metadata requests,
   and how many eager coordinate pre-fetches run at once); it does not bound
   lazy reads after the open, nor the chunks within one read. A read of one
   chunk runs on the calling thread.

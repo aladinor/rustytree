@@ -13,7 +13,7 @@
 //! - [`run_chunk_tasks`] runs the tasks, at most [`READ_CONCURRENCY`] at once,
 //!   and turns the first failure into the read's result.
 //! - [`Decoder`] runs their decodes on [`decode_runtime`], at most one per
-//!   logical CPU at once.
+//!   logical CPU at once, and never more than [`MAX_DECODERS`].
 //! - [`OutputBytes`] is the output of a read whose chunks are decoded straight
 //!   into it, each task writing its own part through a zarrs
 //!   `ArrayBytesFixedDisjointView`.
@@ -121,14 +121,32 @@ async fn drain<T: 'static>(
     panic
 }
 
-/// The number of logical CPUs (`available_parallelism()`, which follows
-/// cgroup CPU quotas), at least 1.
-fn logical_cpus() -> usize {
-    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+/// The most decodes that run at once, on any host: the decode runtime's
+/// thread count and the per-read cap of [`Decoder`].
+///
+/// Each decode thread holds one decode's working set (the decoded chunk and
+/// its intermediate buffers, which its allocator arena keeps afterwards), so
+/// what a read holds in decoded form grows with the decoder count. The cap
+/// bounds it on any host. On a 12-CPU laptop (where the count is 12, under
+/// the cap) the cap costs nothing; a cap of 8 there cost about 6 % of a
+/// whole-chunk read. The cost above 16 CPUs was not measured.
+const MAX_DECODERS: usize = 16;
+
+/// How many decodes run at once on a host with `cpus` logical CPUs: one per
+/// logical CPU, at least 1 and at most [`MAX_DECODERS`].
+fn decoder_count(cpus: usize) -> usize {
+    cpus.clamp(1, MAX_DECODERS)
+}
+
+/// [`decoder_count`] for this host. Logical CPUs come from
+/// `available_parallelism()`, which follows cgroup CPU quotas.
+fn decoders() -> usize {
+    decoder_count(std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
 /// The threads every chunk decode runs on: a runtime of its own, with one
-/// worker thread per logical CPU, that runs nothing but decodes.
+/// worker thread per logical CPU up to [`MAX_DECODERS`], that runs nothing
+/// but decodes.
 ///
 /// A decode takes milliseconds of CPU per chunk. On the main runtime's
 /// workers it would hold a worker that long, and with every worker decoding,
@@ -139,14 +157,14 @@ fn logical_cpus() -> usize {
 /// decode it ran (on a 12-CPU laptop, a 0.9 MB cut from 200 chunks of 480 KB
 /// grew peak RSS by 60 to 89 MB that way; see `docs/architecture.md`). Here the
 /// decodes stay on a fixed set of threads, so at most one decode's buffers
-/// per logical CPU are kept, and the main runtime's workers stay free for
+/// per decode thread are kept, and the main runtime's workers stay free for
 /// I/O. Built on first use and never torn down; like the main runtime it is
 /// not fork-safe.
 fn decode_runtime() -> &'static Runtime {
     static DECODE: OnceLock<Runtime> = OnceLock::new();
     DECODE.get_or_init(|| {
         Builder::new_multi_thread()
-            .worker_threads(logical_cpus())
+            .worker_threads(decoders())
             .thread_name("rustytree-decode")
             .build()
             .expect("rustytree: failed to start the decode runtime")
@@ -156,8 +174,8 @@ fn decode_runtime() -> &'static Runtime {
 /// Where the chunk tasks of one read decode: on [`decode_runtime`], at most
 /// `limit` decodes of this read at once.
 ///
-/// [`Decoder::for_tasks`] allows one per logical CPU, as many as the decode
-/// runtime has threads; more queued at once would only make another read's
+/// [`Decoder::for_tasks`] allows [`decoders`], as many as the decode runtime
+/// has threads; more queued at once would only make another read's
 /// decodes wait behind this one's.
 ///
 /// A decode cannot be interrupted: one that is running when its task is
@@ -170,10 +188,10 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    /// A decoder for a read running `tasks` chunk tasks at once: at most one
-    /// decode per logical CPU, and no more than there are tasks.
+    /// A decoder for a read running `tasks` chunk tasks at once: at most
+    /// [`decoders`] decodes, and no more than there are tasks.
     pub(crate) fn for_tasks(tasks: usize) -> Self {
-        Self::with_limit(logical_cpus().min(tasks))
+        Self::with_limit(decoders().min(tasks))
     }
 
     fn with_limit(limit: usize) -> Self {
@@ -277,7 +295,7 @@ mod tests {
 
     use zarrs::array::ArrayError;
 
-    use super::{Decoder, OutputBytes, run_chunk_tasks};
+    use super::{Decoder, MAX_DECODERS, OutputBytes, decoder_count, run_chunk_tasks};
 
     fn failed(what: &str) -> ArrayError {
         ArrayError::Other(what.to_owned())
@@ -417,6 +435,23 @@ mod tests {
             .await
             .expect("nothing to do");
         });
+    }
+
+    /// One decode per logical CPU, at least 1 and at most `MAX_DECODERS`.
+    #[test]
+    fn decoder_count_follows_the_cpus_up_to_the_cap() {
+        assert_eq!(MAX_DECODERS, 16);
+        for (cpus, decoders) in [
+            (0, 1),
+            (1, 1),
+            (4, 4),
+            (12, 12),
+            (16, 16),
+            (17, 16),
+            (64, 16),
+        ] {
+            assert_eq!(decoder_count(cpus), decoders, "{cpus} CPUs");
+        }
     }
 
     /// Decodes run off the calling thread, at most `limit` at once, and a

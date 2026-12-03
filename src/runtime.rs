@@ -3,10 +3,10 @@
 //! rustytree owns two multi-threaded runtimes for the lifetime of the
 //! process. This one, the main runtime, runs the hierarchy walk and the I/O
 //! of lazy chunk reads triggered by indexing into a `BackendArray`. The
-//! decode runtime (`chunk_tasks::decode_runtime`, one worker per logical CPU)
-//! runs nothing but chunk decodes, and is built on the first read of more
-//! than one chunk. The `PyO3` entry points cross
-//! the FFI boundary once per call, releasing the GIL via
+//! decode runtime (`chunk_tasks::decode_runtime`, one worker per logical CPU,
+//! at most 16) runs nothing but chunk decodes, and is built on the first read
+//! of more than one chunk. The `PyO3` entry points cross the FFI boundary once
+//! per call, releasing the GIL via
 //! `Python::allow_threads(...)` before invoking `runtime.block_on(...)`.
 //!
 //! Initialised on first access via `OnceLock`; never torn down.

@@ -20,14 +20,19 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   one core whatever `max_concurrency` was. Now each chunk is fetched in its
   own task on rustytree's runtime and decoded on a second, decode-only runtime
   with one thread per logical CPU (`available_parallelism()`, which follows
-  cgroup CPU quotas), at most 32 chunks of one read in flight at once (fewer
-  for a sharded array, which zarrs also decodes in parallel within a chunk)
-  and at most one decode per logical CPU. On a read that cuts chunks or steps
-  through them, only the selected elements leave the decode thread. What a
-  read holds besides its output is the encoded bytes of the chunks in flight
-  and one chunk being decoded per logical CPU: more than the one chunk at a
-  time of before for small selections of large chunks, less for large reads of
-  whole chunks, which no longer hold a second, converted copy of the result.
+  cgroup CPU quotas) and never more than 16, at most 32 chunks of one read in
+  flight at once (fewer for a sharded array, which zarrs also decodes in
+  parallel within a chunk) and at most that many decodes at once. On a read
+  that cuts chunks or steps through them, only the selected elements leave the
+  decode thread. What a read holds besides its output is the encoded bytes of
+  the chunks in flight and one chunk being decoded per decoder: more than the
+  one chunk at a time of before for small selections of large chunks (a 0.9 MB
+  cut from 200 chunks of 480 KB grew peak RSS by 11 to 17 MB on a 12-CPU
+  laptop, about 1 MB per decoder, so about 19 MB at the cap of 16,
+  extrapolated, not measured on a larger host), less for large reads of whole
+  chunks, which no longer hold a second, converted copy of the result. The cap
+  bounds this on any host; it costs nothing on the 12-CPU laptop, and its cost
+  above 16 CPUs was not measured.
   Whole chunks of a fixed-size dtype are decoded straight into their part of
   the output through zarrs's `ArrayBytesFixedDisjointView`, and NumPy gets
   those bytes as a view, without the copy zarrs's own read makes (`bool` keeps
