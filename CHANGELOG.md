@@ -14,7 +14,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Changed
 
 - For a sharded array, `encoding["chunks"]` is now the inner chunk shape,
-  as `engine="zarr"` reports it, instead of the shard shape ([#PR], #128).
+  as `engine="zarr"` reports it, instead of the shard shape ([#134], #128).
   The shard shape is in the new `encoding["shards"]`.
   `encoding["preferred_chunks"]` stays the shard shape, so a `chunks={}` open
   gives the same dask chunks as before. Code that reads `encoding["chunks"]`
@@ -24,7 +24,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 - Each variable's `encoding` now holds `compressors`, `filters`,
   `serializer`, `shards` and `fill_value`, equal to what `engine="zarr"`
-  reports: zarr-python's own codec objects and fill-value scalars ([#PR],
+  reports: zarr-python's own codec objects and fill-value scalars ([#134],
   #128). Earlier releases left them out, so `to_zarr` on a tree opened with
   rustytree wrote xarray's default codecs instead of the source's; it now
   writes the source's codecs, fill values and shards. The Rust array handle
@@ -1429,3 +1429,4 @@ below.
 [#127]: https://github.com/aladinor/rustytree/pull/127
 [#129]: https://github.com/aladinor/rustytree/pull/129
 [#130]: https://github.com/aladinor/rustytree/pull/130
+[#134]: https://github.com/aladinor/rustytree/pull/134
