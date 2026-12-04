@@ -13,7 +13,8 @@
 //! - [`run_chunk_tasks`] runs the tasks, at most [`READ_CONCURRENCY`] at once,
 //!   and turns the first failure into the read's result.
 //! - [`Decoder`] runs their decodes on [`decode_runtime`], at most one per
-//!   logical CPU at once, and never more than [`MAX_DECODERS`].
+//!   logical CPU at once, and never more than [`MAX_DECODERS`]. The icechunk
+//!   walk runs its per-group array builds the same way (#137).
 //! - [`OutputBytes`] is the output of a read whose chunks are decoded straight
 //!   into it, each task writing its own part through a zarrs
 //!   `ArrayBytesFixedDisjointView`.
@@ -146,7 +147,10 @@ fn decoders() -> usize {
 
 /// The threads every chunk decode runs on: a runtime of its own, with one
 /// worker thread per logical CPU up to [`MAX_DECODERS`], that runs nothing
-/// but decodes.
+/// but CPU work: chunk decodes, and at an icechunk open the build of each
+/// group's arrays from the snapshot (`walk.rs`, #137). Those builds are
+/// synchronous and do no I/O; run as one `spawn_blocking` job per group,
+/// they made tokio's blocking pool start a thread for nearly every group.
 ///
 /// A decode takes milliseconds of CPU per chunk. On the main runtime's
 /// workers it would hold a worker that long, and with every worker decoding,
@@ -176,7 +180,8 @@ fn decode_runtime() -> &'static Runtime {
 ///
 /// [`Decoder::for_tasks`] allows [`decoders`], as many as the decode runtime
 /// has threads; more queued at once would only make another read's
-/// decodes wait behind this one's.
+/// decodes wait behind this one's. [`Decoder::run`] runs other CPU work
+/// the same way (the icechunk walk's array builds).
 ///
 /// A decode cannot be interrupted: one that is running when its task is
 /// aborted finishes on its own and then frees what it holds, its slot
@@ -206,24 +211,32 @@ impl Decoder {
         &self,
         decode: impl FnOnce() -> Result<R, ArrayError> + Send + 'static,
     ) -> Result<R, ArrayError> {
-        // The semaphore is never closed, so this cannot fail.
-        let slot = Arc::clone(&self.slots)
-            .acquire_owned()
-            .await
-            .map_err(|err| ArrayError::Other(format!("rustytree: {err}")))?;
-        let decoded = decode_runtime()
-            .spawn(async move {
-                let _slot = slot;
-                decode()
-            })
-            .await;
-        match decoded {
+        match self.run(decode).await {
             Ok(result) => result,
             Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
             Err(err) => Err(ArrayError::Other(format!(
                 "rustytree: a chunk decode was cancelled: {err}"
             ))),
         }
+    }
+
+    /// Run `work` on [`decode_runtime`] once a slot is free, and wait for it.
+    /// The error is the `JoinError` of work that did not return: it panicked,
+    /// or the runtime is shutting down.
+    pub(crate) async fn run<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, JoinError> {
+        // `acquire_owned` fails only on a closed semaphore, and these slots
+        // are never closed. Were it to fail, the work would still run, only
+        // without a slot.
+        let slot = Arc::clone(&self.slots).acquire_owned().await;
+        decode_runtime()
+            .spawn(async move {
+                let _slot = slot;
+                work()
+            })
+            .await
     }
 }
 
@@ -497,6 +510,29 @@ mod tests {
         });
         let payload = result.expect_err("the panic propagates");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"decode panicked"));
+    }
+
+    /// `run` runs its work on a decode thread and returns its value; a panic
+    /// comes back as a `JoinError`, for the caller to report.
+    #[test]
+    fn run_returns_the_value_or_the_panic() {
+        let caller = std::thread::current().id();
+        crate::runtime::handle().block_on(async {
+            let decoder = Decoder::with_limit(1);
+            let name = decoder
+                .run(move || {
+                    assert_ne!(std::thread::current().id(), caller);
+                    std::thread::current().name().map(str::to_owned)
+                })
+                .await
+                .expect("the work returns");
+            assert_eq!(name.as_deref(), Some("rustytree-decode"));
+            let err = decoder
+                .run(|| -> u8 { panic!("build panicked") })
+                .await
+                .expect_err("the work panics");
+            assert!(err.is_panic());
+        });
     }
 
     /// Writes through `cells` from several tasks land in the `Vec`.

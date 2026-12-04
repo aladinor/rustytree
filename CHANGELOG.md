@@ -83,6 +83,23 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   64-chunk read was network-bound and about the same: 135 MB/s before, 140
   after, zarr-python 141 (an earlier build of this change; medians of 3, wide
   spread).
+- An Icechunk open no longer starts a thread per group ([#145], #137). The
+  walk built each group's arrays from the snapshot (CPU work, no I/O) as one
+  `spawn_blocking` job per group, all at once, and tokio's blocking pool
+  started a thread for nearly every group: 236 threads in the process right
+  after an open of a 185-group remote tree on a 12-CPU laptop, gone 10 s
+  later. The builds now run on the decode runtime of [#140], at most one per
+  logical CPU (and 16) at once; an open starts that runtime if no read has
+  (its threads are kept, as the main runtime's are). On a local 200-group
+  repository opened by path (1200 arrays, medians of 8 fresh processes) the
+  peak during the first open went from 261 to 82 threads, the walk from 12 to
+  9 ms, and the open took the same time (0.378 s before, 0.373 s after).
+  The threads of rayon's global pool, which zarrs starts from whichever
+  thread first needs it, are now named `rustytree-decode` instead of
+  `rustytree-tokio`. On local disk, file reads still run on the blocking pool
+  (`object_store`'s `LocalFileSystem`): the eager pre-fetch starts some, and
+  the walk of a plain Zarr store still starts hundreds on a large tree; a
+  remote store's reads do not use the pool. `max_concurrency` is unchanged.
 
 ### Fixed
 
@@ -1545,3 +1562,4 @@ below.
 [#140]: https://github.com/aladinor/rustytree/pull/140
 [#141]: https://github.com/aladinor/rustytree/pull/141
 [#144]: https://github.com/aladinor/rustytree/pull/144
+[#145]: https://github.com/aladinor/rustytree/pull/145

@@ -159,8 +159,26 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   `OnceLock` and never torn down: the main runtime (`runtime.rs`,
   multi-thread, default workers) runs the discovery walk and the I/O of
   lazy chunk reads; the decode runtime (`chunk_tasks.rs`, one worker per
-  logical CPU, at most 16) runs only chunk decodes and is built on the
-  first read of more than one chunk. Neither is fork-safe.
+  logical CPU, at most 16) runs only CPU work, chunk decodes and the
+  icechunk walk's array builds, and is built on the first read of more
+  than one chunk or the first icechunk open of a group holding arrays.
+  Neither is fork-safe.
+- The icechunk walk builds each group's arrays from the snapshot
+  (`Array::new_with_metadata`: CPU work, no I/O) as one job per group on
+  the decode runtime, at most one per logical CPU (and 16) at once (#137).
+  Before #137 each group was a `spawn_blocking` job, all started at once,
+  and tokio's blocking pool started a thread for nearly every group: 236
+  threads in the process right after an open of a 185-group remote tree,
+  on a 12-CPU laptop. On a local 200-group icechunk repository opened by
+  path (1200 arrays, same laptop, medians of 8 fresh processes) the peak
+  during the first open went from 261 to 82 threads; the walk took 9 ms
+  instead of 12 ms, and the open as a whole (0.37 to 0.38 s) did not
+  change. On a local store the eager pre-fetch still starts blocking
+  threads (16 to 71 `rustytree-tokio` threads in that case, 12 of them the
+  workers): `object_store`'s `LocalFileSystem` runs every file read on
+  tokio's blocking pool, which a remote store's reads do not use. The
+  vanilla walk of a local plain Zarr store reads its metadata files the
+  same way, and is not bounded by this change.
 - A `tokio::sync::Semaphore` caps in-flight `Group::async_open` /
   `Array::async_open` requests during the walk, and how many eager
   pre-fetches of self-named coordinates run at once. Default permits =
@@ -173,8 +191,9 @@ plumbing, so there's no separate `_decode.py`. With `lazy_indexes=True`,
   each chunk is fetched in its own runtime task (`src/chunk_tasks.rs`) and
   decoded on a second runtime of rustytree's own, the decode runtime (one
   worker thread per logical CPU up to `MAX_DECODERS` = 16,
-  `rustytree-decode`, built on the first read of several chunks), and the calling thread only waits and collects
-  (#97). The main runtime's workers never decode, so they stay free to poll
+  `rustytree-decode`, built on the first read of several chunks or the
+  first icechunk open of a group holding arrays, see above), and the
+  calling thread only waits and collects (#97). The main runtime's workers never decode, so they stay free to poll
   I/O. Decoded on them instead, a busy read delayed a small read on another
   thread (measured on a 12-CPU laptop: a 2-chunk read timed while 64-chunk
   reads of a local store run on another thread, p95 32 to 37 ms, against
