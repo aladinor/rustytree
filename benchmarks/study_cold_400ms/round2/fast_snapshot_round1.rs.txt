@@ -1,0 +1,579 @@
+//! PROTOTYPE (cold open under 400 ms): fetch a session's snapshot file with
+//! parallel range requests through the session's own storage.
+//!
+//! icechunk's `AssetManager::fetch_snapshot` downloads `snapshots/<id>` with one
+//! whole-object `get_object(path, None)`. On KLOT that is one 2.7 MB stream on a
+//! new connection (0.5 to 0.6 s, mostly TCP slow start). [`FastSnapshotStorage`]
+//! wraps the session's storage and answers that one call with several ranged
+//! reads through the wrapped storage, all started together, then hands the
+//! concatenated bytes back to icechunk, which decodes and caches the snapshot
+//! exactly as before. Every other call passes straight through.
+//!
+//! The wrapper is put into the session by rewriting the session bytes
+//! ([`wrap_session_bytes`]): the asset manager's storage entry is replaced by
+//! a `RustytreeFastSnapshotStorage` entry holding the original one. That reads
+//! icechunk 2.4.1's private serialized layout of `Session` (field 3 is the asset
+//! manager) and `AssetManager` (field 0 is its storage); the crate is pinned
+//! exactly. Any surprise in the layout returns `None` and the caller uses the
+//! original bytes.
+//!
+//! The object size is not known up front and the `Storage` trait returns no
+//! `Content-Range`, so the first wave is speculative: `parts` ranges of
+//! `part_size` bytes. A short part marks the end of the object; the ranges past
+//! the end fail (HTTP 416) and are ignored. If every part comes back full, the
+//! next wave covers the following `parts` ranges at twice the size. Any error
+//! before the end is found falls back to one whole-object read.
+
+use std::fmt;
+use std::ops::Range;
+use std::pin::Pin;
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures::stream::BoxStream;
+use futures::{Stream, StreamExt as _, future::join_all};
+use icechunk::storage::{
+    DeleteObjectsResult, GetModifiedResult, ListInfo, RepositoryCreation, Settings, Storage,
+    StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo, VersionedUpdateResult,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncBufRead;
+
+/// Name of the typetag entry for the wrapper in rewritten session bytes.
+const TAG: &str = "RustytreeFastSnapshotStorage";
+
+/// Storage that serves `snapshots/<id>` whole-object reads with parallel
+/// range requests through `inner`, and passes every other call through.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct FastSnapshotStorage {
+    inner: Arc<dyn Storage + Send + Sync>,
+}
+
+impl fmt::Display for FastSnapshotStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.inner, f)
+    }
+}
+
+impl icechunk_storage::sealed::Sealed for FastSnapshotStorage {}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+/// Read a range to the end (no hedging).
+async fn read_range(
+    inner: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    path: &str,
+    range: Range<u64>,
+) -> StorageResult<(Vec<u8>, VersionInfo)> {
+    let (mut stream, version) = inner.get_object_range(ctx, path, Some(&range)).await?;
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        out.extend_from_slice(&chunk?);
+    }
+    Ok((out, version))
+}
+
+/// A debug line on stderr; a failed write is dropped (as `runtime::timing`).
+fn debug_line(line: String) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// Progress shared by the parts of one wave, for the hedging decision.
+struct Wave {
+    parts: usize,
+    done: AtomicUsize,
+    /// When half of the parts had finished.
+    half_done: OnceLock<Instant>,
+    hedge_after: Duration,
+}
+
+impl Wave {
+    fn finished_one(&self) {
+        let done = self.done.fetch_add(1, Ordering::SeqCst) + 1;
+        if done * 2 >= self.parts {
+            let _ = self.half_done.set(Instant::now());
+        }
+    }
+
+    fn should_hedge(&self) -> bool {
+        self.half_done
+            .get()
+            .is_some_and(|t| t.elapsed() >= self.hedge_after)
+    }
+}
+
+/// Read one ranged part to the end. Once half of the wave's parts are done and
+/// `hedge_after` has passed, a part still running gets a second request for
+/// the bytes it has not received yet (served from an idle, already-open
+/// connection of the pool); the first of the two to finish is used.
+async fn read_part(
+    inner: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    path: &str,
+    range: Range<u64>,
+    wave: &Wave,
+    t0: Instant,
+) -> StorageResult<(Vec<u8>, VersionInfo)> {
+    let debug = std::env::var_os("RT_FETCH_DEBUG").is_some();
+    let buf = std::sync::Mutex::new(Vec::<u8>::new());
+    let lock = || buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let head = std::sync::Mutex::new(None::<f64>);
+    let primary = async {
+        let (mut stream, version) = inner.get_object_range(ctx, path, Some(&range)).await?;
+        *head.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(t0.elapsed().as_secs_f64());
+        while let Some(chunk) = stream.next().await {
+            lock().extend_from_slice(&chunk?);
+        }
+        Ok::<_, StorageError>(version)
+    };
+    tokio::pin!(primary);
+    let mut hedge: Option<Pin<Box<dyn Future<Output = StorageResult<(Vec<u8>, VersionInfo)>> + Send + '_>>> = None;
+    let mut hedge_from = 0_usize;
+    let mut hedge_failed = false;
+    let result = loop {
+        tokio::select! {
+            r = &mut primary => match r {
+                Ok(version) => break Ok((std::mem::take(&mut *lock()), version, false)),
+                Err(err) => match hedge.take() {
+                    Some(h) => match h.await {
+                        Ok((rest, version)) => {
+                            let mut b = std::mem::take(&mut *lock());
+                            b.truncate(hedge_from);
+                            b.extend_from_slice(&rest);
+                            break Ok((b, version, true));
+                        }
+                        Err(_) => break Err(err),
+                    },
+                    None => break Err(err),
+                },
+            },
+            r = async { match hedge.as_mut() { Some(h) => h.await, None => std::future::pending().await } }, if hedge.is_some() => match r {
+                Ok((rest, version)) => {
+                    let mut b = std::mem::take(&mut *lock());
+                    b.truncate(hedge_from);
+                    b.extend_from_slice(&rest);
+                    break Ok((b, version, true));
+                }
+                Err(_) => {
+                    hedge = None;
+                    hedge_failed = true;
+                }
+            },
+            () = tokio::time::sleep(Duration::from_millis(5)), if hedge.is_none() && !hedge_failed => {
+                if wave.should_hedge() {
+                    hedge_from = lock().len();
+                    let rest = range.start + hedge_from as u64..range.end;
+                    hedge = Some(Box::pin(read_range(inner, ctx, path, rest)));
+                }
+            },
+        }
+    };
+    // Only parts that returned data count: past-the-end parts fail at once.
+    if result.is_ok() {
+        wave.finished_one();
+    }
+    if debug {
+        let h = *head.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &result {
+            Ok((b, _, hedged)) => debug_line(format!(
+                "[fetch part] start {} len {} headers {:?} done {:.3}s{}",
+                range.start,
+                b.len(),
+                h,
+                t0.elapsed().as_secs_f64(),
+                if *hedged { format!(" (hedge won, from {hedge_from})") } else { String::new() }
+            )),
+            Err(_) => debug_line(format!("[fetch part] start {} error at {:.3}s", range.start, t0.elapsed().as_secs_f64())),
+        }
+    }
+    result.map(|(b, v, _)| (b, v))
+}
+
+impl FastSnapshotStorage {
+    /// The whole object at `path`, read with parallel ranges. `None` when the
+    /// speculative scheme could not establish the object's end (the caller then
+    /// reads it in one request).
+    async fn read_parallel(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> Option<(Vec<u8>, VersionInfo)> {
+        let start_time = Instant::now();
+        let parts = env_u64("RT_FETCH_PARTS", 16);
+        let mut part_size = env_u64("RT_FETCH_PART_KB", 192) * 1024;
+        let hedge_after = Duration::from_millis(env_u64("RT_FETCH_HEDGE_MS", 30));
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        let mut version: Option<VersionInfo> = None;
+        let mut offset = 0_u64;
+        let mut requests = 0_u64;
+        // At most a few waves; a snapshot larger than that is read whole.
+        for _wave in 0..4 {
+            let ranges: Vec<Range<u64>> = (0..parts)
+                .map(|i| offset + i * part_size..offset + (i + 1) * part_size)
+                .collect();
+            requests += parts;
+            let wave = Wave {
+                parts: ranges.len(),
+                done: AtomicUsize::new(0),
+                half_done: OnceLock::new(),
+                hedge_after,
+            };
+            let results = join_all(ranges.iter().map(|r| {
+                read_part(self.inner.as_ref(), ctx, path, r.clone(), &wave, start_time)
+            }))
+            .await;
+            for (i, result) in results.into_iter().enumerate() {
+                match result {
+                    Ok((chunk, v)) => {
+                        let len = chunk.len();
+                        if let Some(prev) = &version
+                            && prev.etag() != v.etag()
+                        {
+                            // The object changed between requests: give up.
+                            return None;
+                        }
+                        version.get_or_insert(v);
+                        pieces.push(chunk);
+                        if (len as u64) < part_size {
+                            // A short part is the end of the object.
+                            if len == 0 && i == 0 && offset == 0 {
+                                return None;
+                            }
+                            return Some(finish(pieces, version, start_time, requests));
+                        }
+                    }
+                    // A part that starts exactly at the end of the object fails
+                    // with 416; the parts before it were all full. Without the
+                    // object size the two cases cannot be told apart from a
+                    // real error, so the error message decides.
+                    Err(err) if i > 0 || offset > 0 => {
+                        let msg = format!("{err:?}");
+                        if msg.contains("InvalidRange") || msg.contains("416") {
+                            return Some(finish(pieces, version, start_time, requests));
+                        }
+                        return None;
+                    }
+                    Err(_) => return None,
+                }
+            }
+            offset += parts * part_size;
+            part_size *= 2;
+        }
+        None
+    }
+}
+
+fn finish(
+    pieces: Vec<Vec<u8>>,
+    version: Option<VersionInfo>,
+    start: Instant,
+    requests: u64,
+) -> (Vec<u8>, VersionInfo) {
+    let total = pieces.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for p in &pieces {
+        out.extend_from_slice(p);
+    }
+    crate::runtime::timing(
+        &format!("parallel snapshot fetch ({requests} requests, {total} bytes)"),
+        start,
+    );
+    (out, version.unwrap_or_else(VersionInfo::for_creation))
+}
+
+#[async_trait]
+#[typetag::serde(name = "RustytreeFastSnapshotStorage")]
+impl Storage for FastSnapshotStorage {
+    fn storage_info(&self) -> StorageInfo {
+        self.inner.storage_info()
+    }
+
+    async fn default_settings(&self) -> StorageResult<Settings> {
+        self.inner.default_settings().await
+    }
+
+    async fn can_write(&self) -> StorageResult<bool> {
+        self.inner.can_write().await
+    }
+
+    async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
+        self.inner.can_create_repository().await
+    }
+
+    async fn create_location_if_needed(&self) -> StorageResult<()> {
+        self.inner.create_location_if_needed().await
+    }
+
+    async fn get_object(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+    ) -> StorageResult<(Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo)> {
+        if range.is_none()
+            && path.starts_with("snapshots/")
+            && let Some((bytes, version)) = self.read_parallel(ctx, path).await
+        {
+            return Ok((Box::pin(std::io::Cursor::new(bytes)), version));
+        }
+        self.inner.get_object(ctx, path, range).await
+    }
+
+    async fn get_object_range_read(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+    ) -> StorageResult<(Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo)> {
+        self.inner.get_object_range_read(ctx, path, range).await
+    }
+
+    async fn get_object_range(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+    ) -> StorageResult<(
+        Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
+        VersionInfo,
+    )> {
+        self.inner.get_object_range(ctx, path, range).await
+    }
+
+    async fn put_object(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        previous_version: Option<&VersionInfo>,
+    ) -> StorageResult<VersionedUpdateResult> {
+        self.inner
+            .put_object(ctx, path, bytes, content_type, metadata, previous_version)
+            .await
+    }
+
+    async fn copy_object(
+        &self,
+        ctx: &StorageContext<'_>,
+        from: &str,
+        to: &str,
+        content_type: Option<&str>,
+        version: &VersionInfo,
+    ) -> StorageResult<VersionedUpdateResult> {
+        self.inner
+            .copy_object(ctx, from, to, content_type, version)
+            .await
+    }
+
+    async fn list_objects<'a>(
+        &'a self,
+        ctx: &StorageContext<'_>,
+        prefix: &str,
+    ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+        self.inner.list_objects(ctx, prefix).await
+    }
+
+    async fn list_objects_with_id_prefixes<'a>(
+        &'a self,
+        ctx: &StorageContext<'_>,
+        prefix: &str,
+        id_prefixes: &[String],
+    ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+        self.inner
+            .list_objects_with_id_prefixes(ctx, prefix, id_prefixes)
+            .await
+    }
+
+    fn lists_id_prefixes_natively(&self) -> bool {
+        self.inner.lists_id_prefixes_natively()
+    }
+
+    async fn delete_batch(
+        &self,
+        ctx: &StorageContext<'_>,
+        prefix: &str,
+        batch: Vec<(String, u64)>,
+    ) -> StorageResult<DeleteObjectsResult> {
+        self.inner.delete_batch(ctx, prefix, batch).await
+    }
+
+    async fn get_object_last_modified(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<DateTime<Utc>> {
+        self.inner.get_object_last_modified(ctx, path).await
+    }
+
+    async fn get_object_conditional(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        previous_version: Option<&VersionInfo>,
+    ) -> StorageResult<GetModifiedResult> {
+        self.inner
+            .get_object_conditional(ctx, path, previous_version)
+            .await
+    }
+
+    async fn delete_objects(
+        &self,
+        ctx: &StorageContext<'_>,
+        prefix: &str,
+        ids: BoxStream<'_, (String, u64)>,
+    ) -> StorageResult<DeleteObjectsResult> {
+        self.inner.delete_objects(ctx, prefix, ids).await
+    }
+
+    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
+        self.inner.root_is_clean(ctx).await
+    }
+
+    async fn get_object_concurrently_multiple(
+        &self,
+        ctx: &StorageContext<'_>,
+        key: &str,
+        parts: Vec<Range<u64>>,
+    ) -> StorageResult<(Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo)> {
+        self.inner
+            .get_object_concurrently_multiple(ctx, key, parts)
+            .await
+    }
+
+    async fn get_object_concurrently(
+        &self,
+        ctx: &StorageContext<'_>,
+        key: &str,
+        range: &Range<u64>,
+    ) -> StorageResult<(Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo)> {
+        self.inner.get_object_concurrently(ctx, key, range).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session-bytes rewrite (couples to icechunk 2.4.1's private serialized layout)
+// ---------------------------------------------------------------------------
+
+/// The end offset of the msgpack value starting at `pos`.
+fn skip_value(buf: &[u8], pos: usize) -> Option<usize> {
+    let b = *buf.get(pos)?;
+    let p = pos + 1;
+    let be = |at: usize, n: usize| -> Option<usize> {
+        let s = buf.get(at..at + n)?;
+        Some(s.iter().fold(0_usize, |acc, x| (acc << 8) | usize::from(*x)))
+    };
+    let items = |mut at: usize, n: usize| -> Option<usize> {
+        for _ in 0..n {
+            at = skip_value(buf, at)?;
+        }
+        Some(at)
+    };
+    match b {
+        0x00..=0x7f | 0xe0..=0xff | 0xc0 | 0xc2 | 0xc3 => Some(p),
+        0x80..=0x8f => items(p, usize::from(b & 0x0f) * 2),
+        0x90..=0x9f => items(p, usize::from(b & 0x0f)),
+        0xa0..=0xbf => Some(p + usize::from(b & 0x1f)),
+        0xc4 | 0xd9 => Some(p + 1 + be(p, 1)?),
+        0xc5 | 0xda => Some(p + 2 + be(p, 2)?),
+        0xc6 | 0xdb => Some(p + 4 + be(p, 4)?),
+        0xc7 => Some(p + 2 + be(p, 1)?),
+        0xc8 => Some(p + 3 + be(p, 2)?),
+        0xc9 => Some(p + 5 + be(p, 4)?),
+        0xca => Some(p + 4),
+        0xcb => Some(p + 8),
+        0xcc | 0xd0 => Some(p + 1),
+        0xcd | 0xd1 => Some(p + 2),
+        0xce | 0xd2 => Some(p + 4),
+        0xcf | 0xd3 => Some(p + 8),
+        0xd4 => Some(p + 2),
+        0xd5 => Some(p + 3),
+        0xd6 => Some(p + 5),
+        0xd7 => Some(p + 9),
+        0xd8 => Some(p + 17),
+        0xdc => items(p + 2, be(p, 2)?),
+        0xdd => items(p + 4, be(p, 4)?),
+        0xde => items(p + 2, be(p, 2)? * 2),
+        0xdf => items(p + 4, be(p, 4)? * 2),
+        0xc1 => None,
+    }
+}
+
+/// The element count and first-element offset of the msgpack array at `pos`.
+fn array_header(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let b = *buf.get(pos)?;
+    match b {
+        0x90..=0x9f => Some((usize::from(b & 0x0f), pos + 1)),
+        0xdc => Some((
+            usize::from(u16::from_be_bytes(buf.get(pos + 1..pos + 3)?.try_into().ok()?)),
+            pos + 3,
+        )),
+        _ => None,
+    }
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    // Short strings only (fixstr): both keys and the tag are under 32 bytes.
+    debug_assert!(s.len() < 32);
+    #[expect(clippy::cast_possible_truncation, reason = "checked above")]
+    out.push(0xa0 | s.len() as u8);
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Session bytes whose asset manager reads snapshots through
+/// [`FastSnapshotStorage`], or `None` when the layout is not the expected one.
+///
+/// Layout read (icechunk 2.4.1, `rmp_serde::to_vec`, structs as arrays):
+/// `Session` is a 10-element array whose element 3 is the `AssetManager`, itself
+/// an array whose element 0 is the typetag map of its `Storage`.
+pub(crate) fn wrap_session_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (n, mut pos) = array_header(bytes, 0)?;
+    if n != 10 {
+        return None;
+    }
+    for _ in 0..3 {
+        pos = skip_value(bytes, pos)?;
+    }
+    let (_, storage_start) = array_header(bytes, pos)?;
+    let storage_end = skip_value(bytes, storage_start)?;
+    // The storage entry must be a typetag map (`{"type": ..., ...}`).
+    let first = *bytes.get(storage_start)?;
+    if !(0x80..=0x8f).contains(&first) && first != 0xde && first != 0xdf {
+        return None;
+    }
+    if skip_value(bytes, 0)? != bytes.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 48);
+    out.extend_from_slice(&bytes[..storage_start]);
+    out.push(0x82);
+    write_str(&mut out, "type");
+    write_str(&mut out, TAG);
+    write_str(&mut out, "inner");
+    out.extend_from_slice(&bytes[storage_start..storage_end]);
+    out.extend_from_slice(&bytes[storage_end..]);
+    Some(out)
+}
+
+/// Whether the prototype's parallel snapshot fetch is switched on
+/// (`fetch` in the comma-separated `RT_PROTO`).
+pub(crate) fn enabled() -> bool {
+    std::env::var("RT_PROTO")
+        .map(|v| v.split(',').any(|f| f == "fetch"))
+        .unwrap_or(false)
+}

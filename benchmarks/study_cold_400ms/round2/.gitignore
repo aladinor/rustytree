@@ -1,0 +1,7 @@
+# Local data for the study: not committed.
+# Copy of the public KLOT snapshot file (binary, 2.7 MB).
+data/
+# Synthetic icechunk store built by the benchmarks (11 MB).
+store/
+# Raw strace output (0.4-4.3 MB each).
+trace/strace*.txt

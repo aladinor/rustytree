@@ -1,0 +1,95 @@
+........................................................................ [  3%]
+....................................s................................... [  6%]
+........................................................................ [  9%]
+........................................................................ [ 12%]
+........................................................................ [ 15%]
+........................................................................ [ 18%]
+........................................................................ [ 21%]
+s.....ss................................................................ [ 25%]
+........................................................................ [ 28%]
+........................................................................ [ 31%]
+..ssssssssssssssssssssss..ssssssssssssssssssssssssssssssssssssssssssssss [ 34%]
+ssssssss........ss...................................................... [ 37%]
+........................................................................ [ 40%]
+........................................................................ [ 43%]
+........................................................................ [ 47%]
+........................................................................ [ 50%]
+........................................................................ [ 53%]
+............................................................ssssssssssss [ 56%]
+ssssssssssssssssssssssssssssssssssssssss................................ [ 59%]
+........................................................................ [ 62%]
+........................................................................ [ 65%]
+......ssssssssssssssssssssssssssssssssssssssssssssssssssss.............. [ 68%]
+........................................................................ [ 72%]
+........................................................................ [ 75%]
+........................................................................ [ 78%]
+........................................................................ [ 81%]
+........................................................................ [ 84%]
+........................................................................ [ 87%]
+........................................................................ [ 90%]
+..............................................................s......... [ 94%]
+........................................................................ [ 97%]
+................................................................         [100%]
+=============================== warnings summary ===============================
+tests/test_s3_plain_store.py: 40 warnings
+tests/test_special_names.py: 63 warnings
+  /home/alfonso-ladino/python/rustytree-cold-400ms/.venv/lib/python3.12/site-packages/zarr/api/asynchronous.py:260: ZarrUserWarning: Consolidated metadata is currently not part in the Zarr format 3 specification. It may not be supported by other zarr implementations and may change in the future.
+    warnings.warn(
+
+tests/test_s3_plain_store.py: 32 warnings
+  /home/alfonso-ladino/python/rustytree-cold-400ms/tests/test_s3_plain_store.py:251: RuntimeWarning: Failed to open Zarr store with consolidated metadata, but successfully read with non-consolidated metadata. This is typically much slower for opening a dataset. To silence this warning, consider:
+  1. Consolidating metadata in this existing store with zarr.consolidate_metadata().
+  2. Explicitly setting consolidated=False, to avoid trying to read consolidate metadata, or
+  3. Explicitly setting consolidated=True, to raise an error in this case instead of falling back to try reading non-consolidated metadata.
+    expected = xr.open_datatree(path, engine="zarr")
+
+tests/test_s3_plain_store.py: 32 warnings
+  /home/alfonso-ladino/python/rustytree-cold-400ms/tests/test_s3_plain_store.py:258: RuntimeWarning: Failed to open Zarr store with consolidated metadata, but successfully read with non-consolidated metadata. This is typically much slower for opening a dataset. To silence this warning, consider:
+  1. Consolidating metadata in this existing store with zarr.consolidate_metadata().
+  2. Explicitly setting consolidated=False, to avoid trying to read consolidate metadata, or
+  3. Explicitly setting consolidated=True, to raise an error in this case instead of falling back to try reading non-consolidated metadata.
+    expected_one = xr.open_dataset(path, engine="zarr", group=group)
+
+tests/test_special_names.py: 54 warnings
+  /home/alfonso-ladino/python/rustytree-cold-400ms/tests/test_special_names.py:80: RuntimeWarning: Failed to open Zarr store with consolidated metadata, but successfully read with non-consolidated metadata. This is typically much slower for opening a dataset. To silence this warning, consider:
+  1. Consolidating metadata in this existing store with zarr.consolidate_metadata().
+  2. Explicitly setting consolidated=False, to avoid trying to read consolidate metadata, or
+  3. Explicitly setting consolidated=True, to raise an error in this case instead of falling back to try reading non-consolidated metadata.
+    expected = xr.open_datatree(path, engine="zarr")
+
+tests/test_special_names.py: 54 warnings
+  /home/alfonso-ladino/python/rustytree-cold-400ms/tests/test_special_names.py:86: RuntimeWarning: Failed to open Zarr store with consolidated metadata, but successfully read with non-consolidated metadata. This is typically much slower for opening a dataset. To silence this warning, consider:
+  1. Consolidating metadata in this existing store with zarr.consolidate_metadata().
+  2. Explicitly setting consolidated=False, to avoid trying to read consolidate metadata, or
+  3. Explicitly setting consolidated=True, to raise an error in this case instead of falling back to try reading non-consolidated metadata.
+    expected_one = xr.open_dataset(path, engine="zarr", group=group)
+
+tests/test_special_names.py::test_existing_control_character_name_is_a_clear_error[group-unconsolidated]
+tests/test_special_names.py::test_existing_control_character_name_is_a_clear_error[nested-unconsolidated]
+tests/test_special_names.py::test_existing_control_character_name_is_a_clear_error[array-unconsolidated]
+  /home/alfonso-ladino/python/rustytree-cold-400ms/tests/test_special_names.py:118: RuntimeWarning: Failed to open Zarr store with consolidated metadata, but successfully read with non-consolidated metadata. This is typically much slower for opening a dataset. To silence this warning, consider:
+  1. Consolidating metadata in this existing store with zarr.consolidate_metadata().
+  2. Explicitly setting consolidated=False, to avoid trying to read consolidate metadata, or
+  3. Explicitly setting consolidated=True, to raise an error in this case instead of falling back to try reading non-consolidated metadata.
+    assert sorted(xr.open_datatree(path, engine="zarr").groups) == sorted(
+
+tests/test_special_names.py::test_absent_name_is_a_key_error[/nope\tx-unconsolidated]
+tests/test_special_names.py::test_absent_name_is_a_key_error[/a\nb-unconsolidated]
+tests/test_special_names.py::test_absent_name_is_a_key_error[/\xe9-absent-unconsolidated]
+tests/test_special_names.py::test_absent_name_is_a_key_error[/a[b-absent-unconsolidated]
+  /home/alfonso-ladino/python/rustytree-cold-400ms/tests/test_special_names.py:146: RuntimeWarning: Failed to open Zarr store with consolidated metadata, but successfully read with non-consolidated metadata. This is typically much slower for opening a dataset. To silence this warning, consider:
+  1. Consolidating metadata in this existing store with zarr.consolidate_metadata().
+  2. Explicitly setting consolidated=False, to avoid trying to read consolidate metadata, or
+  3. Explicitly setting consolidated=True, to raise an error in this case instead of falling back to try reading non-consolidated metadata.
+    xr.open_dataset(path, engine="zarr", group=group)
+
+tests/test_special_names.py::test_absent_name_is_a_key_error[/nope\x00x-unconsolidated]
+tests/test_special_names.py::test_absent_name_is_a_key_error[/ok/a\x00b-unconsolidated]
+  /home/alfonso-ladino/python/rustytree-cold-400ms/tests/test_special_names.py:143: RuntimeWarning: Failed to open Zarr store with consolidated metadata, but successfully read with non-consolidated metadata. This is typically much slower for opening a dataset. To silence this warning, consider:
+  1. Consolidating metadata in this existing store with zarr.consolidate_metadata().
+  2. Explicitly setting consolidated=False, to avoid trying to read consolidate metadata, or
+  3. Explicitly setting consolidated=True, to raise an error in this case instead of falling back to try reading non-consolidated metadata.
+    xr.open_dataset(path, engine="zarr", group=group)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+2109 passed, 187 skipped, 1 deselected, 284 warnings in 169.12s (0:02:49)

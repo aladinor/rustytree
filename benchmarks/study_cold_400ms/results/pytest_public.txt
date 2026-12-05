@@ -1,0 +1,2 @@
+FAILED tests/test_timing.py::test_timing_prints_each_span_once[icechunk-tiny_icechunk_repo-expected0]
+1 failed, 2108 passed, 187 skipped, 1 deselected, 284 warnings in 174.60s (0:02:54)

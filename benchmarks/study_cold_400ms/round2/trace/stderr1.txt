@@ -1,0 +1,29 @@
+[rustytree mark] call: 23984.574697
+[rustytree mark] enter: 23984.581996
+[rustytree mark] started: 23984.585425
+[rustytree timing] session build: 0.001s
+[rustytree mark] warmed: 23984.588946
+[fetch part] start 2752512 error at 0.215s
+[fetch part] start 2949120 error at 0.220s
+[fetch part] start 196608 len 196608 headers Some(0.2214381) done 0.354s
+[fetch part] start 786432 len 196608 headers Some(0.222287596) done 0.355s
+[fetch part] start 1769472 len 196608 headers Some(0.226100581) done 0.357s
+[fetch part] start 2555904 len 171447 headers Some(0.235852471) done 0.365s
+[fetch part] start 2359296 len 196608 headers Some(0.232202815) done 0.369s
+[fetch part] start 393216 len 196608 headers Some(0.234459614) done 0.375s
+[fetch part] start 1966080 len 196608 headers Some(0.233285065) done 0.375s
+[fetch part] start 983040 len 196608 headers Some(0.237966826) done 0.376s
+[fetch part] start 589824 len 196608 headers Some(0.237042412) done 0.385s
+[fetch part] start 0 len 196608 headers Some(0.225397266) done 0.389s
+[fetch part] start 1376256 len 196608 headers Some(0.240275928) done 0.395s
+[fetch part] start 1179648 len 196608 headers Some(0.230122332) done 0.421s
+[fetch part] start 2162688 len 196608 headers Some(0.227026114) done 0.446s
+[fetch part] start 1572864 len 196608 headers Some(0.238988549) done 0.576s
+[rustytree timing] parallel snapshot fetch (16 requests, 2727351 bytes): 0.577s
+[rustytree timing] walk (metadata): 0.655s
+[rustytree timing] eager phase: 0.000s
+[rustytree timing] wait: 0.653s
+[rustytree timing] marshal: 0.005s
+[rustytree mark] waited: 23985.248373
+[rustytree mark] return: 23985.324184
+[rustytree mark] end: 23985.342330
