@@ -69,6 +69,16 @@ serde_json = "1"
 # code stays polymorphic: the same `open_single` runs against either an
 # icechunk session or a vanilla object_store-backed store.
 icechunk = "=2.4.1"
+# PROTOTYPE: `sealed::Sealed` for the snapshot-fetch storage wrapper (same
+# version icechunk links; already in Cargo.lock).
+icechunk-storage = "=2.4.1"
+bytes = "1"
+# PROTOTYPE: streaming decode and partial verification of the snapshot file
+# (same versions icechunk links; already in Cargo.lock), and aws-lc's RNG
+# warm-up (same features the S3 client enables).
+zstd = "0.14"
+flatbuffers = "=25.12.19"
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 zarrs_icechunk = "0.7"
 
 # msgpack codec — the same one icechunk's `Session::{as,from}_bytes` use. We use

@@ -230,6 +230,7 @@ pub(crate) async fn walk_recursive(
             walk_icechunk_session_snapshot(
                 &bundle.session,
                 &bundle.store,
+                bundle.fast.as_ref(),
                 root_path,
                 recursive,
                 glob,
@@ -317,6 +318,7 @@ async fn walk_via_zarrs(
 async fn walk_icechunk_session_snapshot(
     session: &Arc<RwLock<Session>>,
     store: &AsyncReadableListableStorage,
+    fast: Option<&Arc<crate::fast_snapshot::Shared>>,
     root_path: &str,
     recursive: bool,
     glob: Option<&GlobPredicate>,
@@ -325,19 +327,10 @@ async fn walk_icechunk_session_snapshot(
         RustytreeError::InvalidInput(format!("icechunk: invalid root path {root_path:?}: {err}"))
     })?;
 
-    // Hold the read lock just long enough to gather the node list. The
-    // iterator borrows from the session, so we collect into an owned
-    // Vec before releasing the guard.
-    let session_guard = session.read().await;
-    let nodes_iter = session_guard.list_nodes(&parent).await.map_err(|err| {
-        RustytreeError::Other(format!("icechunk: list_nodes({root_path}) failed: {err}"))
-    })?;
-    let snapshots: Vec<icechunk::format::snapshot::NodeSnapshot> = nodes_iter
-        .collect::<icechunk::session::SessionResult<Vec<_>>>()
-        .map_err(|err| {
-            RustytreeError::Other(format!("icechunk: snapshot enumeration failed: {err}"))
-        })?;
-    drop(session_guard);
+    let snapshots = match prefix_snapshots(session, fast, &parent).await? {
+        Some(snapshots) => snapshots,
+        None => list_session_nodes(session, &parent, root_path).await?,
+    };
 
     // Two passes: build a map of group-path -> NodeData (with empty
     // vars list), then attach each Array node as a VarMeta on its
@@ -422,6 +415,7 @@ async fn walk_icechunk_session_snapshot(
             .push(snap);
     }
 
+    let with_sig = std::env::var_os("RT_PROTO").is_some_and(|v| !v.is_empty());
     let decoder = Decoder::for_tasks(by_parent.len());
     let group_jobs: Vec<(String, Vec<VarMeta>)> =
         try_join_all(by_parent.into_iter().map(|(parent_path, snaps)| {
@@ -434,6 +428,7 @@ async fn walk_icechunk_session_snapshot(
                         &snap,
                         &array_path,
                         store.clone(),
+                        with_sig,
                     )?);
                 }
                 Ok((parent_path, vars))
@@ -444,6 +439,7 @@ async fn walk_icechunk_session_snapshot(
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
 
+    crate::fast_snapshot::debug_line(|| "walk: arrays built".to_string());
     for (parent_path, vars) in group_jobs {
         if let Some(node) = groups.get_mut(&parent_path) {
             node.vars = vars;
@@ -458,6 +454,104 @@ async fn walk_icechunk_session_snapshot(
     // root-first ordering compatible with `xr.DataTree.from_dict`'s
     // expectation that parents land before children.
     Ok(groups.into_values().collect())
+}
+
+/// The nodes under `parent` as `Session::list_nodes` lists them.
+async fn list_session_nodes(
+    session: &Arc<RwLock<Session>>,
+    parent: &IcePath,
+    root_path: &str,
+) -> Result<Vec<icechunk::format::snapshot::NodeSnapshot>> {
+    // Hold the read lock just long enough to gather the node list. The
+    // iterator borrows from the session, so we collect into an owned
+    // Vec before releasing the guard.
+    let session_guard = session.read().await;
+    let nodes_iter = session_guard.list_nodes(parent).await.map_err(|err| {
+        RustytreeError::Other(format!("icechunk: list_nodes({root_path}) failed: {err}"))
+    })?;
+    nodes_iter
+        .collect::<icechunk::session::SessionResult<Vec<_>>>()
+        .map_err(|err| {
+            RustytreeError::Other(format!("icechunk: snapshot enumeration failed: {err}"))
+        })
+}
+
+/// PROTOTYPE (`RT_PROTO=fetch,prefix`): the nodes under `parent`, read from
+/// the node part of the snapshot file as soon as it has arrived, while the
+/// rest of the file keeps downloading. `None` (the caller then uses
+/// `Session::list_nodes`) when the session is not a read-only one without
+/// changes, or the download cannot give the node part.
+///
+/// The session's own snapshot fetch runs in the background
+/// (`Session::get_node("/")`): it is what calls the wrapper's `get_object`,
+/// which runs the download and publishes the node part, and it ends with the
+/// whole snapshot decoded and cached by icechunk, so a chunk read finds it
+/// there or waits for it (icechunk's cache guard), with no second download.
+async fn prefix_snapshots(
+    session: &Arc<RwLock<Session>>,
+    fast: Option<&Arc<crate::fast_snapshot::Shared>>,
+    parent: &IcePath,
+) -> Result<Option<Vec<icechunk::format::snapshot::NodeSnapshot>>> {
+    use crate::fast_snapshot::{debug_line, flag, prefix_enabled};
+    let Some(fast) = fast else { return Ok(None) };
+    if !prefix_enabled() {
+        return Ok(None);
+    }
+    let path = {
+        let guard = session.read().await;
+        if !guard.read_only() || guard.has_uncommitted_changes() {
+            return Ok(None);
+        }
+        format!("snapshots/{}", guard.snapshot_id())
+    };
+    let dl = fast.download_for(&path);
+    let bg_session = Arc::clone(session);
+    let mut bg = crate::runtime::handle().spawn(async move {
+        let guard = bg_session.read().await;
+        let start = Instant::now();
+        let result = guard.get_node(&IcePath::root()).await;
+        debug_line(|| {
+            format!(
+                "session snapshot in cache ({}) after {:.4}s",
+                if result.is_ok() { "ok" } else { "error" },
+                start.elapsed().as_secs_f64()
+            )
+        });
+    });
+    let mut bg_done = false;
+    let prefix = tokio::select! {
+        p = dl.prefix() => p,
+        _ = &mut bg => { bg_done = true; None }
+    };
+    let Some(prefix) = prefix else {
+        fast.forget(&path, &dl);
+        debug_line(|| "walk: no prefix, listing through the session".to_string());
+        return Ok(None);
+    };
+    debug_line(|| "walk: nodes from the prefix".to_string());
+    let convert = Instant::now();
+    let nodes = prefix.nodes_under(parent).map_err(|err| {
+        RustytreeError::Other(format!("icechunk: snapshot node part unreadable: {err}"))
+    })?;
+    debug_line(|| {
+        format!(
+            "walk: {} nodes converted in {:.1} ms",
+            nodes.len(),
+            convert.elapsed().as_secs_f64() * 1e3
+        )
+    });
+    if flag("verify") {
+        if !bg_done {
+            let _ = bg.await;
+        }
+        let listed = list_session_nodes(session, parent, &parent.to_string()).await?;
+        crate::fast_snapshot::verify_line(&format!(
+            "walk nodes from prefix == Session::list_nodes({parent}): {} ({} nodes)",
+            listed == nodes,
+            nodes.len()
+        ));
+    }
+    Ok(Some(nodes))
 }
 
 /// Convert icechunk's `Path` to a `/`-rooted string. icechunk's
@@ -521,6 +615,7 @@ fn build_var_meta_from_snapshot(
     snap: &icechunk::format::snapshot::NodeSnapshot,
     array_path: &str,
     store: AsyncReadableListableStorage,
+    with_sig: bool,
 ) -> Result<VarMeta> {
     let metadata: ArrayMetadata = serde_json::from_slice(&snap.user_data).map_err(|err| {
         RustytreeError::Other(format!(
@@ -538,7 +633,7 @@ fn build_var_meta_from_snapshot(
         .rsplit_once('/')
         .map_or_else(|| array_path.to_string(), |(_, last)| last.to_string());
 
-    let dims = array.dimension_names().as_ref().map_or_else(
+    let dims: Vec<String> = array.dimension_names().as_ref().map_or_else(
         || {
             (0..array.shape().len())
                 .map(|i| format!("dim_{i}"))
@@ -556,6 +651,7 @@ fn build_var_meta_from_snapshot(
     let dtype = zarrs_dtype_to_numpy_str(array.data_type());
     let shape = array.shape().to_vec();
     let attrs = clone_attrs(array.attributes());
+    let sig = with_sig.then(|| var_signature(&array, &dtype, &dims, &attrs));
 
     Ok(VarMeta {
         name,
@@ -565,7 +661,29 @@ fn build_var_meta_from_snapshot(
         attrs,
         array: Arc::new(array),
         eager: None,
+        sig,
     })
+}
+
+/// PROTOTYPE: everything the Python side's per-variable setup and CF decoding
+/// depend on except shape and chunk shape, as one string key.
+fn var_signature(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    dtype: &str,
+    dims: &[String],
+    attrs: &BTreeMap<String, serde_json::Value>,
+) -> String {
+    let codecs = match array.metadata() {
+        zarrs::array::ArrayMetadata::V3(metadata) => {
+            crate::array::codec_metadata_json(metadata).unwrap_or_default()
+        }
+        zarrs::array::ArrayMetadata::V2(_) => String::new(),
+    };
+    let attrs = serde_json::to_string(attrs).unwrap_or_default();
+    format!(
+        "{dtype}\u{0}{}\u{0}{attrs}\u{0}{codecs}",
+        dims.join("\u{1}")
+    )
 }
 
 /// Depth-first descent that records every group path beneath `path`
@@ -665,7 +783,7 @@ async fn open_array_meta(
         .rsplit_once('/')
         .map_or_else(|| array_path.clone(), |(_, last)| last.to_string());
 
-    let dims = array.dimension_names().as_ref().map_or_else(
+    let dims: Vec<String> = array.dimension_names().as_ref().map_or_else(
         || {
             (0..array.shape().len())
                 .map(|i| format!("dim_{i}"))
@@ -694,6 +812,7 @@ async fn open_array_meta(
         attrs,
         array: Arc::new(array),
         eager: None,
+        sig: None,
     })
 }
 
@@ -989,6 +1108,7 @@ mod tests {
             attrs: BTreeMap::new(),
             array: Arc::new(array),
             eager: None,
+            sig: None,
         }
     }
 

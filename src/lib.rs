@@ -21,6 +21,7 @@ mod array;
 mod chunk_tasks;
 mod dtype_dispatch;
 mod error;
+mod fast_snapshot;
 mod glob;
 mod icechunk_store;
 mod logging;
@@ -221,6 +222,90 @@ fn open_datatree<'py>(
     nodes_to_pydict(py, &nodes, None)
 }
 
+/// PROTOTYPE (cold open under 400 ms): the icechunk-bytes walk of
+/// [`open_datatree`], started on the runtime and returned at once. Python does
+/// the work that needs no metadata while it runs, then calls
+/// [`PendingOpen::wait`] (which releases the GIL) for the marshalled tree.
+#[pyfunction]
+#[pyo3(signature = (source, *, group = None, max_concurrency = None, recursive = None, glob = None, eager_coords = None, drop_variables = None))]
+fn start_open_datatree(
+    source: &Bound<'_, PyBytes>,
+    group: Option<&str>,
+    max_concurrency: Option<usize>,
+    recursive: Option<bool>,
+    glob: Option<&str>,
+    eager_coords: Option<bool>,
+    drop_variables: Option<Vec<String>>,
+) -> PendingOpen {
+    fast_snapshot::mark_open_start();
+    fast_snapshot::warm_tls_in_background();
+    let group_path = group.unwrap_or("/").to_string();
+    let recursive_val = recursive.unwrap_or(true);
+    let eager_coords_val = eager_coords.unwrap_or(true);
+    let drop_variables: BTreeSet<String> = drop_variables.unwrap_or_default().into_iter().collect();
+    let glob_predicate = glob.map(crate::glob::GlobPredicate::parse);
+    let spec = Arc::new(store::ReopenSpec::IcechunkSession {
+        bytes: source.as_bytes().to_vec(),
+    });
+    let spec_for_walk = Arc::clone(&spec);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    runtime::handle().spawn(async move {
+        let result = async {
+            let session_start = Instant::now();
+            let walk_source = store::build_store_from_spec(&spec_for_walk)?;
+            runtime::timing("session build", session_start);
+            walk::walk_recursive(
+                walk_source,
+                &group_path,
+                max_concurrency,
+                recursive_val,
+                glob_predicate.as_ref(),
+                eager_coords_val,
+                &drop_variables,
+            )
+            .await
+        }
+        .await;
+        let _ = tx.send(result);
+    });
+    PendingOpen {
+        rx: std::sync::Mutex::new(Some(rx)),
+        spec,
+    }
+}
+
+type NodesReceiver = tokio::sync::oneshot::Receiver<Result<Vec<NodeData>>>;
+
+/// A walk started by [`start_open_datatree`].
+#[pyclass(module = "rustytree._rustytree")]
+struct PendingOpen {
+    rx: std::sync::Mutex<Option<NodesReceiver>>,
+    spec: Arc<ReopenSpec>,
+}
+
+#[pymethods]
+impl PendingOpen {
+    /// Wait for the walk (GIL released) and return the same dict as
+    /// [`open_datatree`].
+    fn wait<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let rx = self
+            .rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| PyValueError::new_err("PendingOpen.wait() called twice"))?;
+        let start = Instant::now();
+        let nodes = py
+            .detach(move || runtime::handle().block_on(rx))
+            .map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("rustytree: open task dropped")
+            })??;
+        fast_snapshot::proto_timing("wait", start);
+        fast_snapshot::debug_line(|| "walk result handed to Python".to_string());
+        nodes_to_pydict(py, &nodes, Some(&self.spec))
+    }
+}
+
 /// Convert a Python dict of `storage_options` into an owned
 /// `HashMap<String, String>`.
 ///
@@ -291,6 +376,10 @@ fn var_to_pydict<'py>(
     dict.set_item("dtype", &var.dtype)?;
     dict.set_item("shape", &var.shape)?;
     dict.set_item("attrs", attrs_to_pydict(py, &var.attrs)?)?;
+    // PROTOTYPE: the signature string is built in the walk (off the GIL).
+    if let Some(sig) = &var.sig {
+        dict.set_item("sig", sig)?;
+    }
     let handle = ZarrsArrayHandle::new(
         var.array.clone(),
         runtime::handle().handle().clone(),
@@ -401,8 +490,11 @@ fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Opt-in request logging (`RUSTYTREE_LOG` / `ICECHUNK_LOG`); does nothing
     // when neither is set and never fails the import.
     logging::init_from_env();
+    fast_snapshot::warm_tls_in_background();
     m.add_function(wrap_pyfunction!(open_datatree, m)?)?;
     m.add_function(wrap_pyfunction!(clear_session_cache, m)?)?;
+    m.add_function(wrap_pyfunction!(start_open_datatree, m)?)?;
+    m.add_class::<PendingOpen>()?;
     // Pickle reconstructor for `ZarrsArrayHandle.__reduce__` (issue #44). Public
     // so `pickle` can import it by name on a dask worker.
     m.add_function(wrap_pyfunction!(array::reopen_array_handle, m)?)?;

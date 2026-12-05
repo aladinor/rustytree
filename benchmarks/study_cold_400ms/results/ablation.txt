@@ -1,0 +1,21 @@
+r0 full           open 0.762  walk 0.656  fetch 0.609  wait 0.653  python 0.104  marks {'call': 0.0, 'enter': 0.0041, 'started': 0.0055, 'warmed': 0.009, 'waited': 0.6684, 'return': 0.7459, 'end': 0.7622}
+r0 no-warm        open 0.533  walk 0.421  fetch 0.376  wait 0.421  python 0.106  marks {'call': 0.0, 'enter': 0.0043, 'started': 0.0059, 'warmed': 0.0059, 'waited': 0.4367, 'return': 0.5157, 'end': 0.533}
+r0 no-gc          open 0.644  walk 0.515  fetch 0.474  wait 0.512  python 0.127  marks {'call': 0.0, 'enter': 0.0043, 'started': 0.0056, 'warmed': 0.0092, 'waited': 0.5281, 'return': 0.6089, 'end': 0.6437}
+r1 full           open 0.606  walk 0.490  fetch 0.452  wait 0.487  python 0.115  marks {'call': 0.0, 'enter': 0.0044, 'started': 0.0061, 'warmed': 0.0096, 'waited': 0.5037, 'return': 0.5877, 'end': 0.6061}
+r1 no-warm        open 0.644  walk 0.536  fetch 0.494  wait 0.537  python 0.102  marks {'call': 0.0, 'enter': 0.0039, 'started': 0.0055, 'warmed': 0.0055, 'waited': 0.5486, 'return': 0.6268, 'end': 0.6437}
+r1 no-gc          open 0.726  walk 0.595  fetch 0.556  wait 0.592  python 0.129  marks {'call': 0.0, 'enter': 0.0037, 'started': 0.0053, 'warmed': 0.0089, 'waited': 0.609, 'return': 0.6896, 'end': 0.7258}
+r2 full           open 0.603  walk 0.498  fetch 0.459  wait 0.494  python 0.104  marks {'call': 0.0, 'enter': 0.0038, 'started': 0.0053, 'warmed': 0.0102, 'waited': 0.5103, 'return': 0.5867, 'end': 0.6034}
+r2 no-warm        open 0.546  walk 0.428  fetch 0.389  wait 0.428  python 0.113  marks {'call': 0.0, 'enter': 0.0056, 'started': 0.0073, 'warmed': 0.0073, 'waited': 0.4426, 'return': 0.528, 'end': 0.5461}
+r2 no-gc          open 0.776  walk 0.594  fetch 0.546  wait 0.591  python 0.180  marks {'call': 0.0, 'enter': 0.004, 'started': 0.0056, 'warmed': 0.0093, 'waited': 0.6079, 'return': 0.7206, 'end': 0.7758}
+r3 full           open 0.540  walk 0.436  fetch 0.398  wait 0.433  python 0.102  marks {'call': 0.0, 'enter': 0.0044, 'started': 0.0063, 'warmed': 0.01, 'waited': 0.4492, 'return': 0.5241, 'end': 0.5403}
+r3 no-warm        open 0.748  walk 0.638  fetch 0.599  wait 0.638  python 0.105  marks {'call': 0.0, 'enter': 0.0039, 'started': 0.0056, 'warmed': 0.0056, 'waited': 0.6508, 'return': 0.7309, 'end': 0.7481}
+r3 no-gc          open 0.734  walk 0.600  fetch 0.561  wait 0.597  python 0.132  marks {'call': 0.0, 'enter': 0.0043, 'started': 0.006, 'warmed': 0.0098, 'waited': 0.6145, 'return': 0.6995, 'end': 0.7344}
+r4 full           open 0.586  walk 0.474  fetch 0.368  wait 0.471  python 0.107  marks {'call': 0.0, 'enter': 0.0038, 'started': 0.0053, 'warmed': 0.0089, 'waited': 0.4892, 'return': 0.5681, 'end': 0.586}
+r4 no-warm        open 0.760  walk 0.642  fetch 0.604  wait 0.642  python 0.113  marks {'call': 0.0, 'enter': 0.0039, 'started': 0.0052, 'warmed': 0.0052, 'waited': 0.655, 'return': 0.7402, 'end': 0.7595}
+r4 no-gc          open 0.582  walk 0.454  fetch 0.414  wait 0.451  python 0.126  marks {'call': 0.0, 'enter': 0.0039, 'started': 0.0055, 'warmed': 0.0093, 'waited': 0.4673, 'return': 0.5476, 'end': 0.5818}
+r5 full           open 0.657  walk 0.547  fetch 0.508  wait 0.543  python 0.110  marks {'call': 0.0, 'enter': 0.0042, 'started': 0.0064, 'warmed': 0.0104, 'waited': 0.56, 'return': 0.6394, 'end': 0.6569}
+r5 no-warm        open 0.588  walk 0.479  fetch 0.438  wait 0.480  python 0.103  marks {'call': 0.0, 'enter': 0.004, 'started': 0.0056, 'warmed': 0.0056, 'waited': 0.4913, 'return': 0.5689, 'end': 0.588}
+r5 no-gc          open 0.709  walk 0.558  fetch 0.516  wait 0.553  python 0.148  marks {'call': 0.0, 'enter': 0.0041, 'started': 0.0055, 'warmed': 0.0108, 'waited': 0.5746, 'return': 0.673, 'end': 0.7089}
+SUMMARY full           n=6 median 0.605 min 0.540 max 0.762 walk 0.494 fetch 0.456 python 0.106
+SUMMARY no-warm        n=6 median 0.616 min 0.533 max 0.760 walk 0.508 fetch 0.466 python 0.106
+SUMMARY no-gc          n=6 median 0.717 min 0.582 max 0.776 walk 0.576 fetch 0.531 python 0.131

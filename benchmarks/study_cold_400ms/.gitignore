@@ -1,0 +1,3 @@
+# Pickled DataTree fingerprints from the equality checks (binary, up to 7 MB
+# each, about 490 MB in all). The *.pkl.diff text results are committed.
+*.pkl

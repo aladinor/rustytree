@@ -67,6 +67,10 @@ pub(crate) struct VarMeta {
     /// for variables that match the eager-fetch predicate. `None` means
     /// the Python side will build a lazy `RustyBackendArray` instead.
     pub eager: Option<EagerElements>,
+    /// PROTOTYPE: the per-variable signature the Python decode plans key on
+    /// (dtype, dims, attrs, codec setup), built in the walk off the GIL.
+    /// `None` unless `RT_PROTO` is set.
+    pub sig: Option<String>,
 }
 
 /// Metadata snapshot for a single group.

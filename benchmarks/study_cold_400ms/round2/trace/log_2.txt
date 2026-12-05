@@ -1,0 +1,149 @@
+[rustytree mark] call: 25924.445767
+[fetch 0.0007] get_object snapshots/R67PSH86RHZASQQKMY9G
+2026-12-05T21:20:06.640611Z TRACE hyper_util::client::legacy::pool: checkout waiting for idle connection: ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.640633Z TRACE hyper_util::client::legacy::pool: checkout waiting for idle connection: ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.640643Z TRACE hyper_util::client::legacy::connect::http: Http::connect; scheme=Some("https"), host=Some("nexrad-arco.s3.us-east-1.amazonaws.com"), port=None
+2026-12-05T21:20:06.640647Z TRACE hyper_util::client::legacy::pool: checkout waiting for idle connection: ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.640653Z TRACE hyper_util::client::legacy::connect::http: Http::connect; scheme=Some("https"), host=Some("nexrad-arco.s3.us-east-1.amazonaws.com"), port=None
+2026-12-05T21:20:06.640660Z TRACE hyper_util::client::legacy::pool: checkout waiting for idle connection: ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.640668Z TRACE hyper_util::client::legacy::connect::http: Http::connect; scheme=Some("https"), host=Some("nexrad-arco.s3.us-east-1.amazonaws.com"), port=None
+2026-12-05T21:20:06.640677Z TRACE hyper_util::client::legacy::connect::http: Http::connect; scheme=Some("https"), host=Some("nexrad-arco.s3.us-east-1.amazonaws.com"), port=None
+2026-12-05T21:20:06.640767Z TRACE hyper_util::client::legacy::pool: checkout waiting for idle connection: ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.640792Z TRACE hyper_util::client::legacy::connect::http: Http::connect; scheme=Some("https"), host=Some("nexrad-arco.s3.us-east-1.amazonaws.com"), port=None
+2026-12-05T21:20:06.640979Z TRACE hyper_util::client::legacy::pool: checkout waiting for idle connection: ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.640986Z TRACE hyper_util::client::legacy::pool: checkout waiting for idle connection: ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.640990Z TRACE hyper_util::client::legacy::connect::http: Http::connect; scheme=Some("https"), host=Some("nexrad-arco.s3.us-east-1.amazonaws.com"), port=None
+2026-12-05T21:20:06.640995Z TRACE hyper_util::client::legacy::connect::http: Http::connect; scheme=Some("https"), host=Some("nexrad-arco.s3.us-east-1.amazonaws.com"), port=None
+2026-12-05T21:20:06.641087Z TRACE hyper_util::client::legacy::pool: checkout waiting for idle connection: ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.641112Z TRACE hyper_util::client::legacy::connect::http: Http::connect; scheme=Some("https"), host=Some("nexrad-arco.s3.us-east-1.amazonaws.com"), port=None
+2026-12-05T21:20:06.642139Z DEBUG hyper_util::client::legacy::connect::http: connecting to 16.15.165.217:443
+2026-12-05T21:20:06.642190Z DEBUG hyper_util::client::legacy::connect::http: connecting to 16.15.165.217:443
+2026-12-05T21:20:06.642203Z DEBUG hyper_util::client::legacy::connect::http: connecting to 16.15.165.217:443
+2026-12-05T21:20:06.642241Z DEBUG hyper_util::client::legacy::connect::http: connecting to 16.15.165.217:443
+2026-12-05T21:20:06.643407Z DEBUG hyper_util::client::legacy::connect::http: connecting to 16.15.165.217:443
+2026-12-05T21:20:06.643443Z DEBUG hyper_util::client::legacy::connect::http: connecting to 16.15.165.217:443
+2026-12-05T21:20:06.643482Z DEBUG hyper_util::client::legacy::connect::http: connecting to 16.15.165.217:443
+2026-12-05T21:20:06.643526Z DEBUG hyper_util::client::legacy::connect::http: connecting to 16.15.165.217:443
+[rustytree timing] tls warm-up (background): 0.039s
+2026-12-05T21:20:06.679633Z DEBUG hyper_util::client::legacy::connect::http: connected to 16.15.165.217:443
+2026-12-05T21:20:06.682464Z DEBUG hyper_util::client::legacy::connect::http: connected to 16.15.165.217:443
+2026-12-05T21:20:06.682511Z DEBUG hyper_util::client::legacy::connect::http: connected to 16.15.165.217:443
+2026-12-05T21:20:06.682563Z DEBUG hyper_util::client::legacy::connect::http: connected to 16.15.165.217:443
+2026-12-05T21:20:06.683201Z DEBUG hyper_util::client::legacy::connect::http: connected to 16.15.165.217:443
+2026-12-05T21:20:06.685260Z DEBUG hyper_util::client::legacy::connect::http: connected to 16.15.165.217:443
+2026-12-05T21:20:06.685412Z DEBUG hyper_util::client::legacy::connect::http: connected to 16.15.165.217:443
+2026-12-05T21:20:06.685461Z DEBUG hyper_util::client::legacy::connect::http: connected to 16.15.165.217:443
+2026-12-05T21:20:06.721010Z TRACE hyper_util::client::legacy::client: http1 handshake complete, spawning background dispatcher task
+2026-12-05T21:20:06.721028Z TRACE hyper_util::client::legacy::client: waiting for connection to be ready
+2026-12-05T21:20:06.721046Z TRACE hyper_util::client::legacy::client: connection is ready
+2026-12-05T21:20:06.721052Z TRACE hyper_util::client::legacy::pool: checkout dropped for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.722201Z TRACE hyper_util::client::legacy::client: http1 handshake complete, spawning background dispatcher task
+2026-12-05T21:20:06.722245Z TRACE hyper_util::client::legacy::client: waiting for connection to be ready
+2026-12-05T21:20:06.722268Z TRACE hyper_util::client::legacy::client: connection is ready
+2026-12-05T21:20:06.722276Z TRACE hyper_util::client::legacy::pool: checkout dropped for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.722540Z TRACE hyper_util::client::legacy::client: http1 handshake complete, spawning background dispatcher task
+2026-12-05T21:20:06.722547Z TRACE hyper_util::client::legacy::client: waiting for connection to be ready
+2026-12-05T21:20:06.722549Z TRACE hyper_util::client::legacy::client: http1 handshake complete, spawning background dispatcher task
+2026-12-05T21:20:06.722555Z TRACE hyper_util::client::legacy::client: waiting for connection to be ready
+2026-12-05T21:20:06.722562Z TRACE hyper_util::client::legacy::client: connection is ready
+2026-12-05T21:20:06.722563Z TRACE hyper_util::client::legacy::client: connection is ready
+2026-12-05T21:20:06.722565Z TRACE hyper_util::client::legacy::pool: checkout dropped for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.722566Z TRACE hyper_util::client::legacy::pool: checkout dropped for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.722576Z TRACE hyper_util::client::legacy::client: http1 handshake complete, spawning background dispatcher task
+2026-12-05T21:20:06.722583Z TRACE hyper_util::client::legacy::client: waiting for connection to be ready
+2026-12-05T21:20:06.722593Z TRACE hyper_util::client::legacy::client: connection is ready
+2026-12-05T21:20:06.722596Z TRACE hyper_util::client::legacy::pool: checkout dropped for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.727868Z TRACE hyper_util::client::legacy::client: http1 handshake complete, spawning background dispatcher task
+2026-12-05T21:20:06.727880Z TRACE hyper_util::client::legacy::client: waiting for connection to be ready
+2026-12-05T21:20:06.727886Z TRACE hyper_util::client::legacy::client: connection is ready
+2026-12-05T21:20:06.727889Z TRACE hyper_util::client::legacy::pool: checkout dropped for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.731291Z TRACE hyper_util::client::legacy::client: http1 handshake complete, spawning background dispatcher task
+2026-12-05T21:20:06.731298Z TRACE hyper_util::client::legacy::client: waiting for connection to be ready
+2026-12-05T21:20:06.731306Z TRACE hyper_util::client::legacy::client: connection is ready
+2026-12-05T21:20:06.731308Z TRACE hyper_util::client::legacy::pool: checkout dropped for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.731313Z TRACE hyper_util::client::legacy::client: http1 handshake complete, spawning background dispatcher task
+2026-12-05T21:20:06.731319Z TRACE hyper_util::client::legacy::client: waiting for connection to be ready
+2026-12-05T21:20:06.731328Z TRACE hyper_util::client::legacy::client: connection is ready
+2026-12-05T21:20:06.731330Z TRACE hyper_util::client::legacy::pool: checkout dropped for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.915811Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.2815] head part start 786432 len 196608 sent 0.0008 headers 0.1648 done 0.2815
+2026-12-05T21:20:06.915828Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.919598Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.919608Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.2853] head part start 1376256 len 196608 sent 0.0007 headers 0.1691 done 0.2853
+2026-12-05T21:20:06.936276Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.936291Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.936299Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.936301Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.3020] head part start 1179648 len 196608 sent 0.0008 headers 0.1714 done 0.3020
+[fetch 0.3020] head part start 0 len 196608 sent 0.0008 headers 0.1720 done 0.3020
+2026-12-05T21:20:06.938036Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.938042Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.3037] head part start 196608 len 196608 sent 0.0008 headers 0.1727 done 0.3037
+2026-12-05T21:20:06.957757Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.957775Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.3234] head part start 393216 len 196608 sent 0.0008 headers 0.1706 done 0.3234
+2026-12-05T21:20:06.965688Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:06.965697Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.3314] head part start 983040 len 196608 sent 0.0008 headers 0.1698 done 0.3314
+2026-12-05T21:20:06.968916Z TRACE hyper_util::client::legacy::pool: take? ("https", nexrad-arco.s3.us-east-1.amazonaws.com): expiration = Some(90s)
+2026-12-05T21:20:06.968926Z DEBUG hyper_util::client::legacy::pool: reuse idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.041325Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.041344Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.4070] head part start 589824 len 196608 sent 0.0008 headers 0.2011 done 0.4070
+[fetch 0.4141] prefix ready: 5668864 decoded bytes after 1376256 compressed (4.8 ms decode+verify)
+[fetch 0.4141] tail: 8 parts of 294492 from 1572864
+2026-12-05T21:20:07.048571Z TRACE hyper_util::client::legacy::pool: take? ("https", nexrad-arco.s3.us-east-1.amazonaws.com): expiration = Some(90s)
+2026-12-05T21:20:07.048578Z DEBUG hyper_util::client::legacy::pool: reuse idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.048579Z TRACE hyper_util::client::legacy::pool: take? ("https", nexrad-arco.s3.us-east-1.amazonaws.com): expiration = Some(90s)
+2026-12-05T21:20:07.048585Z DEBUG hyper_util::client::legacy::pool: reuse idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.048587Z TRACE hyper_util::client::legacy::pool: take? ("https", nexrad-arco.s3.us-east-1.amazonaws.com): expiration = Some(90s)
+2026-12-05T21:20:07.048626Z DEBUG hyper_util::client::legacy::pool: reuse idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.048654Z TRACE hyper_util::client::legacy::pool: take? ("https", nexrad-arco.s3.us-east-1.amazonaws.com): expiration = Some(90s)
+2026-12-05T21:20:07.048660Z DEBUG hyper_util::client::legacy::pool: reuse idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.4143] walk: nodes from the prefix
+2026-12-05T21:20:07.048702Z TRACE hyper_util::client::legacy::pool: take? ("https", nexrad-arco.s3.us-east-1.amazonaws.com): expiration = Some(90s)
+2026-12-05T21:20:07.048708Z DEBUG hyper_util::client::legacy::pool: reuse idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.048710Z TRACE hyper_util::client::legacy::pool: take? ("https", nexrad-arco.s3.us-east-1.amazonaws.com): expiration = Some(90s)
+2026-12-05T21:20:07.048715Z DEBUG hyper_util::client::legacy::pool: reuse idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.048750Z TRACE hyper_util::client::legacy::pool: take? ("https", nexrad-arco.s3.us-east-1.amazonaws.com): expiration = Some(90s)
+2026-12-05T21:20:07.048762Z DEBUG hyper_util::client::legacy::pool: reuse idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.048772Z TRACE hyper_util::client::legacy::pool: checkout waiting for idle connection: ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.048797Z TRACE hyper_util::client::legacy::connect::http: Http::connect; scheme=Some("https"), host=Some("nexrad-arco.s3.us-east-1.amazonaws.com"), port=None
+2026-12-05T21:20:07.049629Z DEBUG hyper_util::client::legacy::connect::http: connecting to 16.15.165.217:443
+[rustytree timing] wait: 0.432s
+[fetch 0.4356] walk result handed to Python
+2026-12-05T21:20:07.085586Z DEBUG hyper_util::client::legacy::connect::http: connected to 16.15.165.217:443
+2026-12-05T21:20:07.089610Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.089620Z TRACE hyper_util::client::legacy::pool: put; found waiter for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.089652Z DEBUG hyper_util::client::legacy::pool: reuse idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.4553] tail part start 3045324 error at 0.4553
+2026-12-05T21:20:07.091474Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.091482Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.4572] tail part start 2750832 error at 0.4572
+2026-12-05T21:20:07.113203Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.113218Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.4789] tail part start 3634308 error at 0.4789
+2026-12-05T21:20:07.124742Z TRACE hyper_util::client::legacy::client: http1 handshake complete, spawning background dispatcher task
+2026-12-05T21:20:07.124757Z TRACE hyper_util::client::legacy::client: waiting for connection to be ready
+2026-12-05T21:20:07.124761Z TRACE hyper_util::client::legacy::client: connection is ready
+2026-12-05T21:20:07.124763Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.124767Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.133207Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.133235Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.4989] tail part start 3339816 error at 0.4989
+[rustytree mark] end: 25924.986789
+2026-12-05T21:20:07.220393Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.5861] tail part start 1867356 len 294492 sent 0.4143 headers 0.4667 done 0.5861
+2026-12-05T21:20:07.220412Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.232928Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.232948Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.5986] tail part start 2456340 len 270717 sent 0.4142 headers 0.4828 done 0.5986
+2026-12-05T21:20:07.248496Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.248515Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.6142] tail part start 1572864 len 294492 sent 0.4142 headers 0.4871 done 0.6142
+2026-12-05T21:20:07.262183Z TRACE hyper_util::client::legacy::pool: put; add idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+2026-12-05T21:20:07.262200Z DEBUG hyper_util::client::legacy::pool: pooling idle connection for ("https", nexrad-arco.s3.us-east-1.amazonaws.com)
+[fetch 0.6279] tail part start 2161848 len 294492 sent 0.4141 headers 0.4788 done 0.6279
+[rustytree timing] parallel snapshot fetch (16 requests, 2727057 bytes): 0.628s
+[fetch 0.6289] full object in: 2727057 bytes
