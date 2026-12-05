@@ -3287,9 +3287,13 @@ name = "rustytree"
 version = "0.6.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
+ "bytes",
  "chrono",
+ "flatbuffers",
  "futures",
  "icechunk",
+ "icechunk-storage",
  "numpy",
  "pyo3",
  "rmp-serde",
@@ -3304,6 +3308,7 @@ dependencies = [
  "zarrs_icechunk",
  "zarrs_object_store",
  "zarrs_storage",
+ "zstd 0.14.0",
 ]
 
 [[package]]

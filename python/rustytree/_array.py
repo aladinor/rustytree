@@ -40,7 +40,7 @@ class RustyBackendArray(BackendArray):
     into a sequence of basic reads.
     """
 
-    __slots__ = ("_handle", "shape", "dtype", "_read_dtype")
+    __slots__ = ("_handle", "shape", "dtype", "_read_dtype", "_sig")
 
     def __init__(self, handle: Any) -> None:
         self._handle = handle
