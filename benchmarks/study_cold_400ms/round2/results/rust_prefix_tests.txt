@@ -1,0 +1,12 @@
+running 4 tests
+test fast_snapshot::tests::a_non_snapshot_header_is_refused ... ok
+test fast_snapshot::tests::a_corrupt_frame_is_refused ... ok
+groups 3: nodes complete after 1511 of 1511 compressed bytes
+groups 40: nodes complete after 22756 of 22756 compressed bytes
+groups 120: nodes complete after 124705 of 173591 compressed bytes
+test fast_snapshot::tests::prefix_nodes_equal_full_nodes_at_every_cut ... ok
+real snapshot: 2494 nodes complete after Some(1294336) of 2727351 compressed bytes
+test fast_snapshot::tests::real_snapshot_file ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 130 filtered out; finished in 0.87s
+

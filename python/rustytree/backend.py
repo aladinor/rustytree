@@ -24,8 +24,11 @@ by:
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import re
+import sys
+import warnings
 from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
 from typing import Any
@@ -48,6 +51,9 @@ from xarray.core.variable import Variable
 
 from rustytree._array import RustyBackendArray, cast_to_read_dtype
 from rustytree._index import attach_lazy_indexes, lazy_indexed_coordinates
+from rustytree import _fastopen as _fo
+from rustytree._index import LazyIndex, _lazy_index_variable
+from xarray.core.variable import calculate_dimensions
 
 ROOT = "/"
 
@@ -522,7 +528,14 @@ def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
     ):
         return datatree_from_dict_with_io_cleanup(groups)
     try:
-        nodes = {path: DataTree(dataset=ds) for path, ds in groups.items()}
+        if "direct" in _fo.FLAGS:
+            nodes = {}
+            for path, ds in groups.items():
+                node = DataTree()
+                node._set_node_data(ds)
+                nodes[path] = node
+        else:
+            nodes = {path: DataTree(dataset=ds) for path, ds in groups.items()}
         children: dict[str, dict[str, DataTree]] = {}
         for path in groups:
             if path != ROOT:
@@ -552,6 +565,33 @@ def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
     return nodes[ROOT]
 
 
+class _IndexedBackendTree(DataTree):
+    """STUDY PROTOTYPE: the root of a tree whose dimension coordinates all
+    carry an index already. `xr.open_datatree` maps its default-index step
+    over the backend tree, which rebuilds every node to add nothing; this root
+    answers that one call with itself and is a plain `DataTree` from then on."""
+
+    __slots__ = ()
+
+    def map_over_datasets(self, func: Any, *args: Any, kwargs: Any = None) -> Any:
+        self.__class__ = DataTree
+        from xarray.backends import api as _api
+
+        if func is getattr(_api, "_maybe_create_default_indexes", None) and not args and not kwargs:
+            # The pass is not quite a no-op: it copies every node, and a copy
+            # re-creates each indexed coordinate from its index. A LazyIndex
+            # loaded during the build (the attach's alignment check compares a
+            # child's index with its ancestor's, which reads both) then hands
+            # back the real PandasIndex's plain IndexVariable. Do the same here.
+            for node in self.subtree:
+                own = node._node_coord_variables
+                for name, index in node._node_indexes.items():
+                    if isinstance(index, LazyIndex) and index.loaded and name in own:
+                        own.update(index.create_variables({name: own[name]}))
+            return self
+        return DataTree.map_over_datasets(self, func, *args, kwargs=kwargs)
+
+
 def _close_nothing() -> None:
     """The closer of every Dataset rustytree opens: there is nothing to close.
 
@@ -560,6 +600,10 @@ def _close_nothing() -> None:
     module-level function, so that a Dataset or DataTree holding it pickles
     it by name instead of pickling the store and its array handles.
     """
+
+
+_SIG_CACHE: dict[Any, Any] = {}
+_NOFILL = object()
 
 
 class _RustyDataStore(AbstractDataStore):
@@ -580,6 +624,60 @@ class _RustyDataStore(AbstractDataStore):
         self._node = node
 
     def get_variables(self) -> dict[str, Variable]:
+        if _fo.FLAGS & {"getvars", "memo", "group"}:
+            return self._get_variables_fast()
+        return self._get_variables_orig()
+
+    def _get_variables_fast(self) -> dict[str, Variable]:
+        out: dict[str, Variable] = {}
+        cache = _SIG_CACHE
+        for var in self._node["vars"]:
+            if "data" in var:
+                return self._get_variables_orig()
+            dims = tuple(var["dims"])
+            handle = var["handle"]
+            attrs = dict(var["attrs"])
+            sig = var.get("sig")
+            if sig is None:
+                sig = (var["dtype"], dims, json.dumps(attrs, sort_keys=True), handle.codec_metadata)
+            entry = cache.get(sig)
+            if entry is None:
+                dtype = np.dtype(handle.dtype)
+                fv = attrs.get("_FillValue")
+                fill = (
+                    FillValueCoder.decode(fv, handle.dtype)
+                    if isinstance(fv, (str, bytes))
+                    else _NOFILL
+                )
+                entry = cache[sig] = (
+                    dtype,
+                    np.dtype(handle.read_dtype),
+                    fill,
+                    _codec_encoding(handle.codec_metadata),
+                    sys.intern(str(len(cache))),
+                )
+            dtype, read_dtype, fill, codecs, sig_id = entry
+            if fill is not _NOFILL:
+                attrs["_FillValue"] = fill
+            chunks = tuple(handle.chunks)
+            encoding: dict[str, Any] = {
+                "chunks": chunks,
+                "preferred_chunks": dict(zip(dims, chunks)),
+            }
+            if dtype.kind == "T":
+                encoding["dtype"] = dtype
+            if codecs is not None:
+                encoding.update(codecs)
+            backend = RustyBackendArray.__new__(RustyBackendArray)
+            backend._handle = handle
+            backend.shape = tuple(var["shape"])
+            backend.dtype = dtype
+            backend._read_dtype = read_dtype
+            backend._sig = sig_id
+            out[var["name"]] = Variable(dims, _fo.lazy(backend), attrs, encoding, fastpath=True)
+        return out
+
+    def _get_variables_orig(self) -> dict[str, Variable]:
         out: dict[str, Variable] = {}
         for var in self._node["vars"]:
             dims = tuple(var["dims"])
@@ -684,10 +782,21 @@ def _node_to_dataset(
     # `Dataset.assign_coords`, a copy and a merge of the whole Dataset, per
     # group. Keep these lines in step with that method:
     # `test_lazy_group_matches_the_store_entrypoint` compares the two.
-    variables, attrs = store.load()
+    if "direct" in _fo.FLAGS:
+        variables, attrs = store.get_variables(), store.get_attrs()
+    else:
+        variables, attrs = store.load()
     encoding = store.get_encoding()
     with _metadata_only_datetime_dtype():
-        variables, attrs, coord_names = decode_cf_variables(variables, attrs, **decode_kwargs)
+        if "group" in _fo.FLAGS:
+            variables, attrs, coord_names = _fo.decode_group(variables, attrs, decode_kwargs)
+        elif "memo" in _fo.FLAGS:
+            with _fo.patched_decode():
+                variables, attrs, coord_names = decode_cf_variables(
+                    variables, attrs, **decode_kwargs
+                )
+        else:
+            variables, attrs, coord_names = decode_cf_variables(variables, attrs, **decode_kwargs)
     data_vars: dict[Any, Variable] = {}
     coord_vars: dict[Any, Variable] = {}
     for name, var in variables.items():
@@ -695,10 +804,138 @@ def _node_to_dataset(
             coord_vars[name] = var
         else:
             data_vars[name] = var
-    ds = Dataset(data_vars, coords=lazy_indexed_coordinates(coord_vars), attrs=attrs)
+    if "direct" in _fo.FLAGS:
+        indexes: dict[Any, Any] = {}
+        for name, var in coord_vars.items():
+            if var.dims == (name,):
+                coord_vars[name] = _lazy_index_variable(var)
+                indexes[name] = LazyIndex(coord_vars[name], name)
+        all_vars = data_vars | coord_vars
+        return Dataset._construct_direct(
+            all_vars,
+            set(coord_vars),
+            calculate_dimensions(all_vars),
+            attrs,
+            indexes,
+            encoding,
+            store.close,
+        )
+    if "pub2" in _fo.FLAGS:
+        # PROTOTYPE (round 2, public API only): every variable as a coordinate
+        # (`Coordinates` with the lazy indexes given, so no default index is
+        # built and nothing is merged or aligned), then the data variables
+        # demoted with `reset_coords`. Same variable order as the merge of
+        # `Dataset(data_vars, coords=...)`: data variables first.
+        ds = (
+            lazy_indexed_coordinates(data_vars | coord_vars)
+            .to_dataset()
+            .reset_coords(list(data_vars))
+        )
+        if attrs:
+            ds.attrs = attrs
+    else:
+        ds = Dataset(data_vars, coords=lazy_indexed_coordinates(coord_vars), attrs=attrs)
     ds.set_close(store.close)
     ds.encoding = encoding
     return ds
+
+
+class _WarmHandle:
+    """PROTOTYPE: the attributes the open path reads from a
+    `ZarrsArrayHandle`, for the warm-up tree. Never read from."""
+
+    __slots__ = ("dtype", "read_dtype", "shape", "chunks", "codec_metadata")
+
+    def __init__(self, dtype: str, shape: tuple[int, ...], codec_metadata: str) -> None:
+        self.dtype = dtype
+        self.read_dtype = dtype
+        self.shape = shape
+        self.chunks = shape
+        self.codec_metadata = codec_metadata
+
+
+#: A codec setup as `ZarrsArrayHandle.codec_metadata` spells it (bytes + zstd).
+_WARM_CODECS = (
+    '{"zarr_format":3,"node_type":"array","shape":[0],"data_type":"%s",'
+    '"chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1]}},'
+    '"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},'
+    '"fill_value":%s,"codecs":[{"name":"bytes","configuration":{"endian":"little"}},'
+    '{"name":"zstd","configuration":{"level":0,"checksum":false}}]}'
+)
+#: Signatures of the warm-up variables: start with a NUL, which no signature
+#: built by the walk does (those start with the dtype), so the plan caches
+#: never mix the two.
+_WARM_SIG = "\0rustytree-warm-up\0"
+
+
+def _warm_nodes() -> dict[str, dict]:
+    def var(name: str, dims: tuple, dtype: str, shape: tuple, attrs: dict, fill: str) -> dict:
+        return {
+            "name": name,
+            "dims": list(dims),
+            "dtype": dtype,
+            "shape": list(shape),
+            "attrs": attrs,
+            "sig": f"{_WARM_SIG}{name}",
+            "handle": _WarmHandle(dtype, shape, _WARM_CODECS % (dtype, fill)),
+        }
+
+    def group(path: str) -> dict:
+        return {
+            "path": path,
+            "attrs": {"title": "warm-up"},
+            "vars": [
+                var(
+                    "t",
+                    ("t",),
+                    "int64",
+                    (3,),
+                    {"units": "seconds since 2000-01-01", "standard_name": "time"},
+                    "0",
+                ),
+                var("r", ("r",), "float32", (4,), {"units": "m"}, "0.0"),
+                var("lat", (), "float64", (), {"standard_name": "latitude"}, "0.0"),
+                var(
+                    "v",
+                    ("t", "r"),
+                    "int16",
+                    (3, 4),
+                    {
+                        "_FillValue": -1,
+                        "scale_factor": 0.5,
+                        "add_offset": 1.0,
+                        "coordinates": "lat",
+                    },
+                    "0",
+                ),
+            ],
+        }
+
+    return {"/": {"path": "/", "attrs": {}, "vars": []}, "/a": group("/a"), "/b": group("/b")}
+
+
+def _warm_up(**options: Any) -> None:
+    """PROTOTYPE (`RT_PROTO=warm`): run the Python side of an open once, on a
+    small synthetic tree, while the walk's snapshot fetch is in flight, so a
+    new process pays its first-use costs (imports inside xarray, pandas and
+    zarr, codec registry, type caches) then instead of after the fetch. The
+    result is discarded. The decode plans it records are keyed by signatures
+    no real variable has; `_codec_encoding` and the time-dtype cache are pure
+    functions of their keys. Any error is swallowed: the real open reports its
+    own."""
+    lazy_indexes = options.pop("lazy_indexes")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            groups = {
+                path: _node_to_dataset(node, lazy_indexes=lazy_indexes, **options)
+                for path, node in _warm_nodes().items()
+            }
+            tree = _datatree_from_groups(groups)
+            for node in tree.subtree:
+                node.dataset  # noqa: B018 (builds the node's view)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class RustytreeBackendEntrypoint(BackendEntrypoint):
@@ -735,7 +972,24 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         "lazy_indexes",
     )
 
-    def open_datatree(
+    def open_datatree(self, filename_or_obj: Any, **kwargs: Any) -> DataTree:
+        # PROTOTYPE (`RT_PROTO=gc`): pause the cyclic garbage collector for
+        # the open. The tree's objects are all allocated here and live on, so
+        # the collector's passes over them find nothing; on a first open they
+        # cost 25 to 35 ms. Restored in `finally`; left alone when the caller
+        # already disabled it.
+        _fo.mark("enter")
+        paused = "gc" in _fo.FLAGS and gc.isenabled()
+        if paused:
+            gc.disable()
+        try:
+            return self._open_datatree_impl(filename_or_obj, **kwargs)
+        finally:
+            if paused:
+                gc.enable()
+            _fo.mark("return")
+
+    def _open_datatree_impl(
         self,
         filename_or_obj: Any,
         *,
@@ -786,19 +1040,40 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # exclusive (see `_validate_group_filter`).
         group = _normalize_literal_group(group)
 
-        tree = _rust_open_or_explain(
-            _rust_open,
-            source,
-            **_build_rust_kwargs(
-                group=group,
-                branch=branch,
-                storage_options=storage_options_arg,
-                max_concurrency=max_concurrency,
-                glob=group_filter,
-                eager_coords=False if lazy_indexes else None,
-                drop_variables=drop_variables,
-            ),
+        rust_kwargs = _build_rust_kwargs(
+            group=group,
+            branch=branch,
+            storage_options=storage_options_arg,
+            max_concurrency=max_concurrency,
+            glob=group_filter,
+            eager_coords=False if lazy_indexes else None,
+            drop_variables=drop_variables,
         )
+        if "async" in _fo.FLAGS and isinstance(source, bytes):
+            # PROTOTYPE (`RT_PROTO=async`): start the walk (and its snapshot
+            # fetch) on the Rust runtime, do the Python work that needs no
+            # metadata while it runs, then wait for it with the GIL released.
+            from rustytree._rustytree import start_open_datatree
+
+            rust_kwargs.pop("branch", None)
+            pending = start_open_datatree(source, **rust_kwargs)
+            _fo.mark("started")
+            if "warm" in _fo.FLAGS:
+                _warm_up(
+                    mask_and_scale=mask_and_scale,
+                    decode_times=decode_times,
+                    concat_characters=concat_characters,
+                    decode_coords=decode_coords,
+                    drop_variables=drop_variables,
+                    use_cftime=use_cftime,
+                    decode_timedelta=decode_timedelta,
+                    lazy_indexes=lazy_indexes,
+                )
+            _fo.mark("warmed")
+            tree = _rust_open_or_explain(lambda _source, **_: pending.wait(), source)
+            _fo.mark("waited")
+        else:
+            tree = _rust_open_or_explain(_rust_open, source, **rust_kwargs)
 
         if group_filter is not None:
             tree = _filter_by_glob(tree, group_filter)
@@ -873,7 +1148,23 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             groups[ROOT] = merge([groups[ROOT], *ancestor_dses], compat="override")
             if lazy_indexes:
                 groups[ROOT] = attach_lazy_indexes(groups[ROOT])
-        return _datatree_from_groups(groups)
+        # Checked before the tree is built: building it removes from a child the
+        # indexed coordinates it shares with an ancestor, and with the private
+        # constructors a node shares its Dataset's dicts.
+        all_indexed = (
+            "skipidx" in _fo.FLAGS
+            and lazy_indexes
+            and all(
+                name in ds._indexes
+                for ds in groups.values()
+                for name in ds._coord_names
+                if ds._variables[name].dims == (name,)
+            )
+        )
+        tree = _datatree_from_groups(groups)
+        if all_indexed:
+            tree.__class__ = _IndexedBackendTree
+        return tree
 
     def open_dataset(
         self,

@@ -58,6 +58,9 @@ use crate::error::{Result, RustytreeError};
 pub(crate) struct IcechunkBundle {
     pub session: Arc<RwLock<Session>>,
     pub store: AsyncReadableListableStorage,
+    /// PROTOTYPE: the snapshot-fetch wrapper's shared state, when the
+    /// session reads its snapshot through it (`RT_PROTO=fetch`).
+    pub fast: Option<Arc<crate::fast_snapshot::Shared>>,
 }
 
 /// Wrap an icechunk `Session` so both the snapshot fast-path and the
@@ -68,6 +71,7 @@ fn bundle(session: Session) -> IcechunkBundle {
     IcechunkBundle {
         session,
         store: Arc::new(store),
+        fast: None,
     }
 }
 
@@ -141,6 +145,17 @@ pub(crate) fn bundle_from_session_bytes(bytes: &[u8]) -> Result<IcechunkBundle> 
     // `#[from] SessionError` arm. The `IcechunkSession` variant maps to
     // Python's `ValueError` so callers see "you handed us bad bytes"
     // rather than "internal RuntimeError".
+    // PROTOTYPE: with `RT_PROTO=fetch` the asset manager reads its snapshot
+    // with parallel range requests (`crate::fast_snapshot`). The cache key
+    // stays the caller's bytes.
+    if crate::fast_snapshot::enabled()
+        && let Some((wrapped, token)) = crate::fast_snapshot::wrap_session_bytes(bytes)
+    {
+        let session = Session::from_bytes(&wrapped)?;
+        let mut bundle = bundle(session);
+        bundle.fast = crate::fast_snapshot::claim(token);
+        return Ok(bundle);
+    }
     let session = Session::from_bytes(bytes)?;
     Ok(bundle(session))
 }

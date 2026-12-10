@@ -1,0 +1,15 @@
+import warnings, time; warnings.filterwarnings("ignore")
+import icechunk, xarray as xr
+t=time.perf_counter()
+repo = icechunk.Repository.open(icechunk.s3_storage(bucket="nexrad-arco", prefix="KLOT", region="us-east-1", anonymous=True))
+print("repo", time.perf_counter()-t, flush=True)
+t=time.perf_counter()
+s = repo.readonly_session(branch="main")
+print("sess", time.perf_counter()-t, flush=True)
+store = s.store
+t=time.perf_counter()
+xr.open_datatree(store, engine="rustytree", lazy_indexes=True)
+print("open1", time.perf_counter()-t, flush=True)
+t=time.perf_counter()
+xr.open_datatree(store, engine="rustytree", lazy_indexes=True)
+print("open2", time.perf_counter()-t, flush=True)

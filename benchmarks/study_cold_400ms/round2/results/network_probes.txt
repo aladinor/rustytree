@@ -1,0 +1,36 @@
+# Raw outputs copied from the terminal (2026-12-05), round 2.
+## reuse_probe.py (next 275 KB GET per keep-alive connection after a parallel burst), 3 repeats
+N=1 part=2660KB burst 0.620s; next 275KB GET per connection (ms): 62
+N=16 part=170KB burst 0.407s; next 275KB GET per connection (ms): 123 135 144 103 117 139 300 338 143 101 136 138 299 239 221 364
+N=8 part=192KB burst 0.315s; next 275KB GET per connection (ms): 167 137 126 160 145 156 180 141
+N=1 part=2660KB burst 0.880s; next 275KB GET per connection (ms): 98
+N=16 part=170KB burst 0.418s; next 275KB GET per connection (ms): 257 121 316 207 276 102 266 90 108 305 107 140 240 241 95 211
+N=8 part=192KB burst 0.394s; next 275KB GET per connection (ms): 169 179 122 137 119 133 107 130
+N=1 part=2660KB burst 0.462s; next 275KB GET per connection (ms): 84
+N=16 part=170KB burst 0.443s; next 275KB GET per connection (ms): 114 257 302 307 107 132 317 100 128 269 153 304 336 332 164 199
+N=8 part=192KB burst 0.327s; next 275KB GET per connection (ms): 112 119 145 97 100 117 134 99
+## synburst.py (plain TCP connect of N simultaneous sockets, ms)
+same 16 ms: 38 39 39 40 40 41 41 41 42 42 42 43 43 45 45 1076
+same 16 ms: 32 40 40 40 40 40 41 41 41 42 43 43 44 44 45 45
+same 16 ms: 34 34 35 35 35 35 35 36 37 37 37 39 39 39 39 39
+spread 16 ms: 33 36 37 37 39 39 39 39 39 39 39 40 40 41 41 41
+spread 16 ms: 36 39 39 39 39 39 39 39 39 39 39 40 40 41 41 42
+spread 16 ms: 38 39 40 40 40 40 40 40 40 40 40 40 41 42 43 43
+same 8 ms: 32 38 38 38 39 39 41 42
+same 8 ms: 36 39 40 41 41 41 42 43
+same 8 ms: 36 40 41 43 43 44 44 1056
+spread 8 ms: 37 38 38 38 40 40 41 42
+spread 8 ms: 34 36 37 39 39 40 40 41
+spread 8 ms: 35 36 37 39 39 40 40 42
+same 4 ms: 35 39 42 1090
+same 4 ms: 36 36 36 39
+## bandwidth (parallel full GETs of the 2.73 MB snapshot with curl)
+1 x 2.73MB in .676 s -> 32.3 Mbit/s
+4 x 2.73MB in 1.006 s -> 86.8 Mbit/s
+8 x 2.73MB in 2.682 s -> 65.1 Mbit/s
+## hyper_util trace, prefix variant, 8 connections (conntl.py; ms after first Http::connect)
+without tlswarm: connected median 77.3 / 77.8, TLS (http1 handshake) median 135.5 / 143.7
+with tlswarm:    connected median 45.8 / 42.6, TLS (http1 handshake) median 90.8 / 81.9
+## strace (round-1 config): 38 ms of CPU on the tokio worker between TCP_NODELAY of the first
+## connection and its ClientHello writev, no syscalls in between except aws-lc's RNG setup
+## (/dev/sysgenid stat, MADV_WIPEONFORK); the other 15 connections' completions were polled after it.

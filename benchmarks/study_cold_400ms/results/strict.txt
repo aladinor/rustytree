@@ -1,0 +1,55 @@
+r0 main           open 1.034  walk 0.597  fetch None  wait nan  python 0.432  read 0.203  marks {'call': 0.0, 'enter': 0.0041, 'return': 0.8906, 'end': 1.0336}
+r0 fetch-only     open 1.003  walk 0.556  fetch 0.513  wait nan  python 0.442  read 0.454  marks {'call': 0.0, 'enter': 0.0039, 'return': 0.8602, 'end': 1.0035}
+r0 study-proto    open 0.802  walk 0.617  fetch None  wait nan  python 0.180  read 0.152  marks {'call': 0.0, 'enter': 0.0038, 'return': 0.7889, 'end': 0.8021}
+r0 proto-public   open 0.701  walk 0.540  fetch 0.502  wait 0.537  python 0.159  read 0.259  marks {'call': 0.0, 'enter': 0.0043, 'started': 0.0058, 'warmed': 0.0099, 'waited': 0.5527, 'return': 0.6848, 'end': 0.7015}
+r0 proto-private  open 0.604  walk 0.491  fetch 0.442  wait 0.488  python 0.111  read 0.232  marks {'call': 0.0, 'enter': 0.0037, 'started': 0.0056, 'warmed': 0.0092, 'waited': 0.5029, 'return': 0.5863, 'end': 0.6044}
+r1 main           open 1.327  walk 0.895  fetch None  wait nan  python 0.428  read 0.191  marks {'call': 0.0, 'enter': 0.0038, 'return': 1.1864, 'end': 1.327}
+r1 fetch-only     open 1.182  walk 0.617  fetch 0.562  wait nan  python 0.560  read 0.440  marks {'call': 0.0, 'enter': 0.0073, 'return': 0.9883, 'end': 1.1822}
+r1 study-proto    open 0.845  walk 0.588  fetch None  wait nan  python 0.252  read 0.150  marks {'call': 0.0, 'enter': 0.0048, 'return': 0.8231, 'end': 0.8447}
+r1 proto-public   open 0.780  walk 0.599  fetch 0.558  wait 0.595  python 0.180  read 0.259  marks {'call': 0.0, 'enter': 0.0039, 'started': 0.0053, 'warmed': 0.0094, 'waited': 0.6128, 'return': 0.7576, 'end': 0.7803}
+r1 proto-private  open 0.597  walk 0.492  fetch 0.45  wait 0.489  python 0.103  read 0.225  marks {'call': 0.0, 'enter': 0.004, 'started': 0.0054, 'warmed': 0.0088, 'waited': 0.5037, 'return': 0.5809, 'end': 0.5972}
+r2 main           open 1.461  walk 0.981  fetch None  wait nan  python 0.473  read 0.182  marks {'call': 0.0, 'enter': 0.0041, 'return': 1.3059, 'end': 1.4606}
+r2 fetch-only     open 0.967  walk 0.525  fetch 0.486  wait nan  python 0.437  read 0.233  marks {'call': 0.0, 'enter': 0.0039, 'return': 0.827, 'end': 0.9665}
+r2 study-proto    open 0.805  walk 0.605  fetch None  wait nan  python 0.195  read 0.142  marks {'call': 0.0, 'enter': 0.004, 'return': 0.7921, 'end': 0.8046}
+r2 proto-public   open 0.603  walk 0.445  fetch 0.405  wait 0.441  python 0.157  read 0.283  marks {'call': 0.0, 'enter': 0.004, 'started': 0.0055, 'warmed': 0.0098, 'waited': 0.4574, 'return': 0.587, 'end': 0.6033}
+r2 proto-private  open 0.523  walk 0.418  fetch 0.38  wait 0.415  python 0.103  read 0.204  marks {'call': 0.0, 'enter': 0.0041, 'started': 0.0058, 'warmed': 0.0092, 'waited': 0.4307, 'return': 0.5063, 'end': 0.5226}
+r3 main           open 1.393  walk 0.964  fetch None  wait nan  python 0.425  read 0.175  marks {'call': 0.0, 'enter': 0.0038, 'return': 1.2507, 'end': 1.3933}
+r3 fetch-only     open 0.942  walk 0.531  fetch 0.496  wait nan  python 0.406  read 0.175  marks {'call': 0.0, 'enter': 0.004, 'return': 0.8099, 'end': 0.9416}
+r3 study-proto    open 1.230  walk 1.044  fetch None  wait nan  python 0.182  read 0.204  marks {'call': 0.0, 'enter': 0.0038, 'return': 1.2173, 'end': 1.2298}
+r3 proto-public   open 0.799  walk 0.642  fetch 0.602  wait 0.639  python 0.155  read 0.465  marks {'call': 0.0, 'enter': 0.0038, 'started': 0.0054, 'warmed': 0.0095, 'waited': 0.654, 'return': 0.7833, 'end': 0.7994}
+r3 proto-private  open 0.623  walk 0.519  fetch 0.48  wait 0.516  python 0.102  read 0.191  marks {'call': 0.0, 'enter': 0.0037, 'started': 0.0053, 'warmed': 0.0091, 'waited': 0.5308, 'return': 0.6063, 'end': 0.6233}
+r4 main           open 1.870  walk 1.443  fetch None  wait nan  python 0.423  read 0.234  marks {'call': 0.0, 'enter': 0.004, 'return': 1.7308, 'end': 1.8701}
+r4 fetch-only     open 0.899  walk 0.481  fetch 0.443  wait nan  python 0.413  read 0.455  marks {'call': 0.0, 'enter': 0.0041, 'return': 0.7611, 'end': 0.8987}
+r4 study-proto    open 1.334  walk 1.138  fetch None  wait nan  python 0.191  read 0.214  marks {'call': 0.0, 'enter': 0.004, 'return': 1.3211, 'end': 1.3343}
+r4 proto-public   open 0.685  walk 0.527  fetch 0.488  wait 0.524  python 0.156  read 0.238  marks {'call': 0.0, 'enter': 0.0038, 'started': 0.0054, 'warmed': 0.0094, 'waited': 0.5393, 'return': 0.6685, 'end': 0.6846}
+r4 proto-private  open 0.631  walk 0.516  fetch 0.472  wait 0.511  python 0.112  read 0.197  marks {'call': 0.0, 'enter': 0.0041, 'started': 0.0056, 'warmed': 0.0106, 'waited': 0.5314, 'return': 0.6146, 'end': 0.6312}
+r5 main           open 3.777  walk 3.341  fetch None  wait nan  python 0.431  read 0.323  marks {'call': 0.0, 'enter': 0.0038, 'return': 3.6319, 'end': 3.7773}
+r5 fetch-only     open 0.999  walk 0.557  fetch 0.52  wait nan  python 0.437  read 0.439  marks {'call': 0.0, 'enter': 0.004, 'return': 0.8484, 'end': 0.9986}
+r5 study-proto    open 1.312  walk 1.122  fetch None  wait nan  python 0.185  read 0.196  marks {'call': 0.0, 'enter': 0.0045, 'return': 1.2997, 'end': 1.3121}
+r5 proto-public   open 0.785  walk 0.608  fetch 0.568  wait 0.604  python 0.176  read 0.698  marks {'call': 0.0, 'enter': 0.0038, 'started': 0.0054, 'warmed': 0.0094, 'waited': 0.6196, 'return': 0.7676, 'end': 0.785}
+r5 proto-private  open 0.497  walk 0.392  fetch 0.353  wait 0.389  python 0.103  read 0.210  marks {'call': 0.0, 'enter': 0.004, 'started': 0.0054, 'warmed': 0.0089, 'waited': 0.405, 'return': 0.4802, 'end': 0.4971}
+r6 main           open 1.083  walk 0.622  fetch None  wait nan  python 0.457  read 0.144  marks {'call': 0.0, 'enter': 0.004, 'return': 0.9394, 'end': 1.0828}
+r6 fetch-only     open 0.852  walk 0.431  fetch 0.387  wait nan  python 0.416  read 0.347  marks {'call': 0.0, 'enter': 0.0038, 'return': 0.7149, 'end': 0.8524}
+r6 study-proto    open 1.053  walk 0.873  fetch None  wait nan  python 0.176  read 0.183  marks {'call': 0.0, 'enter': 0.0039, 'return': 1.0404, 'end': 1.0535}
+r6 proto-public   open 0.743  walk 0.586  fetch 0.547  wait 0.582  python 0.156  read 0.179  marks {'call': 0.0, 'enter': 0.0038, 'started': 0.0054, 'warmed': 0.0095, 'waited': 0.5977, 'return': 0.7268, 'end': 0.7429}
+r6 proto-private  open 0.674  walk 0.571  fetch 0.532  wait 0.567  python 0.102  read 0.180  marks {'call': 0.0, 'enter': 0.0039, 'started': 0.0055, 'warmed': 0.0104, 'waited': 0.5832, 'return': 0.6583, 'end': 0.6744}
+r7 main           open 1.208  walk 0.784  fetch None  wait nan  python 0.420  read 0.164  marks {'call': 0.0, 'enter': 0.0039, 'return': 1.07, 'end': 1.2081}
+r7 fetch-only     open 1.029  walk 0.596  fetch 0.497  wait nan  python 0.428  read 0.193  marks {'call': 0.0, 'enter': 0.0038, 'return': 0.8874, 'end': 1.0289}
+r7 study-proto    open 0.731  walk 0.550  fetch None  wait nan  python 0.176  read 0.141  marks {'call': 0.0, 'enter': 0.0038, 'return': 0.7193, 'end': 0.7314}
+r7 proto-public   open 0.574  walk 0.418  fetch 0.38  wait 0.414  python 0.155  read 0.207  marks {'call': 0.0, 'enter': 0.0039, 'started': 0.0055, 'warmed': 0.0095, 'waited': 0.4298, 'return': 0.5583, 'end': 0.574}
+r7 proto-private  open 0.633  walk 0.529  fetch 0.488  wait 0.526  python 0.102  read 0.493  marks {'call': 0.0, 'enter': 0.0039, 'started': 0.0053, 'warmed': 0.0089, 'waited': 0.5413, 'return': 0.6172, 'end': 0.6334}
+r8 main           open 1.040  walk 0.557  fetch None  wait nan  python 0.479  read 0.132  marks {'call': 0.0, 'enter': 0.004, 'return': 0.8818, 'end': 1.0397}
+r8 fetch-only     open 1.069  walk 0.635  fetch 0.595  wait nan  python 0.429  read 0.269  marks {'call': 0.0, 'enter': 0.0039, 'return': 0.9273, 'end': 1.0691}
+r8 study-proto    open 0.956  walk 0.772  fetch None  wait nan  python 0.179  read 0.149  marks {'call': 0.0, 'enter': 0.0041, 'return': 0.9441, 'end': 0.956}
+r8 proto-public   open 0.732  walk 0.574  fetch 0.53  wait 0.570  python 0.157  read 0.203  marks {'call': 0.0, 'enter': 0.004, 'started': 0.0058, 'warmed': 0.0097, 'waited': 0.5872, 'return': 0.7157, 'end': 0.732}
+r8 proto-private  open 0.800  walk 0.692  fetch 0.646  wait 0.689  python 0.106  read 0.359  marks {'call': 0.0, 'enter': 0.0041, 'started': 0.0061, 'warmed': 0.0097, 'waited': 0.7054, 'return': 0.783, 'end': 0.8005}
+r9 main           open 1.182  walk 0.746  fetch None  wait nan  python 0.432  read 0.179  marks {'call': 0.0, 'enter': 0.0039, 'return': 1.0349, 'end': 1.1816}
+r9 fetch-only     open 0.903  walk 0.476  fetch 0.438  wait nan  python 0.422  read 0.267  marks {'call': 0.0, 'enter': 0.0041, 'return': 0.7666, 'end': 0.9035}
+r9 study-proto    open 1.240  walk 1.054  fetch None  wait nan  python 0.181  read 0.200  marks {'call': 0.0, 'enter': 0.004, 'return': 1.2281, 'end': 1.2401}
+r9 proto-public   open 0.733  walk 0.572  fetch 0.531  wait 0.568  python 0.160  read 0.177  marks {'call': 0.0, 'enter': 0.0039, 'started': 0.0055, 'warmed': 0.0095, 'waited': 0.584, 'return': 0.7166, 'end': 0.7332}
+r9 proto-private  open 0.580  walk 0.477  fetch 0.438  wait 0.473  python 0.102  read 0.381  marks {'call': 0.0, 'enter': 0.0042, 'started': 0.0059, 'warmed': 0.01, 'waited': 0.4895, 'return': 0.564, 'end': 0.5799}
+SUMMARY main           n=10 median 1.268 min 1.034 max 3.777 walk 0.84 fetch None python 0.431 read 0.181
+SUMMARY fetch-only     n=10 median 0.983 min 0.852 max 1.182 walk 0.544 fetch 0.496 python 0.429 read 0.308
+SUMMARY study-proto    n=10 median 1.005 min 0.731 max 1.334 walk 0.823 fetch None python 0.181 read 0.168
+SUMMARY proto-public   n=10 median 0.733 min 0.574 max 0.799 walk 0.573 fetch 0.53 python 0.157 read 0.248
+SUMMARY proto-private  n=10 median 0.614 min 0.497 max 0.800 walk 0.504 fetch 0.461 python 0.103 read 0.218

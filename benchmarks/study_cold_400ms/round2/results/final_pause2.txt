@@ -1,0 +1,39 @@
+r0 main             open 1.002 python 0.428 read 0.147 ttfb None prefix None handed None full None cached None hedges 0 e2e 1.770
+r0 new_public       open 0.534 python 0.144 read 0.264 ttfb 0.171 prefix 0.3708 handed 0.3896 full 0.5733 cached 0.5902 hedges 0 e2e 1.160
+r0 new_private      open 0.484 python 0.103 read 0.221 ttfb 0.2109 prefix 0.3612 handed 0.3806 full 0.5158 cached 0.533 hedges 0 e2e 1.190
+r1 main             open 1.008 python 0.426 read 0.170 ttfb None prefix None handed None full None cached None hedges 0 e2e 1.643
+r1 new_public       open 0.556 python 0.146 read 0.279 ttfb 0.2263 prefix 0.3908 handed 0.41 full 0.5918 cached 0.6083 hedges 0 e2e 1.365
+r1 new_private      open 0.430 python 0.108 read 0.254 ttfb 0.153 prefix 0.3032 handed 0.3218 full 0.4668 cached 0.4837 hedges 0 e2e 1.071
+r2 main             open 1.188 python 0.428 read 0.166 ttfb None prefix None handed None full None cached None hedges 0 e2e 1.816
+r2 new_public       open 0.547 python 0.144 read 0.420 ttfb 0.17 prefix 0.3834 handed 0.4029 full 0.6593 cached 0.6762 hedges 0 e2e 1.285
+r2 new_private      open 0.495 python 0.111 read 0.333 ttfb 0.1645 prefix 0.366 handed 0.385 full 0.5716 cached 0.5891 hedges 0 e2e 1.139
+r3 main             open 1.728 python 0.420 read 0.176 ttfb None prefix None handed None full None cached None hedges 0 e2e 2.752
+r3 new_public       open 0.478 python 0.144 read 0.183 ttfb 0.1593 prefix 0.3151 handed 0.3333 full 0.4563 cached 0.4741 hedges 0 e2e 1.209
+r3 new_private      open 0.502 python 0.107 read 0.274 ttfb 0.2185 prefix 0.3747 handed 0.3945 full 0.5628 cached 0.5806 hedges 0 e2e 1.131
+r4 main             open 1.040 python 0.414 read 0.127 ttfb None prefix None handed None full None cached None hedges 0 e2e 2.956
+r4 new_public       open 0.569 python 0.148 read 0.261 ttfb 0.2424 prefix 0.4001 handed 0.4206 full 0.5854 cached 0.6022 hedges 0 e2e 1.309
+r4 new_private      open 0.453 python 0.105 read 0.290 ttfb 0.1585 prefix 0.3292 handed 0.3478 full 0.5214 cached 0.5382 hedges 0 e2e 1.086
+r5 main             open 1.146 python 0.426 read 0.144 ttfb None prefix None handed None full None cached None hedges 0 e2e 1.793
+r5 new_public       open 0.485 python 0.142 read 0.276 ttfb 0.1392 prefix 0.3223 handed 0.3421 full 0.4996 cached 0.5162 hedges 0 e2e 1.148
+r5 new_private      open 0.462 python 0.110 read 0.349 ttfb 0.1684 prefix 0.3322 handed 0.3518 full 0.5351 cached 0.5518 hedges 0 e2e 1.078
+r6 main             open 1.468 python 0.405 read 0.176 ttfb None prefix None handed None full None cached None hedges 0 e2e 2.079
+r6 new_public       open 0.529 python 0.143 read 0.342 ttfb 0.1851 prefix 0.3665 handed 0.3854 full 0.6095 cached 0.6271 hedges 0 e2e 1.119
+r6 new_private      open 0.537 python 0.111 read 0.401 ttfb 0.2086 prefix 0.4026 handed 0.4256 full 0.6281 cached 0.6547 hedges 0 e2e 1.199
+r7 main             open 1.325 python 0.422 read 0.183 ttfb None prefix None handed None full None cached None hedges 0 e2e 1.990
+r7 new_public       open 0.583 python 0.145 read 0.162 ttfb 0.2345 prefix 0.4178 handed 0.4379 full 0.5938 cached 0.6107 hedges 0 e2e 1.263
+r7 new_private      open 0.449 python 0.104 read 0.452 ttfb 0.1494 prefix 0.3248 handed 0.344 full 0.5843 cached 0.6012 hedges 0 e2e 1.090
+r8 main             open 1.106 python 0.432 read 0.136 ttfb None prefix None handed None full None cached None hedges 0 e2e 1.714
+r8 new_public       open 0.541 python 0.145 read 0.295 ttfb 0.1409 prefix 0.3754 handed 0.3956 full 0.5735 cached 0.5912 hedges 0 e2e 2.636
+r8 new_private      open 0.554 python 0.103 read 0.410 ttfb 0.2058 prefix 0.4304 handed 0.45 full 0.6453 cached 0.6629 hedges 0 e2e 1.201
+r9 main             open 1.108 python 0.439 read 0.138 ttfb None prefix None handed None full None cached None hedges 0 e2e 1.755
+r9 new_public       open 0.525 python 0.148 read 0.581 ttfb 0.1601 prefix 0.3573 handed 0.3765 full 0.7227 cached 0.7394 hedges 0 e2e 1.116
+r9 new_private      open 0.499 python 0.104 read 0.269 ttfb 0.148 prefix 0.376 handed 0.3951 full 0.5349 cached 0.5516 hedges 1 e2e 1.227
+r10 main             open 1.311 python 0.416 read 0.178 ttfb None prefix None handed None full None cached None hedges 0 e2e 2.324
+r10 new_public       open 0.498 python 0.143 read 0.299 ttfb 0.1854 prefix 0.3359 handed 0.3546 full 0.5146 cached 0.5314 hedges 0 e2e 1.165
+r10 new_private      open 0.475 python 0.105 read 0.462 ttfb 0.1586 prefix 0.3511 handed 0.3707 full 0.6074 cached 0.6242 hedges 0 e2e 1.128
+r11 main             open 1.403 python 0.416 read 0.178 ttfb None prefix None handed None full None cached None hedges 0 e2e 2.081
+r11 new_public       open 0.495 python 0.143 read 0.184 ttfb 0.1476 prefix 0.333 handed 0.3516 full 0.4953 cached 0.5121 hedges 0 e2e 2.309
+r11 new_private      open 0.469 python 0.108 read 0.252 ttfb 0.1586 prefix 0.3434 handed 0.3619 full 0.5298 cached 0.5469 hedges 0 e2e 2.016
+SUMMARY main             n=12 median 1.167 min 1.002 max 1.728 python 0.424 ttfb None prefix None handed None full None cached None read 0.168 (min 0.127 max 0.183) e2e 1.903
+SUMMARY new_public       n=12 median 0.532 min 0.478 max 0.583 python 0.144 ttfb 0.171 prefix 0.369 handed 0.388 full 0.579 cached 0.597 read 0.278 (min 0.162 max 0.581) e2e 1.236
+SUMMARY new_private      n=12 median 0.480 min 0.430 max 0.554 python 0.106 ttfb 0.162 prefix 0.356 handed 0.376 full 0.549 cached 0.566 read 0.312 (min 0.221 max 0.462) e2e 1.135
