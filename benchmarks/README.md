@@ -56,6 +56,37 @@ connections already open. To make every open cold, set
 fetches the snapshot again, though the one-off process costs are still paid
 only by the first. Report every open time, and say whether the cache was on.
 
+## `open_group_plan.py`: compare opens between two builds
+
+Runs the same opens of the public `s3://nexrad-arco/KLOT` store under two (or
+more) Python interpreters, for example this checkout's build and a build of
+`main` in another virtualenv, taking turns run by run. Each run is a fresh
+interpreter that times the repository open plus one read-only session, a
+first `lazy_indexes=True` tree open (cold), a second one through a new
+session (repeat) and, with `--default`, a default open, and prints one JSON
+line; medians and ranges per interpreter come last. `--fingerprint` instead
+prints a hash of each build's tree structure (paths, variables, dims,
+dtypes, shapes, attributes, the main encoding keys, coordinate and index
+names; no values) at a pinned `--snapshot-id`, so two builds can be checked
+to give the same tree. The fingerprint also records, from the tree's own
+objects rather than copies, the class of the root, of each variable and its
+data, and of each index, and whether each `LazyIndex` is loaded.
+`--disable [LABEL=]plans` turns off, in the interpreter `LABEL` (or in all),
+the decode plans through `rustytree._decode_plan`'s private `ENABLED`
+switch, for an ablation; a build without that module runs as it is.
+The plans change only the Python decode step of each group a tree open
+replays; the network part of an open is the same with and without them.
+
+```bash
+python benchmarks/open_group_plan.py --python new=.venv/bin/python \
+    --python main=../main/.venv/bin/python --runs 8 --default --snapshot-id ID
+python benchmarks/open_group_plan.py --python new=.venv/bin/python \
+    --python main=../main/.venv/bin/python --fingerprint --default --snapshot-id ID
+python benchmarks/open_group_plan.py --python new=.venv/bin/python \
+    --python noplans=.venv/bin/python --disable noplans=plans --runs 10 \
+    --snapshot-id ID
+```
+
 ## `synthetic_tree.py`: a local store shaped like KLOT
 
 Writes a local tree with the layout of `s3://nexrad-arco/KLOT`, for timing the

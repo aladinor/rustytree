@@ -26,7 +26,9 @@ use zarrs::group::{Group, GroupCreateError, GroupMetadata};
 use zarrs::node::NodeMetadata;
 use zarrs_storage::{AsyncReadableListableStorage, AsyncReadableListableStorageTraits};
 
-use crate::array::{read_selection, zarrs_dtype_to_numpy_str, zarrs_dtype_zarr_name};
+use crate::array::{
+    codec_metadata_json, read_selection, zarrs_dtype_to_numpy_str, zarrs_dtype_zarr_name,
+};
 use crate::chunk_tasks::Decoder;
 use crate::dtype_dispatch::for_each_supported_dtype;
 use crate::error::{Result, RustytreeError};
@@ -538,7 +540,7 @@ fn build_var_meta_from_snapshot(
         .rsplit_once('/')
         .map_or_else(|| array_path.to_string(), |(_, last)| last.to_string());
 
-    let dims = array.dimension_names().as_ref().map_or_else(
+    let dims: Vec<String> = array.dimension_names().as_ref().map_or_else(
         || {
             (0..array.shape().len())
                 .map(|i| format!("dim_{i}"))
@@ -556,6 +558,7 @@ fn build_var_meta_from_snapshot(
     let dtype = zarrs_dtype_to_numpy_str(array.data_type());
     let shape = array.shape().to_vec();
     let attrs = clone_attrs(array.attributes());
+    let sig = var_signature(&array, &dtype, &dims, &attrs);
 
     Ok(VarMeta {
         name,
@@ -565,7 +568,35 @@ fn build_var_meta_from_snapshot(
         attrs,
         array: Arc::new(array),
         eager: None,
+        sig,
     })
+}
+
+/// The signature of an array: its `NumPy` dtype, dimension names and
+/// attributes as one JSON array, then a NUL, then its codec setup as
+/// [`codec_metadata_json`] spells it (JSON escapes every control character,
+/// so the NUL cannot occur in either part and the split is unambiguous).
+///
+/// It holds everything the Python side reads from an array's metadata to set
+/// up its variable and decode it, apart from the name, the shape and the
+/// chunk shape, which it reads per array: the dtypes (`dtype`, and
+/// `read_dtype`, which follows from the stored data type in the codec
+/// setup), the decoded `_FillValue` (attributes and dtype), the codec keys
+/// of `encoding` (codec setup) and everything xarray's CF decoding reads
+/// (attributes, dtype, dimension names). `None` when the codec setup cannot
+/// be described: Zarr v2 metadata, or a setup that does not serialise.
+fn var_signature(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    dtype: &str,
+    dims: &[String],
+    attrs: &BTreeMap<String, serde_json::Value>,
+) -> Option<String> {
+    let ArrayMetadata::V3(metadata) = array.metadata() else {
+        return None;
+    };
+    let codecs = codec_metadata_json(metadata).ok()?;
+    let head = serde_json::to_string(&(dtype, dims, attrs)).ok()?;
+    Some(format!("{head}\u{0}{codecs}"))
 }
 
 /// Depth-first descent that records every group path beneath `path`
@@ -665,7 +696,7 @@ async fn open_array_meta(
         .rsplit_once('/')
         .map_or_else(|| array_path.clone(), |(_, last)| last.to_string());
 
-    let dims = array.dimension_names().as_ref().map_or_else(
+    let dims: Vec<String> = array.dimension_names().as_ref().map_or_else(
         || {
             (0..array.shape().len())
                 .map(|i| format!("dim_{i}"))
@@ -685,6 +716,7 @@ async fn open_array_meta(
     let dtype = zarrs_dtype_to_numpy_str(array.data_type());
     let shape = array.shape().to_vec();
     let attrs = clone_attrs(array.attributes());
+    let sig = var_signature(&array, &dtype, &dims, &attrs);
 
     Ok(VarMeta {
         name,
@@ -694,6 +726,7 @@ async fn open_array_meta(
         attrs,
         array: Arc::new(array),
         eager: None,
+        sig,
     })
 }
 
@@ -936,7 +969,7 @@ mod tests {
 
     use super::{
         eager_phase, map_group_open_err, normalize_path, parent_of, should_eager_fetch,
-        walk_recursive, walk_via_zarrs,
+        var_signature, walk_recursive, walk_via_zarrs,
     };
     use crate::array::zarrs_dtype_to_numpy_str;
     use crate::error::RustytreeError;
@@ -991,6 +1024,7 @@ mod tests {
             attrs: BTreeMap::new(),
             array: Arc::new(array),
             eager: None,
+            sig: None,
         }
     }
 
@@ -1232,6 +1266,118 @@ mod tests {
         assert_eq!(normalize_path("/foo/bar"), "/foo/bar");
         assert_eq!(normalize_path("/foo/bar/"), "/foo/bar");
         assert_eq!(normalize_path(""), "/");
+    }
+
+    /// The `var_signature` of an array over an empty in-memory store.
+    fn signature(
+        data_type: &str,
+        shape: &[u64],
+        dims: &[&str],
+        attrs: &serde_json::Value,
+    ) -> Option<String> {
+        let store: AsyncReadableListableStorage = Arc::new(AsyncObjectStore::new(InMemory::new()));
+        let metadata = array_metadata(data_type, shape, dims);
+        let array = Array::new_with_metadata(store, "/a", metadata).expect("array builds");
+        let attrs: BTreeMap<String, serde_json::Value> =
+            serde_json::from_value(attrs.clone()).expect("an attribute map");
+        let dims: Vec<String> = dims.iter().map(|d| (*d).to_string()).collect();
+        var_signature(
+            &array,
+            &zarrs_dtype_to_numpy_str(array.data_type()),
+            &dims,
+            &attrs,
+        )
+    }
+
+    #[test]
+    fn signature_leaves_out_only_the_shape_and_chunk_shape() {
+        let units = serde_json::json!({"units": "m"});
+        let base = signature("float32", &[4, 3], &["t", "r"], &units).expect("a v3 array");
+        // The shape (and with it the chunk shape of these one-chunk arrays)
+        // is read per array, so it is not part of the signature.
+        assert_eq!(
+            signature("float32", &[9, 7], &["t", "r"], &units).as_deref(),
+            Some(base.as_str())
+        );
+        for other in [
+            signature("float64", &[4, 3], &["t", "r"], &units),
+            signature("float32", &[4, 3], &["t", "x"], &units),
+            signature(
+                "float32",
+                &[4, 3],
+                &["t", "r"],
+                &serde_json::json!({"units": "km"}),
+            ),
+            signature(
+                "float32",
+                &[4, 3],
+                &["t", "r"],
+                &serde_json::json!({"units": "m", "_FillValue": 1}),
+            ),
+            signature(
+                "float32",
+                &[4, 3],
+                &["t", "r"],
+                &serde_json::json!({"units": 1}),
+            ),
+        ] {
+            assert_ne!(other.as_deref(), Some(base.as_str()));
+        }
+        // Dimension names are JSON strings, so no name can pass for two.
+        assert_ne!(
+            signature("float32", &[4], &["t\", \"r"], &units),
+            signature("float32", &[4, 3], &["t", "r"], &units)
+        );
+    }
+
+    /// The `var_signature` of an array whose metadata is `metadata` (JSON),
+    /// with no attributes.
+    fn signature_of(metadata: &serde_json::Value) -> Option<String> {
+        let store: AsyncReadableListableStorage = Arc::new(AsyncObjectStore::new(InMemory::new()));
+        let metadata: ArrayMetadata =
+            serde_json::from_value(metadata.clone()).expect("valid array metadata");
+        let array = Array::new_with_metadata(store, "/a", metadata).expect("array builds");
+        var_signature(
+            &array,
+            &zarrs_dtype_to_numpy_str(array.data_type()),
+            &["t".to_string()],
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Zarr v3 metadata of a one-chunk `int16` array of shape `[4]`, with
+    /// the given `fill_value` and codec chain.
+    fn v3_metadata(fill_value: i64, codecs: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [4], "data_type": "int16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "chunk_key_encoding": {"name": "default"},
+            "fill_value": fill_value, "codecs": codecs, "dimension_names": ["t"],
+        })
+    }
+
+    #[test]
+    fn signature_holds_the_codecs_and_fill_value_and_is_none_for_zarr_v2() {
+        let bytes = serde_json::json!([{"name": "bytes", "configuration": {"endian": "little"}}]);
+        let zstd = serde_json::json!([
+            {"name": "bytes", "configuration": {"endian": "little"}},
+            {"name": "zstd", "configuration": {"level": 1, "checksum": false}},
+        ]);
+        let base = signature_of(&v3_metadata(0, &bytes)).expect("a v3 array");
+        // The codec chain and the Zarr `fill_value` decide the codec keys of
+        // `encoding`, so either one gives another signature.
+        let other_codecs = signature_of(&v3_metadata(0, &zstd)).expect("a v3 array");
+        let other_fill = signature_of(&v3_metadata(-1, &bytes)).expect("a v3 array");
+        assert_ne!(other_codecs, base);
+        assert_ne!(other_fill, base);
+        assert_ne!(other_codecs, other_fill);
+        // Zarr v2 metadata has no signature: its variable is set up on its
+        // own and its group is decoded by xarray.
+        let v2 = serde_json::json!({
+            "zarr_format": 2, "shape": [4], "chunks": [4], "dtype": "<i2",
+            "compressor": null, "fill_value": 0, "order": "C", "filters": null,
+        });
+        assert_eq!(signature_of(&v2), None);
     }
 
     #[test]

@@ -30,7 +30,7 @@ import os
 import warnings
 from collections.abc import Hashable, Iterable, Mapping
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import xarray
@@ -44,12 +44,13 @@ from xarray.backends.zarr import FillValueCoder
 from xarray.coders import CFDatetimeCoder, CFTimedeltaCoder
 from xarray.conventions import decode_cf_variables
 from xarray.core import indexing
-from xarray import merge
+from xarray import Coordinates, merge
 from xarray.core.dataset import Dataset
 from xarray.core.datatree import DataTree
 from xarray.core.variable import Variable
 
 from rustytree._array import RustyBackendArray, cast_to_read_dtype
+from rustytree._decode_plan import OpenPlans, record, replay
 from rustytree._index import attach_lazy_indexes, lazy_indexed_coordinates
 
 ROOT = "/"
@@ -282,6 +283,68 @@ def _time_decoding(decode_kwargs: dict[str, Any], names: Iterable[Hashable]) -> 
         "use_cftime": use_cftime,
         "decode_timedelta": decode_timedelta,
     }
+
+
+#: Decoding option values a decode plan's key holds as they are.
+_PLAIN_OPTIONS = (str, bool, type(None))
+
+
+class _NotComparable(Exception):
+    """A decoding option `_option_key` does not recognise."""
+
+
+def _option_key(value: Any) -> Hashable:
+    """``value``, one decoding option as `_time_decoding` passes it to
+    ``decode_cf_variables``, as a hashable value that is equal exactly for
+    options xarray decodes alike.
+
+    A plain value (str, bool, None) is itself. A ``CFDatetimeCoder`` is its
+    type with ``use_cftime``, ``time_unit`` and ``infer_dtype``, and a
+    ``CFTimedeltaCoder`` its type with ``time_unit``, ``decode_via_units``
+    and ``decode_via_dtype``: everything xarray reads from them; a subclass
+    is not recognised. A per-variable mapping (a `dict`, or the `_FalsyDict`
+    `_time_decoding` resolves an empty one to) is its type, which says
+    whether it is true (xarray adds time ``units`` to bounds variables only
+    for a true ``decode_times``), with its items in order; a list
+    (``drop_variables``) is a tuple. Raises `_NotComparable` for anything
+    else, or a part of these that is not a plain value.
+    """
+    if isinstance(value, _PLAIN_OPTIONS):
+        return value
+    kind = type(value)
+    if kind is CFDatetimeCoder:
+        fields: tuple[Any, ...] = (value.use_cftime, value.time_unit, value.infer_dtype)
+    elif kind is CFTimedeltaCoder:
+        fields = (value.time_unit, value.decode_via_units, value.decode_via_dtype)
+    elif kind is dict or kind is _FalsyDict:
+        items = value.items()
+        if not all(isinstance(name, str) for name, _ in items):
+            raise _NotComparable
+        return (kind, tuple((name, _option_key(item)) for name, item in items))
+    elif kind is list:
+        fields = tuple(value)
+    else:
+        raise _NotComparable
+    if not all(isinstance(field, _PLAIN_OPTIONS) for field in fields):
+        raise _NotComparable
+    return (kind, fields)
+
+
+def _plan_options_key(decode_kwargs: Mapping[str, Any]) -> Hashable | None:
+    """The decoding options of one group (``decode_kwargs``, as
+    `_time_decoding` resolved them for its variables) as part of a decode
+    plan's key (`_decode_plan.replay`), or None when one of them is not
+    recognised (`_option_key`): the group is then decoded by xarray.
+
+    The key is taken from the resolved options, so two groups share a plan
+    only if xarray is given equal options for each of their variables: a
+    per-variable mapping resolves by variable name, and the names are part
+    of the layout the key goes with.
+    """
+    try:
+        return tuple((name, _option_key(value)) for name, value in decode_kwargs.items())
+    except _NotComparable:
+        return None
 
 
 def _build_rust_kwargs(
@@ -617,11 +680,54 @@ def _close_nothing() -> None:
     """
 
 
+#: `_VarSetup.fill` of a variable whose `_FillValue` is left as it is.
+_NO_FILL = object()
+
+
+class _VarSetup(NamedTuple):
+    """What a variable's setup takes from its array's metadata, apart from the
+    shape and chunks: the same for every array with the same signature (see
+    `walk::var_signature` in the Rust core), so a tree open makes it once per
+    signature (`_RustyDataStore.get_variables`)."""
+
+    #: The dtype the variable declares.
+    dtype: np.dtype
+    #: The dtype a read materialises (`RustyBackendArray`).
+    read_dtype: np.dtype
+    #: The decoded `_FillValue`, or `_NO_FILL`.
+    fill: Any
+    #: The codec keys of ``encoding`` (`_codec_encoding`), or None.
+    codecs: dict[str, Any] | None
+
+    @classmethod
+    def of(cls, handle: Any, attrs: dict[str, Any]) -> _VarSetup:
+        """The setup of the array behind ``handle``, whose attributes are
+        ``attrs``."""
+        # Mirror xarray's zarr backend: decode a base64 str/bytes `_FillValue`
+        # (raw zarr wire form, as icechunk/virtual stores emit) to a numeric
+        # sentinel so CF masking sees one fill value, not a str `_FillValue`
+        # beside a numeric `missing_value`. Numeric fills, and list/tuple wire
+        # forms `FillValueCoder` can't decode (e.g. complex), pass through.
+        fv = attrs.get("_FillValue")
+        fill = FillValueCoder.decode(fv, handle.dtype) if isinstance(fv, (str, bytes)) else _NO_FILL
+        # The codec keys `engine="zarr"` reports (`compressors`, `filters`,
+        # `serializer`, `shards`, `fill_value`; for a sharded array also
+        # `chunks`, the inner chunk shape, while `preferred_chunks` keeps
+        # the shard shape), so `to_zarr` writes the same codecs. Left out
+        # where zarr-python cannot describe them.
+        return cls(
+            np.dtype(handle.dtype),
+            np.dtype(handle.read_dtype),
+            fill,
+            _codec_encoding(handle.codec_metadata),
+        )
+
+
 class _RustyDataStore(AbstractDataStore):
     """Adapt a Rust ``NodeData`` dict to xarray's ``AbstractDataStore`` so
     ``StoreBackendEntrypoint.open_dataset`` can build the per-group Dataset."""
 
-    __slots__ = ("_node",)
+    __slots__ = ("_node", "_plans", "layout")
 
     # xarray keeps `store.close` as each Dataset's closer (`set_close`), and
     # every DataTree node built from it, for as long as the tree lives. A
@@ -631,10 +737,18 @@ class _RustyDataStore(AbstractDataStore):
     # pickled. As a static method, `store.close` is `_close_nothing` itself.
     close = staticmethod(_close_nothing)
 
-    def __init__(self, node: dict) -> None:
+    def __init__(self, node: dict, plans: OpenPlans | None = None) -> None:
         self._node = node
+        self._plans = plans
+        #: Set by `get_variables` when ``plans`` is given: the group's layout
+        #: key for `_decode_plan.replay`, or None if a variable has no signature.
+        self.layout: tuple | None = None
 
     def get_variables(self) -> dict[str, Variable]:
+        # With `plans`, each variable's setup is made once per signature for
+        # the whole open (`_VarSetup`), and the group's layout is recorded.
+        setups = self._plans.setups if self._plans is not None else None
+        layout: list[tuple[Any, ...]] | None = [] if setups is not None else None
         out: dict[str, Variable] = {}
         for var in self._node["vars"]:
             dims = tuple(var["dims"])
@@ -644,6 +758,20 @@ class _RustyDataStore(AbstractDataStore):
             # other vlen string included, stay lazy through
             # `RustyBackendArray`.
             handle = var["handle"]
+            attrs = dict(var["attrs"])
+            sig = var.get("sig") if setups is not None else None
+            cached = setups.get(sig) if sig is not None else None
+            if cached is None:
+                setup = _VarSetup.of(handle, attrs)
+                if sig is not None:
+                    setups[sig] = (len(setups), setup)
+            else:
+                setup = cached[1]
+            if layout is not None:
+                if sig is None:
+                    layout = None
+                else:
+                    layout.append((var["name"], setups[sig][0], "data" in var))
             if "data" in var:
                 # Eager path (Phase C): eager vars bypass `RustyBackendArray`
                 # entirely, so the cast of a string read (an `object` array of
@@ -657,45 +785,81 @@ class _RustyDataStore(AbstractDataStore):
                 # it first asks whether it is a dask array, which imports
                 # `dask.array` when dask is installed.
                 data: Any = indexing.NumpyIndexingAdapter(
-                    cast_to_read_dtype(var["data"], np.dtype(handle.read_dtype))
+                    cast_to_read_dtype(var["data"], setup.read_dtype)
                 )
             else:
-                data = indexing.LazilyIndexedArray(RustyBackendArray(handle))
+                data = indexing.LazilyIndexedArray(
+                    RustyBackendArray(
+                        handle,
+                        shape=tuple(var["shape"]),
+                        dtype=setup.dtype,
+                        read_dtype=setup.read_dtype,
+                    )
+                )
             chunks = tuple(handle.chunks)
-            attrs = dict(var["attrs"])
-            # Mirror xarray's zarr backend: decode a base64 str/bytes `_FillValue`
-            # (raw zarr wire form, as icechunk/virtual stores emit) to a numeric
-            # sentinel so CF masking sees one fill value, not a str `_FillValue`
-            # beside a numeric `missing_value`. Numeric fills, and list/tuple wire
-            # forms `FillValueCoder` can't decode (e.g. complex), pass through.
-            fv = attrs.get("_FillValue")
-            if isinstance(fv, (str, bytes)):
-                attrs["_FillValue"] = FillValueCoder.decode(fv, handle.dtype)
+            if setup.fill is not _NO_FILL:
+                attrs["_FillValue"] = setup.fill
             encoding: dict[str, Any] = {
                 "chunks": chunks,
                 "preferred_chunks": dict(zip(dims, chunks)),
             }
-            dtype = np.dtype(handle.dtype)
-            if dtype.kind == "T":
+            if setup.dtype.kind == "T":
                 # As `engine="zarr"` does: with `encoding["dtype"]` equal to the
                 # variable's `StringDType`, xarray's `Numpy2StringDTypeCoder`
                 # keeps it instead of converting it to `object`, so the open
                 # needs no read of it (xarray's check for cftime dates samples
                 # `object` variables only).
-                encoding["dtype"] = dtype
-            # The codec keys `engine="zarr"` reports (`compressors`, `filters`,
-            # `serializer`, `shards`, `fill_value`; for a sharded array also
-            # `chunks`, the inner chunk shape, while `preferred_chunks` keeps
-            # the shard shape), so `to_zarr` writes the same codecs. Left out
-            # where zarr-python cannot describe them.
-            codecs = _codec_encoding(handle.codec_metadata)
-            if codecs is not None:
-                encoding.update(codecs)
-            out[var["name"]] = Variable(dims=dims, data=data, attrs=attrs, encoding=encoding)
+                encoding["dtype"] = setup.dtype
+            if setup.codecs is not None:
+                encoding.update(setup.codecs)
+            out[var["name"]] = Variable(dims, data, attrs, encoding, fastpath=True)
+        if layout is not None:
+            self.layout = tuple(layout)
         return out
 
     def get_attrs(self) -> dict[str, Any]:
         return dict(self._node["attrs"])
+
+
+def _group_dataset(
+    data_vars: dict[Any, Variable],
+    coord_vars: dict[Any, Variable],
+    attrs: Any,
+    lazy_indexes: bool,
+) -> Dataset:
+    """``Dataset(data_vars, coords=..., attrs=attrs)`` as
+    ``StoreBackendEntrypoint.open_dataset`` builds it, with less work.
+
+    The coordinates get a `LazyIndex` on each dimension coordinate
+    (`lazy_indexed_coordinates`) with ``lazy_indexes``, and no index
+    otherwise. The Dataset is built as the coordinates of all the variables,
+    with the data variables then demoted to data (`Coordinates.to_dataset`,
+    `Dataset.reset_coords`): public API only, without the merge and alignment
+    of data and coordinates the constructor does, which have nothing to do
+    here. The variables keep the constructor's order (data variables first).
+
+    The constructor refuses a variable named like a dimension that is not
+    that dimension's 1-D coordinate, which `Coordinates` does not check; such
+    a group, and any failure of the short route, is built by the constructor,
+    which raises its own error.
+    """
+
+    def coordinates(variables: dict[Any, Variable]) -> Coordinates:
+        if lazy_indexes:
+            return lazy_indexed_coordinates(variables)
+        return Coordinates(variables, indexes={})
+
+    variables = data_vars | coord_vars
+    dims = {dim for var in variables.values() for dim in var.dims}
+    if all(name not in dims or var.dims == (name,) for name, var in variables.items()):
+        try:
+            ds = coordinates(variables).to_dataset().reset_coords(list(data_vars))
+        except Exception:
+            pass
+        else:
+            ds.attrs = attrs
+            return ds
+    return Dataset(data_vars, coords=coordinates(coord_vars), attrs=attrs)
 
 
 def _node_to_dataset(
@@ -709,6 +873,7 @@ def _node_to_dataset(
     use_cftime: _UseCftime,
     decode_timedelta: _DecodeTimedelta,
     lazy_indexes: bool = False,
+    plans: OpenPlans | None = None,
 ) -> Dataset:
     """Convert a single ``NodeData`` dict into an ``xr.Dataset`` by
     delegating to xarray's ``StoreBackendEntrypoint`` over a
@@ -721,10 +886,12 @@ def _node_to_dataset(
 
     With ``lazy_indexes`` every dimension coordinate gets a
     :class:`~rustytree._index.LazyIndex`, so xarray's default-index pass
-    finds them already indexed and reads nothing. That path repeats the
-    steps of ``StoreBackendEntrypoint.open_dataset`` instead of delegating,
-    so that the indexes go in when the Dataset is built."""
-    store = _RustyDataStore(node)
+    finds them already indexed and reads nothing. That path, and every group
+    of a tree open (``plans``, the open's caches), repeats the steps of
+    ``StoreBackendEntrypoint.open_dataset`` instead of delegating, so that
+    the indexes go in when the Dataset is built and the decode of an earlier
+    group of the same layout can be replayed (`_decode_plan.replay`)."""
+    store = _RustyDataStore(node, plans)
     decode_kwargs = _time_decoding(
         {
             "mask_and_scale": mask_and_scale,
@@ -737,17 +904,29 @@ def _node_to_dataset(
         },
         (var["name"] for var in node["vars"]),
     )
-    if not lazy_indexes:
+    if not lazy_indexes and plans is None:
         return StoreBackendEntrypoint().open_dataset(store, **decode_kwargs)
     # The steps of `StoreBackendEntrypoint.open_dataset` (xarray 2026.12), except
-    # that the coordinates get their `LazyIndex` objects when the Dataset is
-    # built. Giving them afterwards (`attach_lazy_indexes`) costs a
-    # `Dataset.assign_coords`, a copy and a merge of the whole Dataset, per
-    # group. Keep these lines in step with that method:
-    # `test_lazy_group_matches_the_store_entrypoint` compares the two.
+    # that with `lazy_indexes` the coordinates get their `LazyIndex` objects
+    # when the Dataset is built. Giving them afterwards (`attach_lazy_indexes`)
+    # costs a `Dataset.assign_coords`, a copy and a merge of the whole Dataset,
+    # per group. Keep these lines in step with that method:
+    # `test_lazy_group_matches_the_store_entrypoint` and
+    # `test_group_matches_the_store_entrypoint` compare the two.
     variables, attrs = store.load()
     encoding = store.get_encoding()
-    variables, attrs, coord_names = decode_cf_variables(variables, attrs, **decode_kwargs)
+    options = _plan_options_key(decode_kwargs) if plans is not None else None
+    decoded, recording = replay(plans, store.layout, variables, attrs, options)
+    if decoded is None:
+        # xarray's decode, once per group it decodes, called from here as
+        # without plans: xarray reports its warnings at the first frame
+        # outside xarray, this line, and its errors propagate as they are.
+        # Its inputs are not used again (xarray may change their attributes
+        # in place).
+        decoded = decode_cf_variables(variables, attrs, **decode_kwargs)
+        if recording is not None:
+            record(plans, recording, decoded)
+    variables, attrs, coord_names = decoded
     data_vars: dict[Any, Variable] = {}
     coord_vars: dict[Any, Variable] = {}
     for name, var in variables.items():
@@ -755,7 +934,7 @@ def _node_to_dataset(
             coord_vars[name] = var
         else:
             data_vars[name] = var
-    ds = Dataset(data_vars, coords=lazy_indexed_coordinates(coord_vars), attrs=attrs)
+    ds = _group_dataset(data_vars, coord_vars, attrs, lazy_indexes)
     ds.set_close(store.close)
     ds.encoding = encoding
     return ds
@@ -877,6 +1056,11 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # already implies no filter — no need to re-test it here.)
         is_literal_subtree = bool(group) and group != ROOT
         merge_ancestors = include_ancestor_coords and is_literal_subtree
+        # One set of caches for the whole open: each variable setup is made
+        # once per signature and each group layout decoded once by xarray
+        # (`_decode_plan`). Dropped with the open, so nothing is shared
+        # between opens or threads. A one-group open has nothing to share.
+        plans = OpenPlans() if len(tree) > 1 else None
         groups: dict[str, Dataset] = {
             path: _node_to_dataset(
                 node,
@@ -890,6 +1074,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 # The subtree root that takes the ancestor merge gets its
                 # lazy indexes after the merge (below).
                 lazy_indexes=lazy_indexes and not (merge_ancestors and path == group),
+                plans=plans,
             )
             for path, node in tree.items()
         }

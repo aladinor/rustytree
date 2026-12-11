@@ -240,6 +240,71 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     `_TIME_DTYPE_CACHE`, `_TIME_DTYPE_CACHE_SIZE` and `_ArrayOnly` are
     removed; no rustytree code reads or writes a private attribute of
     `xarray.coding.times` any more.
+- An `open_datatree` of more than one group decodes each group layout once
+  ([#149], following #148). A layout is a group's variable names with, for
+  each, its dtype, dimension names, attributes and codec setup; the walk now
+  gives every variable a signature string holding those (`sig` in the dict
+  `_rustytree.open_datatree` returns), built off the GIL. The first group of
+  each layout and decoding options is decoded by xarray's
+  `decode_cf_variables`, exactly once, and every later group of that layout
+  and options is rebuilt from a record of how xarray made each decoded
+  variable: the `_ElementwiseFunctionArray` functions over the input array,
+  and where each attribute and encoding entry came from. Each variable's
+  setup (dtypes, decoded `_FillValue`, codec keys of `encoding`) is made once
+  per signature. Both caches belong to the one open and are dropped with it;
+  nothing changes process-wide state (warning filters and `xarray.coding.times`
+  included). The decoding options are compared by value as they are passed
+  to xarray ([#150]'s `CFDatetimeCoder(infer_dtype="metadata")` and
+  `CFTimedeltaCoder()` included, by type and settings; per-variable mappings
+  by their items, resolved per variable name), so the records are used on
+  default opens and on every form of `decode_times`, `use_cftime` and
+  `decode_timedelta`. A CF time variable decoded with metadata inference
+  keeps xarray's check of each decoded chunk in replayed groups: values that
+  need another dtype raise the same `ValueError`, at the same moment, as
+  without records. Anything a record cannot reproduce exactly is decoded by
+  xarray as before: a time dtype xarray inferred from the first and last
+  values (a caller's `CFDatetimeCoder(infer_dtype="data")`, and default
+  decoding where metadata cannot decide, such as `days since 0001-01-01`
+  with a standard calendar), another step declaring a `datetime64`,
+  `timedelta64` or `object` dtype, another wrapper (`dtype: bool` variables,
+  non-native byte order, character stacking), a new mutable attribute or
+  encoding value, `object` inputs, a decoding option that is not a plain
+  value, one of those two coders (a subclass) or a `dict` of them, and any
+  error while making or replaying a record. An error raised by xarray's
+  decode itself propagates unchanged. The group Datasets are now built as the
+  `Coordinates` of all their variables with the data variables demoted
+  (`Coordinates.to_dataset()`, `reset_coords`), public API that skips the
+  constructor's merge. Both apply to default and `lazy_indexes=True` tree
+  opens. `open_dataset` is unchanged, and so is a one-group `open_datatree`
+  without `lazy_indexes`; a one-group `open_datatree(lazy_indexes=True)`
+  builds its Dataset through the new construction path, with the same
+  result. The opened tree is the same: variables, dims, dtypes, attributes,
+  encodings, coordinates, indexes and values, checked against an open
+  without the records on local stores. With an xarray that lacks the
+  private `xarray.coding.common._ElementwiseFunctionArray` or
+  `xarray.coding.times._decode_cf_datetime_as` (or whose wrapper does not
+  keep `array`, `func` and `_dtype`), every group is decoded by xarray.
+  `_decode_cf_datetime_as` is only read, to recognise the step of a time
+  variable decoded with metadata inference; nothing in xarray is replaced.
+
+  Behaviour change: a warning xarray issues while decoding a group (a
+  `SerializationWarning` about several fill values, "Ambiguous reference
+  date string" from metadata inference of a reference date such as
+  `days since 1-1-1` that metadata can decide, ...) is now issued for the
+  first group of each planned layout in an open, not for every group,
+  because replayed groups do not go through xarray's decode: fewer copies of
+  the same warning. It is still issued from `rustytree/backend.py`
+  (`_node_to_dataset`). Warnings issued when values are decoded (an index
+  built, a variable read) are unchanged, and so are all warnings of a layout
+  whose time dtype is read from values, which is not planned (with default
+  decoding, `days since 1-1-1` with a standard calendar is such a layout).
+  The `FutureWarning` for the deprecated `use_cftime` keyword is still
+  issued once per open, before any group is decoded ([#150]).
+
+  The saving is in the Python decode step of each replayed group, and grows
+  with the number of groups that share a layout; it is measured in the pull
+  request. `benchmarks/open_group_plan.py` compares opens between two
+  interpreters.
 
 ### Fixed
 
@@ -1719,5 +1784,6 @@ below.
 [#141]: https://github.com/aladinor/rustytree/pull/141
 [#144]: https://github.com/aladinor/rustytree/pull/144
 [#145]: https://github.com/aladinor/rustytree/pull/145
+[#149]: https://github.com/aladinor/rustytree/pull/149
 [#150]: https://github.com/aladinor/rustytree/pull/150
 [#151]: https://github.com/aladinor/rustytree/pull/151

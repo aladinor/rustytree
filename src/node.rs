@@ -67,6 +67,14 @@ pub(crate) struct VarMeta {
     /// for variables that match the eager-fetch predicate. `None` means
     /// the Python side will build a lazy `RustyBackendArray` instead.
     pub eager: Option<EagerElements>,
+    /// Everything the Python side's per-variable setup and CF decoding read
+    /// from the array's metadata, except its name, shape and chunk shape, as
+    /// one string (see `walk::var_signature`). Two arrays with equal
+    /// signatures are set up and decoded alike. Built in the walk, off the
+    /// GIL. `None` when the codec setup cannot be described (Zarr v2
+    /// metadata, which the walk refuses anyway): such a variable is set up
+    /// on its own and its group is decoded by xarray.
+    pub sig: Option<String>,
 }
 
 /// Metadata snapshot for a single group.
