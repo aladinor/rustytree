@@ -32,6 +32,7 @@ non-recursive single-Dataset opens are all in. See
 | **Zarr format** | v3 only | v2 — a store with Zarr v2 metadata (a `.zgroup` or `.zarray` the walk reaches) is detected at open and refused with `NotImplementedError` naming the path, as is passing `zarr_format=2` or `consolidated=True`; use stock `engine="zarr"` for v2 stores |
 | **icechunk** | `icechunk>=2.4,<2.5` — icechunk-python must share a minor with the icechunk crate the wheel links, because the session-bytes format is version-coupled | other icechunk minors |
 | **Python** | 3.12, 3.13, 3.14 | older versions |
+| **xarray** | `xarray>=2026.12.0` | older versions |
 | **Platforms** | manylinux x86_64, manylinux aarch64, macOS arm64 (wheels); other platforms via sdist | Windows / macOS Intel / linux musl wheels (build from source via sdist) |
 
 ## Install

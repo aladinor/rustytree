@@ -149,9 +149,8 @@ shards (for a Zarr v2 store, see *Writing* below):
 - For a sharded array, `chunks` is the inner chunk shape and `shards` the
   shard shape, as with `engine="zarr"`. Earlier releases gave the shard
   shape as `chunks`. `preferred_chunks` stays the shard shape, so
-  `chunks={}` gives one dask chunk per shard, as before (xarray's own
-  `engine="zarr"` does the same from xarray 2026.12; older xarray gives it
-  the inner chunk shape).
+  `chunks={}` gives one dask chunk per shard, as before, and as
+  `engine="zarr"` does.
 
 The five keys come from zarr-python, which rustytree imports at the first
 open that has an array (an open already imports it when `icechunk` is
@@ -436,7 +435,7 @@ ds = rustytree.to_pandas_indexes(ds)  # reads every lazily indexed coordinate
 The laziness lives in the coordinate's data object, a subclass of xarray's
 internal `PandasIndexingAdapter`, under a subclass of `IndexVariable` (see
 [`architecture.md`](architecture.md#lazy-indexes)). The feature is tested
-with xarray 2026.9.0 and uses these non-public parts of xarray, all from
+with xarray 2026.12.0 and uses these non-public parts of xarray, all from
 `xarray.core.indexing` unless named otherwise, so an xarray upgrade can
 break it:
 

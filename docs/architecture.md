@@ -464,7 +464,7 @@ A few operations need the labels themselves and so read the coordinate
 compare them, `dask.base.tokenize` hashes them, and `load` and `compute`
 read them.
 
-The design is tested with xarray 2026.9.0 and uses these non-public parts
+The design is tested with xarray 2026.12.0 and uses these non-public parts
 of xarray (the module docstring of `_index.py` says what each is used for),
 all from `xarray.core.indexing` unless named otherwise:
 `PandasIndexingAdapter` (subclassed: its `array` slot and `dtype`, `shape`,
