@@ -229,15 +229,19 @@ objects instead`, once or twice per time variable. Dates that fit
 xarray's decode once per group layout (same variable names, dtypes,
 dimension names, attributes and codecs) and replays it for the other
 groups of that layout (see *Decode plans* in `docs/architecture.md`). The
-tree is the same. A warning xarray issues while it decodes a group (not
-while it decodes values) is then issued for the first group of each such
-layout only: with a reference date metadata can decide, for example
+tree is the same. A warning xarray issues from its CF decode of a group
+(not while it decodes values) is then issued for the first group of each
+such layout only: with a reference date metadata can decide, for example
 `days since 1-1-1` with `CFDatetimeCoder(time_unit="s",
 infer_dtype="metadata")`, the open warns once per layout instead of once
 per group, and each read still warns. A layout whose time dtype xarray reads
 from values (the cases above where metadata cannot decide, and a coder with
 `infer_dtype="data"`) is decoded group by group, so the warnings described
-above for default decoding are unchanged.
+above for default decoding are unchanged. Warnings issued when a variable or
+a group Dataset is constructed (such as xarray's "Duplicate dimension names")
+still come for every group, from other lines of code than on earlier
+releases, so the number of copies shown can differ (see *Decode plans* in
+`docs/architecture.md`).
 
 **Values that need another dtype** than the one inferred raise
 `ValueError` when they are decoded (`time values with units 'days since

@@ -26,6 +26,7 @@ by:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import warnings
 from collections.abc import Hashable, Iterable, Mapping
@@ -54,6 +55,8 @@ from rustytree._decode_plan import OpenPlans, record, replay
 from rustytree._index import attach_lazy_indexes, lazy_indexed_coordinates
 
 ROOT = "/"
+
+logger = logging.getLogger(__name__)
 
 #: The ``decode_times``, ``use_cftime`` and ``decode_timedelta`` that
 #: xarray's ``decode_cf_variables`` takes: a value, or a value per variable.
@@ -285,66 +288,53 @@ def _time_decoding(decode_kwargs: dict[str, Any], names: Iterable[Hashable]) -> 
     }
 
 
-#: Decoding option values a decode plan's key holds as they are.
+#: Decoding option values the plans accept as they are.
 _PLAIN_OPTIONS = (str, bool, type(None))
 
 
-class _NotComparable(Exception):
-    """A decoding option `_option_key` does not recognise."""
+def _is_plannable_option(value: Any) -> bool:
+    """Whether ``value``, one decoding option as `_time_decoding` passes it
+    to ``decode_cf_variables``, is of a type the plans recognise.
 
-
-def _option_key(value: Any) -> Hashable:
-    """``value``, one decoding option as `_time_decoding` passes it to
-    ``decode_cf_variables``, as a hashable value that is equal exactly for
-    options xarray decodes alike.
-
-    A plain value (str, bool, None) is itself. A ``CFDatetimeCoder`` is its
-    type with ``use_cftime``, ``time_unit`` and ``infer_dtype``, and a
-    ``CFTimedeltaCoder`` its type with ``time_unit``, ``decode_via_units``
-    and ``decode_via_dtype``: everything xarray reads from them; a subclass
-    is not recognised. A per-variable mapping (a `dict`, or the `_FalsyDict`
-    `_time_decoding` resolves an empty one to) is its type, which says
-    whether it is true (xarray adds time ``units`` to bounds variables only
-    for a true ``decode_times``), with its items in order; a list
-    (``drop_variables``) is a tuple. Raises `_NotComparable` for anything
-    else, or a part of these that is not a plain value.
+    Recognised are a plain value (str, bool, None); a ``CFDatetimeCoder``
+    whose ``use_cftime``, ``time_unit`` and ``infer_dtype`` are plain values,
+    and a ``CFTimedeltaCoder`` whose ``time_unit``, ``decode_via_units`` and
+    ``decode_via_dtype`` are (the exact types: a subclass may decode in its
+    own way); a per-variable mapping (exactly a `dict`, or the `_FalsyDict`
+    `_time_decoding` resolves an empty one to) with str names and recognised
+    values; and a list (``drop_variables``) of plain values.
     """
     if isinstance(value, _PLAIN_OPTIONS):
-        return value
+        return True
     kind = type(value)
     if kind is CFDatetimeCoder:
         fields: tuple[Any, ...] = (value.use_cftime, value.time_unit, value.infer_dtype)
     elif kind is CFTimedeltaCoder:
         fields = (value.time_unit, value.decode_via_units, value.decode_via_dtype)
     elif kind is dict or kind is _FalsyDict:
-        items = value.items()
-        if not all(isinstance(name, str) for name, _ in items):
-            raise _NotComparable
-        return (kind, tuple((name, _option_key(item)) for name, item in items))
+        return all(
+            isinstance(name, str) and _is_plannable_option(item) for name, item in value.items()
+        )
     elif kind is list:
         fields = tuple(value)
     else:
-        raise _NotComparable
-    if not all(isinstance(field, _PLAIN_OPTIONS) for field in fields):
-        raise _NotComparable
-    return (kind, fields)
+        return False
+    return all(isinstance(field, _PLAIN_OPTIONS) for field in fields)
 
 
-def _plan_options_key(decode_kwargs: Mapping[str, Any]) -> Hashable | None:
-    """The decoding options of one group (``decode_kwargs``, as
-    `_time_decoding` resolved them for its variables) as part of a decode
-    plan's key (`_decode_plan.replay`), or None when one of them is not
-    recognised (`_option_key`): the group is then decoded by xarray.
+def _plannable_options(decode_kwargs: Mapping[str, Any]) -> bool:
+    """Whether every decoding option of an open (``decode_kwargs``, as
+    `_time_decoding` resolved them for a group's variables) is of a type the
+    plans recognise (`_is_plannable_option`). When one is not, every group
+    of the open is decoded by xarray.
 
-    The key is taken from the resolved options, so two groups share a plan
-    only if xarray is given equal options for each of their variables: a
-    per-variable mapping resolves by variable name, and the names are part
-    of the layout the key goes with.
+    The options are not part of a plan's key: every group of one open is
+    decoded with the same options, a per-variable mapping resolves by
+    variable name, and the names are part of the layout, so two groups of
+    one layout in one open are always given equal options for each of their
+    variables; plans are never shared between opens.
     """
-    try:
-        return tuple((name, _option_key(value)) for name, value in decode_kwargs.items())
-    except _NotComparable:
-        return None
+    return all(_is_plannable_option(value) for value in decode_kwargs.values())
 
 
 def _build_rust_kwargs(
@@ -812,7 +802,9 @@ class _RustyDataStore(AbstractDataStore):
                 encoding["dtype"] = setup.dtype
             if setup.codecs is not None:
                 encoding.update(setup.codecs)
-            out[var["name"]] = Variable(dims, data, attrs, encoding, fastpath=True)
+            # The public constructor: `fastpath=True` is used only in the
+            # plan code, which checks it at import (`_decode_plan`).
+            out[var["name"]] = Variable(dims, data, attrs, encoding)
         if layout is not None:
             self.layout = tuple(layout)
         return out
@@ -826,6 +818,7 @@ def _group_dataset(
     coord_vars: dict[Any, Variable],
     attrs: Any,
     lazy_indexes: bool,
+    path: str | None = None,
 ) -> Dataset:
     """``Dataset(data_vars, coords=..., attrs=attrs)`` as
     ``StoreBackendEntrypoint.open_dataset`` builds it, with less work.
@@ -840,8 +833,11 @@ def _group_dataset(
 
     The constructor refuses a variable named like a dimension that is not
     that dimension's 1-D coordinate, which `Coordinates` does not check; such
-    a group, and any failure of the short route, is built by the constructor,
-    which raises its own error.
+    a group, and any failure of the short route (logged at DEBUG level, with
+    the group's ``path``), is built by the constructor, which raises its own
+    error. So is a group with a variable that repeats a dimension name
+    (``v(x, x)``): the short route copies each variable more often than the
+    constructor, and xarray warns about the repeated name at every copy.
     """
 
     def coordinates(variables: dict[Any, Variable]) -> Coordinates:
@@ -851,11 +847,19 @@ def _group_dataset(
 
     variables = data_vars | coord_vars
     dims = {dim for var in variables.values() for dim in var.dims}
-    if all(name not in dims or var.dims == (name,) for name, var in variables.items()):
+    if all(
+        (name not in dims or var.dims == (name,)) and len(set(var.dims)) == len(var.dims)
+        for name, var in variables.items()
+    ):
         try:
             ds = coordinates(variables).to_dataset().reset_coords(list(data_vars))
         except Exception:
-            pass
+            logger.debug(
+                "building the Dataset of group %r from its coordinates failed; "
+                "the Dataset constructor builds it",
+                path,
+                exc_info=True,
+            )
         else:
             ds.attrs = attrs
             return ds
@@ -915,8 +919,9 @@ def _node_to_dataset(
     # `test_group_matches_the_store_entrypoint` compare the two.
     variables, attrs = store.load()
     encoding = store.get_encoding()
-    options = _plan_options_key(decode_kwargs) if plans is not None else None
-    decoded, recording = replay(plans, store.layout, variables, attrs, options)
+    if plans is not None and not _plannable_options(decode_kwargs):
+        plans = None
+    decoded, recording = replay(plans, store.layout, variables, attrs, node.get("path"))
     if decoded is None:
         # xarray's decode, once per group it decodes, called from here as
         # without plans: xarray reports its warnings at the first frame
@@ -934,7 +939,7 @@ def _node_to_dataset(
             coord_vars[name] = var
         else:
             data_vars[name] = var
-    ds = _group_dataset(data_vars, coord_vars, attrs, lazy_indexes)
+    ds = _group_dataset(data_vars, coord_vars, attrs, lazy_indexes, node.get("path"))
     ds.set_close(store.close)
     ds.encoding = encoding
     return ds

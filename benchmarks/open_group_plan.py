@@ -1,36 +1,51 @@
-"""Compare tree opens of the public KLOT store between rustytree builds.
+"""Compare cold tree opens of the public KLOT store between rustytree builds.
 
 Made for the per-open speedup of the group decode plans
 (`rustytree._decode_plan`): run the same opens under several Python
 interpreters, for example one with the build under test and one with a
-baseline build, and compare their times and the trees they give.
+baseline build, and compare their times and the trees they give. Every open
+timed is cold: the first open of a fresh interpreter.
+
 ``--disable plans`` turns the plans off in a variant, by the module's private
 ``ENABLED`` switch, for an ablation; a build whose rustytree lacks that
-module runs unchanged.
+module runs unchanged. It turns off only the record and replay of decodes:
+the rest of the branch's code path stays on (the variable signatures of the
+walk, the per-signature variable setups, the group Dataset built from its
+coordinates), so a ``--disable plans`` run is not ``main``. Measure ``main``
+with its own interpreter, through ``--python``.
 
-Each run starts a fresh interpreter, which opens the repository anonymously
-and read-only and times, separately:
+Each run starts one fresh interpreter per interpreter given, which opens the
+repository anonymously and read-only and times, separately:
 
 - ``repo_session``: ``icechunk.Repository.open`` plus one read-only session;
 - ``cold_lazy``: the first ``xr.open_datatree(session.store,
-  engine="rustytree", chunks=None, lazy_indexes=True)`` of the process;
-- ``repeat_lazy``: the same open again, through a new read-only session;
-- ``default`` (with ``--default``): an open without ``lazy_indexes``,
-  through a new read-only session.
+  engine="rustytree", chunks=None, lazy_indexes=True)`` of the process.
 
-Each run prints one JSON line with those times, the node count and the total
-variable count; the interpreters take turns run by run (the order flips every
-run), and the medians and ranges per interpreter come last.
+With ``--default``, each run also starts a second fresh interpreter per
+interpreter given, which times ``cold_default``: an open without
+``lazy_indexes`` as the first open of its process.
+
+Each process prints one JSON line with its times, the node count and the
+total variable count; the interpreters take turns run by run (the order
+flips every run). The summary per interpreter comes last: the minimum, first
+quartile, median and third quartile of each cold open, and of
+``repo_session``.
+
+``--store PATH`` opens a local store instead of the S3 repository: an
+icechunk repository (a directory holding ``snapshots``), opened like the S3
+one, or a Zarr v3 directory, opened by path (no ``repo_session``).
 
 ``--fingerprint`` instead prints, per interpreter, a hash of the tree's
-structure at a pinned snapshot (``--snapshot-id``), of the lazy open and,
-with ``--default``, of the default open too: for every node its path,
-and for each variable its name, dims, dtype, shape, sorted attributes, the
-encoding keys listed in `ENCODING_KEYS`, plus the node's coordinate names and
-its index names and classes; and, read off the tree's own objects rather than
-copies (the ``DataTree.dataset`` view, inherited coordinates included), the
-class of the root, each variable's class and data class, and each index's
-class and, for a `LazyIndex`, whether it is loaded. No values are read.
+structure at a pinned snapshot (``--snapshot-id``; a ``--store`` needs none),
+of the lazy open and, with ``--default``, of the default open too: for
+every node its path, and for each variable its name, dims, dtype, shape,
+sorted attributes, the encoding keys listed in `ENCODING_KEYS`, plus the
+node's coordinate names and its index names and classes; and, read off the
+tree's own objects rather than copies (the ``DataTree.dataset`` view,
+inherited coordinates included), the class of the root, each variable's
+class and data class, and each index's class and, for a `LazyIndex`,
+whether it is loaded. No values are read. Both opens run in one process:
+the fingerprint is not timed.
 
 Reads only; writes nothing but stdout. Never run by CI or ``pytest``.
 
@@ -42,8 +57,10 @@ Example::
     python benchmarks/open_group_plan.py --python new=.venv/bin/python \\
         --python noplans=.venv/bin/python --disable noplans=plans --runs 10
     python benchmarks/open_group_plan.py --python new=.venv/bin/python \\
-        --python main=.venv-main/bin/python --fingerprint \\
+        --python main=.venv-main/bin/python --fingerprint --default \\
         --snapshot-id 9JHRY6CP5T3DQP6K861G
+    python benchmarks/open_group_plan.py --python new=.venv/bin/python \\
+        --store /path/to/tree.zarr --runs 5 --default
 """
 
 from __future__ import annotations
@@ -55,10 +72,12 @@ import statistics
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
-#: The timings a run reports, in seconds.
-TIMINGS = ("repo_session", "cold_lazy", "repeat_lazy", "default")
+#: The timings a run reports, in seconds: each open is the first of its
+#: process.
+TIMINGS = ("repo_session", "cold_lazy", "cold_default")
 
 #: What ``--disable`` can turn off: the module whose ``ENABLED`` it sets False.
 SWITCHES = {
@@ -100,8 +119,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """
     parser = argparse.ArgumentParser(
         description=(
-            "Time tree opens of an icechunk store on S3 under several interpreters, "
-            "or compare the trees they give (--fingerprint). Read-only."
+            "Time cold tree opens of an icechunk store on S3 (or a local store) under "
+            "several interpreters, or compare the trees they give (--fingerprint). "
+            "Read-only."
         ),
     )
     parser.add_argument(
@@ -125,7 +145,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--default",
         action="store_true",
-        help="Also time an open without lazy_indexes in each run",
+        help=(
+            "Also time an open without lazy_indexes in each run, as the first open "
+            "of a process of its own"
+        ),
     )
     parser.add_argument(
         "--fingerprint",
@@ -137,7 +160,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--bucket", default="nexrad-arco", help="S3 bucket (default: nexrad-arco)")
     parser.add_argument("--prefix", default="KLOT", help="Repository prefix (default: KLOT)")
     parser.add_argument("--region", default="us-east-1", help="S3 region (default: us-east-1)")
+    parser.add_argument(
+        "--store",
+        metavar="PATH",
+        help=(
+            "A local icechunk repository or Zarr v3 directory to open instead of the S3 repository"
+        ),
+    )
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--child-open", choices=("lazy", "default"), default="lazy", help=argparse.SUPPRESS
+    )
     parser.add_argument("--child-disable", default="", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
@@ -145,16 +178,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 # -- child: one fresh interpreter ---------------------------------------------
 
 
+def _is_local_zarr(args: argparse.Namespace) -> bool:
+    """Whether ``--store`` is a Zarr directory (not an icechunk repository)."""
+    return args.store is not None and not (Path(args.store) / "snapshots").is_dir()
+
+
 def _open_repository(args: argparse.Namespace) -> Any:
+    """The icechunk repository to open, or None for a local Zarr directory."""
+    if _is_local_zarr(args):
+        return None
     import icechunk
 
-    storage = icechunk.s3_storage(
-        bucket=args.bucket, prefix=args.prefix, region=args.region, anonymous=True
-    )
+    if args.store is not None:
+        storage = icechunk.local_filesystem_storage(args.store)
+    else:
+        storage = icechunk.s3_storage(
+            bucket=args.bucket, prefix=args.prefix, region=args.region, anonymous=True
+        )
     return icechunk.Repository.open(storage)
 
 
 def _session_store(repo: Any, args: argparse.Namespace) -> Any:
+    if repo is None:
+        return args.store
     if args.snapshot_id:
         return repo.readonly_session(snapshot_id=args.snapshot_id).store
     return repo.readonly_session(args.branch).store
@@ -259,7 +305,8 @@ def _disable(names: str) -> list[str]:
 
 
 def child(args: argparse.Namespace) -> dict[str, Any]:
-    """The work of one run, in this (fresh) interpreter."""
+    """The work of one process: one cold open (``--child-open``), or the
+    fingerprints."""
     import xarray as xr
 
     import rustytree
@@ -272,7 +319,8 @@ def child(args: argparse.Namespace) -> dict[str, Any]:
     start = time.perf_counter()
     repo = _open_repository(args)
     store = _session_store(repo, args)
-    result["repo_session"] = time.perf_counter() - start
+    if repo is not None:
+        result["repo_session"] = time.perf_counter() - start
     if args.fingerprint:
         result.update(_fingerprint(open_tree(store, lazy_indexes=True)))
         if args.default:
@@ -281,21 +329,11 @@ def child(args: argparse.Namespace) -> dict[str, Any]:
             result["default_index_classes"] = default["index_classes"]
         return result
 
+    lazy = args.child_open == "lazy"
     start = time.perf_counter()
-    tree = open_tree(store, lazy_indexes=True)
-    result["cold_lazy"] = time.perf_counter() - start
+    tree = open_tree(store, lazy_indexes=True) if lazy else open_tree(store)
+    result["cold_lazy" if lazy else "cold_default"] = time.perf_counter() - start
     result["nodes"], result["variables"] = _counts(tree)
-
-    store = _session_store(repo, args)
-    start = time.perf_counter()
-    open_tree(store, lazy_indexes=True)
-    result["repeat_lazy"] = time.perf_counter() - start
-
-    if args.default:
-        store = _session_store(repo, args)
-        start = time.perf_counter()
-        open_tree(store)
-        result["default"] = time.perf_counter() - start
     return result
 
 
@@ -326,13 +364,17 @@ def _disabled_by_label(specs: list[str], labels: list[str]) -> dict[str, str]:
     return {label: ",".join(names) for label, names in out.items()}
 
 
-def _child_argv(python: str, args: argparse.Namespace, disable: str = "") -> list[str]:
+def _child_argv(
+    python: str, args: argparse.Namespace, disable: str = "", open_: str = "lazy"
+) -> list[str]:
     argv = [python, __file__, "--child", "--bucket", args.bucket, "--prefix", args.prefix]
     if disable:
         argv += ["--child-disable", disable]
-    argv += ["--region", args.region, "--branch", args.branch]
+    argv += ["--region", args.region, "--branch", args.branch, "--child-open", open_]
     if args.snapshot_id:
         argv += ["--snapshot-id", args.snapshot_id]
+    if args.store is not None:
+        argv += ["--store", str(Path(args.store).resolve())]
     if args.default:
         argv.append("--default")
     if args.fingerprint:
@@ -341,10 +383,10 @@ def _child_argv(python: str, args: argparse.Namespace, disable: str = "") -> lis
 
 
 def _run_child(
-    label: str, python: str, args: argparse.Namespace, disable: str = ""
+    label: str, python: str, args: argparse.Namespace, disable: str = "", open_: str = "lazy"
 ) -> dict[str, Any]:
     proc = subprocess.run(
-        _child_argv(python, args, disable), capture_output=True, text=True, check=False
+        _child_argv(python, args, disable, open_), capture_output=True, text=True, check=False
     )
     if proc.returncode != 0:
         raise SystemExit(f"{label}: run failed ({proc.returncode}):\n{proc.stderr}")
@@ -353,18 +395,25 @@ def _run_child(
     return result
 
 
+def _quartiles(values: list[float]) -> tuple[float, float, float, float]:
+    """The minimum, first quartile, median and third quartile of ``values``
+    (``statistics.quantiles``, inclusive method)."""
+    if len(values) == 1:
+        return (values[0],) * 4
+    q1, median, q3 = statistics.quantiles(values, n=4, method="inclusive")
+    return min(values), q1, median, q3
+
+
 def _summary(results: list[dict[str, Any]], labels: list[str]) -> None:
-    print("\nsummary (seconds): median [min - max]")
+    print("\nsummary (seconds, every open the first of its process): min / q1 / median / q3")
     for label in labels:
         runs = [r for r in results if r["label"] == label]
-        parts = []
+        print(f"  {label}:")
         for key in TIMINGS:
             values = [r[key] for r in runs if key in r]
             if values:
-                parts.append(
-                    f"{key} {statistics.median(values):.3f} [{min(values):.3f} - {max(values):.3f}]"
-                )
-        print(f"  {label} (n={len(runs)}): " + "; ".join(parts))
+                stats = " / ".join(f"{v:.3f}" for v in _quartiles(values))
+                print(f"    {key} (n={len(values)}): {stats}")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -378,8 +427,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("give at least one --python")
     disabled = _disabled_by_label(args.disable, [label for label, _ in interpreters])
     if args.fingerprint:
-        if not args.snapshot_id:
-            raise SystemExit("--fingerprint needs --snapshot-id")
+        if not args.snapshot_id and args.store is None:
+            raise SystemExit("--fingerprint needs --snapshot-id (or a local --store)")
         results = [
             _run_child(label, python, args, disabled[label]) for label, python in interpreters
         ]
@@ -391,16 +440,18 @@ def main(argv: list[str] | None = None) -> None:
             if hashes == {None}:
                 continue
             verdict = "match" if len(hashes) == 1 else "DIFFER"
-            print(f"\n{key}: fingerprints {verdict} at {args.snapshot_id}")
+            print(f"\n{key}: fingerprints {verdict} at {args.snapshot_id or args.store}")
         return
+    opens = ("lazy", "default") if args.default else ("lazy",)
     results = []
     for run in range(args.runs):
         order = interpreters if run % 2 == 0 else interpreters[::-1]
-        for label, python in order:
-            result = _run_child(label, python, args, disabled[label])
-            result["run"] = run
-            print(json.dumps(result), flush=True)
-            results.append(result)
+        for open_ in opens:
+            for label, python in order:
+                result = _run_child(label, python, args, disabled[label], open_)
+                result["run"] = run
+                print(json.dumps(result), flush=True)
+                results.append(result)
     _summary(results, [label for label, _ in interpreters])
 
 

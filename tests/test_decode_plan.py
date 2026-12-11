@@ -29,6 +29,8 @@ Each is compared with an open without plans and, where it applies, with
 from __future__ import annotations
 
 import gc
+import json
+import logging
 import os
 import re
 import subprocess
@@ -404,8 +406,11 @@ def test_plans_do_not_outlive_their_open(
             made.append(weakref.ref(self))
 
     monkeypatch.setattr(backend, "OpenPlans", Recorded)
+    counts = _Counts(monkeypatch)
     trees = [_open(_source(tree_stores, "zarr"), True, monkeypatch, lazy_indexes=True)]
     trees.append(_open(_source(tree_stores, "icechunk"), True, monkeypatch))
+    # Both opens recorded and replayed plans, so the caches were filled.
+    assert counts.counts == {"recorded": 6, "replayed": 14, "unplannable": 2}
     gc.collect()
     assert len(made) == 2
     assert [ref() for ref in made] == [None, None]
@@ -476,21 +481,79 @@ def test_concurrent_opens_give_identical_trees(
 # -- fallback: anything a plan cannot reproduce goes to xarray -----------------
 
 
-@pytest.mark.parametrize("broken", ["_variable_plan", "_replay_variable"])
+@pytest.mark.parametrize("broken", ["_variable_plan", "_replay_variable", "short route"])
 def test_a_failing_plan_falls_back_to_xarray(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch, broken: str
+    tree_stores: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    broken: str,
 ) -> None:
-    """An exception while making or replaying a plan never reaches the
-    caller: the group is decoded by xarray."""
+    """An exception while making or replaying a plan, or while building a
+    group Dataset from its coordinates (`backend._group_dataset`), never
+    reaches the caller: the group is decoded by xarray, or built by the
+    Dataset constructor, and the tree is the one an open without plans
+    gives. Each failure is logged at DEBUG level with its traceback and the
+    group's path, and nothing louder."""
     expected = _open(_source(tree_stores, "icechunk"), False, monkeypatch, lazy_indexes=True)
+    calls: list[str] = []
 
     def fail(*args: Any, **kwargs: Any) -> Any:
+        calls.append(broken)
         raise RuntimeError("plan failure")
 
-    monkeypatch.setattr(_decode_plan, broken, fail)
-    actual = _open(_source(tree_stores, "icechunk"), True, monkeypatch, lazy_indexes=True)
+    caplog.set_level(logging.DEBUG, logger="rustytree")
+    with monkeypatch.context() as patched:
+        if broken == "short route":
+            patched.setattr(xr.Dataset, "reset_coords", fail)
+            logger_name = "rustytree.backend"
+        else:
+            patched.setattr(_decode_plan, broken, fail)
+            logger_name = "rustytree._decode_plan"
+        actual = _open(_source(tree_stores, "icechunk"), True, monkeypatch, lazy_indexes=True)
+    assert calls, "the broken function was not reached"
     assert isinstance(actual, xr.DataTree), actual
     _assert_same_tree(actual, expected)
+    records = [r for r in caplog.records if r.name.startswith("rustytree")]
+    assert records
+    assert all(r.levelno == logging.DEBUG and r.name == logger_name for r in records)
+    assert all(r.exc_info and str(r.exc_info[1]) == "plan failure" for r in records)
+    assert all(re.search(r"group '/[^']*'", r.getMessage()) for r in records), [
+        r.getMessage() for r in records
+    ]
+
+
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
+def test_a_repeated_dimension_name_warns_as_with_the_dataset_constructor(
+    lazy_indexes: bool,
+) -> None:
+    """A group with a variable such as ``v(x, x)`` is built by the Dataset
+    constructor (`backend._group_dataset`): the coordinates route would copy
+    the variable more often, and xarray warns about the repeated name at
+    every copy. The group is built as the constructor builds it, with as
+    many warnings."""
+    from rustytree._index import lazy_indexed_coordinates
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        data_vars = {"v": xr.Variable(("x", "x"), np.zeros((3, 3)))}
+    coord_vars = {"x": xr.Variable(("x",), np.arange(3.0))}
+
+    def built(build: Callable[[], xr.Dataset]) -> tuple[xr.Dataset, int]:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ds = build()
+        return ds, sum("Duplicate dimension names" in str(w.message) for w in caught)
+
+    coords = lazy_indexed_coordinates if lazy_indexes else xr.Coordinates
+    kwargs = {} if lazy_indexes else {"indexes": {}}
+    ours, ours_count = built(
+        lambda: backend._group_dataset(dict(data_vars), dict(coord_vars), {}, lazy_indexes)
+    )
+    theirs, theirs_count = built(
+        lambda: xr.Dataset(dict(data_vars), coords=coords(dict(coord_vars), **kwargs))
+    )
+    assert ours_count == theirs_count >= 1
+    assert _describe_dataset(ours) == _describe_dataset(theirs)
 
 
 def test_unknown_wrapper_is_left_to_xarray(
@@ -527,42 +590,96 @@ def test_use_cftime_keyword_warning_is_issued_once_per_open_with_plans(
     assert with_plans == warned(False) == [backend._USE_CFTIME_KEYWORD_WARNING]
 
 
+_MISSING_NAME_SCRIPT = """
+    import importlib, json, sys
+    module_name, name, path = sys.argv[1:4]
+    module = importlib.import_module(module_name)
+    saved = getattr(module, name)
+    delattr(module, name)
+    from rustytree import _decode_plan
+    setattr(module, name, saved)
+    import xarray as xr
+
+    enabled = _decode_plan.ENABLED
+    counts = {}
+    make_plan, replay = _decode_plan._make_plan, _decode_plan._replay
+
+    def counting_make_plan(*args, **kwargs):
+        plan = make_plan(*args, **kwargs)
+        key = "recorded" if plan is not None else "unplannable"
+        counts[key] = counts.get(key, 0) + 1
+        return plan
+
+    def counting_replay(*args, **kwargs):
+        counts["replayed"] = counts.get("replayed", 0) + 1
+        return replay(*args, **kwargs)
+
+    _decode_plan._make_plan = counting_make_plan
+    _decode_plan._replay = counting_replay
+
+    def assert_identical(actual, expected):
+        assert [n.path for n in actual.subtree] == [n.path for n in expected.subtree]
+        for node in expected.subtree:
+            theirs = node.to_dataset(inherit=False)
+            ours = actual[node.path].to_dataset(inherit=False)
+            xr.testing.assert_identical(ours, theirs)
+            for key, var in theirs.variables.items():
+                assert ours[key].dtype == var.dtype, (node.path, key)
+                assert repr(ours[key].encoding) == repr(var.encoding), (node.path, key)
+
+    result = {"enabled": enabled}
+    options = {
+        "default": {},
+        "data": {"decode_times": xr.coders.CFDatetimeCoder(infer_dtype="data")},
+    }
+    for label, kwargs in options.items():
+        counts.clear()
+        _decode_plan.ENABLED = enabled
+        actual = xr.open_datatree(path, engine="rustytree", **kwargs)
+        result[label] = dict(counts)
+        _decode_plan.ENABLED = False
+        assert_identical(actual, xr.open_datatree(path, engine="rustytree", **kwargs))
+    print(json.dumps(result))
+"""
+
+#: The plan counts of an open of `tree_stores` when the "cf" layout, which
+#: holds CF times and timedeltas, is decoded by xarray for every group, and
+#: the root and the "sweep" layout are planned (the "bool" layout never is).
+_CF_LEFT_TO_XARRAY = {"recorded": 2, "replayed": 5, "unplannable": 2}
+#: The same when the "cf" layout is planned too.
+_CF_PLANNED = {"recorded": 3, "replayed": 7, "unplannable": 1}
+
+
 @pytest.mark.parametrize(
-    ("module", "name"),
+    ("module", "name", "expected"),
     [
-        ("xarray.coding.common", "_ElementwiseFunctionArray"),
-        ("xarray.coding.times", "_decode_cf_datetime_as"),
-        ("xarray.coding.times", "decode_cf_datetime"),
-        ("xarray.coding.times", "decode_cf_timedelta"),
+        # Every plan needs it: plans are off, every group goes to xarray.
+        ("xarray.coding.common", "_ElementwiseFunctionArray", None),
+        # A time function only makes the time steps it recognises
+        # unplannable: the metadata datetime step and the timedelta step are
+        # in the "cf" layout of every open; the step of a dtype inferred from
+        # values is never planned anyway.
+        ("xarray.coding.times", "_decode_cf_datetime_as", (_CF_LEFT_TO_XARRAY,) * 2),
+        ("xarray.coding.times", "decode_cf_timedelta", (_CF_LEFT_TO_XARRAY,) * 2),
+        ("xarray.coding.times", "decode_cf_datetime", (_CF_PLANNED, _CF_LEFT_TO_XARRAY)),
     ],
 )
-def test_xarray_without_a_name_the_plans_use_disables_them(
-    tree_stores: dict[str, Path], module: str, name: str
+def test_xarray_without_a_name_the_plans_use(
+    tree_stores: dict[str, Path], module: str, name: str, expected: tuple | None
 ) -> None:
-    """Without one of the xarray names the plans rely on, importing
-    rustytree still works, `ENABLED` is False and every group is decoded by
-    xarray."""
-    script = textwrap.dedent(
-        f"""
-        import importlib
-        module = importlib.import_module({module!r})
-        saved = getattr(module, {name!r})
-        delattr(module, {name!r})
-        from rustytree import _decode_plan
-        setattr(module, {name!r}, saved)
-        assert _decode_plan.ENABLED is False
-        import xarray as xr
-        dt = xr.open_datatree({str(tree_stores["zarr"])!r}, engine="rustytree")
-        assert dt["cf_2"]["temp"].shape == (3, 4)
-        assert str(dt["cf_2"]["time"].dtype) == "datetime64[ns]"
-        print("ok")
-        """
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, check=False
-    )
+    """Without `_ElementwiseFunctionArray`, importing rustytree still works,
+    `ENABLED` is False and every group is decoded by xarray. Without one of
+    the time functions plans stay on: the layouts whose time steps it would
+    recognise are decoded by xarray for every group, the others are still
+    replayed. The tree is the one an open without plans gives, on a default
+    open and with ``CFDatetimeCoder(infer_dtype="data")``."""
+    result = _run_python(_MISSING_NAME_SCRIPT, module, name, str(tree_stores["zarr"]))
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "ok"
+    outcome = json.loads(result.stdout.strip().splitlines()[-1])
+    if expected is None:
+        assert outcome == {"enabled": False, "default": {}, "data": {}}
+    else:
+        assert outcome == {"enabled": True, "default": expected[0], "data": expected[1]}
 
 
 # -- decode warnings, errors and inputs ---------------------------------------
@@ -666,7 +783,8 @@ def test_an_error_of_the_decode_is_raised_as_without_plans(
 ) -> None:
     """When xarray's decode of a group raises, the open raises that error,
     as an open without plans does: same type, message and chain of
-    exceptions, and the group's inputs are decoded once."""
+    exceptions, and the group's inputs are decoded once. The open with plans
+    replays a group before the error."""
 
     def failure(enabled: bool) -> list[tuple[type, str]]:
         monkeypatch.setattr(_decode_plan, "ENABLED", enabled)
@@ -680,8 +798,11 @@ def test_an_error_of_the_decode_is_raised_as_without_plans(
         return chain
 
     inputs = _DecodedInputs(monkeypatch)
+    counts = _Counts(monkeypatch)
     with_plans = failure(True)
     assert inputs.decoded_twice() == 0
+    # "a" was recorded and "b" replayed before "c", another layout, failed.
+    assert counts.counts == {"recorded": 1, "replayed": 1}
     assert with_plans == failure(False)
 
 
@@ -860,13 +981,17 @@ def test_warnings_of_another_thread_are_not_lost_during_opens(
 
 @pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
 def test_create_default_indexes_keeps_its_meaning(
-    tree_stores: dict[str, Path], lazy_indexes: bool
+    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch, lazy_indexes: bool
 ) -> None:
     """``create_default_indexes=False`` leaves a default open's dimension
     coordinates without an index, and True gives them a `PandasIndex`; a
-    lazy open has its `LazyIndex` objects either way."""
+    lazy open has its `LazyIndex` objects either way. `cf_0/sweep_0` is the
+    first group of its layout, recorded; the other sweep groups checked are
+    replayed."""
     from rustytree._index import LazyIndex
 
+    monkeypatch.setattr(_decode_plan, "ENABLED", True)
+    counts = _Counts(monkeypatch)
     for create in (True, False):
         dt = xr.open_datatree(
             _source(tree_stores, "zarr"),
@@ -874,15 +999,17 @@ def test_create_default_indexes_keeps_its_meaning(
             lazy_indexes=lazy_indexes,
             create_default_indexes=create,
         )
-        sweep = dt["cf_0/sweep_0"]
-        if lazy_indexes:
-            assert isinstance(sweep.xindexes["azimuth"], LazyIndex)
-            assert not sweep.xindexes["azimuth"].loaded
-        elif create:
-            assert type(sweep.xindexes["azimuth"]).__name__ == "PandasIndex"
-        else:
-            assert "azimuth" not in sweep.xindexes
-            assert "azimuth" in sweep.coords
+        for path in ("cf_0/sweep_0", "cf_2/sweep_1"):
+            sweep = dt[path]
+            if lazy_indexes:
+                assert isinstance(sweep.xindexes["azimuth"], LazyIndex)
+                assert not sweep.xindexes["azimuth"].loaded
+            elif create:
+                assert type(sweep.xindexes["azimuth"]).__name__ == "PandasIndex"
+            else:
+                assert "azimuth" not in sweep.xindexes
+                assert "azimuth" in sweep.coords
+    assert counts.counts == {"recorded": 6, "replayed": 14, "unplannable": 2}
 
 
 # -- CF times: metadata inference, data inference and the decoding options ------

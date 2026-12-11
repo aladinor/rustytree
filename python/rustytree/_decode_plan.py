@@ -9,9 +9,9 @@ values, those values. The first group of each layout goes through xarray;
 from its result this module records, per variable, how the decoded variable
 was made from the input one (a "decode plan"): the chain of lazy
 element-wise functions xarray put over the input array, and where each
-attribute and encoding entry came from. Every later group of that layout and
-those decoding options is rebuilt from the plan around its own arrays,
-attributes and encodings.
+attribute and encoding entry came from. Every later group of that layout in
+the open is rebuilt from the plan around its own arrays, attributes and
+encodings.
 
 The decode itself is the caller's (`backend._node_to_dataset`): `replay`
 returns a replayed group, or None and, for the first group of a layout, a
@@ -25,9 +25,9 @@ the same function as without plans.
 CF times. Default time decoding passes xarray
 ``CFDatetimeCoder(infer_dtype="metadata")`` (`backend._time_decoding`),
 which infers a time variable's dtype from its ``units`` and ``calendar``
-(part of the layout) and the coder's ``use_cftime`` and ``time_unit`` (part
-of the decoding options), and wraps the values in a step that checks each
-decoded chunk against that dtype (xarray's private
+(part of the layout) and the coder's ``use_cftime`` and ``time_unit`` (the
+same for every group of an open), and wraps the values in a step that
+checks each decoded chunk against that dtype (xarray's
 ``_decode_cf_datetime_as``). A plan replays that step as it is, so a
 replayed group whose values need another dtype raises xarray's
 ``ValueError`` when they are decoded, as without plans. Where metadata
@@ -35,19 +35,24 @@ cannot decide (with ``use_cftime`` unset and a standard calendar, a
 reference date whose nearby dates need cftime; dates near the reference
 date that overflow), and for a caller's ``CFDatetimeCoder`` with
 ``infer_dtype="data"``, xarray reads the first and last values to infer the
-dtype and the step is xarray's public ``decode_cf_datetime``, with no
-check: that dtype belongs to the group's values, so such a layout is never
-planned (`_step_is_plannable`). Timedeltas (``CFTimedeltaCoder``) take
-their dtype from the ``dtype`` attribute or the coder's ``time_unit`` alone,
-and their step (``decode_cf_timedelta``) is replayed.
+dtype and the step is xarray's ``decode_cf_datetime``, with no check: that
+dtype belongs to the group's values, so such a layout is never planned
+(`_step_is_plannable`). Timedeltas (``CFTimedeltaCoder``) take their dtype
+from the ``dtype`` attribute or the coder's ``time_unit`` alone, and their
+step (``decode_cf_timedelta``) is replayed.
 
 Warnings. A layout whose decode warns is planned like any other: the plan
-describes its result, which is the same for every group of the layout. Its
-warnings are therefore issued for the first group of each planned layout in
-an open only, since replayed groups do not go through xarray (every group of
-a layout left to xarray still warns, which includes every layout whose time
-dtype is read from values). Nothing here observes, filters or records
-warnings.
+describes its result, which is the same for every group of the layout. The
+warnings xarray issues from its CF decode are therefore issued for the
+first group of each planned layout in an open only, since replayed groups
+do not go through that decode (every group of a layout left to xarray still
+warns, which includes every layout whose time dtype is read from values).
+Warnings issued when a `Variable` or the group Dataset is constructed (such
+as xarray's ``UserWarning`` about duplicate dimension names) are issued for
+every group, replayed ones included, from other lines of code than on
+earlier releases (a replayed variable is built in `_replay_variable`), so
+the number of copies shown can differ from them. Nothing here observes,
+filters or records warnings.
 
 The plans live in an `OpenPlans` made for one `open_datatree` call and
 dropped with it: nothing is shared between opens or threads, so the caches
@@ -58,8 +63,9 @@ filters and display functions, and `xarray.coding.times`, included).
 Anything a plan cannot reproduce exactly is left to xarray, which then
 decodes that group as it would without plans:
 
-- a layout key that cannot be built (a variable without a signature, a
-  decoding option `backend._plan_options_key` does not recognise);
+- a group whose layout key cannot be built (a variable without a
+  signature), and every group of an open with a decoding option
+  `backend._plannable_options` does not recognise;
 - a decoded variable made by anything but `_ElementwiseFunctionArray`
   wrappers over the input array (a `LazilyIndexedArray`, an endianness or
   boolean wrapper, character-array stacking, ...), the input variable
@@ -70,20 +76,35 @@ decodes that group as it would without plans:
   time steps above (`_step_is_plannable`);
 - an input variable of `object` dtype (xarray samples one of its values to
   look for cftime dates, a check that depends on the values);
-- any exception while making or replaying a plan. (An exception from
+- any exception while making or replaying a plan, which is logged at DEBUG
+  level on this module's logger with its traceback. (An exception from
   xarray's decode itself is not caught: it reaches the caller as it is.)
 
-The private xarray names relied on are imported here under guards and
-checked once at import (`_private_api_works`): when one is missing or does
-not behave as expected, `ENABLED` is False and every group is decoded by
-xarray. They are `xarray.coding.common._ElementwiseFunctionArray` (with its
-``array``, ``func`` and ``_dtype`` attributes), ``Variable._data`` and
-``xarray.coding.times._decode_cf_datetime_as``.
+xarray names the plans rely on that are not part of xarray's public API:
+
+- ``xarray.coding.common._ElementwiseFunctionArray``: its constructor, and
+  its ``array``, ``func`` and ``_dtype`` attributes;
+- ``Variable._data``;
+- the ``fastpath=True`` argument of the `Variable` constructor, used only
+  here (`_replay_variable` and the import check); `backend` builds every
+  input variable with the public constructor;
+- ``xarray.coding.times._decode_cf_datetime_as``, read only, to recognise
+  the metadata time step by identity;
+- ``xarray.coding.times.decode_cf_datetime`` and ``decode_cf_timedelta``,
+  which are not underscore-prefixed, but not part of xarray's exported API
+  either, read only, to recognise the other time steps by identity.
+
+The first three are checked once at import (`_private_api_works`): when one is missing or does not behave as expected,
+`ENABLED` is False and every group is decoded by xarray. Each of the three
+time functions is imported under its own guard: a missing one makes the
+time steps it would recognise unplannable (`_step_is_plannable`), and
+leaves every other layout planned.
 """
 
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Hashable, Mapping
 from typing import Any, NamedTuple
 
@@ -96,25 +117,34 @@ try:
 except ImportError:  # pragma: no cover - depends on the installed xarray
     _ElementwiseFunctionArray = None  # type: ignore[assignment,misc]
 
+# The functions time steps are recognised by, each under its own guard: a
+# missing one leaves the steps it would recognise unplannable, and nothing
+# else (`_step_is_plannable`).
 try:
-    from xarray.coding.times import decode_cf_datetime, decode_cf_timedelta
+    from xarray.coding.times import decode_cf_datetime
 except ImportError:  # pragma: no cover - depends on the installed xarray
-    decode_cf_datetime = decode_cf_timedelta = None  # type: ignore[assignment]
+    decode_cf_datetime = None  # type: ignore[assignment]
+
+try:
+    from xarray.coding.times import decode_cf_timedelta
+except ImportError:  # pragma: no cover - depends on the installed xarray
+    decode_cf_timedelta = None  # type: ignore[assignment]
 
 try:
     from xarray.coding.times import _decode_cf_datetime_as
 except ImportError:  # pragma: no cover - depends on the installed xarray
     _decode_cf_datetime_as = None  # type: ignore[assignment]
 
+logger = logging.getLogger(__name__)
+
 
 def _private_api_works() -> bool:
-    """Whether the xarray names a plan relies on exist and behave as the
+    """Whether the xarray names every plan relies on exist and behave as the
     plans expect: `_ElementwiseFunctionArray` keeps the wrapped array, the
-    function and the dtype as ``array``, ``func`` and ``_dtype``, a
-    `Variable` keeps its array as ``_data``, and xarray has the functions a
-    plan recognises time steps by."""
-    functions = (decode_cf_datetime, decode_cf_timedelta, _decode_cf_datetime_as)
-    if _ElementwiseFunctionArray is None or any(f is None for f in functions):
+    function and the dtype as ``array``, ``func`` and ``_dtype``, and a
+    `Variable` built with ``fastpath=True`` keeps that array as ``_data``.
+    (The time functions are not required: see `_step_is_plannable`.)"""
+    if _ElementwiseFunctionArray is None:
         return False
     try:
         inner = indexing.NumpyIndexingAdapter(np.zeros(1))
@@ -131,7 +161,7 @@ def _private_api_works() -> bool:
 
 
 #: Whether opens use decode plans. False when the installed xarray lacks a
-#: name the plans rely on, or it does not behave as expected
+#: name every plan relies on, or it does not behave as expected
 #: (`_private_api_works`). Tests set it to False to force xarray's decode.
 ENABLED: bool = _private_api_works()
 
@@ -185,28 +215,32 @@ def _step_is_plannable(func: Any, dtype: Any) -> bool:
 
     xarray's time decoding records a ``functools.partial`` of:
 
-    - the public ``decode_cf_datetime`` when it inferred the dtype from the
-      first and last values (``CFDatetimeCoder(infer_dtype="data")``, and
-      the metadata coder where metadata cannot decide): not plannable,
-      another group's values may give another dtype;
-    - the private ``_decode_cf_datetime_as`` when it inferred the dtype from
-      metadata, with that dtype bound as ``dtype``: plannable, and a replay
-      keeps its check of each decoded chunk;
-    - the public ``decode_cf_timedelta`` for timedeltas, whose dtype comes
-      from the attributes and the coder: plannable.
+    - ``decode_cf_datetime`` when it inferred the dtype from the first and
+      last values (``CFDatetimeCoder(infer_dtype="data")``, and the metadata
+      coder where metadata cannot decide): not plannable, another group's
+      values may give another dtype;
+    - ``_decode_cf_datetime_as`` when it inferred the dtype from metadata,
+      with that dtype bound as ``dtype``: plannable, and a replay keeps its
+      check of each decoded chunk;
+    - ``decode_cf_timedelta`` for timedeltas, whose dtype comes from the
+      attributes and the coder: plannable.
 
     Any other step declaring a ``datetime64``, ``timedelta64`` or ``object``
     dtype is not recognised and not plannable, so that a change to xarray's
-    time decoding leaves those layouts to xarray. Other steps (masking,
+    time decoding leaves those layouts to xarray; so is a time step whose
+    function this xarray does not have under the name above (the
+    comparisons skip a function that is None). Other steps (masking,
     scaling, signedness) depend on the attributes alone and are plannable.
     """
     kind = np.dtype(dtype).kind
     inner = func.func if type(func) is functools.partial else None
-    if inner is decode_cf_datetime:
+    if inner is None:
+        return kind not in "mMO"
+    if decode_cf_datetime is not None and inner is decode_cf_datetime:
         return False
-    if inner is _decode_cf_datetime_as:
+    if _decode_cf_datetime_as is not None and inner is _decode_cf_datetime_as:
         return np.dtype(func.keywords.get("dtype")) == np.dtype(dtype)
-    if inner is decode_cf_timedelta:
+    if decode_cf_timedelta is not None and inner is decode_cf_timedelta:
         return kind == "m"
     return kind not in "mMO"
 
@@ -310,6 +344,8 @@ class Recording(NamedTuple):
 
     #: The layout key the plan is stored under.
     key: Hashable
+    #: The group's path, for the log message of a failure (None if unknown).
+    path: str | None
     #: Per variable name: the input variable, and copies of its attributes
     #: and encoding.
     inputs: dict[Any, tuple[Variable, dict, dict]]
@@ -364,7 +400,7 @@ def replay(
     layout: tuple | None,
     variables: Mapping[Any, Variable],
     attrs: Mapping[Any, Any],
-    options: Hashable | None,
+    path: str | None = None,
 ) -> tuple[tuple[dict, Mapping, set] | None, Recording | None]:
     """The group decoded from the plan of an earlier group of its layout,
     or what the caller needs to decode it through xarray and plan it.
@@ -372,7 +408,9 @@ def replay(
     Parameters
     ----------
     plans : OpenPlans or None
-        The caches of this open; None leaves the group to xarray.
+        The caches of this open; None leaves the group to xarray (the caller
+        passes None when a decoding option is not recognised,
+        `backend._plannable_options`).
     layout : tuple or None
         The group's variable names, each with its signature id and whether
         its values are in memory (`backend._RustyDataStore.layout`); None
@@ -380,26 +418,30 @@ def replay(
     variables, attrs : mapping
         The group's variables and attributes, as ``store.load()`` gives them.
         Never changed here.
-    options : hashable or None
-        The decoding options the group is decoded with, as a value that is
-        equal exactly for options that decode alike
-        (`backend._plan_options_key`); None when they cannot be compared,
-        which leaves the group to xarray.
+    path : str or None
+        The group's path, named in the log message of a failure.
 
     Returns
     -------
     decoded : tuple of (dict, mapping, set) or None
         The decoded variables, the group attributes and the coordinate names,
         as ``decode_cf_variables`` returns them; None when the group is to be
-        decoded by ``decode_cf_variables`` with those options.
+        decoded by ``decode_cf_variables``.
     recording : Recording or None
         For the first group of a layout (``decoded`` is None): pass it to
         `record` with the result of that decode, to plan the layout.
+
+    Notes
+    -----
+    The key a plan is stored under is the layout and the group's
+    ``coordinates`` attribute. The decoding options are not part of it:
+    every group of one open is decoded with the same options, and plans are
+    never shared between opens.
     """
-    if plans is None or layout is None or options is None or not variables or not ENABLED:
+    if plans is None or layout is None or not variables or not ENABLED:
         return None, None
     group_coordinates = attrs.get("coordinates")
-    key = (layout, group_coordinates if isinstance(group_coordinates, str) else None, options)
+    key = (layout, group_coordinates if isinstance(group_coordinates, str) else None)
     if key in plans.decodes:
         plan = plans.decodes[key]
         if plan is _UNPLANNABLE:
@@ -409,19 +451,30 @@ def replay(
         except Exception:
             # Never expected; xarray then decodes this group, whose inputs
             # the replay left as they were, and every later one of the layout.
+            logger.debug(
+                "replaying the decode plan of group %r failed; xarray decodes it "
+                "and the later groups of its layout",
+                path,
+                exc_info=True,
+            )
             plans.decodes[key] = _UNPLANNABLE
             return None, None
     inputs = {name: (var, dict(var.attrs), dict(var.encoding)) for name, var in variables.items()}
-    return None, Recording(key, inputs, attrs, dict(attrs))
+    return None, Recording(key, path, inputs, attrs, dict(attrs))
 
 
 def record(plans: OpenPlans, recording: Recording, decoded: tuple[dict, Mapping, set]) -> None:
     """Plan the layout of ``recording`` from ``decoded``, xarray's decode of
-    its group with the options `replay` was given. Only reads ``decoded``."""
+    its group. Only reads ``decoded``."""
     try:
         plan = _make_plan(recording, decoded)
     except Exception:
         # A failure making the plan (never expected): the layout is left to
         # xarray. The group itself is already decoded.
+        logger.debug(
+            "making the decode plan of group %r failed; xarray decodes every group of its layout",
+            recording.path,
+            exc_info=True,
+        )
         plan = _UNPLANNABLE
     plans.decodes[recording.key] = plan
