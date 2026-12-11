@@ -26,11 +26,14 @@ by:
 from __future__ import annotations
 
 import json
+import os
+import warnings
 from collections.abc import Hashable, Iterable, Mapping
 from pathlib import PurePosixPath
 from typing import Any
 
 import numpy as np
+import xarray
 from xarray.backends.common import (
     AbstractDataStore,
     BackendEntrypoint,
@@ -41,7 +44,6 @@ from xarray.backends.zarr import FillValueCoder
 from xarray.coders import CFDatetimeCoder, CFTimedeltaCoder
 from xarray.conventions import decode_cf_variables
 from xarray.core import indexing
-from xarray.core.utils import emit_user_level_warning
 from xarray import merge
 from xarray.core.dataset import Dataset
 from xarray.core.datatree import DataTree
@@ -146,22 +148,57 @@ _USE_CFTIME_KEYWORD_WARNING = (
     "    ds = xr.open_dataset(decode_times=time_coder)\n"
 )
 
+#: The frames `_warn_use_cftime_keyword` skips, so that its warning names the
+#: caller's line: xarray's (`xr.open_*`) and rustytree's own.
+_WARNING_SKIP_PREFIXES = (
+    os.path.dirname(xarray.__file__) + os.sep,
+    os.path.dirname(__file__) + os.sep,
+)
 
-class _UseCftimeKeywordCoder(CFDatetimeCoder):
-    """``CFDatetimeCoder(use_cftime=..., infer_dtype="metadata")`` standing in
-    for default time decoding with the deprecated ``use_cftime=`` keyword.
 
-    For ``decode_times=True`` and ``use_cftime`` other than None, xarray
-    makes a ``CFDatetimeCoder(use_cftime=use_cftime)`` for each variable and
-    issues a ``FutureWarning`` just before it decodes the variable with it,
-    for every variable, time or not. This coder issues the same warning at
-    the start of its own ``decode``, which xarray calls at exactly that
-    point, so the warning comes as often as without the substitution.
+def _is_default_decoding(decode_times: Any) -> bool:
+    """Whether one variable's ``decode_times`` asks for default time decoding:
+    true, but not a ``CFDatetimeCoder``."""
+    return bool(decode_times) and not isinstance(decode_times, CFDatetimeCoder)
+
+
+def _warn_use_cftime_keyword(decode_times: Any, use_cftime: Any) -> None:
+    """Issue xarray's ``FutureWarning`` for the deprecated ``use_cftime``
+    keyword once, if default time decoding takes it.
+
+    xarray issues it for every variable it decodes with default time decoding
+    and a ``use_cftime`` other than None. rustytree resolves the keyword into
+    the coder it passes (`_resolve_time_options`), so xarray does not see it;
+    this is called once per ``open_dataset`` and ``open_datatree`` instead.
+    It is decided from the options, not from the variables the store holds:
+    a ``decode_times`` mapping gives default decoding to the variables it does
+    not name. The warning names the caller's line, as xarray's does.
     """
+    if isinstance(use_cftime, Mapping):
+        uses = any(
+            value is not None and _is_default_decoding(_per_variable(decode_times, name, True))
+            for name, value in use_cftime.items()
+        )
+    else:
+        uses = use_cftime is not None and (
+            isinstance(decode_times, Mapping) or _is_default_decoding(decode_times)
+        )
+    if uses:
+        warnings.warn(
+            _USE_CFTIME_KEYWORD_WARNING,
+            FutureWarning,
+            skip_file_prefixes=_WARNING_SKIP_PREFIXES,
+        )
 
-    def decode(self, variable: Variable, name: Hashable = None) -> Variable:
-        emit_user_level_warning(_USE_CFTIME_KEYWORD_WARNING, FutureWarning)
-        return super().decode(variable, name=name)
+
+class _FalsyDict(dict):
+    """A dict that is false: a ``decode_times`` mapping resolved from an empty
+    one. xarray adds time ``units`` to bounds variables
+    (``_update_bounds_attributes``) only for a true ``decode_times``, and
+    reads a mapping's entries with ``.get``."""
+
+    def __bool__(self) -> bool:
+        return False
 
 
 def _resolve_time_options(
@@ -175,8 +212,8 @@ def _resolve_time_options(
     ``CFDatetimeCoder(use_cftime=use_cftime)`` (``infer_dtype="data"``: the
     first and last values are read). It becomes
     ``CFDatetimeCoder(use_cftime=use_cftime, infer_dtype="metadata")``, with
-    ``use_cftime`` then None (xarray refuses it next to a coder) and the
-    keyword's warning kept (`_UseCftimeKeywordCoder`). A ``decode_timedelta``
+    ``use_cftime`` then None (xarray refuses it next to a coder; the keyword's
+    warning is `_warn_use_cftime_keyword`'s). A ``decode_timedelta``
     of None becomes ``CFTimedeltaCoder()``, the coder xarray makes for it next
     to ``decode_times=True``; next to a ``CFDatetimeCoder`` xarray would make
     ``CFTimedeltaCoder(time_unit="ns")`` instead, which changes timedeltas
@@ -186,12 +223,9 @@ def _resolve_time_options(
     decoding), and a ``CFDatetimeCoder`` the caller made, whose
     ``infer_dtype`` (``"data"`` unless set) is the caller's choice.
     """
-    if not decode_times or isinstance(decode_times, CFDatetimeCoder):
+    if not _is_default_decoding(decode_times):
         return decode_times, use_cftime, decode_timedelta
-    if use_cftime is None:
-        coder: CFDatetimeCoder = CFDatetimeCoder(infer_dtype="metadata")
-    else:
-        coder = _UseCftimeKeywordCoder(use_cftime=use_cftime, infer_dtype="metadata")
+    coder = CFDatetimeCoder(use_cftime=use_cftime, infer_dtype="metadata")
     if decode_timedelta is None:
         decode_timedelta = CFTimedeltaCoder()
     return coder, None, decode_timedelta
@@ -213,14 +247,17 @@ def _time_decoding(decode_kwargs: dict[str, Any], names: Iterable[Hashable]) -> 
     per-variable mapping, the three are returned as mappings over ``names``
     (the group's variables), each variable's entry resolved from its own
     values, with xarray's defaults for a variable a mapping does not name.
-    A false ``decode_times``, including an empty mapping, is left as it is:
-    xarray then adds no time ``units`` to bounds variables
-    (``_update_bounds_attributes``), which a non-empty mapping would change.
+    A false ``decode_times`` other than a mapping (no time decoding) is left
+    as it is. An empty mapping gives every variable default time decoding in
+    xarray, so it is resolved per variable like any other mapping, and the
+    result stays false (`_FalsyDict`): xarray then still adds no time
+    ``units`` to bounds variables (``_update_bounds_attributes``), as for the
+    empty mapping itself.
     """
     decode_times = decode_kwargs["decode_times"]
     use_cftime = decode_kwargs["use_cftime"]
     decode_timedelta = decode_kwargs["decode_timedelta"]
-    if not decode_times:
+    if not decode_times and not isinstance(decode_times, Mapping):
         return decode_kwargs
     if not any(isinstance(o, Mapping) for o in (decode_times, use_cftime, decode_timedelta)):
         resolved = _resolve_time_options(decode_times, use_cftime, decode_timedelta)
@@ -234,7 +271,9 @@ def _time_decoding(decode_kwargs: dict[str, Any], names: Iterable[Hashable]) -> 
             )
             for name in names
         }
-        decode_times = {name: options[0] for name, options in per_name.items()}
+        decode_times = (dict if decode_times else _FalsyDict)(
+            (name, options[0]) for name, options in per_name.items()
+        )
         use_cftime = {name: options[1] for name, options in per_name.items()}
         decode_timedelta = {name: options[2] for name, options in per_name.items()}
     return {
@@ -779,6 +818,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
     ) -> DataTree:
         _check_zarr_v3_only(zarr_format, consolidated)
         _validate_group_filter(group, group_filter)
+        _warn_use_cftime_keyword(decode_times, use_cftime)
         drop_variables = _drop_variables_list(drop_variables)
         # Lazy-imported so plugin discovery (which only needs the entrypoint
         # class object) doesn't pay the cdylib load cost.
@@ -916,6 +956,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         consolidated: bool | None = None,
         lazy_indexes: bool = False,
     ) -> Dataset:
+        _warn_use_cftime_keyword(decode_times, use_cftime)
         ds = self._open_unindexed_dataset(
             filename_or_obj,
             drop_variables=drop_variables,

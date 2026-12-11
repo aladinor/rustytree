@@ -989,6 +989,37 @@ def test_cf_time_values_past_the_inferred_dtype_raise_as_on_engine_zarr(
 
 
 @pytest.mark.filterwarnings("ignore:Unable to decode time axis")
+@pytest.mark.parametrize("read", list(_TIME_READS))
+def test_cf_time_coordinate_past_the_data_inference_in_the_middle_follows_the_read(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], read: str
+) -> None:
+    """A caller's `CFDatetimeCoder(infer_dtype="data")` infers the dtype from
+    the first and last values. With the date in 3095 between them a lazy open
+    declares `datetime64[ns]` and the read decides: the coordinate and the
+    selections taken before the read then hold the cftime dates a default
+    open and `engine="zarr"` give."""
+    pytest.importorskip("cftime")
+    store = _time_store(tmp_path, "days since 2000-01-01", [5, 400000, 7, 8], "standard")
+    kwargs = {"decode_times": xr.coders.CFDatetimeCoder(infer_dtype="data")}
+    default = xr.open_dataset(str(store), engine="rustytree", **kwargs)
+    label = default["t"].values[1]
+    afters = {}
+    for name, open_store in _cf_time_opens(store, kwargs).items():
+        ds = open_store()
+        track_raw_indexing_calls.clear()
+        selections = _time_selections(ds)
+        if name == "lazy":
+            before = _before_the_read(ds, selections)
+            assert before == ("datetime64[ns]",) * 4 + ("DatetimeIndex",)
+            assert track_raw_indexing_calls == []
+        _TIME_READS[read](ds, selections[0])
+        afters[name] = _after_the_read(ds, selections, label)
+
+    assert afters["lazy"] == afters["default"] == afters["zarr"]
+    assert afters["lazy"][0] == "object"
+
+
+@pytest.mark.filterwarnings("ignore:Unable to decode time axis")
 @pytest.mark.parametrize("combo", list(_TIME_COMBOS))
 def test_cf_time_coordinate_in_seconds_matches_a_default_open_after_the_read(
     tmp_path: Path, combo: str
