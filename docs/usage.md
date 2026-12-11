@@ -163,9 +163,12 @@ What rustytree passes to xarray for each form of `decode_times`:
   decodes, time or not, so under an "always" filter `engine="zarr"` gives
   one per variable where rustytree gives one per open. rustytree decides
   it from the arguments, before reading the store, so it also warns where
-  xarray decodes no variable and stays silent (an empty group, every
-  variable dropped, an open that then fails), and each open warns again,
-  also from the same line.
+  xarray decodes no variable with the keyword and stays silent (an empty
+  group, every variable dropped, a `use_cftime` mapping naming no variable
+  of the opened group, an open that then fails). With a warning filter
+  that turns `FutureWarning` into an error, such an open raises. An open
+  that decodes a CF time variable prints the warning again when the same
+  line opens again.
 - `CFTimedeltaCoder()` is what xarray uses beside `decode_times=True`.
   Beside a `CFDatetimeCoder` xarray would decode timedeltas at the coder's
   `time_unit` (`ns`) instead, so a timedelta stored with a `dtype` attribute
@@ -203,9 +206,9 @@ warning several times per time variable under Python's default warning
 filters: from xarray's metadata inference, from the read of the first and
 last values that follows, as metadata cannot decide such a reference date,
 and once more for a time variable that is a dimension coordinate, when its
-index is built. xarray issues each inside `warnings.catch_warnings()`,
-which resets Python's once-per-location record, so they are not
-deduplicated: expect two to three per time variable, 80 to 120 on a tree
+index is built. xarray's time decoding enters
+`warnings.catch_warnings()` between them, which resets Python's
+once-per-location record, so they are not deduplicated: expect two to three per time variable, 80 to 120 on a tree
 with 40 of them. `engine="zarr"` given
 `decode_times=CFDatetimeCoder(infer_dtype="metadata")` prints about the
 same; rustytree does not filter xarray's warnings. With
@@ -215,11 +218,12 @@ earlier releases did on a default open, and reads the first and last
 values of every CF time variable at open. Writing the reference date in
 full (`days since 0001-01-01`) avoids this warning.
 
-A second warning of xarray's repeats the same way for a reference date
-`datetime64[ns]` cannot hold, written in full or not:
-`SerializationWarning: Unable to decode time axis into full
-numpy.datetime64 objects, continuing using cftime.datetime objects
-instead`, once or twice per time variable.
+A second warning of xarray's repeats the same way when the dates
+themselves need cftime (dates in year 1, say), with the reference date
+written in full or not: `SerializationWarning: Unable to decode time axis
+into full numpy.datetime64 objects, continuing using cftime.datetime
+objects instead`, once or twice per time variable. Dates that fit
+`datetime64[ns]` after such a reference date give no such warning.
 
 **Values that need another dtype** than the one inferred raise
 `ValueError` when they are decoded (`time values with units 'days since

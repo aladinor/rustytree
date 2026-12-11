@@ -188,13 +188,15 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     cases where xarray stays silent because no variable is decoded: an
     empty group, every variable dropped or named with `False` in a
     `decode_times` mapping, a `use_cftime` mapping naming no variable of the
-    store, or an open that then fails. Earlier releases passed the
+    opened group (or only dropped ones), or an open that then fails. Under
+    a filter that turns `FutureWarning` into an error these opens raise. Earlier releases passed the
     keyword on to xarray and gave one per variable too. Under Python's
     default filters what is printed depends on how often xarray's time
     decoding enters `warnings.catch_warnings()`, which resets the
     once-per-location record: earlier releases printed 1 or 2 per open and
     rustytree now prints 1 per open, also when the same line opens again
-    (the record is reset in between); `engine="zarr"` prints 1 with
+    if the open decodes a CF time variable (the record is reset in
+    between); `engine="zarr"` prints 1 with
     `use_cftime=True`
     and about one per time variable with `use_cftime=False` (41 on a tree
     of 20 groups with 2 time variables each). Warning from
@@ -207,8 +209,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     `decode_times=CFDatetimeCoder(infer_dtype="metadata")`: xarray's
     metadata inference issues it, then the read of the first and last values
     that follows (metadata cannot decide such a reference date) issues it
-    again, each inside `warnings.catch_warnings()`, and a time variable that
-    is a dimension coordinate adds one when its index is built. On a tree of
+    again, and a time variable that is a dimension coordinate adds one when
+    its index is built; xarray's time decoding enters
+    `warnings.catch_warnings()` between them. On a tree of
     20 groups, each with a `time` dimension coordinate and one other time
     variable, that is 100 warnings on a default open and 80 on a lazy one
     (`engine="zarr"` with the metadata coder: 99); earlier releases printed
@@ -217,10 +220,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     default open, and it reads the first and last values of every CF time
     variable). rustytree does not filter or deduplicate xarray's warnings.
     A zero-padded reference date (`days since 0001-01-01`) does not give
-    this warning. xarray's other `SerializationWarning` for a reference
-    date `datetime64[ns]` cannot hold ("Unable to decode time axis into
-    full numpy.datetime64 objects"), padded or not, repeats the same way:
-    60 and 40 on that tree, against 21 and 1 in earlier releases.
+    this warning. xarray's other `SerializationWarning`, for dates that
+    need cftime ("Unable to decode time axis into full numpy.datetime64
+    objects"), repeats the same way whether the reference date is padded
+    or not: 60 and 40 on that tree, whose dates are in year 1, against 21
+    and 1 in earlier releases.
   - The per-process cache of inferred time dtypes is gone: xarray infers
     each variable's dtype on every open, about 0.11 ms per CF time
     variable. On KLOT (184 time variables; 10 alternated fresh-process runs

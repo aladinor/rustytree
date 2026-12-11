@@ -414,8 +414,9 @@ def test_use_cftime_keyword_warns_once_per_open(
 def test_use_cftime_keyword_warns_where_engine_zarr_does(
     tmp_path: Path, kwargs: dict[str, Any]
 ) -> None:
-    """The warning comes where xarray would issue it at least once: where
-    default time decoding of some variable takes the keyword."""
+    """In these cases the warning comes exactly where xarray issues it at
+    least once. (It is decided from the arguments, so it also comes in
+    cases xarray stays silent in, such as an empty group.)"""
     store = _store(tmp_path / "t.zarr")
     with warnings.catch_warnings(record=True) as ours:
         warnings.simplefilter("always")
