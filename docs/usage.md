@@ -225,6 +225,24 @@ into full numpy.datetime64 objects, continuing using cftime.datetime
 objects instead`, once or twice per time variable. Dates that fit
 `datetime64[ns]` after such a reference date give no such warning.
 
+**Groups of one layout.** An `open_datatree` of more than one group runs
+xarray's decode once per group layout (same variable names, dtypes,
+dimension names, attributes and codecs) and replays it for the other
+groups of that layout (see *Decode plans* in `docs/architecture.md`). The
+tree is the same. A warning xarray issues from its CF decode of a group
+(not while it decodes values) is then issued for the first group of each
+such layout only: with a reference date metadata can decide, for example
+`days since 1-1-1` with `CFDatetimeCoder(time_unit="s",
+infer_dtype="metadata")`, the open warns once per layout instead of once
+per group, and each read still warns. A layout whose time dtype xarray reads
+from values (the cases above where metadata cannot decide, and a coder with
+`infer_dtype="data"`) is decoded group by group, so the warnings described
+above for default decoding are unchanged. Warnings issued when a variable or
+a group Dataset is constructed (such as xarray's "Duplicate dimension names")
+still come for every group, from other lines of code than on earlier
+releases, so the number of copies shown can differ (see *Decode plans* in
+`docs/architecture.md`).
+
 **Values that need another dtype** than the one inferred raise
 `ValueError` when they are decoded (`time values with units 'days since
 2000-01-01' decode to object, not to datetime64[ns] as inferred from

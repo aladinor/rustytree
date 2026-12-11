@@ -291,6 +291,9 @@ fn var_to_pydict<'py>(
     dict.set_item("dtype", &var.dtype)?;
     dict.set_item("shape", &var.shape)?;
     dict.set_item("attrs", attrs_to_pydict(py, &var.attrs)?)?;
+    if let Some(sig) = &var.sig {
+        dict.set_item("sig", sig)?;
+    }
     let handle = ZarrsArrayHandle::new(
         var.array.clone(),
         runtime::handle().handle().clone(),

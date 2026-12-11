@@ -42,16 +42,34 @@ class RustyBackendArray(BackendArray):
 
     __slots__ = ("_handle", "shape", "dtype", "_read_dtype")
 
-    def __init__(self, handle: Any) -> None:
+    def __init__(
+        self,
+        handle: Any,
+        *,
+        shape: tuple[int, ...] | None = None,
+        dtype: np.dtype | None = None,
+        read_dtype: np.dtype | None = None,
+    ) -> None:
+        """Wrap ``handle``.
+
+        Parameters
+        ----------
+        handle : ZarrsArrayHandle
+            The Rust array handle.
+        shape, dtype, read_dtype : optional
+            The handle's shape and its two dtypes as `numpy.dtype`, when the
+            caller has them already (each one asked of the handle is a call
+            into Rust); taken from the handle when None.
+        """
         self._handle = handle
-        self.shape = tuple(handle.shape)
+        self.shape = tuple(handle.shape) if shape is None else shape
         # `dtype` is what the Variable declares; `_read_dtype` is what the read
         # materialises, the same dtype for every array. Variable-length `string`
         # is declared and read as numpy-2 `StringDType`, as `engine="zarr"`
         # declares it; `backend.py` sets `encoding["dtype"]` to it so xarray's
         # CF decoding keeps it instead of converting it to `object`.
-        self.dtype = np.dtype(handle.dtype)
-        self._read_dtype = np.dtype(handle.read_dtype)
+        self.dtype = np.dtype(handle.dtype) if dtype is None else dtype
+        self._read_dtype = np.dtype(handle.read_dtype) if read_dtype is None else read_dtype
 
     def __getitem__(self, key: indexing.ExplicitIndexer) -> np.ndarray:
         return indexing.explicit_indexing_adapter(

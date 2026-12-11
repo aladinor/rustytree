@@ -94,7 +94,7 @@ jobs:
       - name: pytest
         run: .venv/bin/pytest tests/ -v
       # `cftime` comes with the dev extra, so the step above skips the tests of
-      # CF time decoding without it. One cell reruns the two files that hold
+      # CF time decoding without it. One cell reruns the files that hold
       # them with cftime uninstalled.
       - name: pytest without cftime (CF time tests)
         if: matrix.python-version == '3.12'
@@ -104,4 +104,5 @@ jobs:
           if .venv/bin/python -c "import cftime" 2>/dev/null; then
             echo "cftime is still importable"; exit 1
           fi
-          .venv/bin/pytest tests/test_time_decoding.py tests/test_lazy_index.py -v
+          .venv/bin/pytest tests/test_time_decoding.py tests/test_lazy_index.py \
+            tests/test_decode_plan.py -v

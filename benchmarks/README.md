@@ -56,6 +56,51 @@ connections already open. To make every open cold, set
 fetches the snapshot again, though the one-off process costs are still paid
 only by the first. Report every open time, and say whether the cache was on.
 
+## `open_group_plan.py`: compare cold opens between two builds
+
+Runs the same opens of the public `s3://nexrad-arco/KLOT` store (or of a
+local store, `--store PATH`: an icechunk repository or a Zarr v3 directory)
+under two (or more) Python interpreters, for example this checkout's build
+and a build of `main` in another virtualenv, taking turns run by run. Every
+open it times is cold: the first open of a fresh interpreter. Each run
+starts one interpreter per build that times the repository open plus one
+read-only session and a first `lazy_indexes=True` tree open (`cold_lazy`)
+and, with `--default`, a second interpreter per build whose first open is a
+default open (`cold_default`). Each process prints one JSON line; the
+summary per build comes last: the minimum, first quartile, median and third
+quartile of each cold open. `--fingerprint` instead prints a hash of each
+build's tree structure (paths, variables, dims, dtypes, shapes, variable attributes,
+the main encoding keys, coordinate and index names; no values) at a pinned
+`--snapshot-id` (a local `--store` needs none), of the lazy open and, with
+`--default`, of the default open, so two builds can be checked to give the
+same tree. The fingerprint also records, from the tree's own objects rather
+than copies, the class of the root, of each variable and its data, and of
+each index, and whether each `LazyIndex` is loaded.
+
+`--disable [LABEL=]plans` turns off, in the interpreter `LABEL` (or in all),
+the decode plans through `rustytree._decode_plan`'s private `ENABLED`
+switch, for an ablation; a build without that module runs as it is. It
+turns off only the record and replay of decodes: the rest of the branch's
+open path stays on (the walk's variable signatures, the variable setups
+made once per signature, the group Dataset built from its coordinates), so
+it is not `main`. Measure `main` with its own interpreter, through
+`--python`. The plans change only the Python decode step of each group a
+tree open replays; the network part of an open is the same with and
+without them.
+
+```bash
+python benchmarks/open_group_plan.py --python new=.venv/bin/python \
+    --python main=../main/.venv/bin/python --runs 8 --default --snapshot-id ID
+python benchmarks/open_group_plan.py --python new=.venv/bin/python \
+    --python main=../main/.venv/bin/python --fingerprint --default --snapshot-id ID
+python benchmarks/open_group_plan.py --python new=.venv/bin/python \
+    --python noplans=.venv/bin/python --disable noplans=plans --runs 10 \
+    --default --snapshot-id ID
+python benchmarks/open_group_plan.py --python new=.venv/bin/python \
+    --python main=../main/.venv/bin/python --store /path/to/tree.zarr \
+    --runs 5 --default
+```
+
 ## `synthetic_tree.py`: a local store shaped like KLOT
 
 Writes a local tree with the layout of `s3://nexrad-arco/KLOT`, for timing the
