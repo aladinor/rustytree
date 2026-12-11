@@ -13,7 +13,9 @@ by:
   2. Building one `xr.Variable` per array (chunk reads still deferred).
   3. Running `xr.conventions.decode_cf_variables(...)` on each group's
      variable map so `mask_and_scale` / `decode_times` / `decode_coords`
-     behave the same as `engine="zarr"`.
+     behave the same as `engine="zarr"`. Default time decoding infers
+     each CF time variable's dtype from its metadata
+     (`CFDatetimeCoder(infer_dtype="metadata")`, see `_time_decoding`).
   4. Splitting decoded variables into data_vars and coord_vars (mirroring
      ``StoreBackendEntrypoint.open_dataset``: a variable is a coord if
      CF flagged it, OR if its name matches its only dim).
@@ -23,10 +25,8 @@ by:
 
 from __future__ import annotations
 
-import contextlib
 import json
-import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Hashable, Iterable, Mapping
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -38,9 +38,10 @@ from xarray.backends.common import (
 )
 from xarray.backends.store import StoreBackendEntrypoint
 from xarray.backends.zarr import FillValueCoder
-from xarray.coding import times as _xtimes
+from xarray.coders import CFDatetimeCoder, CFTimedeltaCoder
 from xarray.conventions import decode_cf_variables
 from xarray.core import indexing
+from xarray.core.utils import emit_user_level_warning
 from xarray import merge
 from xarray.core.dataset import Dataset
 from xarray.core.datatree import DataTree
@@ -51,11 +52,11 @@ from rustytree._index import attach_lazy_indexes, lazy_indexed_coordinates
 
 ROOT = "/"
 
-#: The `datetime64` dtypes `_metadata_only_datetime_dtype` decoded, by
-#: ``(dtype, units, calendar, use_cftime, time_unit)``. Process-wide; emptied
-#: when it reaches `_TIME_DTYPE_CACHE_SIZE` entries.
-_TIME_DTYPE_CACHE: dict[tuple[Any, ...], np.dtype] = {}
-_TIME_DTYPE_CACHE_SIZE = 256
+#: The ``decode_times``, ``use_cftime`` and ``decode_timedelta`` that
+#: xarray's ``decode_cf_variables`` takes: a value, or a value per variable.
+_DecodeTimes = bool | CFDatetimeCoder | Mapping[str, bool | CFDatetimeCoder]
+_UseCftime = bool | Mapping[str, bool] | None
+_DecodeTimedelta = bool | CFTimedeltaCoder | Mapping[str, bool | CFTimedeltaCoder] | None
 
 #: The codec keys `_zarr_codec_encoding` gave for each codec setup, by the
 #: string `ZarrsArrayHandle.codec_metadata` returns for it; None where they
@@ -133,100 +134,115 @@ def _codec_encoding(codec_metadata: str | None) -> dict[str, Any] | None:
     return encoding
 
 
-class _ArrayOnly:
-    """A numpy array behind ``__array__`` alone.
+#: xarray's warning for the deprecated ``use_cftime`` keyword, word for word
+#: (`xarray.conventions.decode_cf_variable`). `test_time_decoding.py` checks
+#: it against the warning `engine="zarr"` issues.
+_USE_CFTIME_KEYWORD_WARNING = (
+    "Usage of 'use_cftime' as a kwarg is deprecated. "
+    "Please pass a 'CFDatetimeCoder' instance initialized "
+    "with 'use_cftime' to the 'decode_times' kwarg instead.\n"
+    "Example usage:\n"
+    "    time_coder = xr.coders.CFDatetimeCoder(use_cftime=True)\n"
+    "    ds = xr.open_dataset(decode_times=time_coder)\n"
+)
 
-    Given to ``decode_cf_datetime`` in place of the array it holds: xarray's
-    ``to_numpy`` converts it with ``np.asarray`` (same values, same dtype)
-    without first asking whether it is a dask array, a question that imports
-    dask (``dask.base``) when dask is installed and not yet imported.
+
+class _UseCftimeKeywordCoder(CFDatetimeCoder):
+    """``CFDatetimeCoder(use_cftime=..., infer_dtype="metadata")`` standing in
+    for default time decoding with the deprecated ``use_cftime=`` keyword.
+
+    For ``decode_times=True`` and ``use_cftime`` other than None, xarray
+    makes a ``CFDatetimeCoder(use_cftime=use_cftime)`` for each variable and
+    issues a ``FutureWarning`` just before it decodes the variable with it,
+    for every variable, time or not. This coder issues the same warning at
+    the start of its own ``decode``, which xarray calls at exactly that
+    point, so the warning comes as often as without the substitution.
     """
 
-    __slots__ = ("_array",)
-
-    def __init__(self, array: np.ndarray) -> None:
-        self._array = array
-
-    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
-        return self._array if dtype is None else self._array.astype(dtype)
+    def decode(self, variable: Variable, name: Hashable = None) -> Variable:
+        emit_user_level_warning(_USE_CFTIME_KEYWORD_WARNING, FutureWarning)
+        return super().decode(variable, name=name)
 
 
-@contextlib.contextmanager
-def _metadata_only_datetime_dtype() -> Iterator[None]:
-    """Skip xarray's per-time-variable first/last chunk peek.
+def _resolve_time_options(
+    decode_times: Any, use_cftime: Any, decode_timedelta: Any
+) -> tuple[Any, Any, Any]:
+    """One variable's ``(decode_times, use_cftime, decode_timedelta)`` with
+    default time decoding made to infer the time dtype from metadata.
 
-    `xarray.coding.times._decode_cf_datetime_dtype` peeks the first and
-    last element of every CF time variable to infer the result dtype
-    (xarray issue #11303 / PR #11304). On cold-cache S3 with hundreds
-    of time vars across a multi-group icechunk repo, that's the
-    dominant ~17 s tail in `xr.open_datatree(engine="rustytree")`.
+    Default time decoding is a ``decode_times`` that is true but not a
+    ``CFDatetimeCoder``, for which xarray decodes with
+    ``CFDatetimeCoder(use_cftime=use_cftime)`` (``infer_dtype="data"``: the
+    first and last values are read). It becomes
+    ``CFDatetimeCoder(use_cftime=use_cftime, infer_dtype="metadata")``, with
+    ``use_cftime`` then None (xarray refuses it next to a coder) and the
+    keyword's warning kept (`_UseCftimeKeywordCoder`). A ``decode_timedelta``
+    of None becomes ``CFTimedeltaCoder()``, the coder xarray makes for it next
+    to ``decode_times=True``; next to a ``CFDatetimeCoder`` xarray would make
+    ``CFTimedeltaCoder(time_unit="ns")`` instead, which changes timedeltas
+    stored with a ``dtype`` attribute such as ``"timedelta64[s]"``.
 
-    The peek is purely so the function can call
-    `decode_cf_datetime(example, units, calendar, ...)` and return
-    `result.dtype`. We can substitute synthesised values (two zeros of
-    the variable's int dtype, which decode to the reference date)
-    instead of peeking real data — same dtype out, no chunk read.
-
-    Falls back to the original (peeking) implementation if the
-    synthesised path raises (e.g. malformed units), so error reporting
-    stays accurate.
-
-    Defensive: if `_decode_cf_datetime_dtype` is missing (xarray
-    refactored or moved it — most likely once PR #11304 lands and
-    flips the function name or class structure), the context manager
-    becomes a no-op rather than raising at the call site. The parity
-    tests against `engine="zarr"` will surface any correctness
-    regression; the only cost of a stale patch is the original cold-
-    cache slowdown returning until we ship a new release.
-
-    Removable once xarray PR #11304 lands upstream and rustytree's
-    xarray floor moves past it. Tracked in issue (TBD).
+    Anything else is returned as it is: a false ``decode_times`` (no time
+    decoding), and a ``CFDatetimeCoder`` the caller made, whose
+    ``infer_dtype`` (``"data"`` unless set) is the caller's choice.
     """
-    original = getattr(_xtimes, "_decode_cf_datetime_dtype", None)
-    if original is None:
-        # xarray no longer exposes this private helper — assume
-        # upstream replaced the peek path and skip patching.
-        yield
-        return
+    if not decode_times or isinstance(decode_times, CFDatetimeCoder):
+        return decode_times, use_cftime, decode_timedelta
+    if use_cftime is None:
+        coder: CFDatetimeCoder = CFDatetimeCoder(infer_dtype="metadata")
+    else:
+        coder = _UseCftimeKeywordCoder(use_cftime=use_cftime, infer_dtype="metadata")
+    if decode_timedelta is None:
+        decode_timedelta = CFTimedeltaCoder()
+    return coder, None, decode_timedelta
 
-    def patched(
-        data: Any,
-        units: str,
-        calendar: str | None = None,
-        use_cftime: bool | None = None,
-        time_unit: Any = "ns",
-    ) -> np.dtype:
-        try:
-            data_dtype = np.dtype(getattr(data, "dtype", np.dtype("int64")))
-            # The values decoded are two zeros of `data_dtype`, so the result
-            # depends on these arguments alone and is decoded once per
-            # process. Only a `datetime64` result is kept, and only for a
-            # reference date with a four-digit year: such a decode warns about
-            # nothing, so a cached answer drops no warning. (xarray warns when
-            # it pads a shorter year, and when it falls back to cftime dates.)
-            # Anything else, errors included, is decoded on every call.
-            key = (data_dtype, units, calendar, use_cftime, time_unit)
-            cached = _TIME_DTYPE_CACHE.get(key)
-            if cached is not None:
-                return cached
-            example_value = _ArrayOnly(np.array([0, 0], dtype=data_dtype))
-            result = _xtimes.decode_cf_datetime(
-                example_value, units, calendar, use_cftime, time_unit
+
+def _per_variable(option: Any, name: Hashable, default: Any) -> Any:
+    """``option``'s value for the variable ``name``, as xarray reads a
+    decoding option that may be a per-variable mapping."""
+    return option.get(name, default) if isinstance(option, Mapping) else option
+
+
+def _time_decoding(decode_kwargs: dict[str, Any], names: Iterable[Hashable]) -> dict[str, Any]:
+    """``decode_kwargs`` (the keywords of ``decode_cf_variables``) with
+    default time decoding made to infer the time dtype from metadata.
+
+    Each variable's options are resolved by `_resolve_time_options`. When
+    ``decode_times``, ``use_cftime`` and ``decode_timedelta`` are plain
+    values the result is the same for every variable; when one of them is a
+    per-variable mapping, the three are returned as mappings over ``names``
+    (the group's variables), each variable's entry resolved from its own
+    values, with xarray's defaults for a variable a mapping does not name.
+    A false ``decode_times``, including an empty mapping, is left as it is:
+    xarray then adds no time ``units`` to bounds variables
+    (``_update_bounds_attributes``), which a non-empty mapping would change.
+    """
+    decode_times = decode_kwargs["decode_times"]
+    use_cftime = decode_kwargs["use_cftime"]
+    decode_timedelta = decode_kwargs["decode_timedelta"]
+    if not decode_times:
+        return decode_kwargs
+    if not any(isinstance(o, Mapping) for o in (decode_times, use_cftime, decode_timedelta)):
+        resolved = _resolve_time_options(decode_times, use_cftime, decode_timedelta)
+        decode_times, use_cftime, decode_timedelta = resolved
+    else:
+        per_name = {
+            name: _resolve_time_options(
+                _per_variable(decode_times, name, True),
+                _per_variable(use_cftime, name, None),
+                _per_variable(decode_timedelta, name, None),
             )
-            dtype = getattr(result, "dtype", np.dtype("object"))
-            if dtype.kind == "M" and re.search(r"\d{4}", units.rpartition(" since ")[2]):
-                if len(_TIME_DTYPE_CACHE) >= _TIME_DTYPE_CACHE_SIZE:
-                    _TIME_DTYPE_CACHE.clear()
-                _TIME_DTYPE_CACHE[key] = dtype
-            return dtype
-        except Exception:
-            return original(data, units, calendar, use_cftime, time_unit)
-
-    _xtimes._decode_cf_datetime_dtype = patched  # type: ignore[assignment]
-    try:
-        yield
-    finally:
-        _xtimes._decode_cf_datetime_dtype = original  # type: ignore[assignment]
+            for name in names
+        }
+        decode_times = {name: options[0] for name, options in per_name.items()}
+        use_cftime = {name: options[1] for name, options in per_name.items()}
+        decode_timedelta = {name: options[2] for name, options in per_name.items()}
+    return {
+        **decode_kwargs,
+        "decode_times": decode_times,
+        "use_cftime": use_cftime,
+        "decode_timedelta": decode_timedelta,
+    }
 
 
 def _build_rust_kwargs(
@@ -647,12 +663,12 @@ def _node_to_dataset(
     node: dict,
     *,
     mask_and_scale: bool,
-    decode_times: bool,
+    decode_times: _DecodeTimes,
     concat_characters: bool,
     decode_coords: bool | str,
     drop_variables: str | Iterable[str] | None,
-    use_cftime: bool | None,
-    decode_timedelta: bool | None,
+    use_cftime: _UseCftime,
+    decode_timedelta: _DecodeTimedelta,
     lazy_indexes: bool = False,
 ) -> Dataset:
     """Convert a single ``NodeData`` dict into an ``xr.Dataset`` by
@@ -660,25 +676,31 @@ def _node_to_dataset(
     ``_RustyDataStore`` shim — inherits CF decode, data/coord promotion,
     and ``encoding``/``set_close`` wiring instead of reimplementing them.
 
+    Default time decoding infers each CF time variable's dtype from its
+    metadata instead of reading its first and last values
+    (`_time_decoding`).
+
     With ``lazy_indexes`` every dimension coordinate gets a
     :class:`~rustytree._index.LazyIndex`, so xarray's default-index pass
     finds them already indexed and reads nothing. That path repeats the
     steps of ``StoreBackendEntrypoint.open_dataset`` instead of delegating,
     so that the indexes go in when the Dataset is built."""
     store = _RustyDataStore(node)
-    decode_kwargs: dict[str, Any] = {
-        "mask_and_scale": mask_and_scale,
-        "decode_times": decode_times,
-        "concat_characters": concat_characters,
-        "decode_coords": decode_coords,
-        "drop_variables": drop_variables,
-        "use_cftime": use_cftime,
-        "decode_timedelta": decode_timedelta,
-    }
+    decode_kwargs = _time_decoding(
+        {
+            "mask_and_scale": mask_and_scale,
+            "decode_times": decode_times,
+            "concat_characters": concat_characters,
+            "decode_coords": decode_coords,
+            "drop_variables": drop_variables,
+            "use_cftime": use_cftime,
+            "decode_timedelta": decode_timedelta,
+        },
+        (var["name"] for var in node["vars"]),
+    )
     if not lazy_indexes:
-        with _metadata_only_datetime_dtype():
-            return StoreBackendEntrypoint().open_dataset(store, **decode_kwargs)
-    # The steps of `StoreBackendEntrypoint.open_dataset` (xarray 2026.9), except
+        return StoreBackendEntrypoint().open_dataset(store, **decode_kwargs)
+    # The steps of `StoreBackendEntrypoint.open_dataset` (xarray 2026.12), except
     # that the coordinates get their `LazyIndex` objects when the Dataset is
     # built. Giving them afterwards (`attach_lazy_indexes`) costs a
     # `Dataset.assign_coords`, a copy and a merge of the whole Dataset, per
@@ -686,8 +708,7 @@ def _node_to_dataset(
     # `test_lazy_group_matches_the_store_entrypoint` compares the two.
     variables, attrs = store.load()
     encoding = store.get_encoding()
-    with _metadata_only_datetime_dtype():
-        variables, attrs, coord_names = decode_cf_variables(variables, attrs, **decode_kwargs)
+    variables, attrs, coord_names = decode_cf_variables(variables, attrs, **decode_kwargs)
     data_vars: dict[Any, Variable] = {}
     coord_vars: dict[Any, Variable] = {}
     for name, var in variables.items():
@@ -746,11 +767,11 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         storage_options: dict[str, Any] | None = None,
         max_concurrency: int | None = None,
         mask_and_scale: bool = True,
-        decode_times: bool = True,
+        decode_times: _DecodeTimes = True,
         concat_characters: bool = True,
         decode_coords: bool | str = True,
-        use_cftime: bool | None = None,
-        decode_timedelta: bool | None = None,
+        use_cftime: _UseCftime = None,
+        decode_timedelta: _DecodeTimedelta = None,
         zarr_format: int | None = None,
         consolidated: bool | None = None,
         include_ancestor_coords: bool = True,
@@ -886,11 +907,11 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         storage_options: dict[str, Any] | None = None,
         max_concurrency: int | None = None,
         mask_and_scale: bool = True,
-        decode_times: bool = True,
+        decode_times: _DecodeTimes = True,
         concat_characters: bool = True,
         decode_coords: bool | str = True,
-        use_cftime: bool | None = None,
-        decode_timedelta: bool | None = None,
+        use_cftime: _UseCftime = None,
+        decode_timedelta: _DecodeTimedelta = None,
         zarr_format: int | None = None,
         consolidated: bool | None = None,
         lazy_indexes: bool = False,
@@ -926,11 +947,11 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         storage_options: dict[str, Any] | None,
         max_concurrency: int | None,
         mask_and_scale: bool,
-        decode_times: bool,
+        decode_times: _DecodeTimes,
         concat_characters: bool,
         decode_coords: bool | str,
-        use_cftime: bool | None,
-        decode_timedelta: bool | None,
+        use_cftime: _UseCftime,
+        decode_timedelta: _DecodeTimedelta,
         zarr_format: int | None,
         consolidated: bool | None,
         lazy_coords: bool,

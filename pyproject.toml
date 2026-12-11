@@ -36,9 +36,11 @@ dependencies = [
     # `StringDType` (`np.dtype("T")`), which did not exist before 2.0 (#70).
     "numpy>=2.0",
     # xarray>=2026.12.0: the first release with
-    # `CFDatetimeCoder(infer_dtype=...)` (xarray PR #11304), and the first in
-    # which `engine="zarr"` reports a sharded array's `preferred_chunks` as
-    # the shard shape, as rustytree does.
+    # `CFDatetimeCoder(infer_dtype=...)` (xarray PR #11304), which default
+    # time decoding passes as `CFDatetimeCoder(infer_dtype="metadata")` to
+    # infer CF time dtypes without reading values, and the first in which
+    # `engine="zarr"` reports a sharded array's `preferred_chunks` as the
+    # shard shape, as rustytree does.
     "xarray>=2026.12.0",
 ]
 

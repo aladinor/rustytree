@@ -107,9 +107,95 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   (`object_store`'s `LocalFileSystem`): the eager pre-fetch starts some, and
   the walk of a plain Zarr store still starts hundreds on a large tree; a
   remote store's reads do not use the pool. `max_concurrency` is unchanged.
+- Default time decoding now uses xarray's public
+  `xr.coders.CFDatetimeCoder(infer_dtype="metadata")` ([#150]), new in
+  xarray 2026.12.0 (xarray PR #11304), the minimum [#151] already raised
+  the requirement to, instead of replacing xarray's private
+  `xarray.coding.times._decode_cf_datetime_dtype` around each group's
+  decode. For `decode_times` not given, `True` or `None`, rustytree passes
+  xarray `CFDatetimeCoder(use_cftime=use_cftime, infer_dtype="metadata")`
+  (with `use_cftime=None` beside it) and, for an unset `decode_timedelta`,
+  `CFTimedeltaCoder()`, so timedeltas decode as with `decode_times=True`
+  (one with a `dtype` attribute such as `"timedelta64[s]"` stays
+  `timedelta64[s]`); `False` and `decode_cf=False` are unchanged; a
+  per-variable mapping is resolved variable by variable, and an empty one
+  is passed unchanged (see `docs/usage.md`, *CF time decoding*). An open of
+  ordinary CF times still reads none of them, and gives the same tree: the
+  structure fingerprints of the lazy and the default open of
+  `s3://nexrad-arco/KLOT` at snapshot `5F7N7BAV89G7F06VK21G` (185 groups,
+  2,309 variables, 184 CF time variables, all inferred from metadata) are
+  identical to `main`'s. What a user can see change:
+  - A `CFDatetimeCoder` passed as `decode_times` is now used as given. With
+    its default `infer_dtype="data"` (for example
+    `CFDatetimeCoder(time_unit="s")` or `CFDatetimeCoder(use_cftime=True)`)
+    xarray reads the first and last values of every CF time variable at
+    open, two reads each, and on a lazy open of the dimension coordinates
+    too; earlier releases read none. Add `infer_dtype="metadata"` to the
+    coder to avoid them. The dtype declared is then xarray's own: float
+    seconds `[0, 0.5, 1, 1.5]` with `time_unit="s"` are declared
+    `datetime64[ms]` where earlier releases declared `datetime64[s]` (on a
+    lazy open, and for a non-index variable) and read `datetime64[ms]`.
+    `CFDatetimeCoder(infer_dtype="data")` is the way to get xarray's
+    default inference with default settings; there is no other switch.
+  - Where metadata cannot decide, xarray reads the first and last values
+    at open, also with `lazy_indexes=True`: with `use_cftime` unset and a
+    standard calendar, when dates near the reference date need cftime (a
+    reference date `datetime64[ns]` cannot hold, such as `days since
+    0001-01-01` or `days since 1000-01-01`, or one before 1582-10-15) or
+    overflow (`days since 2262-04-11`). Earlier releases read nothing and
+    declared the dtype of dates at the reference date. `days since
+    0001-01-01` with dates in 2000 was declared `object` (on a lazy open,
+    and for a non-index variable) with a `SerializationWarning` ("Unable to
+    decode time axis") and read as `datetime64[ns]`; it is now declared
+    `datetime64[ns]` with no warning, as on `engine="zarr"`.
+  - Values that need another dtype than the one inferred now raise
+    `ValueError` ("... decode to object, not to datetime64[ns] as inferred
+    from metadata ..."), as on `engine="zarr"` with
+    `decode_times=CFDatetimeCoder(infer_dtype="metadata")`. With a standard
+    calendar and an in-range reference date, a date past 2262 (`days since
+    2000-01-01` with a value of 400000) makes a default open raise at open
+    when the variable is a dimension coordinate (its index decodes it), and
+    raise at the first read otherwise and on a lazy open. Earlier releases
+    opened such a coordinate with cftime dates, and declared other such
+    variables `datetime64[ns]` and read cftime dates. A default
+    `engine="zarr"` open gives cftime dates; pass
+    `decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data")` for that.
+    Without cftime, or with `use_cftime=False`, the exception is the one
+    earlier releases raised (`ImportError`, `OutOfBoundsTimedelta`).
+  - With the deprecated `use_cftime=` keyword, xarray's `FutureWarning`
+    about it is issued as often as before (once per decoded variable), now
+    from the coder rustytree passes; its reported location is another line
+    of `rustytree/backend.py`.
+  - The per-process cache of inferred time dtypes is gone: xarray infers
+    each variable's dtype on every open, about 0.11 ms per CF time
+    variable. On KLOT (184 time variables; 10 alternated fresh-process runs
+    each, anonymous, same laptop and network, cftime not installed) a
+    repeated `lazy_indexes=True` open took 0.472 s [0.466 - 0.479] instead
+    of 0.444 s [0.433 - 0.453] (median [min - max]); a cold one 1.213 s
+    [1.003 - 1.754] instead of 1.180 s [1.019 - 3.760], within the noise.
+  - A default open no longer imports `dask` (xarray 2026.12's default
+    index pass no longer asks whether a coordinate is a dask collection);
+    a `lazy_indexes=True` open already imported none.
+  - The private `rustytree.backend._metadata_only_datetime_dtype`,
+    `_TIME_DTYPE_CACHE`, `_TIME_DTYPE_CACHE_SIZE` and `_ArrayOnly` are
+    removed; no rustytree code reads or writes a private attribute of
+    `xarray.coding.times` any more.
 
 ### Fixed
 
+- Opens running at the same time in several threads no longer leave
+  xarray's `xarray.coding.times._decode_cf_datetime_dtype` replaced for the
+  rest of the process ([#150]). Earlier releases swapped it for their own
+  version around each group's decode and put the saved function back
+  afterwards; when two decodes overlapped, the second saved the first's
+  replacement and put that back last, so every later CF time decode in the
+  process, `engine="zarr"` included, used rustytree's inference. With
+  default time decoding now passed to xarray as a coder, nothing in xarray
+  is replaced. `tests/test_time_decoding.py` opens a tree 96 times from 8
+  threads with the interpreter's thread switch interval at 10 us, and
+  checks that every attribute of `xarray.coding.times` is the same object
+  afterwards and that every tree equals a lone open's; against the earlier
+  code it failed on each of 5 runs.
 - A local plain Zarr directory store now opens groups and arrays whose names
   hold a non-ASCII character or one of `` % # [ ] { } ^ ~ * ? | < > " ` ``
   ([#132], [#139], issue #123). `zarrs_object_store` percent-encodes
@@ -1570,4 +1656,5 @@ below.
 [#141]: https://github.com/aladinor/rustytree/pull/141
 [#144]: https://github.com/aladinor/rustytree/pull/144
 [#145]: https://github.com/aladinor/rustytree/pull/145
+[#150]: https://github.com/aladinor/rustytree/pull/150
 [#151]: https://github.com/aladinor/rustytree/pull/151
