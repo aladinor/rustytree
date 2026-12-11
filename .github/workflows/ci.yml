@@ -100,4 +100,8 @@ jobs:
         if: matrix.python-version == '3.12'
         run: |
           uv pip uninstall --python .venv/bin/python cftime
+          # `uv pip uninstall` succeeds when there is nothing to remove.
+          if .venv/bin/python -c "import cftime" 2>/dev/null; then
+            echo "cftime is still importable"; exit 1
+          fi
           .venv/bin/pytest tests/test_time_decoding.py tests/test_lazy_index.py -v
