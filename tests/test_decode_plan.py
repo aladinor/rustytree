@@ -37,6 +37,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from types import MappingProxyType
 import warnings
 import weakref
 from collections import Counter
@@ -1350,3 +1351,28 @@ def test_decode_warnings_of_a_planned_layout_are_issued_once_per_layout(
         assert counts.counts == {"unplannable": 1}
         assert without_plans[0] > 0
         assert with_plans == without_plans
+
+
+class _DatetimeCoderSubclass(xr.coders.CFDatetimeCoder):
+    pass
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"decode_times": _DatetimeCoderSubclass()}, id="coder-subclass"),
+        pytest.param({"decode_times": MappingProxyType({"time": True})}, id="mapping-not-a-dict"),
+        pytest.param({"use_cftime": MappingProxyType({"time": None})}, id="use_cftime-mapping"),
+    ],
+)
+def test_options_the_plans_do_not_recognise_leave_every_group_to_xarray(
+    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
+) -> None:
+    """A coder subclass may decode in its own way, and a per-variable
+    mapping that is not a `dict` may answer differently each time it is
+    asked for a name: with either, nothing is recorded or replayed."""
+    counts = _Counts(monkeypatch)
+    actual = _open(_source(tree_stores, "zarr"), True, monkeypatch, **kwargs)
+    assert not counts.counts
+    expected = _open(_source(tree_stores, "zarr"), False, monkeypatch, **kwargs)
+    _assert_same_tree(actual, expected)

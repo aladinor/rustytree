@@ -69,7 +69,7 @@ and, with `--default`, a second interpreter per build whose first open is a
 default open (`cold_default`). Each process prints one JSON line; the
 summary per build comes last: the minimum, first quartile, median and third
 quartile of each cold open. `--fingerprint` instead prints a hash of each
-build's tree structure (paths, variables, dims, dtypes, shapes, attributes,
+build's tree structure (paths, variables, dims, dtypes, shapes, variable attributes,
 the main encoding keys, coordinate and index names; no values) at a pinned
 `--snapshot-id` (a local `--store` needs none), of the lazy open and, with
 `--default`, of the default open, so two builds can be checked to give the

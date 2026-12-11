@@ -277,7 +277,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   group of an open with a decoding option of another type (a coder
   subclass, for example) is decoded by xarray. An error raised by xarray's
   decode itself propagates unchanged. In every `open_datatree` of more than
-  one group (records on or off) and every `lazy_indexes=True` open, the
+  one group (records on or off) and every `lazy_indexes=True` `open_datatree`, the
   group Datasets are now built as the `Coordinates` of all their variables
   with the data variables demoted (`Coordinates.to_dataset()`,
   `reset_coords`), public API that skips the constructor's merge; a group

@@ -466,7 +466,7 @@ would recognise unplannable, so those layouts are decoded by xarray for
 every group and the others are still replayed.
 
 In every `open_datatree` of more than one group, with or without plans
-(`ENABLED` False included), and in every `lazy_indexes=True` open, the
+(`ENABLED` False included), and in every `lazy_indexes=True` `open_datatree`, the
 group Dataset is built as the `Coordinates` of all its variables with the
 data variables demoted (`Coordinates.to_dataset().reset_coords(...)`),
 which skips the constructor's merge; a group with a variable named like a
@@ -756,7 +756,7 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
   cache of the results (PR #125); that swap was not thread-safe and is gone.
 - **One decode per group layout** (PR #149): an `open_datatree` of more
   than one group runs xarray's `decode_cf_variables` once per distinct
-  group layout and decoding options and replays it for the other groups of
+  group layout and replays it for the other groups of
   that layout (see *Decode plans*); a layout whose CF time dtype xarray
   reads from values is decoded group by group.
 - **No `dask.array` import from eager values** (PR #125): eager values

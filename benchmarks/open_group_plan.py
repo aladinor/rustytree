@@ -434,13 +434,17 @@ def main(argv: list[str] | None = None) -> None:
         ]
         for result in results:
             print(json.dumps(result))
+        differ = False
         # Only the hashes that were computed: `default_sha256` needs --default.
         for key in ("sha256", "default_sha256"):
             hashes = {result.get(key) for result in results}
             if hashes == {None}:
                 continue
             verdict = "match" if len(hashes) == 1 else "DIFFER"
+            differ = differ or len(hashes) != 1
             print(f"\n{key}: fingerprints {verdict} at {args.snapshot_id or args.store}")
+        if differ:
+            raise SystemExit(1)
         return
     opens = ("lazy", "default") if args.default else ("lazy",)
     results = []

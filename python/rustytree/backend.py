@@ -12,7 +12,8 @@ by:
      backend array.
   2. Building one `xr.Variable` per array (chunk reads still deferred).
   3. Running `xr.conventions.decode_cf_variables(...)` on each group's
-     variable map so `mask_and_scale` / `decode_times` / `decode_coords`
+     variable map (in a tree open, once per group layout: the other groups
+     of a layout are rebuilt from a record of it, see `_decode_plan`) so `mask_and_scale` / `decode_times` / `decode_coords`
      behave the same as `engine="zarr"`. Default time decoding infers
      each CF time variable's dtype from its metadata
      (`CFDatetimeCoder(infer_dtype="metadata")`, see `_time_decoding`).
@@ -320,6 +321,18 @@ def _is_plannable_option(value: Any) -> bool:
     else:
         return False
     return all(isinstance(field, _PLAIN_OPTIONS) for field in fields)
+
+
+def _is_plain_mapping_or_not_mapping(option: Any) -> bool:
+    """Whether a time decoding option as the caller passed it is not a
+    per-variable mapping, or is exactly a `dict`.
+
+    `_time_decoding` rebuilds any Mapping into a `dict`, so
+    `_is_plannable_option` never sees the caller's object. A Mapping of
+    another type may answer differently each time it is asked for a name;
+    with one, every group of the open is decoded by xarray.
+    """
+    return not isinstance(option, Mapping) or type(option) is dict
 
 
 def _plannable_options(decode_kwargs: Mapping[str, Any]) -> bool:
@@ -895,6 +908,14 @@ def _node_to_dataset(
     ``StoreBackendEntrypoint.open_dataset`` instead of delegating, so that
     the indexes go in when the Dataset is built and the decode of an earlier
     group of the same layout can be replayed (`_decode_plan.replay`)."""
+    if plans is not None and not all(
+        _is_plain_mapping_or_not_mapping(option)
+        for option in (decode_times, use_cftime, decode_timedelta)
+    ):
+        # `_time_decoding` asks a per-variable mapping for each name, group
+        # by group. Only a `dict` is known to answer the same every time; any
+        # other Mapping is asked again for every group, so nothing is replayed.
+        plans = None
     store = _RustyDataStore(node, plans)
     decode_kwargs = _time_decoding(
         {
