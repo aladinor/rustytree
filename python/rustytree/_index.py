@@ -83,7 +83,7 @@ depends on the store.
 
 xarray internals
 ----------------
-Tested with xarray 2026.9.0. Besides the public `xarray.indexes.Index` and
+Tested with xarray 2026.12.0. Besides the public `xarray.indexes.Index` and
 `PandasIndex` API, the design uses these non-public parts of xarray, all
 from ``xarray.core.indexing`` unless named otherwise:
 

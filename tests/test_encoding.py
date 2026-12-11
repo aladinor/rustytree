@@ -203,11 +203,6 @@ def test_encoding_equals_engine_zarr(
     for path, var in got.items():
         reference = expected[path].encoding
         for key in sorted(set(reference) | set(var.encoding)):
-            # `preferred_chunks` of a sharded array is the shard shape in
-            # rustytree and in xarray >= 2026.12, the inner chunk shape in
-            # older xarray; `test_sharded_dask_chunks_are_unchanged` pins it.
-            if key == "preferred_chunks" and reference.get("shards") is not None:
-                continue
             if key not in var.encoding or key not in reference:
                 differences.append(
                     f"{path}: {key} only in {'zarr' if key in reference else 'rustytree'}"

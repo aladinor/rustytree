@@ -13,6 +13,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- rustytree now requires `xarray>=2026.12.0` ([#TBD]); the floor was
+  `2026.9.0`. Nothing else changes in this entry: it prepares the use of
+  `CFDatetimeCoder(infer_dtype=...)`, which xarray added in 2026.12.0
+  (xarray PR #11304). From that release `engine="zarr"` also reports a
+  sharded array's `preferred_chunks` as the shard shape, as rustytree does,
+  so the encoding comparison with `engine="zarr"` no longer leaves that key
+  out.
 - For a sharded array, `encoding["chunks"]` is now the inner chunk shape,
   as `engine="zarr"` reports it, instead of the shard shape ([#134], #128).
   The shard shape is in the new `encoding["shards"]`.
@@ -1563,3 +1570,4 @@ below.
 [#141]: https://github.com/aladinor/rustytree/pull/141
 [#144]: https://github.com/aladinor/rustytree/pull/144
 [#145]: https://github.com/aladinor/rustytree/pull/145
+[#TBD]: https://github.com/aladinor/rustytree/pull/TBD
