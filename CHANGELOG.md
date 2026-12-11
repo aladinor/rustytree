@@ -13,7 +13,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
-- rustytree now requires `xarray>=2026.12.0` ([#TBD]); the floor was
+- rustytree now requires `xarray>=2026.12.0` ([#151]); the floor was
   `2026.9.0`. Nothing else changes in this entry: it prepares the use of
   `CFDatetimeCoder(infer_dtype=...)`, which xarray added in 2026.12.0
   (xarray PR #11304). From that release `engine="zarr"` also reports a
@@ -1570,4 +1570,4 @@ below.
 [#141]: https://github.com/aladinor/rustytree/pull/141
 [#144]: https://github.com/aladinor/rustytree/pull/144
 [#145]: https://github.com/aladinor/rustytree/pull/145
-[#TBD]: https://github.com/aladinor/rustytree/pull/TBD
+[#151]: https://github.com/aladinor/rustytree/pull/151
