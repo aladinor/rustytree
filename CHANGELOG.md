@@ -227,11 +227,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     and 1 in earlier releases.
   - The per-process cache of inferred time dtypes is gone: xarray infers
     each variable's dtype on every open, about 0.11 ms per CF time
-    variable. On KLOT (184 time variables; 10 alternated fresh-process runs
-    each, anonymous, same laptop and network, cftime not installed) a
-    repeated `lazy_indexes=True` open took 0.472 s [0.466 - 0.479] instead
-    of 0.444 s [0.433 - 0.453] (median [min - max]); a cold one 1.213 s
-    [1.003 - 1.754] instead of 1.180 s [1.019 - 3.760], within the noise.
+    variable. On KLOT (184 time variables) a cold `lazy_indexes=True`
+    open, the first of a fresh process, took 1.163 s [1.081 - 1.379,
+    fastest 1.028] instead of 1.135 s [1.043 - 1.398, fastest 0.972]
+    (median [quartiles]; 30 alternated fresh processes per build, the two
+    builds in one environment, anonymous, same laptop and network): about
+    0.03 to 0.05 s slower, inside the spread of the network.
   - A default open no longer imports `dask` (xarray 2026.12's default
     index pass no longer asks whether a coordinate is a dask collection);
     a `lazy_indexes=True` open already imported none.
