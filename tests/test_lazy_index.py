@@ -129,11 +129,15 @@ _KINDS: dict[str, tuple[Any, Any, dict[str, str]]] = {
         {"units": "hours", "dtype": "timedelta64[ns]"},
     ),
     # A standard-calendar CF time decodes to `datetime64` or to cftime dates by
-    # all its values, which this backend predicts from the reference date alone
-    # (`_PREDICTED_KINDS`): a reference date `datetime64[ns]` cannot hold with
-    # dates in 2000, which decode to `datetime64`, and an in-range reference
-    # with a date in 3095, which makes every date decode to cftime (the 2nd and
-    # 3rd alone would decode to `datetime64`). Both need cftime.
+    # all its values. A reference date `datetime64[ns]` cannot hold, with dates
+    # in 2000, which decode to `datetime64`: default time decoding cannot tell
+    # the dtype from metadata, so xarray reads the first and last values at
+    # open, also on a lazy open. An in-range reference with a date in 3095,
+    # which makes every date decode to cftime (the 2nd and 3rd alone would
+    # decode to `datetime64`): default time decoding infers `datetime64[ns]`
+    # from metadata and the read raises (`tests/test_time_decoding.py`), so it
+    # is opened with xarray's data inference (`_KIND_OPEN_KWARGS`). Both need
+    # cftime (xarray decodes any date after a year-1 reference through it).
     "cf-datetime-old-reference": (
         "int64",
         np.array([730120, 730121, 730122, 730123]),
@@ -146,17 +150,21 @@ _KINDS: dict[str, tuple[Any, Any, dict[str, str]]] = {
     ),
     # A CF time decoded with a `time_unit` coarser than its values need
     # (`_KIND_OPEN_KWARGS`): xarray moves to a finer resolution when a value
-    # needs it (3.5 s needs `ms`), which it decides from every value it decodes,
-    # and this backend predicts the coarser one.
+    # needs it (3.5 s or 1.5 s needs `ms`), which it decides from every value it
+    # decodes, while the dtype before the read is the coarser one. For the
+    # timedelta that dtype comes from the units; for the datetime, opened with
+    # a caller's coder (`infer_dtype="data"`), from the first and last values,
+    # which here fit the coarser unit.
     "cf-timedelta-coarse-unit": ("float64", np.array([0, 1, 2, 3.5]), {"units": "seconds"}),
     "cf-datetime-coarse-unit": (
         "float64",
-        np.array([0, 1, 2, 3.5]),
+        np.array([0, 1.5, 2, 3]),
         {"units": "seconds since 2000-01-01"},
     ),
 }
 # Open keywords of the kinds that need them, on every open compared.
 _KIND_OPEN_KWARGS: dict[str, dict[str, Any]] = {
+    "cf-datetime-past-2262": {"decode_times": xr.coders.CFDatetimeCoder(infer_dtype="data")},
     "cf-timedelta-coarse-unit": {
         "decode_timedelta": xr.coders.CFTimedeltaCoder(time_unit="s", decode_via_units=True)
     },
@@ -166,7 +174,7 @@ _KIND_OPEN_KWARGS: dict[str, dict[str, Any]] = {
 _CFTIME_KINDS = {"cf-datetime-old-reference", "cf-datetime-past-2262"}
 # Kinds whose dtype before the read is a prediction that differs from a default
 # open's (``docs/usage.md``, *Lazy indexes*).
-_PREDICTED_KINDS = _CFTIME_KINDS | {"cf-timedelta-coarse-unit", "cf-datetime-coarse-unit"}
+_PREDICTED_KINDS = {"cf-timedelta-coarse-unit", "cf-datetime-coarse-unit"}
 _POSITIONAL_KINDS = ["float64", "fixed-width-str", "vlen-str", "big-vlen-str"]
 
 
@@ -704,8 +712,8 @@ _CF_TIMES: dict[str, tuple[list[int], dict[str, str], dict[str, Any], bool, str]
         "CFTimeIndex",
     ),
     # A standard-calendar reference date `datetime64[ns]` cannot hold: the
-    # decode falls back to cftime, and the backend's dtype decision, made from
-    # the reference date (`_metadata_only_datetime_dtype`), says so.
+    # decode falls back to cftime. Default time decoding cannot tell that from
+    # metadata, so xarray reads the first and last values at open.
     "out-of-range-reference": (
         [0, 1, 2, 3],
         {"units": "days since 1000-01-01"},
@@ -809,16 +817,25 @@ def test_empty_cftime_selection_shifts_and_slices_as_a_default_open(
 
 # -- a CF time reports the labels its read gives, not the prediction -------------
 #
-# Regression (review of e2ab1db): the backend predicts from the units' reference
-# date alone (`_metadata_only_datetime_dtype`) whether a standard-calendar CF
-# time decodes to `datetime64` or to cftime dates, and the lazy coordinate cast
-# its read labels to that prediction. With `days since 0001-01-01` and dates in
-# 2000 the read gave `datetime64` and `.values` returned integer nanoseconds;
-# with `days since 2000-01-01` and a date past 2262 the read gave cftime dates
-# and `.values` returned wrapped-around `datetime64` values, as did a selection
-# of the in-range dates alone, which decoded to `datetime64` by themselves.
-# After the read the lazy coordinate equals a default open in every respect;
-# before it, only the dtype predicted for the two mixed combinations differs.
+# Regression (review of e2ab1db): the backend predicted from the units' reference
+# date alone whether a standard-calendar CF time decodes to `datetime64` or to
+# cftime dates, and the lazy coordinate cast its read labels to that
+# prediction. With `days since 0001-01-01` and dates in 2000 the read gave
+# `datetime64` and `.values` returned integer nanoseconds; with `days since
+# 2000-01-01` and a date past 2262 the read gave cftime dates and `.values`
+# returned wrapped-around `datetime64` values, as did a selection of the
+# in-range dates alone, which decoded to `datetime64` by themselves. After the
+# read the lazy coordinate equals a default open in every respect.
+#
+# Default time decoding now infers the dtype with xarray's
+# `CFDatetimeCoder(infer_dtype="metadata")`: for `days since 0001-01-01` it
+# cannot decide and reads the first and last values at open, so the dtype
+# before the read is a default open's too; for a date past 2262 after an
+# in-range reference it infers `datetime64[ns]`, and a decode of the values
+# raises `ValueError`. That combination is opened here with
+# `CFDatetimeCoder(infer_dtype="data")` (`_TIME_COMBO_KWARGS`), and
+# `test_cf_time_values_past_the_inferred_dtype_raise_as_on_engine_zarr` pins
+# the error.
 
 # name: (units, stored values)
 _TIME_COMBOS: dict[str, tuple[str, list[int]]] = {
@@ -829,11 +846,12 @@ _TIME_COMBOS: dict[str, tuple[str, list[int]]] = {
     "reference-out-dates-in": ("days since 0001-01-01", [730120, 730121, 730122, 730123]),
     "reference-out-dates-out": ("days since 1000-01-01", [5, 6, 7, 8]),
 }
-# The dtype a lazy open reports before the read where it differs from a
-# default open's: the two mixed combinations of a standard calendar.
-_PREDICTED_BEFORE_THE_READ = {
-    ("standard", "reference-in-dates-out"): "datetime64[ns]",
-    ("standard", "reference-out-dates-in"): "object",
+# Open keywords of the combinations whose values decode to another dtype than
+# default time decoding infers from metadata, on every open compared.
+_TIME_COMBO_KWARGS: dict[tuple[str, str], dict[str, Any]] = {
+    ("standard", "reference-in-dates-out"): {
+        "decode_times": xr.coders.CFDatetimeCoder(infer_dtype="data")
+    },
 }
 # What reads the coordinate first. "selection-labels" uses the labels of a
 # selection taken before the read.
@@ -913,10 +931,11 @@ def test_cf_time_coordinate_matches_default_and_engine_zarr_after_the_read(
     pytest.importorskip("cftime")
     units, values = _TIME_COMBOS[combo]
     store = _time_store(tmp_path, units, values, calendar)
-    default = xr.open_dataset(str(store), engine="rustytree")
+    kwargs = _TIME_COMBO_KWARGS.get((calendar, combo), {})
+    default = xr.open_dataset(str(store), engine="rustytree", **kwargs)
     label = default["t"].values[1]
     befores, afters = {}, {}
-    for name, open_store in _cf_time_opens(store, {}).items():
+    for name, open_store in _cf_time_opens(store, kwargs).items():
         ds = open_store()
         track_raw_indexing_calls.clear()
         selections = _time_selections(ds)
@@ -933,14 +952,71 @@ def test_cf_time_coordinate_matches_default_and_engine_zarr_after_the_read(
             assert len(reads) == 1
 
     assert afters["lazy"] == afters["default"] == afters["zarr"]
-    assert befores["default"] == befores["zarr"]
-    predicted = _PREDICTED_BEFORE_THE_READ.get((calendar, combo))
-    if predicted is None:
-        assert befores["lazy"] == befores["default"]
-    else:
-        index_type = "CFTimeIndex" if predicted == "object" else "DatetimeIndex"
-        assert befores["lazy"] == (predicted,) * 4 + (index_type,)
-        assert befores["lazy"] != befores["default"]
+    assert befores["lazy"] == befores["default"] == befores["zarr"]
+
+
+@pytest.mark.filterwarnings("ignore:Unable to decode time axis")
+@pytest.mark.parametrize("read", list(_TIME_READS))
+def test_cf_time_values_past_the_inferred_dtype_raise_as_on_engine_zarr(
+    tmp_path: Path, read: str
+) -> None:
+    """Default time decoding infers `datetime64[ns]` from `days since
+    2000-01-01`; a date in 3095 decodes to cftime instead. A default open
+    raises at open (its index decodes the coordinate), as `engine="zarr"`
+    with `CFDatetimeCoder(infer_dtype="metadata")` does, and a lazy open
+    raises the same error at the first read, whatever reads first."""
+    pytest.importorskip("cftime")
+    units, values = _TIME_COMBOS["reference-in-dates-out"]
+    store = _time_store(tmp_path, units, values, "standard")
+    metadata = xr.coders.CFDatetimeCoder(infer_dtype="metadata")
+    errors = []
+    for open_store in (
+        lambda: xr.open_dataset(str(store), engine="rustytree"),
+        lambda: xr.open_dataset(
+            str(store), engine="zarr", consolidated=False, decode_times=metadata
+        ),
+    ):
+        with pytest.raises(ValueError, match="as inferred from metadata") as error:
+            open_store()
+        errors.append(str(error.value).splitlines()[0])
+    ds = xr.open_dataset(str(store), engine="rustytree", lazy_indexes=True)
+    selections = _time_selections(ds)
+    assert _before_the_read(ds, selections) == ("datetime64[ns]",) * 4 + ("DatetimeIndex",)
+    with pytest.raises(ValueError, match="as inferred from metadata") as error:
+        _TIME_READS[read](ds, selections[0])
+    errors.append(str(error.value).splitlines()[0])
+    assert errors[0] == errors[1] == errors[2]
+
+
+@pytest.mark.filterwarnings("ignore:Unable to decode time axis")
+@pytest.mark.parametrize("read", list(_TIME_READS))
+def test_cf_time_coordinate_past_the_data_inference_in_the_middle_follows_the_read(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], read: str
+) -> None:
+    """A caller's `CFDatetimeCoder(infer_dtype="data")` infers the dtype from
+    the first and last values. With the date in 3095 between them a lazy open
+    declares `datetime64[ns]` and the read decides: the coordinate and the
+    selections taken before the read then hold the cftime dates a default
+    open and `engine="zarr"` give."""
+    pytest.importorskip("cftime")
+    store = _time_store(tmp_path, "days since 2000-01-01", [5, 400000, 7, 8], "standard")
+    kwargs = {"decode_times": xr.coders.CFDatetimeCoder(infer_dtype="data")}
+    default = xr.open_dataset(str(store), engine="rustytree", **kwargs)
+    label = default["t"].values[1]
+    afters = {}
+    for name, open_store in _cf_time_opens(store, kwargs).items():
+        ds = open_store()
+        track_raw_indexing_calls.clear()
+        selections = _time_selections(ds)
+        if name == "lazy":
+            before = _before_the_read(ds, selections)
+            assert before == ("datetime64[ns]",) * 4 + ("DatetimeIndex",)
+            assert track_raw_indexing_calls == []
+        _TIME_READS[read](ds, selections[0])
+        afters[name] = _after_the_read(ds, selections, label)
+
+    assert afters["lazy"] == afters["default"] == afters["zarr"]
+    assert afters["lazy"][0] == "object"
 
 
 @pytest.mark.filterwarnings("ignore:Unable to decode time axis")
@@ -1469,15 +1545,18 @@ def test_lazy_group_matches_the_store_entrypoint(tmp_path: Path, options: str) -
     from xarray.backends.store import StoreBackendEntrypoint
 
     from rustytree._index import attach_lazy_indexes
-    from rustytree.backend import _metadata_only_datetime_dtype, _node_to_dataset, _RustyDataStore
+    from rustytree.backend import _node_to_dataset, _RustyDataStore, _time_decoding
 
     kwargs = {**_DECODE_DEFAULTS, **_DECODING[options]}
     tree = _rustytree.open_datatree(str(_decoding_store(tmp_path)), eager_coords=False)
     assert set(tree) == {"/", "/child"}
 
     def store_entrypoint(node: dict) -> xr.Dataset:
-        with _metadata_only_datetime_dtype():
-            ds = StoreBackendEntrypoint().open_dataset(_RustyDataStore(node), **kwargs)
+        # With the time options the backend gives xarray (`_time_decoding`).
+        names = [var["name"] for var in node["vars"]]
+        ds = StoreBackendEntrypoint().open_dataset(
+            _RustyDataStore(node), **_time_decoding(kwargs, names)
+        )
         return attach_lazy_indexes(ds)
 
     for path, node in tree.items():
@@ -1524,10 +1603,10 @@ def test_every_group_keeps_its_closer(
 def test_lazy_tree_open_reads_no_cf_time_variable(
     tmp_path: Path, track_raw_indexing_calls: list[tuple]
 ) -> None:
-    """The lazy path decodes CF times under the metadata-only dtype patch, so
-    no time variable is read at open: neither a dimension coordinate nor a
-    non-dimension variable (xarray's own decode peeks their first and last
-    values)."""
+    """Default time decoding infers CF time dtypes from metadata
+    (`CFDatetimeCoder(infer_dtype="metadata")`), so no time variable is read
+    at open: neither a dimension coordinate nor a non-dimension variable
+    (xarray's default inference reads their first and last values)."""
     path = tmp_path / "times.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     for name in ("a", "b"):
@@ -2468,7 +2547,7 @@ def test_every_positional_key_matches_a_default_open(tmp_path: Path, kind: str, 
     if kind == "cf-timedelta-coarse-unit":
         label = np.timedelta64(1, "s")
     if kind == "cf-datetime-coarse-unit":
-        label = np.datetime64("2000-01-01T00:00:01")
+        label = np.datetime64("2000-01-01T00:00:02")
     kwargs = _KIND_OPEN_KWARGS.get(kind, {})
     outcomes: dict[bool, dict[tuple[str, str], Any]] = {}
     for lazy_indexes in (False, True):

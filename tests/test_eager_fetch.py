@@ -18,10 +18,11 @@ samples `object`-dtype variables only, never reads it. A var named in
 `drop_variables` is never pre-fetched, and neither is anything in a group
 the `group_filter` post-filter drops.
 
-CF time-likes (`units` containing `" since "`) stay lazy: their
-datetime dtype is inferred from metadata alone
-(`python/rustytree/backend.py::_metadata_only_datetime_dtype`), so
-decoding them reads no chunks.
+CF time-likes (`units` containing `" since "`) stay lazy: default time
+decoding infers their datetime dtype from metadata alone (xarray's
+`CFDatetimeCoder(infer_dtype="metadata")`, passed by
+`python/rustytree/backend.py::_time_decoding`), so decoding them reads no
+chunks.
 
 These tests exercise the predicate boundaries:
 
@@ -108,9 +109,10 @@ def test_eager_predicate_self_named_dim_coord(time_zarr_store: Path) -> None:
 
 
 def test_eager_predicate_skips_cf_time_like(time_zarr_store: Path) -> None:
-    """CF time-likes (not self-named) stay LAZY — the metadata-only
-    datetime patch in `backend.py` infers their dtype without reading
-    any chunks, so we don't need to materialise them up front. Pulling
+    """CF time-likes (not self-named) stay LAZY — default time decoding
+    infers their dtype from metadata without reading any chunks
+    (`backend._time_decoding`), so we don't need to materialise them up
+    front. Pulling
     them eagerly would over-fetch on radar repos where time arrays are
     multi-MB per node."""
     tree = open_datatree(str(time_zarr_store))

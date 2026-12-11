@@ -93,3 +93,15 @@ jobs:
         run: .venv/bin/maturin develop
       - name: pytest
         run: .venv/bin/pytest tests/ -v
+      # `cftime` comes with the dev extra, so the step above skips the tests of
+      # CF time decoding without it. One cell reruns the two files that hold
+      # them with cftime uninstalled.
+      - name: pytest without cftime (CF time tests)
+        if: matrix.python-version == '3.12'
+        run: |
+          uv pip uninstall --python .venv/bin/python cftime
+          # `uv pip uninstall` succeeds when there is nothing to remove.
+          if .venv/bin/python -c "import cftime" 2>/dev/null; then
+            echo "cftime is still importable"; exit 1
+          fi
+          .venv/bin/pytest tests/test_time_decoding.py tests/test_lazy_index.py -v

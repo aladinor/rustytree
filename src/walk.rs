@@ -762,9 +762,11 @@ fn should_eager_fetch(
     // xarray's `_maybe_create_default_indexes` post-pass reads self-named
     // 1-D dim coords on every node to construct pandas Index objects.
     // Pre-fetching here turns N×serial into one bounded `try_join_all`
-    // against the same tokio runtime. CF time-likes are NOT pre-fetched
-    // anymore — the metadata-only patch in `backend.py` handles them
-    // without reading any chunks.
+    // against the same tokio runtime. A CF time variable that is not a
+    // self-named 1-D coord is not pre-fetched: default time decoding passes
+    // xarray
+    // `CFDatetimeCoder(infer_dtype="metadata")` (`backend._time_decoding`),
+    // which infers their dtype without reading any chunks.
     eager_coords && is_self_named_1d(var)
 }
 

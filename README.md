@@ -21,8 +21,9 @@ dominant cost.
 against both icechunk repositories (pass `session.store`) and vanilla
 Zarr v3 stores (path or `s3://` URL). Lazy chunk reads via
 `RustyBackendArray`, CF decoding (incl. metadata-only datetime dtype
-inference), the recursive multi-node walk, glob `group=` filtering, and
-non-recursive single-Dataset opens are all in. See
+inference through xarray's `CFDatetimeCoder(infer_dtype="metadata")`), the
+recursive multi-node walk, glob `group=` filtering, and non-recursive
+single-Dataset opens are all in. See
 [`CHANGELOG.md`](CHANGELOG.md) for the per-PR breakdown.
 
 ## Compatibility
@@ -77,7 +78,12 @@ sweeps_0 = xr.open_datatree(session.store, engine="rustytree",
 
 `engine="rustytree"` is a drop-in replacement for `engine="zarr"` —
 same `xr.open_datatree` / `xr.open_dataset` entry points, same
-`storage_options` / `decode_*` kwargs. The full demo (with side-by-side
+`storage_options` / `decode_*` kwargs. One default differs: CF time
+variables have their dtype inferred from metadata
+(`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="metadata")`) instead
+of from their first and last values, so an open reads none of them; pass
+`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data")` for xarray's
+default (see [`docs/usage.md`](docs/usage.md#cf-time-decoding)). The full demo (with side-by-side
 timings against `engine="zarr"`) is in
 [`notebooks/klot_demo.ipynb`](notebooks/klot_demo.ipynb).
 

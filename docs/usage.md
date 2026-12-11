@@ -132,6 +132,114 @@ at open, whether or not `cftime` is installed, except a self-named 1-D one
 on a default open, whose index needs its values. Reads return `StringDType`
 arrays. Earlier releases declared them `object` and read them at open.
 
+## CF time decoding
+
+CF times are decoded by xarray's own coders, as with `engine="zarr"`, with
+one difference in the default. Where you ask for default time decoding
+(`decode_times` not given, `True`, or `None` on `xr.open_*`), rustytree
+passes xarray `xr.coders.CFDatetimeCoder(infer_dtype="metadata")` instead
+of xarray's default `CFDatetimeCoder()` (`infer_dtype="data"`). xarray then
+infers each CF time variable's decoded dtype from its `units`, `calendar`,
+`use_cftime` and `time_unit` instead of reading its first and last values,
+so an open reads no chunk of an ordinary time variable; on a remote tree
+with hundreds of time variables those reads were most of an open's time.
+This is why rustytree needs xarray 2026.12.0 or later, the first release
+with `infer_dtype`.
+
+What rustytree passes to xarray for each form of `decode_times`:
+
+| `decode_times` | Passed to xarray |
+|---|---|
+| not given, `True`, or `None` (which `xr.open_*` turns into the default) | `CFDatetimeCoder(use_cftime=use_cftime, infer_dtype="metadata")` and `use_cftime=None`; a `decode_timedelta` left unset becomes `CFTimedeltaCoder()` |
+| `False`, or `decode_cf=False` | unchanged: no time decoding |
+| a `CFDatetimeCoder` you made | unchanged, its `infer_dtype` included (`"data"` unless you set it) |
+| a per-variable mapping (`{"time": True, ...}`) | each variable's entry by the rows above, with `use_cftime` and `decode_timedelta` taken per variable too and the default for a variable the mapping does not name; an empty mapping (`{}`) too, so every variable gets the default; as xarray does for an empty mapping, a bounds variable then does not take its time variable's `units` |
+
+- `use_cftime=` on its own, which xarray deprecates in favour of
+  `CFDatetimeCoder(use_cftime=...)`, goes into the coder. xarray's
+  `FutureWarning` about it, with the same text, is issued once per
+  `open_dataset` or `open_datatree` call, at your line. This differs from
+  `engine="zarr"` on purpose: xarray issues it once for every variable it
+  decodes, time or not, so under an "always" filter `engine="zarr"` gives
+  one per variable where rustytree gives one per open. rustytree decides
+  it from the arguments, before reading the store, so it also warns where
+  xarray decodes no variable with the keyword and stays silent (an empty
+  group, every variable dropped, a `use_cftime` mapping naming no variable
+  of the opened group, an open that then fails). With a warning filter
+  that turns `FutureWarning` into an error, such an open raises. An open
+  that decodes a CF time variable prints the warning again when the same
+  line opens again.
+- `CFTimedeltaCoder()` is what xarray uses beside `decode_times=True`.
+  Beside a `CFDatetimeCoder` xarray would decode timedeltas at the coder's
+  `time_unit` (`ns`) instead, so a timedelta stored with a `dtype` attribute
+  such as `"timedelta64[s]"` stays `timedelta64[s]`, as on a default
+  `engine="zarr"` open. (`engine="zarr"` given
+  `decode_times=CFDatetimeCoder(infer_dtype="metadata")` alone gives
+  `timedelta64[ns]` there.)
+- To get xarray's default inference back, pass
+  `decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data")`, with any
+  `use_cftime` and `time_unit` you need inside it. There is no other
+  switch. A coder you pass is used as given, so
+  `CFDatetimeCoder(time_unit="s")` reads the first and last values of each
+  time variable at open; add `infer_dtype="metadata"` to avoid that.
+
+**Where metadata cannot decide**, xarray reads the first and last values,
+as with `"data"`: with `use_cftime` unset and a standard calendar, when
+dates near the reference date need cftime (a reference date
+`datetime64[ns]` cannot hold, such as `days since 0001-01-01`, or one
+before 1582-10-15), and when decoding dates near the reference date fails
+(`days since 2262-04-11`, whose next day is past `datetime64[ns]`). Such a
+variable is read at open, also with `lazy_indexes=True`. A zero-length
+one has no values to read, so with cftime installed xarray's decode raises
+`ValueError` ("unable to decode time units ... with 'the default
+calendar'") at open, on a lazy open too, and the open of the whole tree
+fails, as on `engine="zarr"` (an array created empty to be appended to,
+with `days since 0001-01-01`). Pass
+`decode_times=xr.coders.CFDatetimeCoder(use_cftime=True,
+infer_dtype="metadata")`, which decodes every CF time variable to cftime
+dates, or `decode_times=False`.
+
+**Warnings for an ambiguous reference date.** For a reference date such as
+`days since 1-1-1`, which xarray reads as year 1 and warns about
+(`SerializationWarning: Ambiguous reference date string`), you see that
+warning several times per time variable under Python's default warning
+filters: from xarray's metadata inference, from the read of the first and
+last values that follows, as metadata cannot decide such a reference date,
+and once more for a time variable that is a dimension coordinate, when its
+index is built. xarray's time decoding enters
+`warnings.catch_warnings()` between them, which resets Python's
+once-per-location record, so they are not deduplicated: expect two to three per time variable, 80 to 120 on a tree
+with 40 of them. `engine="zarr"` given
+`decode_times=CFDatetimeCoder(infer_dtype="metadata")` prints about the
+same; rustytree does not filter xarray's warnings. With
+`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data")`, xarray's
+default inference, an open prints about one per dimension coordinate, as
+earlier releases did on a default open, and reads the first and last
+values of every CF time variable at open. Writing the reference date in
+full (`days since 0001-01-01`) avoids this warning.
+
+A second warning of xarray's repeats the same way when the dates
+themselves need cftime (dates in year 1, say), with the reference date
+written in full or not: `SerializationWarning: Unable to decode time axis
+into full numpy.datetime64 objects, continuing using cftime.datetime
+objects instead`, once or twice per time variable. Dates that fit
+`datetime64[ns]` after such a reference date give no such warning.
+
+**Values that need another dtype** than the one inferred raise
+`ValueError` when they are decoded (`time values with units 'days since
+2000-01-01' decode to object, not to datetime64[ns] as inferred from
+metadata. Open the dataset with
+decode_times=CFDatetimeCoder(infer_dtype='data'), ...`): a date that does
+not fit `datetime64[ns]` after a reference date that does (`days since
+2000-01-01` with a value of 400000, a date in 3095, which xarray's default
+inference decodes to cftime dates), or, with a coarser `time_unit` and
+`infer_dtype="metadata"` in a coder you pass, float values with fractions
+finer than it. A dimension coordinate is decoded when a default open
+builds its index, so the open raises; with `lazy_indexes=True`, and for
+every other variable, the first read raises. Open such data with
+`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data")`, or with
+`use_cftime=True` or a coarser `time_unit` in the coder.
+
 ## Encoding
 
 Each variable's `encoding` holds what `engine="zarr"` reports for it, so
@@ -272,46 +380,48 @@ such as the result of boolean indexing a dask array, still reads, since
 whether it is empty is known only by computing it.
 
 **The dtype before the read.** Until the coordinate is read, it and its
-selections report a dtype predicted from metadata, and an empty selection
-used before the read is built from that prediction: an empty `CFTimeIndex`
-for a coordinate predicted to decode to cftime dates (a non-standard
-calendar such as `noleap` or `360_day`, `use_cftime=True`, or a reference
-date `datetime64` cannot hold), an empty `DatetimeIndex` for one predicted to
-decode to `datetime64`. Once the coordinate is read, everything reports the
-read labels, an empty selection taken before the read (and its index)
-included. For most coordinates the prediction is a default open's dtype. It
-differs where xarray decides the decoded dtype from the stored values, which
-a lazy open has not read:
+selections report the dtype CF decoding declared at open (see
+[CF time decoding](#cf-time-decoding)), and an empty selection used before
+the read is built from it: an empty `CFTimeIndex` for a coordinate declared
+to decode to cftime dates (a non-standard calendar such as `noleap` or
+`360_day`, `use_cftime=True`, or dates that need cftime), an empty
+`DatetimeIndex` for one declared `datetime64`. Once the coordinate is read,
+everything reports the read labels, an empty selection taken before the
+read (and its index) included. For most coordinates the declared dtype is
+a default open's dtype. It differs where xarray decides the decoded dtype
+from more stored values than were read at open:
 
-- A CF time in a standard calendar (`standard`, `gregorian`,
-  `proleptic_gregorian`, or no `calendar` attribute), decoded without
-  `use_cftime`, decodes to `datetime64` when every stored date fits and
-  otherwise to cftime dates, while this backend predicts from the reference
-  date of the units alone. `units="days since 0001-01-01"` (a common
-  convention in climate data) with dates in 2000 reports `object` before the
-  read, where a default open reports `datetime64[ns]`; `units="days since
-  2000-01-01"` with a value of 400000 (a date in 3095) reports
-  `datetime64[ns]`, where a default open reports `object` (cftime dates).
-- A CF time decoded with a `time_unit` coarser than its values need: xarray
-  moves to a finer resolution when a value needs it. Float values
-  `[0, 1, 2, 3.5]` with `units="seconds since 2000-01-01"` and
+- A CF datetime whose dtype xarray inferred from its first and last values
+  (with a `CFDatetimeCoder` you pass, whose `infer_dtype` is `"data"` unless
+  you set it, or where metadata cannot decide) when a value between them
+  needs another dtype: a date that needs cftime in a standard calendar, or a
+  fraction finer than `time_unit`. Float values `[0, 1.5, 2, 3]` with
+  `units="seconds since 2000-01-01"` and
   `decode_times=xr.coders.CFDatetimeCoder(time_unit="s")` report
   `datetime64[s]` before the read, where a default open reports
-  `datetime64[ms]`; the same holds for a timedelta (`units="seconds"`,
+  `datetime64[ms]`.
+- A CF timedelta decoded with a `time_unit` coarser than its values need
+  (`units="seconds"`,
   `decode_timedelta=xr.coders.CFTimedeltaCoder(time_unit="s")` with
-  `decode_via_units=True` or a `dtype` attribute such as `timedelta64[s]`),
-  which reports `timedelta64[s]` before the read and `timedelta64[ms]`
-  after it.
+  `decode_via_units=True` or a `dtype` attribute such as `timedelta64[s]`,
+  float values `[0, 1, 2, 3.5]`): it reports `timedelta64[s]` before the
+  read and `timedelta64[ms]` after it.
+
+With default time decoding a CF datetime's dtype is inferred from metadata,
+and values that need another dtype raise `ValueError` at the read instead
+of reporting it (see [CF time decoding](#cf-time-decoding)).
 
 **Decoding that fails.** A coordinate whose decode fails on a default open
 at open (dates that need cftime where cftime is not installed, or with
-`use_cftime=False`) opens lazily wherever the prediction does not fail, as
-in the 3095 example: the lazy open then raises the default open's exception
-(`ImportError` without cftime, `OutOfBoundsTimedelta` with
-`use_cftime=False`) at the first operation that reads the coordinate, the
-use of any selection of it included. In the other cases that need cftime
+`use_cftime=False`) opens lazily wherever the declared dtype does not need
+the values, as for `days since 2000-01-01` with a date in 3095: the lazy
+open then raises the default open's exception (`ImportError` without
+cftime, `OutOfBoundsTimedelta` with `use_cftime=False`, and the
+`ValueError` above with cftime installed and default time decoding) at the
+first operation that reads the coordinate, the use of any selection of it
+included. In the other cases that need cftime
 where it is not installed (a non-standard calendar such as `noleap`, or a
-reference date `datetime64` cannot hold), the prediction itself needs
+reference date `datetime64` cannot hold), deciding the dtype itself needs
 cftime, so the lazy open fails at open with the default open's exception.
 
 The keyword works on

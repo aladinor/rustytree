@@ -184,10 +184,15 @@ def _reads_cftime(var: Variable) -> bool:
     empty selection taken before the read (`_no_labels`); anything
     unrecognised gives False, never an error.
 
-    On this backend the decision is made from the reference date of the
-    units alone (`rustytree.backend._metadata_only_datetime_dtype`), not
-    from the stored values, so it is only a prediction: the read decides,
-    and every selection follows the read once it is made.
+    On this backend default time decoding makes the decision from the
+    units, calendar and ``use_cftime`` alone (xarray's
+    ``CFDatetimeCoder(infer_dtype="metadata")``, see
+    `rustytree.backend._time_decoding`) wherever they settle it, and from the
+    first and last stored values otherwise, as a caller's
+    ``CFDatetimeCoder(infer_dtype="data")`` always does. Either way it is
+    only a prediction: the read decides (with metadata inference it raises
+    ``ValueError`` if the values decode to another dtype), and every
+    selection follows the read once it is made.
 
     Parameters
     ----------

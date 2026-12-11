@@ -9,7 +9,9 @@ for object-storage latency:
   (xarray issue #10579, PR #10742).
 - Per-coordinate index creation: one round-trip per coord.
 - Per-time-variable dtype inference: two extra reads per time variable for
-  CF datetime decoding (issue #11303, PR #11304).
+  CF datetime decoding (issue #11303, PR #11304; xarray 2026.12.0 made the
+  metadata inference available as `CFDatetimeCoder(infer_dtype="metadata")`,
+  which rustytree uses by default).
 - No subtree pruning: `group=` is a literal path, not a glob pattern
   (issue #11196, PR #11302).
 
@@ -364,16 +366,20 @@ labels keeps, and it is an empty `CFTimeIndex` where the coordinate is
 predicted to decode to cftime dates (`_reads_cftime`: declared `object`,
 with CF `units` in its `encoding`).
 
-That dtype is a prediction from metadata, and the read decides: once the
-coordinate is read, it and every selection of it report the dtype of the
-values the read gave (`_LazyLabels.read_dtype`), which is what a default
-open, built from those values, reports. The two differ where xarray picks
-the decoded dtype from the values: a CF time in a standard calendar, where
-xarray decodes every date to `datetime64` or, when one does not fit, every
-date to cftime, while this backend declares the dtype from the reference
-date alone (`backend._metadata_only_datetime_dtype`); and a CF datetime or
-timedelta decoded with a `time_unit` coarser than its values need, which
-xarray decodes to a finer resolution.
+That dtype is a prediction, and the read decides: once the coordinate is
+read, it and every selection of it report the dtype of the values the read
+gave (`_LazyLabels.read_dtype`), which is what a default open, built from
+those values, reports. The two differ where xarray picks the decoded dtype
+from more values than the prediction saw: a CF datetime whose dtype xarray
+inferred from the first and last values (a caller's
+`CFDatetimeCoder(infer_dtype="data")`, or default decoding where metadata
+cannot decide) while a value between them needs `cftime` or a finer
+resolution; and a CF timedelta decoded with a `time_unit` coarser than its
+values need, which xarray decodes to a finer resolution. Default time
+decoding (`backend._time_decoding`) infers a CF datetime's dtype from
+metadata, and a decode of values that need another dtype raises
+`ValueError` (xarray checks every decoded chunk), so there the read
+cannot report another dtype.
 
 **One rule for selections.** A positional selection taken before the read
 never reads its own range. Its `_LazyLabels` holds a reference to the
@@ -572,24 +578,24 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
   self-named 1-D coord on every node to build pandas Index objects.
   Pre-fetched in parallel from Rust (gated on the same semaphore)
   it's resident memory by the time xarray touches it.
-- **Metadata-only datetime dtype inference** ([#15]): a context-
-  manager monkey-patch swaps xarray's `_decode_cf_datetime_dtype`
-  for a version that synthesises example values instead of peeking
-  `arr[0]` and `arr[-1]`. Mirrors xarray PR #11304's idea;
-  removable once that lands upstream. Since PR #125 it decodes the
-  synthesised values once per process for each `(dtype, units, calendar,
-  use_cftime, time_unit)` that gives `datetime64` with a four-digit
-  reference year (a bounded cache of 256 entries; anything else, which
-  can warn, is decoded on every call), and hands them to xarray behind
-  `__array__` alone, so the decode no longer imports dask.
+- **Metadata-only datetime dtype inference** ([#15]): default time
+  decoding infers each CF time variable's dtype from its `units`,
+  `calendar`, `use_cftime` and `time_unit` instead of reading its first and
+  last values. Since xarray 2026.12.0 (xarray PR #11304) this is xarray's
+  own `CFDatetimeCoder(infer_dtype="metadata")`, which `backend._time_decoding`
+  passes for default time decoding; xarray still reads the two values where
+  metadata cannot decide. Releases up to 0.6.x got the effect by swapping
+  xarray's private `_decode_cf_datetime_dtype` for a version that decoded
+  two synthesised zeros, around each group's decode, with a process-wide
+  cache of the results (PR #125); that swap was not thread-safe and is gone.
 - **No `dask.array` import from eager values** (PR #125): eager values
   reach xarray wrapped in `NumpyIndexingAdapter` (which xarray wraps a
   bare array in anyway), so xarray never asks whether one is a dask array,
-  a check that imports `dask.array` when dask is installed. A
-  `lazy_indexes=True` open imports no dask at all; a default open still
-  imports `dask` (not `dask.array`), because xarray's default-index pass
-  converts every dimension coordinate with `to_numpy`, which asks whether
-  it is a dask collection. xarray's own checks still import
+  a check that imports `dask.array` when dask is installed. No open
+  imports dask (with xarray >= 2026.12.0; before it, xarray's default-index
+  pass converted every dimension coordinate with `to_numpy`, which asked
+  whether it is a dask collection and so imported `dask` on a default
+  open). xarray's own checks still import
   dask later, at the first read of a coordinate (`dask`) or the first
   label-based selection (`dask.array`), so the import is moved out of the
   open, not removed.
