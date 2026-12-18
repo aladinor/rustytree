@@ -338,6 +338,7 @@ class _S3StandIn(BaseHTTPRequestHandler):
     # list per fixture).
     requests: list[tuple[str, str]]
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, *args: object) -> None:
         """Keep the test output quiet."""
@@ -388,7 +389,7 @@ def s3_server(
         monkeypatch.delenv(name, raising=False)
     handler = type("Handler", (_S3StandIn,), {"root": tiny_icechunk_repo.parent, "requests": []})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     try:
         yield server
@@ -557,9 +558,15 @@ def _line_targets(stderr: str) -> list[str]:
     return targets
 
 
-@pytest.mark.parametrize("variables", LEAK_CASES, ids=_case_id)
-def test_s3_secrets_never_printed(variables: dict[str, str], s3_session_bytes: Path) -> None:
-    stderr = _open_s3(s3_session_bytes, _child_env(**variables))
+def _assert_no_secret_marker(stderr: str) -> None:
+    """Check that no secret marker of `s3_session_bytes` is on `stderr`.
+
+    `test_only_allowlisted_targets_are_printed` (bare levels and values
+    naming no crate) and `test_s3_invalid_value_prints_only_the_error_line`
+    (invalid values) split `LEAK_CASES` between them and run this check
+    first, so for every leak case no secret marker ever appears on stderr.
+    The message of a failure is the marker found.
+    """
     for marker in SECRET_MARKERS:
         assert marker not in stderr, marker
 
@@ -599,6 +606,7 @@ def test_only_allowlisted_targets_are_printed(
     variables: dict[str, str], s3_session_bytes: Path
 ) -> None:
     stderr = _open_s3(s3_session_bytes, _child_env(**variables))
+    _assert_no_secret_marker(stderr)
     assert PARSE_ERROR not in stderr
     targets = _line_targets(stderr)
     outside = sorted({t for t in targets if not _allowlisted(t)})
@@ -616,6 +624,7 @@ def test_s3_invalid_value_prints_only_the_error_line(
     variables: dict[str, str], s3_session_bytes: Path
 ) -> None:
     stderr = _open_s3(s3_session_bytes, _child_env(**variables))
+    _assert_no_secret_marker(stderr)
     ((name, _),) = variables.items()
     errors = [line for line in stderr.splitlines() if line.startswith(PARSE_ERROR)]
     assert errors == [f"{PARSE_ERROR} {name} (an entry has an empty target); logging stays off"], (

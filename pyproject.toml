@@ -48,6 +48,8 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
+    # Runs the suite across worker processes (`pytest -n 4` in CI).
+    "pytest-xdist>=3.0",
     "zarr>=3.0",
     # Pin to icechunk's 2.4 minor: the msgpack `Session` bytes format is coupled
     # to the icechunk version rustytree's Rust extension links (exact pin in `Cargo.toml`), so the
