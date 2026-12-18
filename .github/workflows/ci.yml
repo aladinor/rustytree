@@ -14,6 +14,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Incremental compilation data is of no use in CI and only grows the
+  # target dir and the caches. dtolnay/rust-toolchain used to set this.
+  CARGO_INCREMENTAL: 0
+  # Line tables instead of full debug info for dev and test builds: a much
+  # smaller target dir and caches, and backtraces still show file and line.
+  # CI only; local builds keep Cargo's default.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   # Python lint + format gate. Fast and dependency-free (ruff is a standalone
@@ -30,20 +37,39 @@ jobs:
       - run: uvx 'ruff@0.15.8' check .
       - run: uvx 'ruff@0.15.8' format --check .
 
-  # Cargo gates run once on stable Rust. `cargo test` links libpython (see the
-  # test step), so Python is set up here too.
+  # Cargo gates run once, on the toolchain pinned in rust-toolchain.toml.
+  # `cargo test` links libpython (see the test step), so Python is set up
+  # here too.
   cargo:
     name: cargo (fmt, clippy, test)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: actions/setup-python@v7
+      - &checkout
+        uses: actions/checkout@v7
+      # Install the toolchain that rust-toolchain.toml pins (with its
+      # components) and make it the only one installed: rust-cache hashes
+      # every installed toolchain into its key, so the runner image's own
+      # `stable` would still change the key whenever the image updates it.
+      - &install-rust
+        name: Install Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install --no-self-update
+          rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup toolchain uninstall stable
+          rustup toolchain list
+          rustc --version
+      - id: python
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The exact Python version, because setup-python's PKG_CONFIG_PATH
+          # contains it and the build scripts of libz-sys and aws-lc-sys
+          # rerun when PKG_CONFIG_PATH changes. Without it, a new patch
+          # release rebuilds those crates and their dependents on every run
+          # without ever saving the result (the key still matches fully).
+          key: py-${{ steps.python.outputs.python-version }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       # Build tests WITHOUT `extension-module` so PyO3 links libpython: the
@@ -61,6 +87,8 @@ jobs:
   # release.yml but not tested here). Each matrix cell rebuilds the extension
   # because PyO3 cdylibs are interpreter-specific. It does not wait for the
   # cargo job: the two run side by side.
+  #
+  # The steps marked with `&name` are reused by the no-cftime job below.
   python:
     name: pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
@@ -69,42 +97,77 @@ jobs:
       matrix:
         python-version: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Keyed by Python version so each matrix cell gets its own cache.
-          key: py-${{ matrix.python-version }}
-      - uses: actions/setup-python@v7
+      - *checkout
+      - *install-rust
+      - &setup-python
+        id: python
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@v7
-      - name: Set up venv and install maturin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # One cache per exact Python version (see the cargo job for why
+          # the patch release matters). `shared-key` instead of `key` leaves
+          # the job id out of the cache key, so the no-cftime job can
+          # restore the 3.12 cell's cache.
+          shared-key: py-${{ steps.python.outputs.python-version }}
+      - &setup-uv
+        uses: astral-sh/setup-uv@v7
+      - &venv
+        name: Set up venv and install maturin
         run: |
           uv venv --python "${{ matrix.python-version }}"
           uv pip install --python .venv/bin/python maturin
-      - name: Install dev extras
+      - &dev-extras
+        name: Install dev extras
         # `-r pyproject.toml --extra dev` installs only the [dev] dependencies,
         # not the project itself — `pip install -e ".[dev]"` would re-trigger a
         # full cdylib rebuild on top of maturin develop below (~80s per matrix
         # cell). Reading the extra from pyproject keeps the icechunk pin in one
         # place instead of re-listing it here.
         run: uv pip install --python .venv/bin/python -r pyproject.toml --extra dev
-      - name: Build extension (maturin develop)
+      - &maturin-develop
+        name: Build extension (maturin develop)
         run: .venv/bin/maturin develop
       # Record the runner's shape: logical CPUs, then physical cores.
       - name: CPU count
         run: .venv/bin/python -c "import os, psutil; print(os.cpu_count(), psutil.cpu_count(logical=False))"
-      # `-n 4`, not `-n auto`: with psutil installed (it comes with
-      # distributed), `auto` starts one worker per physical core, which can be
-      # fewer than the runner's 4 vCPUs.
+      # `-n logical`: one worker per logical CPU. Hosted runners report 4
+      # logical CPUs on 2 physical cores (printed above); `-n auto` counts
+      # physical cores when psutil is installed (it comes with distributed),
+      # so it would start only 2 workers. `logical` follows the runner size.
       - name: pytest
-        run: .venv/bin/pytest tests/ -v -n 4
-      # `cftime` comes with the dev extra, so the step above skips the tests of
-      # CF time decoding without it. One cell reruns the files that hold
-      # them with cftime uninstalled.
+        run: .venv/bin/pytest tests/ -v -n logical
+
+  # `cftime` comes with the dev extra, so the python job skips the tests of
+  # CF time decoding without it. This job reruns the files that hold them
+  # with cftime uninstalled, on Python 3.12 only, in parallel with the python
+  # job instead of after it. It is not a required check.
+  #
+  # The one-entry matrix lets the steps shared with the python job (`*name`)
+  # read `matrix.python-version` unchanged.
+  python-no-cftime:
+    name: pytest without cftime (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - *checkout
+      - *install-rust
+      - *setup-python
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Restore the 3.12 python cell's cache (same shared key, same
+          # toolchain and env) but do not save one: the extension build is
+          # the same, and another entry would cost ~800 MB of cache space.
+          shared-key: py-${{ steps.python.outputs.python-version }}
+          save-if: false
+      - *setup-uv
+      - *venv
+      - *dev-extras
+      - *maturin-develop
       - name: pytest without cftime (CF time tests)
-        if: matrix.python-version == '3.12'
         run: |
           uv pip uninstall --python .venv/bin/python cftime
           # `uv pip uninstall` succeeds when there is nothing to remove.
@@ -112,4 +175,4 @@ jobs:
             echo "cftime is still importable"; exit 1
           fi
           .venv/bin/pytest tests/test_time_decoding.py tests/test_lazy_index.py \
-            tests/test_decode_plan.py -v -n 4
+            tests/test_decode_plan.py -v -n logical

@@ -12,9 +12,10 @@
 #   - ruff: pinned in pyproject AND hardcoded in ci.yml (`uvx ruff@0.15.8`),
 #     which Dependabot can't edit; a solo bump desyncs the lint gate and can
 #     churn formatting. Bump pyproject + both ci.yml literals together.
-#   - dtolnay/rust-toolchain@stable, pypa/gh-action-pypi-publish@release/v1:
-#     branch refs, not semver tags — Dependabot leaves them alone (no rule
-#     needed).
+#   - dtolnay/rust-toolchain@stable (release.yml), pypa/gh-action-pypi-publish
+#     @release/v1: branch refs, not semver tags — Dependabot leaves them alone
+#     (no rule needed). The Rust toolchain itself is pinned in
+#     rust-toolchain.toml and updated by the `rust-toolchain` entry below.
 version: 2
 
 updates:
@@ -54,6 +55,17 @@ updates:
     ignore:
       - dependency-name: "icechunk"  # FFI lockstep — bump by hand (see header)
       - dependency-name: "typetag"   # FFI lockstep — bump by hand (see header)
+
+  # The Rust toolchain pinned in rust-toolchain.toml (CI, release wheels and
+  # local builds). One PR per new stable release; a bump changes every
+  # rust-cache key, so its CI run builds cold.
+  - package-ecosystem: rust-toolchain
+    directory: "/"
+    schedule:
+      interval: weekly
+    labels: ["dependencies"]
+    commit-message:
+      prefix: deps
 
   # Python deps (pyproject.toml: project deps + the `dev` extra).
   - package-ecosystem: pip
