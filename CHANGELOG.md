@@ -333,7 +333,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   interpreters.
 - CI: the `pytest` jobs run the suite on 4 workers (`pytest -n 4`; the
   `dev` extra now includes `pytest-xdist`) and no longer wait for the
-  `cargo` job ([#NN]). Only pull request runs are cancelled by a newer
+  `cargo` job ([#156]). Only pull request runs are cancelled by a newer
   push, so every run on `main` finishes and saves its Rust cache. The S3
   stand-in of `tests/test_logging.py` answers faster (shorter shutdown
   poll, Nagle off). `test_s3_secrets_never_printed` is folded into
@@ -1823,4 +1823,4 @@ below.
 [#149]: https://github.com/aladinor/rustytree/pull/149
 [#150]: https://github.com/aladinor/rustytree/pull/150
 [#151]: https://github.com/aladinor/rustytree/pull/151
-[#NN]: https://github.com/aladinor/rustytree/pull/NN
+[#156]: https://github.com/aladinor/rustytree/pull/156
