@@ -341,7 +341,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `test_s3_invalid_value_prints_only_the_error_line`, which already ran
   the same child for every one of its 18 cases between them and now check
   the secret markers first, so no check is lost.
-- CI follow-ups to [#156] ([#PRNUM], #157). pytest runs with `-n logical`,
+- CI follow-ups to [#156] ([#158], #157). pytest runs with `-n logical`,
   one worker per logical CPU, instead of a fixed 4. The CF time tests
   without cftime move to their own job, `pytest without cftime (Python
   3.12)`, which runs next to the `pytest` jobs instead of after the 3.12
@@ -1838,4 +1838,4 @@ below.
 [#150]: https://github.com/aladinor/rustytree/pull/150
 [#151]: https://github.com/aladinor/rustytree/pull/151
 [#156]: https://github.com/aladinor/rustytree/pull/156
-[#PRNUM]: https://github.com/aladinor/rustytree/pull/PRNUM
+[#158]: https://github.com/aladinor/rustytree/pull/158
