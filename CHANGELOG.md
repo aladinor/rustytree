@@ -331,6 +331,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   with the number of groups that share a layout; it is measured in the pull
   request. `benchmarks/open_group_plan.py` compares cold opens between two
   interpreters.
+- CI: the `pytest` jobs run the suite on 4 workers (`pytest -n 4`; the
+  `dev` extra now includes `pytest-xdist`) and no longer wait for the
+  `cargo` job ([#NN]). Only pull request runs are cancelled by a newer
+  push, so every run on `main` finishes and saves its Rust cache. The S3
+  stand-in of `tests/test_logging.py` answers faster (shorter shutdown
+  poll, Nagle off). `test_s3_secrets_never_printed` is folded into
+  `test_only_allowlisted_targets_are_printed` and
+  `test_s3_invalid_value_prints_only_the_error_line`, which already ran
+  the same child for every one of its 18 cases between them and now check
+  the secret markers first, so no check is lost.
 
 ### Fixed
 
@@ -1813,3 +1823,4 @@ below.
 [#149]: https://github.com/aladinor/rustytree/pull/149
 [#150]: https://github.com/aladinor/rustytree/pull/150
 [#151]: https://github.com/aladinor/rustytree/pull/151
+[#NN]: https://github.com/aladinor/rustytree/pull/NN
