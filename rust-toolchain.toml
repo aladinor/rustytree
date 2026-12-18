@@ -1,0 +1,15 @@
+# The Rust compiler for CI, release wheels and local builds. With rustup,
+# cargo in this repository uses this version and installs it on first use.
+#
+# Pinned so a new stable release does not change the compiler under CI by
+# itself: the rustc version is part of every rust-cache key (a new one makes
+# all jobs build cold) and new clippy lints fail CI under `-D warnings`.
+# Dependabot opens a PR for each new release (`rust-toolchain` ecosystem in
+# .github/dependabot.yml); it is merged by hand like every dependency PR.
+#
+# This is not the minimum supported Rust version: that is `rust-version` in
+# Cargo.toml.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

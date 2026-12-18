@@ -341,6 +341,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `test_s3_invalid_value_prints_only_the_error_line`, which already ran
   the same child for every one of its 18 cases between them and now check
   the secret markers first, so no check is lost.
+- CI follow-ups to [#156] ([#PRNUM], #157). pytest runs with `-n logical`,
+  one worker per logical CPU, instead of a fixed 4. The CF time tests
+  without cftime move to their own job, `pytest without cftime (Python
+  3.12)`, which runs next to the `pytest` jobs instead of after the 3.12
+  one and restores the 3.12 cell's Rust cache without saving one. The
+  Rust toolchain is pinned to 1.100.1 in the new `rust-toolchain.toml`
+  (which also applies to local builds and the release wheels) and updated
+  by Dependabot, so a new stable release no longer changes the compiler
+  or the Rust caches of CI by itself. The Rust caches are keyed by the exact
+  Python version: setup-python's `PKG_CONFIG_PATH` contains it, so after a
+  Python patch release the `maturin develop` of a cell rebuilt libz-sys,
+  aws-lc-sys and their dependents on every run without saving the result.
+  CI builds with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
+  `CARGO_INCREMENTAL=0`, for a smaller target directory and caches.
 
 ### Fixed
 
@@ -1824,3 +1838,4 @@ below.
 [#150]: https://github.com/aladinor/rustytree/pull/150
 [#151]: https://github.com/aladinor/rustytree/pull/151
 [#156]: https://github.com/aladinor/rustytree/pull/156
+[#PRNUM]: https://github.com/aladinor/rustytree/pull/PRNUM
