@@ -503,6 +503,36 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- Groups and arrays whose names start with `__` open as with
+  `engine="zarr"` ([#175], #153). zarrs refuses such node paths (the Zarr v3
+  specification reserves the prefix), so on a plain store a child of the
+  root named so was left out of the tree with no error (unconsolidated),
+  and everywhere else the open failed with `RuntimeError: ... invalid node
+  path` (consolidated metadata, any deeper node, every icechunk store,
+  `group="/__g"`). xarray writes one such name itself: a variable named
+  `None` is stored as the array `__values__`, which now reads back as the
+  variable `None`, as with `engine="zarr"`, and `drop_variables=[None]`
+  drops it, as there. The walk opens these nodes through a store rooted at the
+  node and lists children itself (`src/node_location.rs`), with the
+  requests zarrs's listing sent: an open of a store without such names
+  sends the same requests as before, one by one, and every other path
+  reaches zarrs unchanged. A pickled array handle carries the array's own
+  path, as before (the state is unchanged); on icechunk, a sharded array
+  named so keeps its shard indexes as any other. A directory starting with
+  `__` is now read as one with any other name: zarrs skipped it unread (a
+  child of the root) or failed the open on it (deeper down). One that holds
+  no Zarr node is skipped after three metadata reads (`zarr.json`,
+  `.zarray`, `.zgroup`) each time its parent is listed, which a default
+  tree open without consolidated metadata does twice (six reads) and
+  `open_dataset(group=...)` of the parent once; there are none when the
+  parent's consolidated metadata is used. One that holds Zarr v2 metadata
+  or a bad `zarr.json` now fails as it does under an ordinary name: with a
+  `.zgroup`, a tree open raises the Zarr v2 `NotImplementedError` naming it,
+  while `open_dataset` of its parent still opens (a child group is not
+  read there); with a `.zarray`, both raise it; with a `zarr.json` that
+  does not parse or holds Zarr v2 metadata, both raise a `RuntimeError`.
+  `engine="zarr"` ignores the `.zgroup` and `.zarray`, and also fails on
+  the bad `zarr.json`.
 - A dataset opened on icechunk no longer keeps the shard index of a virtual
   shard that can change without icechunk noticing ([#168], #166). Such a
   shard is part of an object outside the repository, which another writer
@@ -2078,7 +2108,8 @@ below.
 [#168]: https://github.com/aladinor/rustytree/pull/168
 [#169]: https://github.com/aladinor/rustytree/pull/169
 [#170]: https://github.com/aladinor/rustytree/pull/170
-[#174]: https://github.com/aladinor/rustytree/pull/174
-[#173]: https://github.com/aladinor/rustytree/pull/173
-[#172]: https://github.com/aladinor/rustytree/pull/172
 [#171]: https://github.com/aladinor/rustytree/pull/171
+[#172]: https://github.com/aladinor/rustytree/pull/172
+[#173]: https://github.com/aladinor/rustytree/pull/173
+[#174]: https://github.com/aladinor/rustytree/pull/174
+[#175]: https://github.com/aladinor/rustytree/pull/175

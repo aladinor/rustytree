@@ -38,10 +38,8 @@ import pytest
 import xarray as xr
 import zarr
 import zarr.storage._local
-from conftest import S3_BUCKET, S3Stub, measurement_env, s3_options
+from conftest import S3_BUCKET, S3Stub, handle_of, measurement_env, s3_options
 from zarr.abc.store import RangeByteRequest, SuffixByteRequest
-
-from rustytree._array import RustyBackendArray
 
 #: `t` is 24 long in shards of 12, so there are two shards along it; every
 #: inner chunk is one `t` slot.
@@ -360,7 +358,7 @@ def test_repeated_reads_send_zarr_pythons_requests(
 
     url = f"s3://{S3_BUCKET}/store.zarr"
     actual = xr.open_dataset(url, engine="rustytree", cache=False, storage_options=s3_options(s3))
-    assert not _handle(actual[name])._keeps_shard_indexes
+    assert not handle_of(actual[name])._keeps_shard_indexes
     for expected in want:
         s3.reads.clear()
         actual[name].isel(selection).values
@@ -393,15 +391,6 @@ def test_a_plain_store_reads_the_index_on_every_read(
         assert all(read.range and _length(read.range) > 0 for read in slots), chunk_reads
 
 
-def _handle(da: xr.DataArray) -> Any:
-    """The `ZarrsArrayHandle` under a lazily read variable."""
-    data = da.variable._data
-    while not isinstance(data, RustyBackendArray):
-        assert hasattr(data, "array"), type(data).__name__
-        data = data.array
-    return data._handle
-
-
 def test_handles_keep_indexes_only_on_icechunk(stores: dict, s3: S3Stub) -> None:
     """How long a handle keeps the shard indexes it reads follows the store it
     was opened on: for its life on icechunk (a repository path, a session,
@@ -416,12 +405,12 @@ def test_handles_keep_indexes_only_on_icechunk(stores: dict, s3: S3Stub) -> None
     for where, source in plain.items():
         kwargs = {"storage_options": s3_options(s3)} if where == "s3" else {}
         ds = xr.open_dataset(source, engine="rustytree", cache=False, **kwargs)
-        assert not _handle(ds["raw"])._keeps_shard_indexes, where
+        assert not handle_of(ds["raw"])._keeps_shard_indexes, where
     for kind in ("icechunk-path", "icechunk-session"):
         ds = _open(stores[kind][0], "rustytree")
-        assert _handle(ds["raw"])._keeps_shard_indexes, kind
+        assert handle_of(ds["raw"])._keeps_shard_indexes, kind
     revived = pickle.loads(
-        pickle.dumps(_handle(_open(stores["icechunk-session"][0], "rustytree")["raw"]))
+        pickle.dumps(handle_of(_open(stores["icechunk-session"][0], "rustytree")["raw"]))
     )
     assert revived._keeps_shard_indexes
 
@@ -626,7 +615,7 @@ def test_an_unpinned_virtual_shard_rewritten_under_an_open_handle(
         session.commit("virtual shard")
         session = repo.readonly_session("main")
     actual = _open(session.store, "rustytree")["v"]
-    assert _handle(actual)._keeps_shard_indexes
+    assert handle_of(actual)._keeps_shard_indexes
     assert actual.isel(t=5).values.tolist() == [55] * 4
     revived = pickle.loads(pickle.dumps(actual))
     assert revived.isel(t=2).values.tolist() == [22] * 4

@@ -25,6 +25,7 @@ mod glob;
 mod icechunk_store;
 mod logging;
 mod node;
+mod node_location;
 // No direct callers: the `#[typetag::serde]` impls in this module register
 // themselves into `inventory` at link time so icechunk's `Session` deserializer
 // can resolve arraylake/Earthmover credential fetchers. Declaring the module is
@@ -299,7 +300,7 @@ fn var_to_pydict<'py>(
     contents: &StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    dict.set_item("name", &var.name)?;
+    dict.set_item("name", var.name())?;
     dict.set_item("dims", &var.dims)?;
     dict.set_item("dtype", &var.dtype)?;
     dict.set_item("shape", &var.shape)?;
@@ -309,6 +310,7 @@ fn var_to_pydict<'py>(
     }
     let handle = ZarrsArrayHandle::new(
         var.array.clone(),
+        var.path.clone(),
         runtime::handle().handle().clone(),
         spec.map(Arc::clone),
         contents.clone(),

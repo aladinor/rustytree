@@ -104,6 +104,55 @@ exists raises `RuntimeError` naming it, and the walk never drops it
 silently; a read of such a name that does not exist is "not found", so an
 absent `group=` stays a `KeyError`.
 
+Node names starting with `__` (issue #153): the Zarr v3 specification
+reserves the prefix, and zarrs refuses such a node path (`NodePath::new`), so
+`Group::async_open`, `Array::async_open` and `Array::new_with_metadata` fail
+on such a node, and zarrs's child listing drops a child of the root named so
+(`async_discover_children` filters prefixes starting with `__`) and fails on
+a deeper one. zarr-python and icechunk read and list these nodes, and xarray
+writes one: a variable named `None` is stored as the array `__values__`
+(`NONE_VAR_NAME`), which `engine="zarr"` reads back as `None`; so does
+rustytree, through the `AbstractDataStore` it subclasses. `src/node_location.rs`
+holds the two pieces the walk uses instead:
+
+- `locate(store, path)` returns `store` and `path` unchanged for every path
+  zarrs accepts. For a path zarrs refuses only because a name in it starts
+  with `__`, it returns `NodeRooted`, a read-only store rooted at the node
+  (each key `k` reads `prefix + k` of the store; listings drop the prefix;
+  every method of the store traits is forwarded, the ones with a default
+  included), and the path `/`. Both group opens of the vanilla walk, its
+  array opens, the icechunk walk's array builds and the reopen of a pickled
+  handle go through it. The array handle keeps the node's own path, which
+  it pickles (the state is still `(ReopenSpec, path)`) and names in errors,
+  and roots its icechunk snapshot at the node, so the shard-index check of
+  #166 looks up the chunk the read names under the node's path.
+- `child_nodes(store, path, group)` lists a group's children as zarrs's
+  `async_children(false)` does, with the same requests in the same order:
+  the direct children in the group's consolidated metadata when zarrs's
+  `use_consolidated_metadata` policy uses it, otherwise one `list_dir` and,
+  one child after the other, the child's metadata read as zarrs reads it
+  (`zarr.json`, then `.zarray` / `.zgroup` with `.zattrs`); a prefix with no
+  metadata is skipped, and a `__` name is kept. An open of a store without
+  such names sends the requests it sent before
+  (`test_an_open_sends_the_requests_it_sent` in
+  `tests/test_s3_plain_store.py`); one with them sends, name for name, the
+  requests of the same tree with ordinary names. The icechunk walk lists from
+  the snapshot and does not use it.
+
+  A `__` directory is read as one with any other name, where zarrs skipped
+  it unread (a child of the root) or failed on it (deeper down). One with no
+  metadata costs the three metadata reads (`zarr.json`, `.zarray`, `.zgroup`)
+  each time its parent is listed (twice in a default tree open without
+  consolidated metadata), and is skipped. One holding Zarr v2 metadata or a
+  bad `zarr.json` fails as under an ordinary name
+  (`test_zarr_v2_metadata_under_a_reserved_name_is_refused_as_under_any`):
+  a `.zgroup` fails a tree open (the Zarr v2 `NotImplementedError`) but not
+  `open_dataset` of its parent, where `open_single` skips child groups; a
+  `.zarray` fails both; so does a `zarr.json` that does not parse or holds
+  Zarr v2 metadata (`RuntimeError`). `engine="zarr"` ignores the `.zgroup`
+  and `.zarray` in a v3 tree. These names are deliberately not
+  special-cased.
+
 `s3://bucket/prefix` stores (issue #135): `AmazonS3Builder` takes only the
 bucket from an `s3://` URL, so `build_vanilla_s3` gives it `s3://bucket` and
 applies the prefix with `PrefixStore`, built from the literal prefix
