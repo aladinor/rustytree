@@ -3,10 +3,15 @@
 //! Local-filesystem inputs auto-detect between icechunk repositories
 //! (`<root>/repo` file + `<root>/snapshots/` dir → routed through
 //! `icechunk_store::open_local_icechunk`) and vanilla Zarr v3 directories
-//! (routed through `zarrs_object_store::AsyncObjectStore` +
-//! `LocalFileSystem`).
+//! (routed through [`RangedReads`] over `LocalFileSystem`, which reads one
+//! byte range with one ranged `GET` and everything else through
+//! `zarrs_object_store::AsyncObjectStore`).
 //!
-//! `s3://` URLs go through `AmazonS3Builder` for **vanilla Zarr v3 only**.
+//! `s3://` URLs go through `AmazonS3Builder` for **vanilla Zarr v3 only**,
+//! with the same [`RangedReads`] wrapper.
+//!
+//! Each source is a [`WalkSource`], whose [`StoreContents`] says whether it
+//! can change while it is read: icechunk cannot, a plain store can.
 //! icechunk-on-S3 used to live here as URL dispatch; Phase 7 dropped that
 //! path — users construct the icechunk Session via `icechunk-python` and
 //! pass `session.store` to `xr.open_datatree`. Other remote schemes
@@ -101,7 +106,44 @@ pub(crate) enum WalkSource {
     Vanilla(AsyncReadableListableStorage),
 }
 
+/// Whether the values a store holds can change while an array handle reads
+/// them: what decides how long a handle keeps the shard indexes it reads
+/// (#160).
+///
+/// A handle that reads part of a shard reads the shard's index first, to
+/// find its inner chunks. Kept across reads, an index is only right while
+/// the shard is not rewritten; read with it after a rewrite, another inner
+/// chunk's bytes, or the wrong number of bytes, come back. So a handle keeps
+/// indexes for its life only on a [`StoreContents::Snapshot`] store, and
+/// reads them again on every read of any other, as zarr-python does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreContents {
+    /// An icechunk session, which reads one snapshot. rustytree opens its
+    /// own session (a read-only one at the branch tip for a repository path;
+    /// for session bytes, `Session::from_bytes` of them, or the cached
+    /// session for equal bytes) and never writes through it, and icechunk
+    /// writes each chunk to a new object and never rewrites one, so a commit
+    /// made since leaves what the handle reads as it was. (A virtual chunk is
+    /// read from an object outside the repository, which can change; then
+    /// icechunk refuses it if its reference pins the object's `ETag` or
+    /// modification time, as with any other read. A virtual shard whose
+    /// reference pins neither is as mutable as a plain store, and a kept
+    /// index reads it wrong once it is rewritten.)
+    Snapshot,
+    /// Any other store: a plain local directory or `s3://` prefix, which
+    /// another process can rewrite at any time.
+    Mutable,
+}
+
 impl WalkSource {
+    /// Whether what this source holds can change while it is read.
+    pub(crate) fn contents(&self) -> StoreContents {
+        match self {
+            WalkSource::Icechunk(_) => StoreContents::Snapshot,
+            WalkSource::Vanilla(_) => StoreContents::Mutable,
+        }
+    }
+
     /// The zarrs store backing this source. Used when reopening a single array
     /// by path (the pickle-revive path) where the session's metadata walker is
     /// not needed — only lazy chunk reads.
@@ -754,6 +796,39 @@ mod tests {
             rmp_serde::from_slice(&encoded).expect("deserialize pickle state");
         assert_eq!(bytes, vec![1, 2, 3, 4, 250, 128, 0]);
         assert_eq!(path, "/volume_a/sweep_0/dbz");
+    }
+
+    /// Every way a store is built gets the kind that decides how long its
+    /// handles keep shard indexes (#160): icechunk, from a repository path
+    /// or from session bytes (an open, and a handle revived from a pickle),
+    /// cannot change while it is read; a plain directory or `s3://` prefix
+    /// can.
+    #[test]
+    fn store_contents_follow_how_the_store_was_built() {
+        let (repo, bytes) = crate::icechunk_store::session_bytes_for_new_repo("store-contents");
+        let spec = ReopenSpec::IcechunkSession { bytes };
+        let source = build_store_from_spec(&spec).expect("session bytes");
+        assert_eq!(source.contents(), StoreContents::Snapshot);
+        let runtime = crate::runtime::handle();
+        let source = runtime
+            .block_on(build_local_store(&repo, None))
+            .expect("repository path");
+        assert!(matches!(source, WalkSource::Icechunk(_)));
+        assert_eq!(source.contents(), StoreContents::Snapshot);
+
+        let plain = std::env::temp_dir().join(format!(
+            "rustytree-store-contents-plain-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&plain).expect("create directory");
+        let source = runtime
+            .block_on(build_local_store(&plain, None))
+            .expect("plain directory");
+        assert_eq!(source.contents(), StoreContents::Mutable);
+        let s3 = build_vanilla_s3("bucket", "prefix", &HashMap::new()).expect("s3 store");
+        assert_eq!(WalkSource::Vanilla(s3).contents(), StoreContents::Mutable);
+        std::fs::remove_dir_all(&plain).expect("cleanup");
+        std::fs::remove_dir_all(&repo).expect("cleanup");
     }
 
     #[test]

@@ -39,8 +39,8 @@ use zarrs_storage::byte_range::ByteRange;
 
 use crate::chunk_tasks::{Decoder, OutputBytes, READ_CONCURRENCY, run_chunk_tasks};
 use crate::dtype_dispatch::for_each_supported_dtype;
-use crate::shards::{AxisSelection, RANGE_CONCURRENCY, Shards, coalesce};
-use crate::store::ReopenSpec;
+use crate::shards::{AxisSelection, RANGE_CONCURRENCY, Shards, coalesce, row_major};
+use crate::store::{ReopenSpec, StoreContents};
 
 /// A handle to an already-opened `zarrs::Array` that can read array
 /// subsets back to `NumPy`.
@@ -60,8 +60,13 @@ pub(crate) struct ZarrsArrayHandle {
     /// array's own path (`array.path()`) supplies the other half of the pickle
     /// state, so we don't store it separately.
     spec: Option<Arc<ReopenSpec>>,
+    /// Whether the store can change while this handle reads it, decided
+    /// where the store was built: on a [`StoreContents::Snapshot`] store the
+    /// handle keeps the shard indexes it reads for its life; on any other,
+    /// each read reads them again.
+    contents: StoreContents,
     /// For a sharded array, what a read of part of a shard needs, with the
-    /// shard indexes this handle has read (#160); `None` for an array whose
+    /// shard indexes this handle keeps (#160); `None` for an array whose
     /// chunks are read whole. Built on the first read. Not pickled: a
     /// handle revived on a worker starts with no indexes.
     shards: OnceLock<Option<Arc<Shards>>>,
@@ -72,20 +77,30 @@ impl ZarrsArrayHandle {
         array: Arc<Array<dyn AsyncReadableListableStorageTraits>>,
         runtime: Handle,
         spec: Option<Arc<ReopenSpec>>,
+        contents: StoreContents,
     ) -> Self {
         Self {
             array,
             runtime,
             spec,
+            contents,
             shards: OnceLock::new(),
         }
     }
 
-    /// The handle's [`Shards`], built on first use.
-    fn shards(&self) -> Option<&Arc<Shards>> {
-        self.shards
+    /// The [`Shards`] one read uses: the handle's own, which keep the shard
+    /// indexes for the next read, on a store that cannot change while the
+    /// handle is open; otherwise a copy with no index, so the read reads each
+    /// index it needs once and drops it after, as zarr-python does.
+    pub(crate) fn shards_for_read(&self) -> Option<Arc<Shards>> {
+        let shards = self
+            .shards
             .get_or_init(|| Shards::new(&self.array).map(Arc::new))
-            .as_ref()
+            .as_ref()?;
+        Some(match self.contents {
+            StoreContents::Snapshot => Arc::clone(shards),
+            StoreContents::Mutable => Arc::new(shards.for_read()),
+        })
     }
 
     /// Read a string-like dtype (`string` / `fixed_length_utf32`) as a 1-D numpy
@@ -107,7 +122,8 @@ impl ZarrsArrayHandle {
             return Ok(None);
         }
         let array = self.array.clone();
-        let shards = self.shards();
+        let shards = self.shards_for_read();
+        let shards = shards.as_ref();
         let runtime = self.runtime.clone();
         let strings = py.detach(|| -> PyResult<Vec<String>> {
             if is_string {
@@ -194,13 +210,12 @@ fn read_failed(err: &ArrayError) -> PyErr {
 /// A sharded array (whose only codec is `sharding_indexed`) is read on the
 /// by-chunk path shard by shard, as zarr-python 3.4 reads it (#160). A shard
 /// with every inner chunk touched is read whole, as above. Of any other
-/// shard the read fetches the index (here once per read; an array handle
-/// keeps the indexes it has read for its later reads, see
-/// [`read_stepped_selection_with`]) and then only the byte ranges of the
-/// inner chunks it touches, nearby ranges joined into one request
-/// ([`coalesce`]); each
-/// inner chunk is decoded on the decode runtime and only its selected
-/// elements come back. An inner chunk or a shard that was never written
+/// shard the read fetches the index (once per read here; an array handle on
+/// icechunk keeps the indexes it has read for its later reads, see
+/// [`ZarrsArrayHandle::shards_for_read`]) and then only the byte ranges of
+/// the inner chunks it touches, nearby ranges joined into one request
+/// ([`coalesce`]); each inner chunk is decoded on the decode runtime and only
+/// its selected elements come back. An inner chunk or a shard that was never written
 /// reads as the fill value. See [`crate::shards`].
 pub(crate) async fn read_selection<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
@@ -522,8 +537,8 @@ where
 /// only the chunks that hold a selected position are fetched, each whole and
 /// with one request (of a sharded array, the inner chunks that hold one, as
 /// [`read_selection`] reads them), and the selected elements of each are
-/// copied into an
-/// output the size of the selection that starts out holding the fill value;
+/// copied into an output the size of the selection that starts out holding
+/// the fill value;
 /// the chunks that lie wholly between selected positions are never
 /// requested. A chunk that was never written is skipped, as in
 /// [`read_selection`]. Peak memory is the selection plus what is in flight,
@@ -536,8 +551,8 @@ where
 /// holds for every chunk grid zarrs reads.
 ///
 /// `shards` is [`Shards::new`] of `array` (`None` for an array that is not
-/// sharded): an array handle passes its own, which keeps the shard indexes
-/// one read fetched for the next.
+/// sharded), with the indexes the read may use and add to: an array handle
+/// passes [`ZarrsArrayHandle::shards_for_read`].
 pub(crate) async fn read_stepped_selection_with<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: Option<&Arc<Shards>>,
@@ -620,21 +635,7 @@ where
         .collect::<Result<Vec<_>, _>>()?;
     let first: Vec<u64> = runs.iter().map(|axis| axis[0]).collect();
     let num_chunks = runs.iter().map(Vec::len).product();
-    // The `flat`-th combination's chunk indices, in row-major order.
-    let chunks = (0..num_chunks).map(move |flat| {
-        let mut rest = flat;
-        let mut indices: Vec<u64> = runs
-            .iter()
-            .rev()
-            .map(|axis| {
-                let chunk = axis[rest % axis.len()];
-                rest /= axis.len();
-                chunk
-            })
-            .collect();
-        indices.reverse();
-        indices
-    });
+    let chunks = row_major(runs);
 
     let fill = fill_element::<E>(array)?;
     let out_subset = ArraySubset::new_with_shape(out_shape);
@@ -905,27 +906,6 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E>
     }
 }
 
-/// A shard read by inner chunk: the array's [`Shards`], and the inner chunks
-/// to read by their indices within the shard.
-type InnerRead<'a> = (&'a Arc<Shards>, Vec<Vec<u64>>);
-
-/// The array's [`Shards`] and the inner chunks of the shard at `indices`
-/// that `selection` touches, when the array is read shard by shard and the
-/// selection touches only some of them; `None` when the chunk is read whole.
-fn inner_chunks_to_read<'a, E, S: ChunkSelection<E>>(
-    array: &Array<dyn AsyncReadableListableStorageTraits>,
-    shards: Option<&'a Arc<Shards>>,
-    indices: &[u64],
-    selection: &S,
-) -> Result<Option<InnerRead<'a>>, ArrayError> {
-    let Some(shards) = shards else {
-        return Ok(None);
-    };
-    Ok(shards
-        .inner_chunks(&array.chunk_subset(indices)?, selection.axes())?
-        .map(|inner| (shards, inner)))
-}
-
 /// Fetch `chunks` (`num_chunks` of them, the first at `first`) whole, and
 /// copy what `selection` takes from each into `out` (the output, row-major
 /// over `out_subset`). A chunk that was never written is not decoded or
@@ -963,14 +943,14 @@ where
 {
     let (chunk_limit, options) = chunk_concurrency(array, first, num_chunks)?;
     let selection = Arc::new(selection);
-    // The inner chunks of a shard read by inner chunk are decoded one per
-    // decode slot, however few shards are in flight.
-    let decoder = Decoder::for_tasks(if shards.is_some() {
-        READ_CONCURRENCY
-    } else {
-        chunk_limit
-    });
     if num_chunks > 1 {
+        // The inner chunks of a shard read by inner chunk are decoded one per
+        // decode slot, however few shards are in flight.
+        let decoder = Decoder::for_tasks(if shards.is_some() {
+            READ_CONCURRENCY
+        } else {
+            chunk_limit
+        });
         let options = Arc::new(options);
         let shards = shards.cloned();
         return run_chunk_tasks(
@@ -984,8 +964,9 @@ where
                 let decoder = decoder.clone();
                 async move {
                     let indices = indices.as_ref();
-                    if let Some((shards, inner)) =
-                        inner_chunks_to_read(&array, shards.as_ref(), indices, &*selection)?
+                    if let Some(shards) = &shards
+                        && let Some(inner) =
+                            shards.inner_chunks(&array.chunk_subset(indices)?, selection.axes())?
                     {
                         return read_inner_chunks(
                             &array, shards, indices, inner, &selection, &decoder,
@@ -1020,7 +1001,11 @@ where
 
     for indices in chunks {
         let indices = indices.as_ref();
-        if let Some((shards, inner)) = inner_chunks_to_read(array, shards, indices, &*selection)? {
+        if let Some(shards) = shards
+            && let Some(inner) =
+                shards.inner_chunks(&array.chunk_subset(indices)?, selection.axes())?
+        {
+            let decoder = Decoder::for_tasks(READ_CONCURRENCY);
             let parts =
                 read_inner_chunks(array, shards, indices, inner, &selection, &decoder).await?;
             for part in parts {
@@ -1277,6 +1262,14 @@ impl ZarrsArrayHandle {
         zarrs_dtype_to_numpy_str(self.array.data_type())
     }
 
+    /// Whether this handle keeps the shard indexes it reads for its life
+    /// (its store cannot change while it is open: an icechunk session) or
+    /// reads them again on every read (#160). For tests and debugging.
+    #[getter(_keeps_shard_indexes)]
+    pub(crate) fn keeps_shard_indexes(&self) -> bool {
+        self.contents == StoreContents::Snapshot
+    }
+
     /// The `NumPy` dtype the read materialises, which `RustyBackendArray` casts
     /// the returned buffer to. Equal to [`Self::dtype`] for every dtype (vlen
     /// `string` is declared and read as numpy-2 `StringDType`, as with
@@ -1422,7 +1415,8 @@ impl ZarrsArrayHandle {
         }
 
         let array = self.array.clone();
-        let shards = self.shards();
+        let shards = self.shards_for_read();
+        let shards = shards.as_ref();
         let runtime = self.runtime.clone();
 
         // Dispatch on dtype via the shared macro: each branch decodes
@@ -1508,25 +1502,37 @@ pub(crate) fn reopen_array_handle(py: Python<'_>, state: &[u8]) -> PyResult<Zarr
         ))
     })?;
 
-    let runtime = crate::runtime::handle();
     // Release the GIL while rebuilding the store + reading `<path>/zarr.json`
     // over the network, matching `read_subset`.
-    let array = py.detach(|| -> crate::error::Result<_> {
-        runtime.block_on(async {
-            let store = crate::store::build_store_from_spec(&spec)?.into_store();
-            let array = Array::async_open(store, &path).await.map_err(|err| {
+    Ok(py.detach(|| reopen_handle(spec, &path))?)
+}
+
+/// Reopen the array at `path` of the store `spec` describes, as a handle:
+/// [`reopen_array_handle`] without Python. The handle keeps shard indexes as
+/// a handle opened on that store does: the store's kind is decided where it
+/// is built ([`crate::store::WalkSource::contents`]).
+pub(crate) fn reopen_handle(
+    spec: ReopenSpec,
+    path: &str,
+) -> crate::error::Result<ZarrsArrayHandle> {
+    let runtime = crate::runtime::handle();
+    let (array, contents) = runtime.block_on(async {
+        let source = crate::store::build_store_from_spec(&spec)?;
+        let contents = source.contents();
+        let array = Array::async_open(source.into_store(), path)
+            .await
+            .map_err(|err| {
                 crate::error::RustytreeError::Other(format!(
                     "rustytree: failed to reopen array {path:?} on worker: {err}"
                 ))
             })?;
-            Ok(Arc::new(array))
-        })
+        Ok::<_, crate::error::RustytreeError>((Arc::new(array), contents))
     })?;
-
     Ok(ZarrsArrayHandle::new(
         array,
         runtime.handle().clone(),
         Some(Arc::new(spec)),
+        contents,
     ))
 }
 

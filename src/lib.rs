@@ -42,7 +42,7 @@ use std::time::Instant;
 use crate::array::{ZarrsArrayHandle, strings_to_pyobject_array};
 use crate::error::Result;
 use crate::node::{EagerElements, NodeData, VarMeta};
-use crate::store::ReopenSpec;
+use crate::store::{ReopenSpec, StoreContents};
 use crate::url::StoreSpec;
 
 /// Open a Zarr v3 store and return a metadata snapshot of every group
@@ -152,12 +152,13 @@ fn open_datatree<'py>(
         });
         let glob_predicate = glob_predicate.clone();
         let spec_for_walk = Arc::clone(&spec);
-        let nodes = py.detach(move || -> Result<Vec<NodeData>> {
+        let (nodes, contents) = py.detach(move || -> Result<_> {
             runtime::handle().block_on(async {
                 let session_start = Instant::now();
                 let walk_source = store::build_store_from_spec(&spec_for_walk)?;
                 runtime::timing("session build", session_start);
-                walk::walk_recursive(
+                let contents = walk_source.contents();
+                let nodes = walk::walk_recursive(
                     walk_source,
                     &group_path,
                     max_concurrency_val,
@@ -166,10 +167,11 @@ fn open_datatree<'py>(
                     eager_coords_val,
                     &drop_variables,
                 )
-                .await
+                .await?;
+                Ok((nodes, contents))
             })
         })?;
-        return nodes_to_pydict(py, &nodes, Some(&spec));
+        return nodes_to_pydict(py, &nodes, Some(&spec), contents);
     }
 
     // Fall through: string-shaped input (URL or path).
@@ -186,7 +188,7 @@ fn open_datatree<'py>(
         .unwrap_or_default();
     let branch = branch.map(str::to_string);
 
-    let nodes = py.detach(move || -> Result<Vec<NodeData>> {
+    let (nodes, contents) = py.detach(move || -> Result<_> {
         runtime::handle().block_on(async {
             let walk_source = match &spec {
                 StoreSpec::Local(p) => store::build_local_store(p, branch.as_deref()).await?,
@@ -198,7 +200,8 @@ fn open_datatree<'py>(
                     store::WalkSource::Vanilla(store::build_vanilla_s3(bucket, prefix, &options)?)
                 }
             };
-            walk::walk_recursive(
+            let contents = walk_source.contents();
+            let nodes = walk::walk_recursive(
                 walk_source,
                 &group_path,
                 max_concurrency_val,
@@ -213,13 +216,14 @@ fn open_datatree<'py>(
                     store::name_s3_not_found(err, bucket, prefix, &group_path)
                 }
                 StoreSpec::Local(_) => err,
-            })
+            })?;
+            Ok((nodes, contents))
         })
     })?;
 
     // Vanilla `s3://` / local stores are not picklable yet (no icechunk Session
     // to mirror) — hand the handles no reopen spec, so they refuse to pickle.
-    nodes_to_pydict(py, &nodes, None)
+    nodes_to_pydict(py, &nodes, None, contents)
 }
 
 /// Convert a Python dict of `storage_options` into an owned
@@ -246,6 +250,9 @@ fn parse_storage_options(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, S
 /// cloned onto every array's `ZarrsArrayHandle` so it can pickle onto a dask
 /// worker, all sharing one copy of the (possibly large) session bytes. `None`
 /// for store types not yet picklable — those handles refuse to pickle.
+/// `contents` is whether the store can change while the handles read it,
+/// which decides how long each handle keeps the shard indexes it reads
+/// ([`StoreContents`]).
 ///
 /// Called once per `open_datatree`; with `RUSTYTREE_TIMING` set it prints the
 /// `marshal` span covering the whole conversion.
@@ -253,11 +260,12 @@ fn nodes_to_pydict<'py>(
     py: Python<'py>,
     nodes: &[NodeData],
     spec: Option<&Arc<ReopenSpec>>,
+    contents: StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let start = Instant::now();
     let dict = PyDict::new(py);
     for node in nodes {
-        dict.set_item(&node.path, node_to_pydict(py, node, spec)?)?;
+        dict.set_item(&node.path, node_to_pydict(py, node, spec, contents)?)?;
     }
     runtime::timing("marshal", start);
     Ok(dict)
@@ -268,6 +276,7 @@ fn node_to_pydict<'py>(
     py: Python<'py>,
     node: &NodeData,
     spec: Option<&Arc<ReopenSpec>>,
+    contents: StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("path", &node.path)?;
@@ -275,7 +284,7 @@ fn node_to_pydict<'py>(
 
     let vars = PyList::empty(py);
     for var in &node.vars {
-        vars.append(var_to_pydict(py, var, spec)?)?;
+        vars.append(var_to_pydict(py, var, spec, contents)?)?;
     }
     dict.set_item("vars", vars)?;
     Ok(dict)
@@ -285,6 +294,7 @@ fn var_to_pydict<'py>(
     py: Python<'py>,
     var: &VarMeta,
     spec: Option<&Arc<ReopenSpec>>,
+    contents: StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("name", &var.name)?;
@@ -299,6 +309,7 @@ fn var_to_pydict<'py>(
         var.array.clone(),
         runtime::handle().handle().clone(),
         spec.map(Arc::clone),
+        contents,
     );
     dict.set_item("handle", Py::new(py, handle)?)?;
     if let Some(eager) = &var.eager {

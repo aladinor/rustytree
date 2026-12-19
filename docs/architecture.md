@@ -64,8 +64,14 @@ branch / credentials / cache via the icechunk Python API.
 | `icechunk.IcechunkStore` (i.e. `session.store`) | `PySession.as_bytes()` → session cache (equal bytes reuse a live session; `Session::from_bytes` on a miss or when bypassed) → `AsyncIcechunkStore` |
 | `icechunk.Session` directly | same path; `session._session.as_bytes()` |
 | Local path to an icechunk repo (auto-detected) | `Repository::open` → `readonly_session` → `AsyncIcechunkStore` |
-| Local path to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` over `LocalFileSystem`, wrapped in `LiteralNames` |
-| `s3://` URL to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` over `AmazonS3`, wrapped in `LiteralKeys` and, under a prefix, `object_store::prefix::PrefixStore` |
+| Local path to a plain Zarr v3 store | `RangedReads` over `LocalFileSystem` wrapped in `LiteralNames` (`zarrs_object_store::AsyncObjectStore` for every read but one of a single byte range) |
+| `s3://` URL to a plain Zarr v3 store | `RangedReads` over `AmazonS3` wrapped in `LiteralKeys` and, under a prefix, `object_store::prefix::PrefixStore` (as above) |
+
+The three icechunk rows read one snapshot and the two plain rows a store
+another process can rewrite: that is the store's `StoreContents`
+(`src/store.rs`), decided where it is built (`WalkSource::contents`) and
+carried to every array handle, and it decides how long a handle keeps the
+shard indexes it reads (see *Sharded arrays* below).
 
 Detection cues:
 - **Python object**: `isinstance(obj, icechunk.{Session,IcechunkStore})` → bytes-roundtrip path.
@@ -867,10 +873,11 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   An empty selection (`start == stop` on any axis) is answered without
   fetching a chunk.
 
-  `read_stepped_selection` (#118) selects `range(start, stop, step)` along
-  each axis. It finds, axis by axis, the chunks along that axis that hold a
-  selected position, and fetches every combination of them, each whole with
-  one request, concurrently with the same limits as `read_selection`; a
+  `read_stepped_selection_with` (#118) selects `range(start, stop, step)`
+  along each axis. It finds, axis by axis, the chunks along that axis that
+  hold a selected position, and fetches every combination of them, each
+  whole with one request (of a sharded array, see *Sharded arrays* below),
+  concurrently with the same limits as `read_selection`; a
   chunk that lies wholly in the gaps between selected positions is never
   requested. Each fetched chunk's selected elements are copied into an
   output the size of the selection that starts out holding the fill value:
@@ -900,21 +907,46 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   by the time its inner chunks are read all read as the fill value. Before
   #160 a read of one 0.26 MB inner chunk of a 16.8 MB shard read the whole
   shard (measured on a 12-CPU laptop: 16.8 MB and 78 ms, against 0.26 MB
-  and 1.9 ms after, and 0.27 MB and 1.4 ms for `engine="zarr"`).
+  and 2.0 ms after, and 0.27 MB and 1.4 ms for `engine="zarr"`).
 
-  Unlike zarr-python, which reads a shard's index again for every read, a
-  `ZarrsArrayHandle` keeps the indexes it has read (`Shards`, built on the
-  handle's first read and not pickled; a handle reopened on a worker starts
-  with none), so a time series read one slot at a time through one
-  handle reads each index once. They are kept up to 1 MiB of index entries
-  per handle, the least recently used dropped first (the one just read is
-  always kept); two reads that want the same index at once fetch it once.
-  A kept index assumes its shard is not rewritten while the handle is
-  open, which an icechunk session guarantees (it reads one snapshot); on a
-  plain store that is rewritten in place, a handle opened before the
-  rewrite can read the new shard with the old index, so reopen the dataset
-  after rewriting it. `read_selection` on its own (the walk's eager
-  pre-fetch) keeps the indexes for the one read.
+  Within one read each shard's index is read once (a read asks for each
+  shard once). Whether it is kept after the read depends on the store
+  (`StoreContents`, decided where the store is built; see the store table
+  above):
+
+  - On icechunk (a repository path, a session, or a handle revived from a
+    pickle of one) a `ZarrsArrayHandle` keeps the indexes it reads for its
+    life, so a time series read one slot at a time through one handle reads
+    each index once (zarr-python reads it on every read). rustytree's
+    session reads one snapshot: it opens its own (a read-only session at
+    the branch tip for a path, `Session::from_bytes` of the session's bytes
+    otherwise) and never writes through it, and icechunk writes every chunk
+    to a new object, never over an old one, so a commit made since leaves
+    what the handle reads, indexes included, as it was. A session's bytes,
+    taken when the dataset is opened, carry its uncommitted writes as they
+    were then; writes made on the live session after that do not reach the
+    handle. The exception is a virtual shard (an object outside the
+    repository) whose reference pins neither its `ETag` nor its
+    modification time: it can be rewritten like a plain store, and a kept
+    index then reads it wrong. The indexes are
+    kept up to 1 MiB per handle, each counted with 256 bytes for keeping
+    it, the least recently used dropped first (the one just read is always
+    kept). They are not pickled: a handle revived on a worker starts with
+    none.
+  - On a plain store (local or `s3://`), which another process can rewrite
+    while the dataset is open, each read reads the indexes it needs again,
+    as zarr-python does, and drops them after. Kept across reads, an index
+    read before a rewrite would read the inner chunks at their old offsets:
+    another inner chunk's values, with no error (the review of #161
+    reproduced it). This costs one ranged request per shard per read, of
+    16 bytes per inner chunk plus a checksum: for one slot of the 64-slot
+    shard of the issue's case, read 64 times through one handle, 1028
+    bytes and 0.05 to 0.3 ms more per read on a 12-CPU laptop (1.7 to
+    2.0 ms against 1.66 to 1.68 ms); on object storage, one more round
+    trip per read.
+
+  `read_selection` on its own (the walk's eager pre-fetch) keeps the
+  indexes for the one read.
 
   zarrs's own partial shard read (`AsyncShardingPartialDecoder`) was not
   used: it fetches each inner chunk with its own request, decodes them on

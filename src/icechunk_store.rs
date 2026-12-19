@@ -121,9 +121,9 @@ pub(crate) async fn open_local_icechunk(path: &Path, branch: &str) -> Result<Ice
 /// (using `rmp_serde`). We deserialise with `Session::from_bytes` —
 /// which is the inverse of what `PySession::as_bytes` calls — so the
 /// reconstructed session is byte-identical to the user's. Read-only:
-/// any uncommitted writes the user made on the live session are
-/// discarded by `as_bytes` (they're not part of the serialised state),
-/// which is exactly what we want for a read-side metadata walk.
+/// the bytes carry the session's uncommitted writes as they were when
+/// `as_bytes` was called (icechunk serialises its change set), and writes
+/// the user makes on the live session afterwards never reach this copy.
 ///
 /// Caveats:
 ///   - The bytes format is icechunk-internal (rmp_serde-encoded

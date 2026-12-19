@@ -19,7 +19,7 @@
 //! as zarr-python does (`pipeline_supports_partial_decode`): a codec before
 //! or after the sharding codec changes which bytes hold which elements.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
@@ -48,14 +48,24 @@ pub(crate) const COALESCE_MAX_BYTES: u64 = 16 << 20;
 /// zarr-python's default `max_concurrency` of `Store.get_ranges`.
 pub(crate) const RANGE_CONCURRENCY: usize = 10;
 
-/// How many bytes of shard indexes one array handle keeps.
+/// How many bytes of shard indexes one array handle keeps (only a handle on
+/// a store that cannot change while it is open keeps any past a read; see
+/// [`Shards`]).
 ///
-/// An index is 16 bytes per inner chunk (offset and length), so 1 MiB holds
-/// the indexes of 227 shards of 288 inner chunks, or 64 of 1024. Past the
-/// budget the least recently used indexes are dropped, but the one read last
-/// is always kept, whatever its size, so a series of reads through one shard
-/// reads its index once.
+/// An index is 16 bytes per inner chunk (offset and length), plus
+/// [`SLOT_OVERHEAD_BYTES`] to keep it, so 1 MiB holds the indexes of 215
+/// shards of 288 inner chunks, or 63 of 1024. Past the budget the least
+/// recently used indexes are dropped, but the one read last is always kept,
+/// whatever its size, so a series of reads through one shard reads its
+/// index once.
 const INDEX_CACHE_BYTES: usize = 1 << 20;
+
+/// What keeping one index costs besides its entries, counted against
+/// [`INDEX_CACHE_BYTES`]: the map entries, the slot and the index's own
+/// allocation, about 200 bytes, rounded up. A shard of a few inner chunks
+/// has an index of a few dozen bytes, so without it the budget could hold
+/// tens of thousands of them.
+const SLOT_OVERHEAD_BYTES: usize = 256;
 
 /// The selected positions along one axis: `start, start + step, ...` below
 /// `stop`. A selection that is not stepped has a `step` of 1.
@@ -80,17 +90,27 @@ impl AxisSelection {
     }
 }
 
-/// What a partial read of a sharded array needs, built once per array
-/// handle: the inner chunk shape and codecs, the index layout, and the
-/// indexes read so far ([`Shards::index`]).
+/// What a partial read of a sharded array needs: the layout of its shards
+/// (the inner chunk shape and codecs, and how the index is stored), built
+/// once per array handle, and the indexes read so far ([`Shards::index`]).
+///
+/// How long the indexes are kept is the caller's choice: an array handle on
+/// a store that cannot change while it is open (an icechunk session) keeps
+/// one [`Shards`] for every read; any other read starts from
+/// [`Shards::for_read`], whose indexes last for that read only.
 pub(crate) struct Shards {
+    layout: Arc<Layout>,
+    indexes: IndexCache,
+}
+
+/// The layout of an array's shards, from its sharding codec.
+struct Layout {
     inner_shape: Vec<NonZeroU64>,
     inner_codecs: Arc<CodecChain>,
     /// Decodes an index ([`ShardingCodec::decode_index`]).
     codec: ShardingCodec,
     index_codecs: CodecChain,
     index_location: ShardingIndexLocation,
-    indexes: IndexCache,
 }
 
 impl Shards {
@@ -114,24 +134,36 @@ impl Shards {
         let ShardingCodecConfiguration::V1(v1) = &configuration else {
             return None;
         };
-        Some(Self {
+        let layout = Layout {
             inner_shape: v1.chunk_shape.clone(),
             inner_codecs: Arc::new(CodecChain::from_metadata(&v1.codecs).ok()?),
             codec: ShardingCodec::new_with_configuration(&configuration).ok()?,
             index_codecs: CodecChain::from_metadata(&v1.index_codecs).ok()?,
             index_location: v1.index_location,
+        };
+        Some(Self {
+            layout: Arc::new(layout),
             indexes: IndexCache::new(INDEX_CACHE_BYTES),
         })
     }
 
+    /// The same layout with no index read yet: for one read, whose indexes
+    /// are dropped with it.
+    pub(crate) fn for_read(&self) -> Self {
+        Self {
+            layout: Arc::clone(&self.layout),
+            indexes: IndexCache::new(INDEX_CACHE_BYTES),
+        }
+    }
+
     /// The shape of every inner chunk.
     pub(crate) fn inner_shape(&self) -> &[NonZeroU64] {
-        &self.inner_shape
+        &self.layout.inner_shape
     }
 
     /// The codecs of every inner chunk.
     pub(crate) fn inner_codecs(&self) -> &Arc<CodecChain> {
-        &self.inner_codecs
+        &self.layout.inner_codecs
     }
 
     /// How many inner chunks the shard of `shard_shape` holds along each
@@ -140,14 +172,14 @@ impl Shards {
     fn chunks_per_shard(&self, shard_shape: &[NonZeroU64]) -> Result<Vec<NonZeroU64>, ArrayError> {
         shard_shape
             .iter()
-            .zip(&self.inner_shape)
+            .zip(&self.layout.inner_shape)
             .map(|(shard, inner)| {
                 NonZeroU64::new(shard.get() / inner.get())
                     .filter(|_| shard.get() % inner.get() == 0)
                     .ok_or_else(|| {
                         ArrayError::Other(format!(
                             "rustytree: inner chunk shape {:?} does not divide shard shape {shard_shape:?}",
-                            self.inner_shape
+                            self.layout.inner_shape
                         ))
                     })
             })
@@ -179,7 +211,7 @@ impl Shards {
         let hits: Vec<Vec<u64>> = axes
             .iter()
             .zip(shard.start())
-            .zip(&self.inner_shape)
+            .zip(&self.layout.inner_shape)
             .zip(&per_shard)
             .map(|(((axis, &origin), inner), count)| {
                 axis_hits(axis, origin, inner.get(), count.get())
@@ -192,26 +224,13 @@ impl Shards {
         {
             return Ok(None);
         }
-        // Every combination of one hit per axis, row-major.
-        let mut inner = vec![Vec::with_capacity(hits.len())];
-        for axis in &hits {
-            inner = inner
-                .iter()
-                .flat_map(|prefix| {
-                    axis.iter().map(move |&j| {
-                        let mut indices = prefix.clone();
-                        indices.push(j);
-                        indices
-                    })
-                })
-                .collect();
-        }
-        Ok(Some(inner))
+        Ok(Some(row_major(hits).collect()))
     }
 
     /// The index of the shard at `shard_indices`, read from the store on the
-    /// first call for that shard and kept for later ones (see
-    /// [`INDEX_CACHE_BYTES`]), or `None` for a shard that was never written.
+    /// first call for that shard and kept for later calls on this [`Shards`]
+    /// (see [`INDEX_CACHE_BYTES`]), or `None` for a shard that was never
+    /// written.
     /// Concurrent calls for one shard make one request that finds the index
     /// or finds the shard missing; after a request that fails, the next
     /// waiting call makes its own. A shard found missing is not remembered
@@ -237,17 +256,18 @@ impl Shards {
         let chunks_per_shard = self.chunks_per_shard(&array.chunk_shape(shard_indices)?)?;
         let mut index_shape = chunks_per_shard.clone();
         index_shape.push(NonZeroU64::new(2).expect("2 is not zero"));
-        let BytesRepresentation::FixedSize(size) = self.index_codecs.encoded_representation(
-            &index_shape,
-            &data_type::uint64(),
-            &FillValue::from(u64::MAX.to_ne_bytes()),
-        )?
+        let BytesRepresentation::FixedSize(size) =
+            self.layout.index_codecs.encoded_representation(
+                &index_shape,
+                &data_type::uint64(),
+                &FillValue::from(u64::MAX.to_ne_bytes()),
+            )?
         else {
             return Err(ArrayError::CodecError(CodecError::Other(
                 "the shard index codecs must have a fixed-size output".to_owned(),
             )));
         };
-        let range = match self.index_location {
+        let range = match self.layout.index_location {
             ShardingIndexLocation::Start => ByteRange::FromStart(0, Some(size)),
             ShardingIndexLocation::End => ByteRange::Suffix(size),
         };
@@ -262,7 +282,8 @@ impl Shards {
         // bytes it is given, by the index location; these bytes are the
         // index alone, so either way it takes all of them.
         let entries =
-            self.codec
+            self.layout
+                .codec
                 .decode_index(&bytes, &chunks_per_shard, &CodecOptions::default())?;
         Ok(Some(ShardIndex {
             entries,
@@ -286,6 +307,27 @@ fn axis_hits(axis: &AxisSelection, origin: u64, len: u64, count: u64) -> Vec<u64
         position = axis.first_from(origin + (j + 1) * len);
     }
     hits
+}
+
+/// Every combination of one value per axis of `axes`, in row-major order
+/// (the last axis varies fastest). One empty combination for no axes; none
+/// when an axis is empty.
+pub(crate) fn row_major(axes: Vec<Vec<u64>>) -> impl Iterator<Item = Vec<u64>> {
+    let count: usize = axes.iter().map(Vec::len).product();
+    (0..count).map(move |flat| {
+        let mut rest = flat;
+        let mut combination: Vec<u64> = axes
+            .iter()
+            .rev()
+            .map(|axis| {
+                let value = axis[rest % axis.len()];
+                rest /= axis.len();
+                value
+            })
+            .collect();
+        combination.reverse();
+        combination
+    })
 }
 
 /// The decoded index of one shard: per inner chunk, row-major over the
@@ -404,16 +446,21 @@ type IndexCell = Arc<OnceCell<Option<Arc<ShardIndex>>>>;
 #[derive(Default)]
 struct CacheState {
     slots: HashMap<Vec<u64>, Slot>,
-    /// Counts uses, to order the slots by their last use.
+    /// The keys of the counted slots (those holding an index), by their last
+    /// use, least recent first.
+    by_use: BTreeMap<u64, Vec<u64>>,
+    /// Counts uses, to order the slots by their last use; every use gets a
+    /// value of its own.
     clock: u64,
-    /// The bytes of the indexes counted in `slots` (`Slot::size`).
+    /// The bytes the counted slots hold (`Slot::size`).
     held: usize,
 }
 
 struct Slot {
     cell: IndexCell,
     last_used: u64,
-    /// The bytes of its index counted in `CacheState::held` (0 until it is).
+    /// The bytes counted for this slot in `CacheState::held`: its index and
+    /// [`SLOT_OVERHEAD_BYTES`]; 0 until it holds an index.
     size: usize,
 }
 
@@ -426,8 +473,9 @@ impl IndexCache {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
-        // A panic while the lock is held leaves the map consistent (every
-        // change under it is a single insert, remove or field write).
+        // Nothing under the lock can panic between two updates that belong
+        // together (only an allocation could, and that aborts), so the state
+        // a panicking holder leaves is consistent.
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -444,14 +492,24 @@ impl IndexCache {
     {
         let cell = {
             let mut state = self.lock();
-            state.clock += 1;
-            let clock = state.clock;
-            let slot = state.slots.entry(key.to_vec()).or_insert_with(|| Slot {
+            let CacheState {
+                slots,
+                by_use,
+                clock,
+                ..
+            } = &mut *state;
+            *clock += 1;
+            let slot = slots.entry(key.to_vec()).or_insert_with(|| Slot {
                 cell: Arc::new(OnceCell::new()),
-                last_used: clock,
+                last_used: *clock,
                 size: 0,
             });
-            slot.last_used = clock;
+            if slot.size > 0
+                && let Some(key) = by_use.remove(&slot.last_used)
+            {
+                by_use.insert(*clock, key);
+            }
+            slot.last_used = *clock;
             Arc::clone(&slot.cell)
         };
         // Removes the slot on every way out but a found index, a dropped
@@ -498,24 +556,26 @@ impl Drop for UnfilledSlot<'_> {
 
 impl CacheState {
     /// Count the index of `key`'s slot, `size` bytes, if the slot still
-    /// holds `cell` and its index is not counted yet; then drop the least
-    /// recently used counted slots, other than `key`'s, while more than
-    /// `budget` bytes are held.
+    /// holds `cell` and is not counted yet; then drop the least recently used
+    /// counted slots, other than `key`'s, while more than `budget` bytes are
+    /// held. Each slot dropped costs a lookup in the order of use, not a scan.
     fn hold(&mut self, key: &[u64], cell: &IndexCell, size: usize, budget: usize) {
         if let Some(slot) = self.slots.get_mut(key)
             && Arc::ptr_eq(&slot.cell, cell)
             && slot.size == 0
         {
-            slot.size = size;
-            self.held += size;
+            slot.size = size + SLOT_OVERHEAD_BYTES;
+            self.held += slot.size;
+            self.by_use.insert(slot.last_used, key.to_vec());
         }
         while self.held > budget {
+            // `key` is used last, so the first other key is found at once,
+            // unless reads of other shards have used theirs since.
             let Some(oldest) = self
-                .slots
-                .iter()
-                .filter(|(other, slot)| other.as_slice() != key && slot.size > 0)
-                .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(other, _)| other.clone())
+                .by_use
+                .values()
+                .find(|other| other.as_slice() != key)
+                .cloned()
             else {
                 break;
             };
@@ -526,6 +586,9 @@ impl CacheState {
     fn remove(&mut self, key: &[u64]) {
         if let Some(slot) = self.slots.remove(key) {
             self.held -= slot.size;
+            if slot.size > 0 {
+                self.by_use.remove(&slot.last_used);
+            }
         }
     }
 }
@@ -538,8 +601,8 @@ mod tests {
     use zarrs::array::ArrayError;
 
     use super::{
-        AxisSelection, COALESCE_MAX_BYTES, COALESCE_MAX_GAP_BYTES, IndexCache, RangeGroup,
-        ShardIndex, axis_hits, coalesce,
+        AxisSelection, COALESCE_MAX_BYTES, COALESCE_MAX_GAP_BYTES, INDEX_CACHE_BYTES, IndexCache,
+        RangeGroup, SLOT_OVERHEAD_BYTES, ShardIndex, Slot, axis_hits, coalesce, row_major,
     };
 
     fn axis(start: u64, end: u64, by: u64) -> AxisSelection {
@@ -648,6 +711,17 @@ mod tests {
     }
 
     #[test]
+    fn row_major_combinations() {
+        let all: Vec<Vec<u64>> = row_major(vec![vec![1, 2], vec![5], vec![7, 8]]).collect();
+        assert_eq!(
+            all,
+            [[1, 5, 7], [1, 5, 8], [2, 5, 7], [2, 5, 8]].map(Vec::from)
+        );
+        assert_eq!(row_major(vec![]).collect::<Vec<_>>(), [Vec::<u64>::new()]);
+        assert_eq!(row_major(vec![vec![1], vec![]]).count(), 0);
+    }
+
+    #[test]
     fn shard_index_ranges() {
         let index = ShardIndex {
             entries: vec![0, 10, u64::MAX, u64::MAX, 10, 5, u64::MAX - 1, 2],
@@ -682,8 +756,22 @@ mod tests {
             .await
     }
 
+    /// The keys of `cache`'s slots, once its state is checked: the order of
+    /// use names each counted slot (one holding an index) at its last use and
+    /// nothing else, and `held` is the sum of the counted sizes.
     fn keys(cache: &IndexCache) -> Vec<u64> {
         let state = cache.lock();
+        let counted: Vec<(&Vec<u64>, &Slot)> = state
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.size > 0)
+            .collect();
+        assert_eq!(state.by_use.len(), counted.len());
+        for (key, slot) in &counted {
+            assert_eq!(state.by_use.get(&slot.last_used), Some(*key));
+        }
+        let sizes: usize = counted.iter().map(|(_, slot)| slot.size).sum();
+        assert_eq!(state.held, sizes);
         let mut keys: Vec<u64> = state.slots.keys().map(|key| key[0]).collect();
         keys.sort_unstable();
         keys
@@ -730,7 +818,8 @@ mod tests {
     fn the_least_recently_used_indexes_go_first() {
         crate::runtime::handle().block_on(async {
             // Room for three indexes of 4 inner chunks (64 bytes each).
-            let cache = IndexCache::new(3 * 64);
+            let slot = 64 + SLOT_OVERHEAD_BYTES;
+            let cache = IndexCache::new(3 * slot);
             let fetches = AtomicUsize::new(0);
             for key in [1, 2, 3] {
                 get(&cache, key, &fetches, Ok(Some(4))).await.expect("read");
@@ -738,7 +827,7 @@ mod tests {
             get(&cache, 1, &fetches, Ok(Some(4))).await.expect("read");
             get(&cache, 4, &fetches, Ok(Some(4))).await.expect("read");
             assert_eq!(keys(&cache), [1, 3, 4]);
-            assert_eq!(cache.lock().held, 3 * 64);
+            assert_eq!(cache.lock().held, 3 * slot);
             assert_eq!(fetches.load(Ordering::SeqCst), 4);
             // An index larger than the budget stays while it is the last
             // used, alone, and goes when the next one comes.
@@ -746,7 +835,38 @@ mod tests {
             assert_eq!(keys(&cache), [5]);
             get(&cache, 6, &fetches, Ok(Some(4))).await.expect("read");
             assert_eq!(keys(&cache), [6]);
-            assert_eq!(cache.lock().held, 64);
+            assert_eq!(cache.lock().held, slot);
+        });
+    }
+
+    /// Tiny indexes (one inner chunk, 16 bytes) of many shards: each costs
+    /// its slot's overhead too, so the budget holds a bounded number, and the
+    /// order of use stays in step with the slots.
+    #[test]
+    fn tiny_indexes_are_bounded_by_their_overhead() {
+        crate::runtime::handle().block_on(async {
+            let slot = 16 + SLOT_OVERHEAD_BYTES;
+            let cache = IndexCache::new(10 * slot);
+            let fetches = AtomicUsize::new(0);
+            for key in 0..2000 {
+                get(&cache, key, &fetches, Ok(Some(1))).await.expect("read");
+            }
+            assert_eq!(keys(&cache), (1990..2000).collect::<Vec<_>>());
+            assert_eq!(cache.lock().held, 10 * slot);
+            // The oldest, used again, stays; the next oldest goes instead.
+            get(&cache, 1990, &fetches, Ok(Some(1)))
+                .await
+                .expect("read");
+            get(&cache, 2000, &fetches, Ok(Some(1)))
+                .await
+                .expect("read");
+            assert_eq!(
+                keys(&cache),
+                [1990].into_iter().chain(1992..=2000).collect::<Vec<_>>()
+            );
+            assert_eq!(fetches.load(Ordering::SeqCst), 2001);
+            // The full 1 MiB budget holds at most this many slots.
+            assert!(INDEX_CACHE_BYTES / slot < 4000);
         });
     }
 
@@ -769,7 +889,7 @@ mod tests {
 #[cfg(test)]
 mod reads {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use futures::StreamExt;
@@ -790,7 +910,10 @@ mod reads {
     };
 
     use super::Shards;
-    use crate::array::{read_selection, read_stepped_selection, read_stepped_selection_with};
+    use crate::array::{
+        ZarrsArrayHandle, read_selection, read_stepped_selection, read_stepped_selection_with,
+    };
+    use crate::store::StoreContents;
 
     /// One request a read made: the key, and its byte ranges (`None` for a
     /// whole-value `get`).
@@ -803,7 +926,7 @@ mod reads {
     /// A memory store that records every chunk request. With `short` set,
     /// each byte range it returns is one byte short.
     struct Recording {
-        inner: Arc<AsyncMemoryStore>,
+        inner: Arc<dyn AsyncReadableWritableListableStorageTraits>,
         requests: Mutex<Vec<Request>>,
         short: AtomicBool,
     }
@@ -1337,10 +1460,262 @@ mod reads {
         });
     }
 
+    /// A new directory under the system's temporary one, its name unique
+    /// to this process and call, so test runs at the same time do not share
+    /// it.
     fn temp_dir(name: &str) -> PathBuf {
-        let tmp = std::env::temp_dir().join(format!("rustytree-partial-shards-{name}"));
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::temp_dir().join(format!(
+            "rustytree-partial-shards-{name}-{}-{call}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&tmp);
         tmp
+    }
+
+    /// A handle on `array`, as an open makes it on a store of `contents`.
+    fn handle(array: &Shared, contents: StoreContents) -> ZarrsArrayHandle {
+        ZarrsArrayHandle::new(
+            Arc::clone(array),
+            crate::runtime::handle().handle().clone(),
+            None,
+            contents,
+        )
+    }
+
+    /// Read `ranges` through `handle`, as its `read_subset` does, and return
+    /// the values and the requests, sorted.
+    fn read_through(
+        store: &Recording,
+        array: &Shared,
+        handle: &ZarrsArrayHandle,
+        ranges: &[(u64, u64)],
+    ) -> (Vec<i32>, Vec<Request>) {
+        store.take();
+        let shards = handle.shards_for_read();
+        let values = crate::runtime::handle()
+            .block_on(read_stepped_selection_with::<i32>(
+                array,
+                shards.as_ref(),
+                ranges,
+                &[1, 1],
+            ))
+            .expect("read");
+        (values, sorted(store.take()))
+    }
+
+    /// Shard 0 rewritten: rows 0..2 hold only the fill value (so zarrs leaves
+    /// their inner chunks out), the other rows `1000 + 4 r + c`, the inner
+    /// chunk of rows 2..4 and columns 0..2, never written before, included.
+    fn rewritten(r: u64, c: u64) -> i32 {
+        if r < 2 {
+            FILL
+        } else {
+            1000 + i32::try_from(4 * r + c).expect("small")
+        }
+    }
+
+    async fn rewrite_shard_0(store: Arc<dyn AsyncReadableWritableListableStorageTraits>) {
+        let array = Array::async_open(store, "/a").await.expect("open");
+        let values: Vec<i32> = (0..8)
+            .flat_map(|r| (0..4).map(move |c| rewritten(r, c)))
+            .collect();
+        array
+            .async_store_chunk(&[0, 0], values)
+            .await
+            .expect("rewrite shard 0");
+    }
+
+    /// On a plain store a handle reads each shard index again on every read,
+    /// as zarr-python does, so a shard rewritten while the handle is open
+    /// reads as it is now. Kept across reads, as on icechunk, the old index
+    /// reads it wrong: here it still says an inner chunk written since was
+    /// never written. (The review of #161 reproduced the other way a kept
+    /// index goes wrong, an inner chunk read at its old offset; where zarrs
+    /// puts each inner chunk of a shard is not set, so a test can't pin it.)
+    #[test]
+    fn a_plain_store_handle_reads_the_index_on_every_read() {
+        let (store, array) = recorded("end", RAW);
+        let mutable = handle(&array, StoreContents::Mutable);
+        let snapshot = handle(&array, StoreContents::Snapshot);
+        assert!(mutable.shards_for_read().is_some());
+        let rows = [(4, 6), (0, 2)];
+        let (s, e) = span(&array, &[[2, 0]]);
+        // Across two shards, a read whose shards run as tasks of their own.
+        let across = [(6, 10), (0, 2)];
+        let (s0, e0) = span(&array, &[[3, 0]]);
+        let (s1, e1) = span(&array, &[[4, 0]]);
+        for _ in 0..2 {
+            let (values, requests) = read_through(&store, &array, &mutable, &rows);
+            assert_eq!(values, expected(&rows, &[1, 1]));
+            assert_eq!(requests, sorted(vec![index(0, "end"), range(0, s, e)]));
+            let (values, requests) = read_through(&store, &array, &mutable, &across);
+            assert_eq!(values, expected(&across, &[1, 1]));
+            assert_eq!(
+                requests,
+                sorted(vec![
+                    index(0, "end"),
+                    range(0, s0, e0),
+                    index(1, "end"),
+                    range(1, s1, e1)
+                ])
+            );
+        }
+        read_through(&store, &array, &snapshot, &rows);
+
+        crate::runtime::handle().block_on(rewrite_shard_0(store.inner.clone()));
+        let now = |ranges: &[(u64, u64)]| -> Vec<i32> {
+            (ranges[0].0..ranges[0].1)
+                .flat_map(|r| (ranges[1].0..ranges[1].1).map(move |c| rewritten(r, c)))
+                .collect()
+        };
+        // Rows 2..4, columns 0..2: the inner chunk first written by the rewrite.
+        let new_inner = [(2, 4), (0, 2)];
+        for ranges in [rows, new_inner] {
+            let (values, requests) = read_through(&store, &array, &mutable, &ranges);
+            assert_eq!(values, now(&ranges), "{ranges:?}");
+            assert!(requests.contains(&index(0, "end")), "{requests:?}");
+        }
+        let (stale, requests) = read_through(&store, &array, &snapshot, &new_inner);
+        assert!(requests.is_empty(), "the kept index: {requests:?}");
+        assert_eq!(stale, vec![FILL; 4], "a kept index reads the rewrite wrong");
+    }
+
+    /// Commit to `repo`'s main branch: the root group and the array (`first`),
+    /// or shard 0 rewritten.
+    async fn icechunk_commit(repo: &Repository, first: bool) {
+        let session = repo
+            .writable_session("main")
+            .await
+            .expect("writable session");
+        let store = Arc::new(AsyncIcechunkStore::new(session));
+        if first {
+            store
+                .set(
+                    &StoreKey::new("zarr.json").expect("valid key"),
+                    r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#.into(),
+                )
+                .await
+                .expect("store root group");
+            write(store.clone(), metadata("end", RAW)).await;
+        } else {
+            rewrite_shard_0(store.clone()).await;
+        }
+        store
+            .session()
+            .write()
+            .await
+            .commit("write")
+            .execute()
+            .await
+            .expect("commit");
+    }
+
+    /// The array at the tip of `repo`'s main branch, through a read-only
+    /// session, as a repository path opens it, in a recording store.
+    async fn icechunk_open(repo: &Repository) -> (Arc<Recording>, Shared) {
+        let session = repo
+            .readonly_session(&icechunk::repository::VersionInfo::BranchTipRef(
+                "main".to_owned(),
+            ))
+            .await
+            .expect("read-only session");
+        let store = Arc::new(Recording {
+            inner: Arc::new(AsyncIcechunkStore::new(session)),
+            requests: Mutex::new(Vec::new()),
+            short: AtomicBool::new(false),
+        });
+        let readable: Arc<dyn AsyncReadableListableStorageTraits> = store.clone();
+        let array = Array::async_open(readable, "/a").await.expect("open");
+        (store, Arc::new(array))
+    }
+
+    /// A handle revived from a pickle on a worker reopens the icechunk
+    /// session from its bytes, and keeps shard indexes as the handle it was
+    /// pickled from did.
+    #[test]
+    fn a_handle_revived_from_session_bytes_keeps_indexes() {
+        let tmp = temp_dir("revived");
+        let bytes = crate::runtime::handle().block_on(async {
+            let storage = new_local_filesystem_storage(&tmp)
+                .await
+                .expect("create local storage");
+            let repo = Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            icechunk_commit(&repo, true).await;
+            repo.readonly_session(&icechunk::repository::VersionInfo::BranchTipRef(
+                "main".to_owned(),
+            ))
+            .await
+            .expect("read-only session")
+            .as_bytes()
+            .expect("session bytes")
+        });
+        let spec = crate::store::ReopenSpec::IcechunkSession { bytes };
+        let revived = crate::array::reopen_handle(spec, "/a").expect("reopen");
+        assert!(revived.keeps_shard_indexes());
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
+    }
+
+    /// On icechunk a handle reads one snapshot and keeps each shard index it
+    /// reads: the index is read once for the handle's life, and a commit that
+    /// rewrites the shard since leaves what the handle reads as it was.
+    #[test]
+    fn an_icechunk_handle_keeps_its_snapshot_and_its_indexes() {
+        let tmp = temp_dir("snapshot");
+        let runtime = crate::runtime::handle();
+        let repo = runtime.block_on(async {
+            let storage = new_local_filesystem_storage(&tmp)
+                .await
+                .expect("create local storage");
+            let repo = Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            icechunk_commit(&repo, true).await;
+            repo
+        });
+        let (store, array) = runtime.block_on(icechunk_open(&repo));
+        let kept = handle(&array, StoreContents::Snapshot);
+        let rows = [(4, 6), (0, 2)];
+        let is_index = |request: &Request| request.ranges == index(0, "end").ranges;
+
+        let (values, requests) = read_through(&store, &array, &kept, &rows);
+        assert_eq!(values, expected(&rows, &[1, 1]));
+        assert_eq!(
+            requests.iter().filter(|r| is_index(r)).count(),
+            1,
+            "{requests:?}"
+        );
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        for ranges in [[(2, 4), (2, 4)], rows] {
+            let (values, requests) = read_through(&store, &array, &kept, &ranges);
+            assert_eq!(values, expected(&ranges, &[1, 1]));
+            assert_eq!(requests.len(), 1, "the index is kept: {requests:?}");
+            assert!(!is_index(&requests[0]), "{requests:?}");
+        }
+
+        runtime.block_on(icechunk_commit(&repo, false));
+        let (values, requests) = read_through(&store, &array, &kept, &rows);
+        assert_eq!(
+            values,
+            expected(&rows, &[1, 1]),
+            "the handle reads its snapshot"
+        );
+        assert_eq!(requests.len(), 1, "{requests:?}");
+
+        // A handle opened since reads the new snapshot.
+        let (store, array) = runtime.block_on(icechunk_open(&repo));
+        let fresh = handle(&array, StoreContents::Snapshot);
+        let (values, _) = read_through(&store, &array, &fresh, &rows);
+        let now: Vec<i32> = (4..6)
+            .flat_map(|r| (0..2).map(move |c| rewritten(r, c)))
+            .collect();
+        assert_eq!(values, now);
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// On icechunk, a ranged read of an unwritten shard or inner chunk reads

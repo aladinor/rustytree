@@ -10,10 +10,16 @@ Zarr v3 store and on icechunk. The requests are compared with the ones
 zarr-python makes for the same read: on the S3 stand-in (``s3`` in
 ``conftest.py``), each object request rustytree sends must be one of
 zarr-python's, key and byte range alike.
+
+A handle on an icechunk session, which reads one snapshot, keeps the shard
+indexes it reads for its life; a handle on a plain store, which can be
+rewritten while it is open, reads them again on every read, as zarr-python
+does.
 """
 
 from __future__ import annotations
 
+import pickle
 import subprocess
 import sys
 from collections import Counter
@@ -29,6 +35,8 @@ import zarr
 import zarr.storage._local
 from conftest import S3_BUCKET, S3Stub, measurement_env, s3_options
 from zarr.abc.store import RangeByteRequest, SuffixByteRequest
+
+from rustytree._array import RustyBackendArray
 
 #: `t` is 24 long in shards of 12, so there are two shards along it; every
 #: inner chunk is one `t` slot.
@@ -314,14 +322,54 @@ def test_requests_are_zarr_pythons(
     assert Counter((read.key, read.range) for read in chunk_reads) == want
 
 
+#: Reads repeated on one handle, whose requests are compared read by read.
+REPEATED_CASES: list[tuple[str, dict[str, Any]]] = [
+    ("raw", {"t": 10}),
+    ("raw", {"t": slice(10, 14)}),  # two shards, read as tasks of their own
+    ("zstd", {"t": slice(11, 13)}),
+    ("gaps", {"tg": 3}),
+    ("far", {"tf": slice(0, 4, 3)}),
+    ("strings", {"n": slice(1, 4)}),
+]
+
+
+@pytest.mark.parametrize(("name", "selection"), REPEATED_CASES)
+def test_repeated_reads_send_zarr_pythons_requests(
+    s3: S3Stub,
+    stores: dict,
+    zarr_requests: list,
+    name: str,
+    selection: dict[str, Any],
+) -> None:
+    """On a plain store a handle keeps nothing between reads, so the same
+    read twice sends zarr-python's requests twice, shard index included."""
+    path = Path(stores["vanilla"][1])
+    s3.put_tree(path, "store.zarr")
+    reference = _open(str(path), "zarr")[name]
+    want = []
+    for _ in range(2):
+        zarr_requests.clear()
+        reference.isel(selection).values
+        want.append(Counter((f"store.zarr/{key}", r) for key, r in zarr_requests))
+    assert want[0] and want[0] == want[1]
+
+    url = f"s3://{S3_BUCKET}/store.zarr"
+    actual = xr.open_dataset(url, engine="rustytree", cache=False, storage_options=s3_options(s3))
+    assert not _handle(actual[name])._keeps_shard_indexes
+    for expected in want:
+        s3.reads.clear()
+        actual[name].isel(selection).values
+        assert Counter((read.key, read.range) for read in s3.reads if "/c/" in read.key) == expected
+
+
 @pytest.mark.parametrize(("name", "index"), [("raw", "bytes=-196"), ("zstd", "bytes=0-195")])
-def test_a_handle_reads_each_shard_index_once(
+def test_a_plain_store_reads_the_index_on_every_read(
     s3: S3Stub, stores: dict, name: str, index: str
 ) -> None:
-    """A time series through one shard on one dataset reads the shard's index
-    once (12 inner chunks of 16 bytes and a checksum, at the end of a `raw`
-    shard, at the start of a `zstd` one); the reads after the first fetch
-    their inner chunk alone."""
+    """A time series through one shard of a plain store reads the shard's
+    index (12 inner chunks of 16 bytes and a checksum, at the end of a `raw`
+    shard, at the start of a `zstd` one) with every slot, as zarr-python
+    does: the shard may have been rewritten since the last read."""
     s3.put_tree(Path(stores["vanilla"][1]), "store.zarr")
     url = f"s3://{S3_BUCKET}/store.zarr"
     ds = xr.open_dataset(url, engine="rustytree", cache=False, storage_options=s3_options(s3))
@@ -329,8 +377,8 @@ def test_a_handle_reads_each_shard_index_once(
     for t in range(12):
         ds[name].isel(t=t).values
     chunk_reads = [read for read in s3.reads if "/c/" in read.key]
-    assert [read.range for read in chunk_reads].count(index) == 1, chunk_reads
-    assert len(chunk_reads) == 13, chunk_reads
+    assert [read.range for read in chunk_reads].count(index) == 12, chunk_reads
+    assert len(chunk_reads) == 24, chunk_reads
     slots = [read for read in chunk_reads if read.range != index]
     assert all(read.method == "GET" for read in chunk_reads), chunk_reads
     if name == "raw":
@@ -338,6 +386,162 @@ def test_a_handle_reads_each_shard_index_once(
         assert {_length(read.range) for read in slots} == {Y * X * 2}, chunk_reads
     else:
         assert all(read.range and _length(read.range) > 0 for read in slots), chunk_reads
+
+
+def _handle(da: xr.DataArray) -> Any:
+    """The `ZarrsArrayHandle` under a lazily read variable."""
+    data = da.variable._data
+    while not isinstance(data, RustyBackendArray):
+        assert hasattr(data, "array"), type(data).__name__
+        data = data.array
+    return data._handle
+
+
+def test_handles_keep_indexes_only_on_icechunk(stores: dict, s3: S3Stub) -> None:
+    """How long a handle keeps the shard indexes it reads follows the store it
+    was opened on: for its life on icechunk (a repository path, a session,
+    and a handle revived from a pickle of one), for one read on a plain local
+    directory or `s3://` prefix."""
+    vanilla = Path(stores["vanilla"][1])
+    s3.put_tree(vanilla, "store.zarr")
+    plain = {
+        "local": str(vanilla),
+        "s3": f"s3://{S3_BUCKET}/store.zarr",
+    }
+    for where, source in plain.items():
+        kwargs = {"storage_options": s3_options(s3)} if where == "s3" else {}
+        ds = xr.open_dataset(source, engine="rustytree", cache=False, **kwargs)
+        assert not _handle(ds["raw"])._keeps_shard_indexes, where
+    for kind in ("icechunk-path", "icechunk-session"):
+        ds = _open(stores[kind][0], "rustytree")
+        assert _handle(ds["raw"])._keeps_shard_indexes, kind
+    revived = pickle.loads(
+        pickle.dumps(_handle(_open(stores["icechunk-session"][0], "rustytree")["raw"]))
+    )
+    assert revived._keeps_shard_indexes
+
+
+def _write_slots(arr: zarr.Array, slots: dict[int, int]) -> None:
+    for t, value in slots.items():
+        arr[t] = value
+
+
+def _rewritable(root: zarr.Group) -> zarr.Array:
+    """The review's case: a shard of 8 one-slot inner chunks, uncompressed,
+    only slots 2 and 5 written."""
+    arr = root.create_array(
+        "v",
+        shape=(8, 4),
+        chunks=(1, 4),
+        shards=(8, 4),
+        dtype="uint16",
+        compressors=None,
+        fill_value=0,
+        dimension_names=("t", "x"),
+    )
+    _write_slots(arr, {2: 22, 5: 55})
+    return arr
+
+
+@pytest.mark.parametrize("where", ["local", "s3"])
+def test_a_plain_store_rewritten_under_an_open_handle(
+    tmp_path: Path, request: pytest.FixtureRequest, where: str
+) -> None:
+    """A shard rewritten while a dataset on a plain store is open reads as it
+    is now: another writer fills one more inner chunk of the shard (slot 0),
+    which moves the others, and rewrites slot 5. A handle that kept the
+    shard's index from its first read (a read of part of the shard, by
+    range) read slot 0 as the fill value and slots 2 and 5 as the bytes of
+    slots 0 and 2 (the review of #161)."""
+    path = tmp_path / "s.zarr"
+    arr = _rewritable(zarr.create_group(store=str(path), zarr_format=3))
+    reference = _open(str(path), "zarr")["v"]
+    if where == "s3":
+        s3: S3Stub = request.getfixturevalue("s3")
+        s3.put_tree(path, "s.zarr")
+        options = {"storage_options": s3_options(s3)}
+        actual = xr.open_dataset(
+            f"s3://{S3_BUCKET}/s.zarr", engine="rustytree", cache=False, **options
+        )["v"]
+
+        def written(slots: dict[int, int]) -> None:
+            _write_slots(arr, slots)
+            s3.put_tree(path, "s.zarr")
+
+        s3.reads.clear()
+    else:
+        actual = _open(str(path), "rustytree")["v"]
+
+        def written(slots: dict[int, int]) -> None:
+            _write_slots(arr, slots)
+
+    assert actual.isel(t=5).values.tolist() == [55] * 4
+    if where == "s3":
+        # Read by range: the index (8 inner chunks of 16 bytes and a
+        # checksum) and the slot's 8 bytes.
+        ranges = sorted(read.range for read in s3.reads if "/c/" in read.key)
+        assert ranges == ["bytes=-132", "bytes=8-15"], ranges
+    written({0: 11, 5: 77})
+    for t in range(8):
+        assert actual.isel(t=t).values.tobytes() == reference.isel(t=t).values.tobytes(), t
+    slots = [int(actual.isel(t=t).values[0]) for t in range(8)]
+    assert slots == [11, 0, 22, 0, 0, 77, 0, 0]
+    # An append that fills one more inner chunk of the now partly filled shard.
+    written({7: 99})
+    for selection in ({"t": 7}, {"t": slice(0, 3)}, {"t": slice(4, 8)}, {}):
+        got, want = actual.isel(selection).values, reference.isel(selection).values
+        assert got.tobytes() == want.tobytes(), selection
+    assert [int(actual.isel(t=t).values[0]) for t in range(8)] == [11, 0, 22, 0, 0, 77, 0, 99]
+
+
+def test_an_icechunk_handle_reads_its_snapshot(tmp_path: Path) -> None:
+    """A dataset opened on icechunk reads the snapshot it was opened on: a
+    commit since that rewrites the shard (as in the plain-store case) leaves
+    what it reads as it was, through a repository path and a session alike,
+    while a dataset opened after the commit reads the new values."""
+    path = tmp_path / "repo"
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    _rewritable(zarr.create_group(store=session.store, zarr_format=3))
+    session.commit("first")
+    before = repo.readonly_session("main").store
+    opened = {
+        "path": _open(str(path), "rustytree")["v"],
+        "session": _open(before, "rustytree")["v"],
+    }
+    for actual in opened.values():
+        assert actual.isel(t=5).values.tolist() == [55] * 4
+
+    session = repo.writable_session("main")
+    _write_slots(zarr.open_array(session.store, path="v"), {0: 11, 5: 77})
+    session.commit("rewrite")
+    reference = _open(before, "zarr")["v"]
+    for how, actual in opened.items():
+        for t in range(8):
+            got, want = actual.isel(t=t).values, reference.isel(t=t).values
+            assert got.tobytes() == want.tobytes(), (how, t)
+    assert reference.values[:, 0].tolist() == [0, 0, 22, 0, 0, 55, 0, 0]
+    after = _open(str(path), "rustytree")["v"]
+    assert after.values[:, 0].tolist() == [11, 0, 22, 0, 0, 77, 0, 0]
+
+
+def test_a_writable_session_reads_as_it_was_opened(tmp_path: Path) -> None:
+    """A dataset opened on a writable session's store reads the session as
+    it was when opened, its uncommitted writes included: writes made through
+    the session after that (the shard rewritten) do not reach it."""
+    path = tmp_path / "repo"
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    _rewritable(zarr.create_group(store=session.store, zarr_format=3))
+    actual = _open(session.store, "rustytree")["v"]
+    reference = _open(session.store, "zarr")["v"].values
+    assert actual.isel(t=5).values.tolist() == [55] * 4
+
+    _write_slots(zarr.open_array(session.store, path="v"), {0: 11, 5: 77})
+    for t in range(8):
+        assert actual.isel(t=t).values.tobytes() == reference[t].tobytes(), t
+    now = _open(session.store, "zarr")["v"].values
+    assert now[:, 0].tolist() == [11, 0, 22, 0, 0, 77, 0, 0]
 
 
 def _length(header: str | None) -> int:
