@@ -435,6 +435,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   aws-lc-sys and their dependents on every run without saving the result.
   CI builds with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
   `CARGO_INCREMENTAL=0`, for a smaller target directory and caches.
+- "Dask and `chunks`" in `docs/usage.md` now says how to estimate what a
+  `chunks={}` open costs ([#PLACEHOLDER], #136): about 48 bytes and 0.15 to
+  0.2 µs per dask chunk along each dimension of each variable, the same with
+  `engine="zarr"`, checked against the KLOT measurement of #136, and about
+  1 kB per task when a computation materialises the graph. It adds that
+  dask's private caches keep part of that memory after the tree is dropped,
+  and documents `chunks="auto"`: a small graph, but a slower open on KLOT
+  and a `NotImplementedError` on lazy variable-length string variables
+  (with `engine="zarr"` too). An explicit `chunks={"<dim>": N}` stays the
+  advice. No behaviour change: `preferred_chunks` stays the stored chunk
+  shape, as with `engine="zarr"`.
 
 ### Fixed
 

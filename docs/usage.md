@@ -663,9 +663,10 @@ no dask arrays itself: the variables come back lazy (see
 after selecting, as below.
 
 `chunks={}` asks xarray for one dask chunk per stored chunk: rustytree
-reports each variable's stored chunks as its `preferred_chunks`. On a store
-with very many small chunks along one dimension this is expensive at open,
-although no data is read. Dask keeps a list of chunk sizes and a list of
+reports each variable's stored chunks (the shard shape for a sharded array)
+as its `preferred_chunks`, as `engine="zarr"` does. On a store with very
+many small chunks along one dimension this is expensive at open, although
+no data is read. Dask keeps a list of chunk sizes and a list of
 chunk start offsets per dimension, for every variable, and builds them when
 xarray creates the dask arrays, before any scheduler runs. The public KLOT
 store (`s3://nexrad-arco/KLOT`) stores each moment with one scan per chunk:
@@ -678,6 +679,25 @@ The cost follows the number of chunks along a single dimension, not the
 total number of chunks. For comparison, the public MRMS store of
 dynamical.org (chunks `(648, 100, 100)`, 164 x 35 x 70 = 401,800 chunks per
 variable) opens with `chunks={}` in 1.1 s and 42 MB.
+
+To estimate the cost before opening, add up, over every variable, its number
+of dask chunks along each dimension (a sum over dimensions, not a product).
+The open holds about 48 bytes and takes about 0.15 to 0.2 µs per unit of
+that sum, the same with `engine="zarr"`. KLOT has 1,709 variables along
+`vcp_time` (of 2,309 in 185 nodes), with 135.9 million stored chunks along
+it in total: about 6.5 GB and 20 to 27 s, against the 6.5 GB and 21 s
+measured for a full-tree `chunks={}` open on 2026-12-02 (#136), and the
+growth of about 0.3 GB/s of the capped runs in the table below. A
+computation then materialises the task graph of the arrays it touches, at
+about 1 kB per task: computing all of `DBZH` opened with `chunks={}` builds
+about 230,000 tasks, about 0.2 GB, before any data is read.
+
+Dropping the tree does not give all of that memory back: dask keeps recent
+chunk tuples in two private caches (`dask.utils._cumsum` and
+`dask.utils._max`, 128 entries each) until they are evicted or the process
+exits. The per-chunk figures were measured on 2026-12-19 with dask
+2026.11.0, xarray 2026.12.0 and zarr 3.4.2 on small metadata-only stores,
+and the KLOT counts were read from its metadata the same day.
 
 Measured on KLOT on 2026-11-30, on a 30 GB laptop, anonymous read-only,
 each run under a memory cap. These are measurements of that store on that
@@ -749,6 +769,19 @@ and `chunks={"vcp_time": -1}` gives one dask chunk along time. Where the
 stored chunk along the dimension is larger than 1, choose N as a whole
 multiple of it, so that no dask chunk splits a stored chunk and xarray
 raises no chunk-alignment warning.
+
+`chunks="auto"`, or `chunks={"<dim>": "auto"}`, also keeps the graph small:
+dask picks dask chunks near `array.chunk-size` (25 scans, 132 MB, for
+`DBZH`). It is slower to open, because dask still works through the stored
+chunks of every variable to choose them: on KLOT on 2026-12-19 (dask
+2026.11.0, xarray 2026.12.0, zarr 3.4.2, icechunk 2.5.0, same laptop), a
+full-tree open with `lazy_indexes=True` took 21.6 to 29.1 s with `"auto"`,
+against 2.9 s with `{"vcp_time": 24}`. It also fails on variable-length
+strings: when `"auto"` applies to a dimension of a string variable that is
+still lazy after the open (any but an index coordinate, and with
+`lazy_indexes=True` an index coordinate too), dask raises
+`NotImplementedError: Can not use auto rechunking with object dtype`, with
+`engine="zarr"` too. Prefer an explicit N.
 
 ## Distributed compute (`dask.distributed` / Coiled)
 
