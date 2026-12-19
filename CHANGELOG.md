@@ -435,6 +435,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   aws-lc-sys and their dependents on every run without saving the result.
   CI builds with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
   `CARGO_INCREMENTAL=0`, for a smaller target directory and caches.
+- "Dask and `chunks`" in `docs/usage.md` now says how to estimate what a
+  `chunks={}` open costs ([#169], #136): about 0.15 to 0.2 µs and 48 bytes
+  held after the open per dask chunk along each dimension of each variable,
+  the same with `engine="zarr"`, and about 1 kB per task when a computation
+  materialises the graph. The 48 bytes are memory held, not a bound on the
+  peak, which was not measured at KLOT's size. On KLOT the estimate matches
+  the full-tree open of 2026-12-02 (21 s, 6.5 GB held), which the section
+  now gives next to the 2026-11-30 runs that did not finish; the 13.9 GB
+  reached by one of those is marked unexplained. It adds that dask's private
+  caches keep part of that memory after the tree is dropped, and documents
+  `chunks="auto"`: a small graph, but a slower open on KLOT and a
+  `NotImplementedError` on lazy variable-length string variables (with
+  `engine="zarr"` too). An explicit `chunks={"<dim>": N}` stays the advice.
+  No behaviour change: `preferred_chunks` stays the stored chunk shape, as
+  with `engine="zarr"`.
 
 ### Fixed
 
@@ -1974,6 +1989,6 @@ below.
 [#158]: https://github.com/aladinor/rustytree/pull/158
 [#161]: https://github.com/aladinor/rustytree/pull/161
 [#165]: https://github.com/aladinor/rustytree/pull/165
-[#170]: https://github.com/aladinor/rustytree/pull/170
 [#168]: https://github.com/aladinor/rustytree/pull/168
-
+[#169]: https://github.com/aladinor/rustytree/pull/169
+[#170]: https://github.com/aladinor/rustytree/pull/170
