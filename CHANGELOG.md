@@ -314,11 +314,13 @@ in full in its entry below:
 - A read of part of a sharded array now reads the shard index and only the
   inner chunks it touches, as zarr-python 3.4 does ([#161], #160). It used to
   read every shard the selection touched whole: one 0.26 MB slot of a
-  16.8 MB shard read 16.8 MB (78 ms on a local store, against 2.0 ms now),
-  and one slot of a 288-slot shard of an icechunk store on S3 took 27 s and
+  16.8 MB shard read 16.8 MB (on a local store, release builds on a 12-CPU
+  laptop: 11 to 12 ms, against 0.5 ms now and 1.5 ms with zarr-python), and
+  one slot of a 288-slot shard of an icechunk store on S3 took 27 s and
   494 MB over a home connection, against 0.4 to 0.9 s and 0.6 MB now
-  (zarr-python: 0.4 s, 1.2 MB). A shard whose inner chunks the selection all
-  touches is still read whole with one request. Of any other shard the read
+  (zarr-python: 0.4 s, 1.2 MB; dev builds, times set by the network). A
+  shard whose inner chunks the selection all touches is still read whole
+  with one request. Of any other shard the read
   fetches the index, then the byte ranges of the inner chunks holding a
   selected position (stepped selections included), nearby ranges joined
   into one request with zarr-python's limits (gaps up to 1 MiB, requests up
@@ -328,8 +330,8 @@ in full in its entry below:
   snapshot, a dataset also keeps the indexes it has read (up to 1 MiB per
   array), so reading a time series one slot at a time reads each index once
   (zarr-python reads it for every read; another slot of the same S3 shard
-  then takes 0.13 to 0.2 s). Of a virtual shard (part of an object outside
-  the repository, which can be rewritten), the index is kept only if the
+  then takes 0.13 to 0.2 s, in a dev build). Of a virtual shard (part of
+  an object outside the repository, which can be rewritten), the index is kept only if the
   reference pins the object's ETag, or a modification time more than an
   hour past, so that icechunk refuses the read of a rewritten object with
   an error; any other virtual shard's index is read on every read, as on a
@@ -550,6 +552,13 @@ in full in its entry below:
   `engine="zarr"` too). An explicit `chunks={"<dim>": N}` stays the advice.
   No behaviour change: `preferred_chunks` stays the stored chunk shape, as
   with `engine="zarr"`.
+- The local timings of [#161] in this changelog and in
+  `docs/architecture.md` are now release-build figures; they were taken on
+  dev builds, which made the old read of one slot (the whole shard) look
+  about 7 times slower than in a release wheel (78 ms instead of 11 to
+  12 ms) ([#NNN], #180).
+  `docs/contributing.md` (*Measurements*) and `REVIEW.md` now ask for
+  timing claims from release builds, labelled as such.
 - Lockfile-only bumps from the Dependabot `cargo-minor` group ([#147],
   [#154], [#159]): `unsafe_cell_slice` 0.2.2 → 0.2.4, `serde` 1.0.229 →
   1.0.230, `serde_json` 1.0.154 → 1.0.157, `zarrs_object_store` 0.7.0 →
