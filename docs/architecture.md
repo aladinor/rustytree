@@ -268,9 +268,11 @@ Python: xr.open_datatree(filename_or_obj, engine="rustytree", ...)
    │
    ▼  (xarray plugin loader → entry point)
 RustytreeBackendEntrypoint.open_datatree           [python/rustytree/backend.py]
-   │  • Detect glob in `group=` (PurePosixPath chars `* ? [`)
-   │  • Normalise literal paths via PurePosixPath (collapse `//`,
-   │    strip trailing `/`, prepend leading `/` if missing)
+   │  • Globs come only through `group_filter=`; `group=` is literal
+   │  • Normalise `group=` with zarr-python's `normalize_path` rule
+   │    (backslash is a separator, empty segments dropped, `ValueError`
+   │    on a `.`/`..` segment), joined onto `/` first for open_datatree
+   │    only (docs/usage.md, `group=` and `group_filter=`)
    │  • Translate Session/IcechunkStore inputs to bytes via
    │    PySession.as_bytes() — cross-extension handoff
    │
@@ -695,8 +697,8 @@ this affects and the way out (`to_pandas_indexes`).
 
 ## Glob `group=` filtering
 
-Glob detection mirrors xarray PR #11302's `_is_glob_pattern`: any of
-`*`, `?`, `[` in `group=` triggers glob handling. Matching uses
+Globs come only through `group_filter=` (xarray PR #11302's keyword);
+`group=` is always a literal path, metacharacters included. Matching uses
 `pathlib.PurePosixPath.match` as the source of truth, with every
 ancestor of a matched path auto-included, so that each ancestor keeps its
 own data and attrs and the matched groups inherit its coordinates (a
@@ -712,9 +714,9 @@ just without the structural speedup.
 
 The `//`-collapse rule applies on both sides: `parse` filters empty
 pattern segments to mirror `PurePosixPath`'s coalescing of `//`
-runs, and `_normalize_literal_group` routes literal paths through
-`PurePosixPath` so canonical-form mismatches can't produce a missing-
-key lookup.
+runs, and `_normalize_literal_group` drops empty segments of a literal
+`group=` (zarr-python's `normalize_path` rule, see docs/usage.md) so
+canonical-form mismatches can't produce a missing-key lookup.
 
 ## Performance
 

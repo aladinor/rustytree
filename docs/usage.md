@@ -103,10 +103,16 @@ A literal `group=` is normalised as `engine="zarr"` normalises it
 dropped; a `.` or `..` segment raises `ValueError`. `xr.open_datatree`
 first joins the group onto `/` as xarray does, which drops a `.`
 segment, so `open_datatree(group="a/./b")` opens `/a/b` where
-`open_dataset(group="a/./b")` raises, as with `engine="zarr"`. A node
-whose name holds a backslash therefore cannot be selected with
-`group=`; it is still in the tree, and `group_filter=` matches it
-(`group_filter="/a\\b"`).
+`open_dataset(group="a/./b")` raises, as with `engine="zarr"`. One
+deliberate difference: a group made only of separators other than `""`
+and `"/"` (`"\\"`, `"/\\"`, `"\\\\"`) opens the root, while on a store
+with consolidated metadata `engine="zarr"` raises `KeyError` for these
+(and for `"//"` in `open_dataset`) through a zarr-python lookup quirk.
+As a backslash is a separator, a node whose name holds one cannot be
+selected with `group=`. On a store without consolidated metadata it is still in the
+tree, and `group_filter=` matches it (`group_filter="/a\\b"`); with
+consolidated metadata it is not in the tree, and a full open raises
+`KeyError` when a nested `a/b` also exists.
 
 `xr.open_dataset` accepts only a literal `group=` — a single Dataset is
 the wrong return shape for a multi-match glob. Passing `group_filter=`
@@ -815,7 +821,8 @@ a remote cluster.
 | `group=` literal path not present in the store | `KeyError` |
 | `s3://bucket/prefix` with no Zarr group at `prefix` (or at `group=` below it) | `KeyError` naming the missing object, `s3://bucket/prefix/zarr.json` |
 | `s3://` URL whose prefix an object key path cannot hold (`a//b`, a `.` or `..` segment, an ASCII control character) | `ValueError` |
-| `open_dataset(group=)` with a glob pattern | `NotImplementedError` |
+| `group=` with a `.` or `..` segment in `open_dataset`, or a `..` segment in `open_datatree` (as with `engine="zarr"`) | `ValueError` |
+| `open_dataset(group_filter=...)` (a glob pattern) | `NotImplementedError` |
 | `zarr_format=2` (any value other than 3) or `consolidated=True` | `NotImplementedError` |
 | Zarr v2 metadata (`.zgroup` / `.zarray`) reached by the walk | `NotImplementedError` naming the path |
 | `s3://` URL with malformed `storage_options` (unknown key) | `ValueError` |
