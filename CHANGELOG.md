@@ -16,7 +16,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 - A selection by a list of positions (`isel(t=[0, 63])`, a boolean mask,
   `.sel` with a list of labels) now reads only the chunks, and of a sharded
   array only the inner chunks, that hold a selected position, as
-  zarr-python does ([#PR], #162). The backend array declared
+  zarr-python does ([#185], #162). The backend array declared
   `IndexingSupport.BASIC`, so xarray read the list as the slice from its
   first to its last position and picked the positions in memory: every
   chunk between them was fetched and the whole covering range allocated.
@@ -2222,4 +2222,4 @@ below.
 [#174]: https://github.com/aladinor/rustytree/pull/174
 [#175]: https://github.com/aladinor/rustytree/pull/175
 [#184]: https://github.com/aladinor/rustytree/pull/184
-[#PR]: https://github.com/aladinor/rustytree/pull/PR
+[#185]: https://github.com/aladinor/rustytree/pull/185
