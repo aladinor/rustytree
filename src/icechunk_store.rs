@@ -285,12 +285,24 @@ pub(crate) fn clear_session_cache() {
     SESSION_CACHE.clear();
 }
 
-/// Create a fresh local repository under a temp dir named after `name`
-/// and return the bytes of a read-only session on its `main` branch.
+/// A temp dir path named after `name`, the process id and a per-process
+/// count, so no two calls, and no two concurrent test runs, share one. Any
+/// leftover at the path is removed.
+#[cfg(test)]
+pub(crate) fn unique_temp_dir(name: &str) -> std::path::PathBuf {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp = std::env::temp_dir().join(format!("rustytree-{name}-{}-{call}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    tmp
+}
+
+/// Create a fresh local repository under a temp dir of its own (see
+/// [`unique_temp_dir`]) named after `name` and return the bytes of a
+/// read-only session on its `main` branch.
 #[cfg(test)]
 pub(crate) fn session_bytes_for_new_repo(name: &str) -> (std::path::PathBuf, Vec<u8>) {
-    let tmp = std::env::temp_dir().join(format!("rustytree-session-cache-{name}"));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let tmp = unique_temp_dir(&format!("session-cache-{name}"));
     let bytes = crate::runtime::handle().block_on(async {
         let storage = new_local_filesystem_storage(&tmp)
             .await

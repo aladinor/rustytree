@@ -889,7 +889,7 @@ mod tests {
 #[cfg(test)]
 mod reads {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use futures::StreamExt;
@@ -1464,14 +1464,7 @@ mod reads {
     /// to this process and call, so test runs at the same time do not share
     /// it.
     fn temp_dir(name: &str) -> PathBuf {
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let call = CALLS.fetch_add(1, Ordering::SeqCst);
-        let tmp = std::env::temp_dir().join(format!(
-            "rustytree-partial-shards-{name}-{}-{call}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        tmp
+        crate::icechunk_store::unique_temp_dir(&format!("partial-shards-{name}"))
     }
 
     /// A handle on `array`, as an open makes it on a store of `contents`.

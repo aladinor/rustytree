@@ -30,13 +30,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   snapshot, a dataset also keeps the indexes it has read (up to 1 MiB per
   array), so reading a time series one slot at a time reads each index once
   (zarr-python reads it for every read; another slot of the same S3 shard
-  then takes 0.13 to 0.2 s). On a plain local or `s3://` store, which can be
-  rewritten while the dataset is open, every read reads the indexes again,
-  as zarr-python does, so a rewritten shard reads as it is now: one more
-  small request per read. On those stores a read of one byte range is now
-  one ranged `GET` (it was a `HEAD` and a `GET`). Unwritten inner chunks and
-  shards still read as the fill value; values are unchanged and compared
-  byte for byte with `engine="zarr"` on local Zarr v3 stores and icechunk.
+  then takes 0.13 to 0.2 s). One icechunk case is not covered: a virtual
+  shard (held in an object outside the repository) whose reference pins
+  neither its ETag nor its modification time is read as whatever that
+  object holds now, so once the object is rewritten a dataset opened before
+  reads it with the old index, wrongly; reopen the dataset after such a
+  rewrite. A pinned reference is safe: icechunk then refuses the read of a
+  changed object with an error instead of returning its new bytes. On a
+  plain local or `s3://` store, which can be rewritten while the dataset is
+  open, every read reads the indexes again, as zarr-python does, so a
+  rewritten shard reads as it is now: one more small request per read. On
+  those stores a read of one byte range is now one ranged `GET` (it was a
+  `HEAD` and a `GET`). Unwritten inner chunks and shards still read as the
+  fill value; values are unchanged, outside the virtual-shard case above,
+  and compared byte for byte with `engine="zarr"` on local Zarr v3 stores
+  and icechunk.
   Arrays that are not sharded, and a sharded array whose codecs add
   anything to `sharding_indexed`, read as before.
 - rustytree now requires `xarray>=2026.12.0` ([#151]); the floor was

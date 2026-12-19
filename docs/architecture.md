@@ -928,11 +928,12 @@ calls (to populate `VarMeta`); the handle keeps the resulting
     handle. The exception is a virtual shard (an object outside the
     repository) whose reference pins neither its `ETag` nor its
     modification time: it can be rewritten like a plain store, and a kept
-    index then reads it wrong. The indexes are
-    kept up to 1 MiB per handle, each counted with 256 bytes for keeping
-    it, the least recently used dropped first (the one just read is always
-    kept). They are not pickled: a handle revived on a worker starts with
-    none.
+    index then reads it wrong (reopen the dataset after such a rewrite; a
+    pinned reference makes icechunk fail the read of a changed object
+    instead). The indexes are kept up to 1 MiB per handle, each counted
+    with 256 bytes for keeping it, the least recently used dropped first
+    (the one just read is always kept). They are not pickled: a handle
+    revived on a worker starts with none.
   - On a plain store (local or `s3://`), which another process can rewrite
     while the dataset is open, each read reads the indexes it needs again,
     as zarr-python does, and drops them after. Kept across reads, an index

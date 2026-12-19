@@ -816,10 +816,7 @@ mod tests {
         assert!(matches!(source, WalkSource::Icechunk(_)));
         assert_eq!(source.contents(), StoreContents::Snapshot);
 
-        let plain = std::env::temp_dir().join(format!(
-            "rustytree-store-contents-plain-{}",
-            std::process::id()
-        ));
+        let plain = crate::icechunk_store::unique_temp_dir("store-contents-plain");
         std::fs::create_dir_all(&plain).expect("create directory");
         let source = runtime
             .block_on(build_local_store(&plain, None))
