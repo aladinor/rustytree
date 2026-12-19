@@ -346,7 +346,8 @@ By default every dimension coordinate is read at open and indexed with a
 open time, although a session usually selects on one or two coordinates.
 `lazy_indexes=True` opens without reading the dimension coordinates (with
 two exceptions on a tree open, below: a child group's own copy of an
-ancestor's coordinate, and a shadowed coordinate), string ones included: a
+ancestor's coordinate, and, with the default `create_default_indexes=True`,
+a shadowed coordinate), string ones included: a
 vlen string coordinate stays
 lazy like a numeric one and reports `StringDType` before and after its read,
 as `engine="zarr"` and a default open do, with or without `chunks`.

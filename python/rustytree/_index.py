@@ -6,8 +6,8 @@ store with hundreds of groups is most of the open time, although a session
 usually selects on one or two coordinates.
 
 With ``lazy_indexes=True`` the backend attaches a `LazyIndex` to each
-dimension coordinate instead (on a tree open, all but the shadowed ones
-below). The first operation that needs real labels
+dimension coordinate instead (on a tree open, a shadowed one loses it
+again before the tree is built, below). The first operation that needs real labels
 (`.sel`, alignment, concat, `ds.indexes`, ``.values``, or using the labels
 of a selection) reads the coordinate, once. The `PandasIndex` the
 `LazyIndex` stands for is built from that read when an index operation
@@ -34,10 +34,13 @@ coordinate has both copies read at open, because DataTree's parent/child
 alignment check compares two different `LazyIndex` objects by value. A
 literal ``group=`` subtree open merges the ancestors' Datasets before the
 indexes are attached, as a default open merges them, and reads neither. The
-other exception is a shadowed coordinate: an ancestor's coordinate named like
-a descendant's own variable on other dimensions gets no `LazyIndex`
-(`unindexed_coordinate`, #152), so xarray's default-index pass indexes it,
-and reads it, as on a default open.
+other exception is a shadowed coordinate, an ancestor's coordinate named
+like a descendant's own variable on other dimensions (#152): it gets its
+`LazyIndex` with the rest, and the backend drops it again before the tree is
+built, putting back the unread backend variable (`unindexed_coordinate`).
+With the default ``create_default_indexes=True`` xarray's default-index pass
+then indexes it, and reads it, as on a default open; with ``False`` it stays
+un-indexed and unread, as with ``engine="zarr"``.
 
 Mechanism
 ---------

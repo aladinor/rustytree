@@ -546,7 +546,8 @@ variables: about 0.5 ms on a 205-group tree with 2005 variables, 0.8 ms with
 one clash to put back.
 `open_dataset` builds no tree and needs no such step.
 
-Besides a shadowed coordinate, reads can remain at open from one place
+Besides a shadowed coordinate (read by xarray's pass, so only with
+`create_default_indexes=True`), reads can remain at open from one place
 that compares coordinates by value: DataTree's parent/child alignment
 check, made when step 8 attaches
 each node to its parent (as in `DataTree.from_dict`).

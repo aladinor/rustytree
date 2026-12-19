@@ -39,6 +39,8 @@ from rustytree._index import (
     _LazyIndexingAdapter,
     _LazyIndexVariable,
     _LazyLabels,
+    lazy_indexed_coordinates,
+    unindexed_coordinate,
 )
 from rustytree.backend import (
     RustytreeBackendEntrypoint,
@@ -2326,28 +2328,37 @@ def _track_reads(monkeypatch: pytest.MonkeyPatch, shape: tuple[int, ...]) -> lis
 
 
 LONG_T_SHAPE = (4096,)
+# The `_SHADOW_ROOT_T` kinds, 4096 values long.
+_LONG_ROOT_T: dict[str, tuple[Any, Any, dict[str, str]]] = {
+    "int": ("int64", np.arange(4096), {}),
+    "datetime": ("int64", np.arange(4096), {"units": "hours since 2020-01-01"}),
+    "vlen-str": (str, np.array([f"s{i:04d}" for i in range(4096)], dtype=object), {}),
+}
 
 
-def _long_shadow_store(tmp_path: Path) -> Path:
-    """A root `t` of 4096 int64 values in chunks of 128 and a group `c` with
-    its own `t` on `k`."""
+def _long_shadow_store(tmp_path: Path, kind: str = "int") -> Path:
+    """A root `t` of 4096 values of ``kind`` (`_LONG_ROOT_T`) in chunks of 128
+    and a group `c` with its own `t` on `k`."""
+    dtype, values, attrs = _LONG_ROOT_T[kind]
     path = tmp_path / "long.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     t = root.create_array(
-        "t", shape=LONG_T_SHAPE, chunks=(128,), dtype="int64", dimension_names=("t",)
+        "t", shape=LONG_T_SHAPE, chunks=(128,), dtype=dtype, dimension_names=("t",)
     )
-    t[:] = np.arange(LONG_T_SHAPE[0])
+    t[:] = values
+    t.attrs.update(attrs)
     child = root.create_group("c")
     child.create_array("t", shape=(2,), dtype="float64", dimension_names=("k",))[:] = 0.5
     return path
 
 
+@pytest.mark.parametrize("kind", list(_LONG_ROOT_T))
 def test_unindexed_shadowed_coordinate_reads_each_chunk_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     # With no index, the shadowed coordinate is its backend variable, as with
     # `engine="zarr"`: each dask chunk reads its own range, never the whole.
-    path = _long_shadow_store(tmp_path)
+    path = _long_shadow_store(tmp_path, kind)
     sizes = _track_reads(monkeypatch, LONG_T_SHAPE)
 
     dt = _open(path, True, create_default_indexes=False, chunks={})
@@ -2359,6 +2370,7 @@ def test_unindexed_shadowed_coordinate_reads_each_chunk_once(
     expected = xr.open_datatree(
         str(path), engine="zarr", consolidated=False, create_default_indexes=False, chunks={}
     )["t"].values
+    assert values.dtype == expected.dtype
     np.testing.assert_array_equal(values, expected)
 
 
@@ -2372,6 +2384,61 @@ def test_unindexed_shadowed_coordinate_selection_reads_its_range(
     assert dt.to_dataset().isel(t=slice(10, 15))["t"].values.tolist() == list(range(10, 15))
 
     assert sizes == [5]
+
+
+def _assert_plain_coordinate(out: xr.Variable, var: xr.Variable) -> None:
+    """``out`` is ``var`` as a plain `Variable`: same dims, dtype, attrs,
+    encoding and values."""
+    assert type(out) is xr.Variable
+    assert out.dims == var.dims
+    assert out.dtype == var.dtype
+    assert out.attrs == var.attrs
+    assert out.encoding == var.encoding
+    np.testing.assert_array_equal(out.values, var.values)
+
+
+@pytest.mark.parametrize("labels", ["read", "in-memory"])
+def test_unindexed_coordinate_of_known_labels_is_a_plain_variable(
+    multilevel_zarr_store: Path, labels: str
+) -> None:
+    # The fallback of `unindexed_coordinate`: no unread backend variable left.
+    ds = xr.open_dataset(str(multilevel_zarr_store), engine="rustytree", lazy_indexes=True)
+    if labels == "read":
+        ds["x"].values
+        var = ds.variables["x"]
+    else:
+        source = ds.variables["x"].to_base_variable().load()
+        var = lazy_indexed_coordinates({"x": source})["x"].variable
+    assert isinstance(var._data, _LazyIndexingAdapter)
+    assert var._data._labels.unread_variable is None
+
+    out = unindexed_coordinate(var)
+
+    _assert_plain_coordinate(out, var)
+    reference = xr.open_dataset(
+        str(multilevel_zarr_store), engine="zarr", consolidated=False, create_default_indexes=False
+    )
+    xr.testing.assert_identical(out, reference.variables["x"].to_base_variable())
+
+
+@pytest.mark.parametrize("cdi", [True, False], ids=["default-indexes", "no-default-indexes"])
+def test_empty_shadowed_coordinate_matches_engine_zarr(tmp_path: Path, cdi: bool) -> None:
+    # A length-0 coordinate's labels are known without a read, so it goes
+    # through the same fallback at an open.
+    path = tmp_path / "empty.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    root.create_array("t", shape=(0,), dtype="float64", dimension_names=("t",))
+    child = root.create_group("c")
+    child.create_array("t", shape=(2,), dtype="float64", dimension_names=("k",))[:] = 0.5
+
+    lazy = _shadow_nodes(_shadow_open(path, "lazy", {}, cdi))
+    zarr_open = _shadow_nodes(_shadow_open(path, "zarr", {}, cdi))
+
+    assert list(lazy) == list(zarr_open) == ["/", "/c"]
+    for node_path, (ds, indexed) in lazy.items():
+        xr.testing.assert_identical(ds, zarr_open[node_path][0])
+        assert indexed == zarr_open[node_path][1], node_path
+    assert lazy["/c"][0]["t"].dims == ("k",)
 
 
 @pytest.mark.parametrize("how", ["tree", "group_filter"])
