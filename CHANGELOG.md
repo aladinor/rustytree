@@ -523,7 +523,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   and an autouse fixture puts `os.environ` back after every test. Test-only;
   no memory limit changed.
 - A literal `group=` is now normalised as `engine="zarr"` normalises it
-  (zarr-python's `normalize_path`) ([#TBD], issue #138). A backslash is a
+  (zarr-python's `normalize_path`) ([#170], issue #138). A backslash is a
   separator: `group="a\\b"` opens `/a/b`, where it raised `KeyError`; a
   leading `//` (`group="//a/b"`) opens `/a/b`, where it raised
   `RuntimeError`; a `..` segment raises `ValueError`, where it raised
@@ -1938,4 +1938,4 @@ below.
 [#158]: https://github.com/aladinor/rustytree/pull/158
 [#161]: https://github.com/aladinor/rustytree/pull/161
 [#165]: https://github.com/aladinor/rustytree/pull/165
-[#TBD]: https://github.com/aladinor/rustytree/pull/TBD
+[#170]: https://github.com/aladinor/rustytree/pull/170
