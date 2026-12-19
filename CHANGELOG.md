@@ -11,6 +11,23 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Added
+
+- `REVIEW.md` and `tools/review/pr-review.workflow.js`: the guide and the
+  Claude Code Workflow script for a multi-agent review of a PR ([#165]).
+  The guide states, per area, what a failure looks like in rustytree (read
+  correctness against `engine="zarr"`, requests and memory, the backend
+  contract, wire formats, `unsafe` and FFI, security, dependencies, tests,
+  docs), the evidence rules, what is always flagged (a missing or wrong
+  `CHANGELOG.md` entry among them; Dependabot bumps within existing pins
+  are exempt), which paths a person must approve, and how review rounds,
+  fix commits and follow-up issues work. The script tiers a PR by its
+  changed paths and the changed Rust files that contain `unsafe`, runs one
+  finder per area plus a security pass and two skill audits, and keeps a
+  finding only when 2 of 3 verifiers judge it real.
+  `tools/review/models.json` sets the models. `docs/contributing.md` says
+  how to run it. No code or test changes.
+
 ### Changed
 
 - A read of part of a sharded array now reads the shard index and only the
@@ -1874,3 +1891,4 @@ below.
 [#156]: https://github.com/aladinor/rustytree/pull/156
 [#158]: https://github.com/aladinor/rustytree/pull/158
 [#161]: https://github.com/aladinor/rustytree/pull/161
+[#165]: https://github.com/aladinor/rustytree/pull/165
