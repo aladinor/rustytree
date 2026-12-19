@@ -266,6 +266,10 @@ impl Shards {
     ) -> Result<Option<Arc<ShardIndex>>, ArrayError> {
         self.indexes
             .get_or_fetch(shard_indices, || async {
+                // Taken before the index read: a last-modified pin is
+                // judged against the time the bytes may first have been
+                // read.
+                let read_from = std::time::SystemTime::now();
                 let Some(index) = self.fetch_index(array, shard_indices).await? else {
                     return Ok(None);
                 };
@@ -276,7 +280,7 @@ impl Shards {
                 let keep = match &self.snapshot {
                     Some(snapshot) => {
                         snapshot
-                            .chunk_is_fixed(&array.chunk_key(shard_indices))
+                            .chunk_is_fixed(&array.chunk_key(shard_indices), read_from)
                             .await
                     }
                     None => true,
@@ -1031,7 +1035,7 @@ mod reads {
         ZarrsArrayHandle, read_selection, read_stepped_selection, read_stepped_selection_with,
     };
     use crate::icechunk_store::IcechunkBundle;
-    use crate::store::{StoreContents, WalkSource};
+    use crate::store::{LAST_MODIFIED_MARGIN, StoreContents, WalkSource};
 
     /// One request a read made: the key, and its byte ranges (`None` for a
     /// whole-value `get`).
@@ -2002,7 +2006,13 @@ mod reads {
     enum Pin {
         Nothing,
         ETag,
+        /// The modification time of an object last modified more than
+        /// [`LAST_MODIFIED_MARGIN`] ago.
         LastModified,
+        /// The second after the modification time of an object modified
+        /// now: a pin in the future, which a rewrite dated as the object
+        /// was still passes.
+        RecentLastModified,
     }
 
     /// The time `file` was last modified, rounded up to a whole second, as
@@ -2021,9 +2031,18 @@ mod reads {
     async fn checksum(file: &std::path::Path, pin: Pin) -> Option<Checksum> {
         match pin {
             Pin::Nothing => None,
-            Pin::LastModified => Some(Checksum::LastModified(SecondsSinceEpoch(modified_second(
-                file,
-            )))),
+            Pin::LastModified => {
+                let long_ago = std::time::SystemTime::now()
+                    - LAST_MODIFIED_MARGIN
+                    - std::time::Duration::from_mins(10);
+                set_modified(file, long_ago);
+                Some(Checksum::LastModified(SecondsSinceEpoch(modified_second(
+                    file,
+                ))))
+            }
+            Pin::RecentLastModified => Some(Checksum::LastModified(SecondsSinceEpoch(
+                modified_second(file),
+            ))),
             Pin::ETag => {
                 let local = LocalFileSystem::new();
                 let meta = local
@@ -2112,10 +2131,18 @@ mod reads {
         (repo, file)
     }
 
+    /// Date `file` as last modified at `when`.
+    fn set_modified(file: &std::path::Path, when: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.set_modified(when))
+            .expect("set the modification time");
+    }
+
     /// Rewrite the shard in `file` to hold [`AFTER`], as another writer
-    /// would, and date it a minute after the second a pin may record.
-    fn rewrite_shard(file: &std::path::Path) {
-        let pinned = modified_second(file);
+    /// would, and date it at `when`.
+    fn rewrite_shard_dated(file: &std::path::Path, when: std::time::SystemTime) {
         let bytes = crate::runtime::handle().block_on(shard_bytes(&AFTER));
         assert_eq!(
             std::fs::metadata(file).expect("metadata").len(),
@@ -2123,12 +2150,17 @@ mod reads {
             "the rewrite keeps the referenced length"
         );
         std::fs::write(file, &bytes).expect("rewrite the shard");
-        let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(pinned) + 60);
-        std::fs::File::options()
-            .write(true)
-            .open(file)
-            .and_then(|f| f.set_modified(later))
-            .expect("set the modification time");
+        set_modified(file, when);
+    }
+
+    /// Rewrite the shard in `file` to hold [`AFTER`], dated a minute after
+    /// the second a pin may record.
+    fn rewrite_shard(file: &std::path::Path) {
+        let pinned = modified_second(file);
+        rewrite_shard_dated(
+            file,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(pinned) + 60),
+        );
     }
 
     /// The index request of the virtual-shard array: 8 inner chunks of 16
@@ -2168,53 +2200,75 @@ mod reads {
         })
     }
 
-    /// An unpinned virtual shard can be rewritten under an open handle: the
-    /// handle reads its index on every read, as on a plain store, so after
-    /// a rewrite that moves the inner chunks it reads what a handle opened
-    /// since reads. The index is read once within a read and kept by none.
+    /// A virtual shard whose reference pins nothing, or pins a modification
+    /// time too recent to rule out a rewrite icechunk still accepts, can be
+    /// rewritten under an open handle with no error: the handle reads its
+    /// index on every read, as on a plain store, so after a rewrite that
+    /// moves the inner chunks (dated as the object was, which a recent pin
+    /// accepts) it reads what a handle opened since reads. The index is
+    /// read once within a read and kept by none.
     #[test]
-    fn an_unpinned_virtual_shard_reads_its_index_on_every_read() {
-        let tmp = temp_dir("virtual-unpinned");
-        let runtime = crate::runtime::handle();
-        let (repo, file) = runtime.block_on(virtual_repo(&tmp, Pin::Nothing));
-        let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/v"));
-        let opened = handle(&array, contents);
-        assert!(opened.keeps_shard_indexes());
-        let (values, requests) = read_row(&store, &array, &opened, 5);
-        assert_eq!(values.expect("read"), vec![55; 4]);
-        assert_eq!(requests.len(), 2, "{requests:?}");
-        assert!(requests.contains(&virtual_index()), "{requests:?}");
+    fn a_virtual_shard_that_can_change_reads_its_index_on_every_read() {
+        for pin in [Pin::Nothing, Pin::RecentLastModified] {
+            let tmp = temp_dir("virtual-changing");
+            let runtime = crate::runtime::handle();
+            let (repo, file) = runtime.block_on(virtual_repo(&tmp, pin));
+            let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/v"));
+            let opened = handle(&array, contents);
+            assert!(opened.keeps_shard_indexes());
+            // Values first, requests after: a kept index shows as wrong
+            // values once the shard is rewritten.
+            let mut before = Vec::new();
+            for (row, value) in BEFORE {
+                let (values, requests) = read_row(&store, &array, &opened, row);
+                assert_eq!(values.expect("read"), vec![value; 4], "{pin:?}");
+                before.push(requests);
+            }
 
-        rewrite_shard(&file);
-        let now = fresh_rows(&repo);
-        assert_eq!(now, rows_of(&AFTER));
-        for row in [5, 0, 2, 5, 7] {
-            let (values, requests) = read_row(&store, &array, &opened, row);
-            let start = usize::try_from(4 * row).expect("small");
-            assert_eq!(values.expect("read"), now[start..start + 4], "row {row}");
-            assert!(
-                requests.contains(&virtual_index()),
-                "row {row}: {requests:?}"
+            let modified = std::fs::metadata(&file)
+                .and_then(|meta| meta.modified())
+                .expect("modification time");
+            rewrite_shard_dated(&file, modified);
+            let now = fresh_rows(&repo);
+            assert_eq!(now, rows_of(&AFTER), "{pin:?}");
+            let mut after = Vec::new();
+            for row in [5, 0, 2, 5, 7] {
+                let (values, requests) = read_row(&store, &array, &opened, row);
+                let start = usize::try_from(4 * row).expect("small");
+                assert_eq!(
+                    values.expect("read"),
+                    now[start..start + 4],
+                    "{pin:?}: row {row}"
+                );
+                after.push(requests);
+            }
+            for requests in before {
+                assert_eq!(requests.len(), 2, "{pin:?}: {requests:?}");
+                assert!(requests.contains(&virtual_index()), "{pin:?}: {requests:?}");
+            }
+            for requests in after {
+                assert!(requests.contains(&virtual_index()), "{pin:?}: {requests:?}");
+            }
+            // Rows of several inner chunks in one read: one index request.
+            let (values, requests) = try_read_with::<u16>(
+                &store,
+                &array,
+                opened.shards_for_read().as_ref(),
+                &[(0, 6), (0, 4)],
             );
+            assert_eq!(values.expect("read"), now[..24], "{pin:?}");
+            assert_eq!(
+                requests.iter().filter(|r| **r == virtual_index()).count(),
+                1,
+                "{pin:?}: {requests:?}"
+            );
+            std::fs::remove_dir_all(&tmp).expect("cleanup");
         }
-        // Rows of several inner chunks in one read: one index request.
-        let (values, requests) = try_read_with::<u16>(
-            &store,
-            &array,
-            opened.shards_for_read().as_ref(),
-            &[(0, 6), (0, 4)],
-        );
-        assert_eq!(values.expect("read"), now[..24]);
-        assert_eq!(
-            requests.iter().filter(|r| **r == virtual_index()).count(),
-            1,
-            "{requests:?}"
-        );
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
-    /// A pinned virtual shard cannot change under the handle without
-    /// icechunk refusing the read: its index is kept, as a native shard's,
+    /// A virtual shard pinned by `ETag`, or by a modification time past the
+    /// margin, cannot change under the handle without icechunk refusing the
+    /// read: its index is kept, as a native shard's,
     /// and once the object is rewritten a read that fetches any of its
     /// bytes fails with icechunk's error. A read the kept index answers
     /// alone (an inner chunk it lists as never written) reads the fill

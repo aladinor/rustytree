@@ -928,21 +928,36 @@ calls (to populate `VarMeta`); the handle keeps the resulting
     taken when the dataset is opened, carry its uncommitted writes as they
     were then; writes made on the live session after that do not reach the
     handle. The exception is a virtual shard (part of an object outside the
-    repository) whose reference pins neither its `ETag` nor its
-    modification time: that object can be rewritten like a plain store, so
-    its index is read on every read, as on a plain store, and never kept
-    (#166). The decision is made per shard when its index is read
-    (`Snapshot::chunk_is_fixed` in `src/store.rs`): the handle looks the
-    shard's reference up in the session it reads through (after the index
-    read, which loaded the manifest into icechunk's cache, so the lookup
-    sends no request), and keeps the index of a native or inline shard and
-    of a virtual shard whose reference pins its object; a failed lookup or
-    a reference of an unknown kind keeps nothing. A pinned reference makes
-    icechunk refuse to read the object once it has changed, with an error
-    (`the checksum of the object owning the virtual chunk has changed`), so
-    any read through a kept index that fetches the shard's bytes fails
-    instead of reading them at old offsets; a read the kept index answers
-    alone (an inner chunk it lists as never written) reads the fill value,
+    repository), whose object can be rewritten like a plain store (#166).
+    The decision is made per shard when its index is read
+    (`Snapshot::chunk_is_fixed` and `payload_is_fixed` in `src/store.rs`):
+    the handle looks the shard's reference up in the session it reads
+    through (after the index read, which loaded the manifest into
+    icechunk's cache, so the lookup normally sends no request: only if
+    icechunk evicted that manifest from its cache since the index read),
+    and keeps the index of a native or inline shard, of a virtual shard
+    whose reference pins its object's `ETag`, and of one whose reference
+    pins a modification time `T` more than `LAST_MODIFIED_MARGIN` (an hour)
+    before `T + 1 s` by the time the index read started. icechunk refuses to
+    read an object modified after the pinned second (with
+    `the checksum of the object owning the virtual chunk has changed`), and
+    its HTTP-style and storage-backed fetchers compare the modification time
+    floored to a second, so a rewrite stamped at or before `T`, or within
+    the second after it, still reads with no error; past the margin, any
+    later rewrite is stamped later than that. The guarantee assumes the
+    store's clock is not behind this machine's by more than the margin, and
+    that the store stamps a write no more than the margin before it becomes
+    visible (S3 stamps an upload when it starts); an object whose
+    modification time is set back on purpose (a local file with a forged
+    mtime) is outside what a last-modified pin protects, for icechunk as for
+    rustytree. Every other virtual shard (no pin, or a pin within the margin
+    or in the future), a failed lookup and a reference of an unknown kind
+    keep nothing: the index is read on every read, as on a plain store. The
+    decision is not remembered, so a pin too recent for one index read is
+    kept by a read that starts once it is old enough. Through a kept index,
+    any read that fetches a rewritten pinned shard's bytes fails instead of
+    reading them at old offsets; a read the kept index answers alone (an
+    inner chunk it lists as never written) reads the fill value,
     as the referenced version of the object holds it. The indexes are kept
     up to 1 MiB per handle, each counted with 256 bytes for keeping it, the
     least recently used dropped first (the one just read is always kept).

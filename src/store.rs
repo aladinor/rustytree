@@ -22,9 +22,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{self, BoxStream, StreamExt};
-use icechunk::format::manifest::{ChunkPayload, VirtualChunkRef};
+use icechunk::format::manifest::{Checksum, ChunkPayload, SecondsSinceEpoch, VirtualChunkRef};
 use icechunk::format::{ChunkIndices, Path as IcechunkPath};
 use icechunk::session::Session;
 use serde::{Deserialize, Serialize};
@@ -131,7 +132,8 @@ pub(crate) enum StoreContents {
     /// writes each chunk to a new object and never rewrites one, so a commit
     /// made since leaves what the handle reads as it was. The exception is a
     /// virtual chunk, read from an object outside the repository, which can
-    /// change: [`Snapshot::chunk_is_fixed`] tells the chunks that cannot.
+    /// change: [`Snapshot::chunk_is_fixed`] tells the chunks that cannot
+    /// change unnoticed.
     Snapshot(Snapshot),
     /// Any other store: a plain local directory or `s3://` prefix, which
     /// another process can rewrite at any time.
@@ -146,37 +148,84 @@ pub(crate) struct Snapshot(Arc<RwLock<Session>>);
 
 impl Snapshot {
     /// Whether the chunk stored under `key` reads the same bytes for as long
-    /// as the session is open, so an index read from it can be kept (#166).
-    ///
-    /// A native chunk is an object icechunk wrote and never rewrites, and an
-    /// inline chunk is held in the manifest: both are fixed. A virtual chunk
-    /// is part of an object outside the repository, which can be rewritten
-    /// at any time. If its reference pins the object's `ETag` or
-    /// modification time, icechunk refuses to read the object once it has
-    /// changed, with an error, so what it does read is what was referenced:
-    /// fixed too. If it pins neither, icechunk reads whatever the object
-    /// holds now, so it is not.
+    /// as the session is open, or else fails, so an index read from it from
+    /// `read_from` on can be kept (#166). `read_from` is when that index
+    /// read started.
     ///
     /// Anything uncertain answers `false`, so the caller reads the index
     /// again on the next read: a key icechunk would not read as a chunk
     /// key, a failed lookup, no reference, or a kind of reference this
-    /// version of icechunk does not have.
-    pub(crate) async fn chunk_is_fixed(&self, key: &StoreKey) -> bool {
+    /// version of icechunk does not have. See [`payload_is_fixed`] for the
+    /// kinds.
+    pub(crate) async fn chunk_is_fixed(&self, key: &StoreKey, read_from: SystemTime) -> bool {
         let Some((path, coords)) = icechunk_chunk(key.as_str()) else {
             return false;
         };
         let payload = self.0.read().await.get_chunk_ref(&path, &coords).await;
-        matches!(
-            payload,
-            Ok(Some(
-                ChunkPayload::Ref(_)
-                    | ChunkPayload::Inline(_)
-                    | ChunkPayload::Virtual(VirtualChunkRef {
-                        checksum: Some(_),
-                        ..
-                    })
-            ))
-        )
+        matches!(payload, Ok(Some(payload)) if payload_is_fixed(&payload, read_from))
+    }
+}
+
+/// How long after the second a last-modified pin records a virtual chunk's
+/// index must have started to be read for the index to be kept (#166).
+///
+/// icechunk reads an object pinned to second `T` with no error as long as
+/// its modification time, as the store stamps it, is not after `T`: S3's
+/// `If-Unmodified-Since` and `object_store`'s `if_unmodified_since` compare
+/// it with `T`, and icechunk's HTTP-style and storage-backed fetchers
+/// compare it floored to a whole second, so an object stamped within the
+/// second after `T` passes those too. An index whose read started more
+/// than this margin after `T + 1 s`, by this machine's clock, comes from
+/// the object as it was then, and a later rewrite is stamped after
+/// `T + 1 s` and refused, as long
+/// as the store's clock is not behind this machine's by more than the
+/// margin and the store stamps a write no earlier than the margin before it
+/// becomes visible (S3 stamps an upload when it starts). An hour is wide:
+/// S3 refuses requests signed with a clock 15 minutes off, and NTP keeps
+/// clocks within seconds, so it leaves room for a skewed clock and an
+/// upload of up to about an hour. An object whose modification time is set
+/// back on purpose (a local file with a forged mtime) is outside what a
+/// last-modified pin protects, for icechunk as for rustytree. The cost of
+/// the margin: the index of a shard pinned within the last hour is read on
+/// every read, as an unpinned shard's, until a read from an hour on keeps
+/// it.
+pub(crate) const LAST_MODIFIED_MARGIN: Duration = Duration::from_hours(1);
+
+/// Whether a chunk read through `payload` reads the same bytes for as long
+/// as the session is open, or else fails, for an index read started at
+/// `read_from`.
+///
+/// A native chunk is an object icechunk wrote and never rewrites, and an
+/// inline chunk is held in the manifest: both are fixed. A virtual chunk is
+/// part of an object outside the repository, which can be rewritten at any
+/// time. If its reference pins the object's `ETag`, icechunk refuses to
+/// read the object once it has changed, with an error: fixed. If it pins a
+/// modification time `T`, icechunk refuses only an object modified after
+/// `T`: fixed only once `read_from` is [`LAST_MODIFIED_MARGIN`] past the
+/// end of second `T`, and not for a `T` in the future or a `read_from`
+/// before the epoch. If it pins neither, icechunk reads whatever the object
+/// holds now: not fixed. Each index read decides anew, so a pin too recent
+/// for one read is kept by a read that starts once it is old enough.
+fn payload_is_fixed(payload: &ChunkPayload, read_from: SystemTime) -> bool {
+    match payload {
+        ChunkPayload::Ref(_)
+        | ChunkPayload::Inline(_)
+        | ChunkPayload::Virtual(VirtualChunkRef {
+            checksum: Some(Checksum::ETag(_)),
+            ..
+        }) => true,
+        ChunkPayload::Virtual(VirtualChunkRef {
+            checksum: Some(Checksum::LastModified(SecondsSinceEpoch(pinned))),
+            ..
+        }) => {
+            let Ok(read_from) = read_from.duration_since(UNIX_EPOCH) else {
+                return false;
+            };
+            Duration::from_secs(u64::from(*pinned) + 1)
+                .checked_add(LAST_MODIFIED_MARGIN)
+                .is_some_and(|safe| read_from > safe)
+        }
+        _ => false,
     }
 }
 
@@ -187,9 +236,6 @@ impl Snapshot {
 /// key it would not read as a chunk key with coordinates (a metadata key,
 /// Zarr v2 keys, `.` separators), which no shard read here sends.
 fn icechunk_chunk(key: &str) -> Option<(IcechunkPath, ChunkIndices)> {
-    if key == "zarr.json" || key.ends_with("/zarr.json") {
-        return None;
-    }
     let (array, coords) = key.rsplit_once('c')?;
     let array = array.strip_suffix('/').unwrap_or(array);
     let coords = coords
@@ -949,11 +995,18 @@ mod tests {
     #[test]
     fn a_snapshot_keeps_only_chunks_that_cannot_change() {
         use icechunk::format::ChunkId;
-        use icechunk::format::manifest::{
-            Checksum, ChunkRef, SecondsSinceEpoch, VirtualChunkLocation,
-        };
+        use icechunk::format::manifest::{ChunkRef, VirtualChunkLocation};
         use zarrs_storage::AsyncWritableStorageTraits;
 
+        let now = SystemTime::now();
+        let this_second = u32::try_from(
+            now.duration_since(UNIX_EPOCH)
+                .expect("after the epoch")
+                .as_secs(),
+        )
+        .expect("before 2106");
+        // As a handle that lives on reads the index again: past the margin.
+        let later = now + LAST_MODIFIED_MARGIN + Duration::from_secs(2);
         let tmp = crate::icechunk_store::unique_temp_dir("chunk-is-fixed");
         crate::runtime::handle().block_on(async {
             let storage = icechunk::new_local_filesystem_storage(&tmp)
@@ -1004,6 +1057,8 @@ mod tests {
                 virtual_ref(Some(Checksum::LastModified(SecondsSinceEpoch(1)))),
                 virtual_ref(Some(Checksum::ETag(icechunk::storage::ETag("e".into())))),
                 virtual_ref(None),
+                virtual_ref(Some(Checksum::LastModified(SecondsSinceEpoch(this_second)))),
+                virtual_ref(Some(Checksum::LastModified(SecondsSinceEpoch(u32::MAX)))),
             ];
             let session = store.session();
             for (i, payload) in (0_u32..).zip(payloads) {
@@ -1019,22 +1074,75 @@ mod tests {
                     .expect("set the reference");
             }
             let snapshot = Snapshot(session);
+            // The key, then whether it is fixed now and an hour on.
             for (key, expected) in [
-                ("a/c/0", true),
-                ("a/c/1", true),
-                ("a/c/2", true),
-                ("a/c/3", true),
-                ("a/c/4", false),
-                ("a/c/5", false),
-                ("a/c/9", false),
-                ("c/0", false),
-                ("a/zarr.json", false),
+                ("a/c/0", [true, true]),
+                ("a/c/1", [true, true]),
+                ("a/c/2", [true, true]),
+                ("a/c/3", [true, true]),
+                ("a/c/4", [false, false]),
+                ("a/c/5", [false, true]),
+                ("a/c/6", [false, false]),
+                ("a/c/7", [false, false]),
+                ("a/c/9", [false, false]),
+                ("c/0", [false, false]),
+                ("a/zarr.json", [false, false]),
             ] {
                 let key = StoreKey::new(key).expect("key");
-                assert_eq!(snapshot.chunk_is_fixed(&key).await, expected, "{key}");
+                let fixed = [
+                    snapshot.chunk_is_fixed(&key, now).await,
+                    snapshot.chunk_is_fixed(&key, later).await,
+                ];
+                assert_eq!(fixed, expected, "{key}");
             }
         });
         std::fs::remove_dir_all(&tmp).expect("cleanup");
+    }
+
+    /// A last-modified pin of second `T` is fixed for an index read started
+    /// strictly later than `T + 1 s` plus the margin, by any clock given;
+    /// never at or before it, before the epoch, or for a pin of the last
+    /// second `u32` holds. An `ETag` pin is fixed whatever the time.
+    #[test]
+    fn a_last_modified_pin_is_fixed_only_past_the_margin() {
+        let pinned = |checksum| {
+            ChunkPayload::Virtual(VirtualChunkRef {
+                location: icechunk::format::manifest::VirtualChunkLocation::from_url(
+                    "s3://bucket/object",
+                )
+                .expect("location"),
+                offset: 0,
+                length: 1,
+                checksum: Some(checksum),
+            })
+        };
+        let modified = |seconds| pinned(Checksum::LastModified(SecondsSinceEpoch(seconds)));
+        let t = 1_000_000_u32;
+        let edge = UNIX_EPOCH + Duration::from_secs(u64::from(t) + 1) + LAST_MODIFIED_MARGIN;
+        let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
+        for (read_from, expected) in [
+            (UNIX_EPOCH + Duration::from_secs(u64::from(t)), false),
+            (edge - Duration::from_secs(1), false),
+            (edge, false),
+            (edge + Duration::from_nanos(1), true),
+            (edge + Duration::from_hours(24 * 365), true),
+        ] {
+            assert_eq!(
+                payload_is_fixed(&modified(t), read_from),
+                expected,
+                "{read_from:?}"
+            );
+        }
+        assert!(!payload_is_fixed(&modified(0), before_epoch));
+        let end_of_u32 = UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX));
+        assert!(!payload_is_fixed(
+            &modified(u32::MAX),
+            end_of_u32 + LAST_MODIFIED_MARGIN
+        ));
+        let e_tag = pinned(Checksum::ETag(icechunk::storage::ETag("e".into())));
+        for read_from in [before_epoch, UNIX_EPOCH, edge] {
+            assert!(payload_is_fixed(&e_tag, read_from), "{read_from:?}");
+        }
     }
 
     #[test]

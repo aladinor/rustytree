@@ -63,8 +63,9 @@ pub(crate) struct ZarrsArrayHandle {
     /// Whether the store can change while this handle reads it, decided
     /// where the store was built: on a [`StoreContents::Snapshot`] store the
     /// handle keeps the shard indexes it reads for its life, except those
-    /// of shards that can still change (an icechunk virtual shard whose
-    /// reference pins neither `ETag` nor modification time, #166); on any
+    /// of shards that can still change unnoticed (an icechunk virtual shard
+    /// whose reference pins neither its `ETag` nor a modification time past
+    /// [`crate::store::LAST_MODIFIED_MARGIN`], #166); on any
     /// other, each read reads them again.
     contents: StoreContents,
     /// For a sharded array, what a read of part of a shard needs, with the

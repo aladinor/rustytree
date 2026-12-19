@@ -15,7 +15,7 @@ A handle on an icechunk session, which reads one snapshot, keeps the shard
 indexes it reads for its life; a handle on a plain store, which can be
 rewritten while it is open, reads them again on every read, as zarr-python
 does, and so does a handle on icechunk for a virtual shard whose reference
-pins neither ETag nor modification time (#166).
+pins neither ETag nor a modification time more than an hour past (#166).
 """
 
 from __future__ import annotations
@@ -591,28 +591,37 @@ def _virtual_session(
     return repo, session, arr, shard
 
 
-def _rewrite_outside(arr: zarr.Array, shard: Path) -> None:
+def _rewrite_outside(arr: zarr.Array, shard: Path, *, later: float) -> None:
     """Another writer fills slot 0, rewrites slot 5 and clears slot 2, so the
     shard keeps the length the reference pins while its inner chunks move;
-    the file is dated a minute later than a pin may record."""
+    the file is dated ``later`` seconds after it was before."""
     size, modified = shard.stat().st_size, shard.stat().st_mtime
     _write_slots(arr, {0: 11, 2: 0, 5: 77})
     assert shard.stat().st_size == size
-    os.utime(shard, (modified + 60, modified + 60))
+    os.utime(shard, (modified + later, modified + later))
 
 
+def _pin(seconds: int) -> datetime:
+    """A last-modified pin of the second ``seconds`` after the epoch."""
+    return datetime.fromtimestamp(seconds, tz=UTC)
+
+
+@pytest.mark.parametrize("recent_pin", [False, True], ids=["unpinned", "recent-pin"])
 @pytest.mark.parametrize("committed", [True, False])
 def test_an_unpinned_virtual_shard_rewritten_under_an_open_handle(
-    tmp_path: Path, committed: bool
+    tmp_path: Path, committed: bool, recent_pin: bool
 ) -> None:
     """An icechunk virtual shard whose reference pins neither ETag nor
-    modification time can be rewritten outside the repository while a dataset
-    is open; the dataset reads it as it is now, as a fresh ``engine="zarr"``
-    open does, and so does a handle revived from a pickle taken before the
-    rewrite. Kept from the first read, the shard's index read the moved inner
-    chunks wrong. Through a committed snapshot, and through a writable
-    session whose uncommitted change set holds the reference."""
-    repo, session, arr, shard = _virtual_session(tmp_path, checksum=None)
+    modification time, or pins a modification time in the future, can be
+    rewritten outside the repository while a dataset is open with no error
+    (the rewrite keeps the file's date, which the pin accepts); the dataset
+    reads it as it is now, as a fresh ``engine="zarr"`` open does, and so
+    does a handle revived from a pickle taken before the rewrite. Kept from
+    the first read, the shard's index read the moved inner chunks wrong.
+    Through a committed snapshot, and through a writable session whose
+    uncommitted change set holds the reference."""
+    pin = _pin(math.ceil(time.time()) + 30) if recent_pin else None
+    repo, session, arr, shard = _virtual_session(tmp_path, checksum=pin)
     if committed:
         session.commit("virtual shard")
         session = repo.readonly_session("main")
@@ -622,7 +631,7 @@ def test_an_unpinned_virtual_shard_rewritten_under_an_open_handle(
     revived = pickle.loads(pickle.dumps(actual))
     assert revived.isel(t=2).values.tolist() == [22] * 4
 
-    _rewrite_outside(arr, shard)
+    _rewrite_outside(arr, shard, later=0)
     reference = _open(session.store, "zarr")["v"]
     assert reference.values[:, 0].tolist() == [11, 0, 0, 0, 0, 77, 0, 0]
     for opened in (actual, revived):
@@ -633,25 +642,30 @@ def test_an_unpinned_virtual_shard_rewritten_under_an_open_handle(
 
 
 def test_a_pinned_virtual_shard_rewritten_under_an_open_handle(tmp_path: Path) -> None:
-    """A virtual shard whose reference pins the modification time of the
-    object cannot be read once the object is rewritten: icechunk refuses
+    """A virtual shard whose reference pins a modification time more than an
+    hour past cannot be read once the object is rewritten: icechunk refuses
     every read that fetches its bytes, through a dataset opened before the
     rewrite (which keeps the shard's index, as for a native shard) and
     through ``engine="zarr"`` alike, so nothing reads the new bytes with the
     old index."""
-    # A pin past the file's modification time, which the rewrite then passes.
-    pin = datetime.fromtimestamp(math.ceil(time.time()) + 30, tz=UTC)
-    repo, session, arr, shard = _virtual_session(tmp_path, checksum=pin)
+    # The file dated two hours back, and pinned to the second after.
+    long_ago = math.floor(time.time()) - 2 * 3600
+    repo, session, arr, shard = _virtual_session(tmp_path, checksum=_pin(long_ago + 1))
+    os.utime(shard, (long_ago, long_ago))
     session.commit("virtual shard")
     session = repo.readonly_session("main")
     actual = _open(session.store, "rustytree")["v"]
     assert actual.isel(t=5).values.tolist() == [55] * 4
     assert actual.isel(t=2).values.tolist() == [22] * 4
 
-    _rewrite_outside(arr, shard)
+    _rewrite_outside(arr, shard, later=60)
     for t in (2, 5):
         with pytest.raises(ValueError, match="the checksum of the object owning"):
             actual.isel(t=t).values  # noqa: B018
+    # The kept index lists slot 0 as never written: read from it alone, with
+    # no request, as the pinned version of the object holds it (read again,
+    # the index would fail as above).
+    assert actual.isel(t=0).values.tolist() == [0] * 4
     with pytest.raises(icechunk.IcechunkError, match="the checksum of the object owning"):
         _open(session.store, "zarr")["v"].values  # noqa: B018
 
