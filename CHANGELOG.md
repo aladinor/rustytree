@@ -27,6 +27,26 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   finding only when 2 of 3 verifiers judge it real.
   `tools/review/models.json` sets the models. `docs/contributing.md` says
   how to run it. No code or test changes.
+- `xr.open_groups(engine="rustytree")`: the backend implements
+  `open_groups_as_dict`, which `xr.open_groups` calls ([#172], #143). xarray's
+  stub ran instead: `NotImplementedError`, also with `drop_variables=` or
+  `chunks=`, and `TypeError` with `group=`, a decoder keyword or another
+  backend keyword. It
+  returns one Dataset per group, each decoded on its own as `open_datatree`
+  decodes it (decode plans and `lazy_indexes` included), with nothing
+  inherited, aligned or merged, so a store whose groups do not align into a
+  DataTree opens. Keys and Datasets match `engine="zarr"`: absolute paths,
+  or, with `group=` (`"/"` too), paths relative to it, `"."` for the group
+  itself; `group=` is normalised as for `open_datatree` ([#170]). It takes
+  the keywords of `open_datatree` except `include_ancestor_coords`;
+  `group_filter` keeps the groups `open_datatree` keeps, by absolute path,
+  and a missing `group=` raises `KeyError` (`engine="zarr"` raises
+  `GroupNotFoundError`). `open_datatree` is
+  unchanged: it now shares the walk and the per-group decode with
+  `open_groups_as_dict` (`_walk_groups`, `_group_datasets`). Documented in
+  `docs/usage.md` with an xarray limitation of every engine:
+  `xr.open_groups(chunks=...)` gives same-named variables of different
+  groups one dask name.
 
 ### Changed
 
@@ -596,6 +616,32 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   per-process count, whose guard removes the directory when dropped, also when
   the test panics. `clippy.toml` disallows `std::env::temp_dir` outside that
   helper. Test-only.
+- A `lazy_indexes=True` tree open no longer drops a group's own variable
+  named like an ancestor's dimension coordinate ([#171], issue #152). When a
+  group held a variable `time` on other dimensions than `("time",)` (a data
+  variable, 1-D, 2-D or scalar, or a non-index coordinate) and an ancestor
+  had the dimension coordinate `time`, the variable was missing from the
+  group with the default `create_default_indexes=True` (and with
+  `create_default_indexes=False` when `chunks=` was passed), on a full-tree
+  open, a `group_filter` open, and for the groups below the new root of a
+  `group=` open, at any depth: the ancestor's `time` already had its
+  `LazyIndex` when xarray rebuilt each group from a view in which the
+  inherited coordinate hides the group's own. `open_datatree` now leaves
+  such a shadowed ancestor coordinate as `engine="zarr"` and a default open
+  hold it before xarray's default-index pass: its unread backend variable,
+  with no index. Every group has the variables of `engine="zarr"`.
+  Behaviour change, in that case only: with `create_default_indexes=True`
+  the shadowed coordinate is read at open (the pass gives it a
+  `PandasIndex`); with `create_default_indexes=False`, which kept the
+  variable before, the shadowed coordinate now has no index instead of an
+  unread `LazyIndex`, as with `engine="zarr"`: it stays unread, a selection
+  or a dask chunk of it reads only its own range, and the groups below it no
+  longer inherit it. Every other coordinate keeps its unread `LazyIndex`; a
+  tree without such a clash opens as before. `open_dataset` was not
+  affected. `chunks=` at open and a later `map_over_datasets` still drop the
+  variable on every engine, `engine="zarr"` included, once the ancestor's
+  coordinate is indexed; that is xarray behaviour, documented in
+  `docs/usage.md`.
 
 ## [0.6.0] - 2026-12-02
 
@@ -2003,3 +2049,5 @@ below.
 [#169]: https://github.com/aladinor/rustytree/pull/169
 [#170]: https://github.com/aladinor/rustytree/pull/170
 [#173]: https://github.com/aladinor/rustytree/pull/173
+[#172]: https://github.com/aladinor/rustytree/pull/172
+[#171]: https://github.com/aladinor/rustytree/pull/171

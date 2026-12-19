@@ -6,7 +6,8 @@ store with hundreds of groups is most of the open time, although a session
 usually selects on one or two coordinates.
 
 With ``lazy_indexes=True`` the backend attaches a `LazyIndex` to each
-dimension coordinate instead. The first operation that needs real labels
+dimension coordinate instead (on a tree open, a shadowed one loses it
+again before the tree is built, below). The first operation that needs real labels
 (`.sel`, alignment, concat, `ds.indexes`, ``.values``, or using the labels
 of a selection) reads the coordinate, once. The `PandasIndex` the
 `LazyIndex` stands for is built from that read when an index operation
@@ -32,7 +33,14 @@ at open: a child group that stores its own copy of an ancestor's dimension
 coordinate has both copies read at open, because DataTree's parent/child
 alignment check compares two different `LazyIndex` objects by value. A
 literal ``group=`` subtree open merges the ancestors' Datasets before the
-indexes are attached, as a default open merges them, and reads neither.
+indexes are attached, as a default open merges them, and reads neither. The
+other exception is a shadowed coordinate, an ancestor's coordinate named
+like a descendant's own variable on other dimensions (#152): it gets its
+`LazyIndex` with the rest, and the backend drops it again before the tree is
+built, putting back the unread backend variable (`unindexed_coordinate`).
+With the default ``create_default_indexes=True`` xarray's default-index pass
+then indexes it, and reads it, as on a default open; with ``False`` it stays
+un-indexed and unread, as with ``engine="zarr"``.
 
 Mechanism
 ---------
@@ -71,8 +79,9 @@ Because the coordinate is an `IndexVariable`, xarray's own rules apply to
 it: its values cannot be written (``ds["x"][0] = v`` raises `TypeError`,
 ``ds["x"].values = v`` raises `ValueError`, the array ``.values`` returns is
 read-only under pandas >= 3; under pandas 2 a write into it is accepted on
-every engine), it is never turned into a dask array (`Dataset.chunk`,
-``open_dataset(chunks=...)``), and copies share the immutable index. New
+every engine), a lazily indexed coordinate is never turned into a dask
+array (`Dataset.chunk`, ``open_dataset(chunks=...)``), and copies share the
+immutable index. New
 labels go in with `assign_coords`.
 
 A few xarray operations need the labels themselves and so read the
@@ -391,6 +400,13 @@ class _LazyLabels:
         if isinstance(key, np.ndarray):
             return root, _as_positions_array(positions)[key]
         return root, int(positions[key])
+
+    @property
+    def unread_variable(self) -> Variable | None:
+        """The coordinate's backend variable while it is unread; None once
+        read, for labels in memory from the start, and for a selection."""
+        pending = self._pending
+        return pending if isinstance(pending, Variable) else None
 
     @property
     def loaded(self) -> bool:
@@ -1131,6 +1147,33 @@ def lazy_indexed_coordinates(coord_vars: Mapping[Hashable, Variable]) -> Coordin
         else:
             variables[name] = var
     return Coordinates(coords=variables, indexes=indexes)
+
+
+def unindexed_coordinate(var: Variable) -> Variable:
+    """The variable the lazily indexed coordinate ``var`` stands for, without its index.
+
+    What a default open holds for the coordinate before xarray indexes it:
+    the unread backend variable `lazy_indexed_coordinates` wrapped, so each
+    selection or dask chunk of it reads only its own range. Once the
+    coordinate is read, or for labels in memory from the start, ``var`` as a
+    plain `Variable` over those labels.
+
+    Parameters
+    ----------
+    var : Variable
+        A coordinate variable of a Dataset, lazily indexed or not.
+
+    Returns
+    -------
+    Variable
+        The un-indexed coordinate variable.
+    """
+    data = var._data
+    if isinstance(data, _LazyIndexingAdapter) and isinstance(data._labels, _LazyLabels):
+        unread = data._labels.unread_variable
+        if unread is not None:
+            return unread
+    return var.to_base_variable()
 
 
 def to_pandas_indexes(ds: Dataset) -> Dataset:

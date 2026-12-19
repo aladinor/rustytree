@@ -74,10 +74,13 @@ ds = xr.open_dataset(session.store, engine="rustytree",
 # with the VCP container groups auto-included as ancestors.
 sweeps_0 = xr.open_datatree(session.store, engine="rustytree",
                             group_filter="/*/sweep_0")
+
+# Or one Dataset per group, for groups that do not align into a tree.
+groups = xr.open_groups(session.store, engine="rustytree")
 ```
 
 `engine="rustytree"` is a drop-in replacement for `engine="zarr"` —
-same `xr.open_datatree` / `xr.open_dataset` entry points, same
+same `xr.open_datatree` / `xr.open_groups` / `xr.open_dataset` entry points, same
 `storage_options` / `decode_*` kwargs. One default differs: CF time
 variables have their dtype inferred from metadata
 (`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="metadata")`) instead
@@ -88,8 +91,10 @@ timings against `engine="zarr"`) is in
 [`notebooks/klot_demo.ipynb`](notebooks/klot_demo.ipynb).
 
 Pass `lazy_indexes=True` to open without reading the dimension coordinates
-(on a tree open a child group's own copy of an ancestor's coordinate is
-still read at open):
+(on a tree open two kinds are still read at open: a child group's own copy
+of an ancestor's coordinate, and, with the default
+`create_default_indexes=True`, an ancestor's coordinate shadowed by a
+descendant's own variable of the same name on other dimensions):
 each index then reads its coordinate on first use (see
 [`docs/usage.md`](docs/usage.md#lazy-indexes-lazy_indexestrue) for the
 alignment and `reindex` limitations, read-only coordinates (read-only
