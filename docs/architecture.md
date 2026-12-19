@@ -949,10 +949,13 @@ calls (to populate `VarMeta`); the handle keeps the resulting
 - `read_subset(ranges, steps=None, *, positions=None)` where `ranges =
   list[tuple[int, int]]` (one `(start, stop)` per dim, exclusive stop),
   `steps`, when given, is one positive step per dim, and `positions`, when
-  given, is one entry per dim: `None`, or a list of strictly increasing
-  positions inside that dim's range, whose step must be 1 (#162). Each dim
-  becomes an `AxisSelection` (`src/shards.rs`): `Stepped { start, stop,
-  step }`, or `Positions` for a dim with positions. Runs
+  given, is one entry per dim: `None`, or a contiguous 1-D `uint64` NumPy
+  array of strictly increasing positions inside the dim, which stands in
+  for that dim's range and step (#162). It is taken as a read-only borrow
+  (`PyReadonlyArray1<u64>`) and copied once into an `Arc<[u64]>`, with no
+  Python object per position. Each dim becomes an `AxisSelection`
+  (`src/shards.rs`): `Stepped { start, stop, step }`, or `Positions` for a
+  dim with positions. Runs
   `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &axes))`
   with the GIL released via `Python::detach`; with every dim a step-1 range
   that is `read_selection`. Returns a 1-D NumPy array of the matching
@@ -1153,7 +1156,12 @@ indexing protocol to the handle:
   when it is not ascending already; xarray sorts its keys, but they may
   repeat). One position, or evenly spaced ones, are read as a range with a
   step, through the stepped path above; any other list is passed as
-  `positions`. The key's order and repeats are restored with `np.take`
+  `positions`, the `uint64` view of the array, with no Python object per
+  position: a boolean mask can name millions. For a key already ascending,
+  as xarray's are, the check is one comparison pass, the bounds and the
+  even spacing are read off its ends in O(1), and the spacing is checked
+  element by element only when the ends allow it.
+  The key's order and repeats are restored with `np.take`
   along the axis, a copy the size of the result, only when they differ
   from the distinct ascending positions.
   This is the normalisation layer for the contract above: `slice.indices()`

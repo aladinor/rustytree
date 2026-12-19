@@ -18,7 +18,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
 use futures::{StreamExt, TryStreamExt};
-use numpy::PyArray1;
+use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyIndexError, PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
@@ -191,21 +191,28 @@ fn read_failed(err: &ArrayError) -> PyErr {
 }
 
 /// The selection `read_subset` reads: along a dimension with positions,
-/// those positions; along any other, the range of `ranges` stepped by
-/// `steps` (already checked, one per dimension). Each list of positions must
-/// be strictly increasing and lie inside its range, whose step must be 1.
+/// those positions, which stand in for that dimension's range and step;
+/// along any other, the range of `ranges` stepped by `steps` (already
+/// checked, one per dimension). Each array of positions must be contiguous,
+/// strictly increasing and inside the dimension (`shape`). Its values are
+/// copied once, with no Python object per position.
 fn selection_axes(
+    shape: &[u64],
     ranges: &[(u64, u64)],
     steps: &[u64],
-    positions: Vec<Option<Vec<u64>>>,
+    positions: Option<Vec<Option<PyReadonlyArray1<'_, u64>>>>,
 ) -> PyResult<Vec<AxisSelection>> {
-    if positions.len() != ranges.len() {
-        return Err(PyIndexError::new_err(format!(
-            "expected {} position lists, got {}",
-            ranges.len(),
-            positions.len()
-        )));
-    }
+    let positions = match positions {
+        None => ranges.iter().map(|_| None).collect(),
+        Some(positions) if positions.len() != ranges.len() => {
+            return Err(PyIndexError::new_err(format!(
+                "expected {} position arrays, got {}",
+                ranges.len(),
+                positions.len()
+            )));
+        }
+        Some(positions) => positions,
+    };
     positions
         .into_iter()
         .zip(ranges.iter().zip(steps))
@@ -214,21 +221,20 @@ fn selection_axes(
             let Some(listed) = listed else {
                 return Ok(AxisSelection::Stepped { start, stop, step });
             };
-            if step != 1 {
-                return Err(PyValueError::new_err(format!(
-                    "positions[{i}] needs steps[{i}] to be 1, got {step}"
-                )));
-            }
+            let listed = listed.as_slice().map_err(|_| {
+                PyValueError::new_err(format!("positions[{i}] must be a contiguous array"))
+            })?;
             if !listed.is_sorted_by(|a, b| a < b) {
                 return Err(PyValueError::new_err(format!(
                     "positions[{i}] must be strictly increasing"
                 )));
             }
-            if let (Some(&first), Some(&last)) = (listed.first(), listed.last())
-                && (first < start || last >= stop)
+            if let Some(&last) = listed.last()
+                && last >= shape[i]
             {
                 return Err(PyIndexError::new_err(format!(
-                    "positions[{i}] {first}..={last} lie outside range[{i}] {start}..{stop}"
+                    "positions[{i}] reach {last}, past dim size {}",
+                    shape[i]
                 )));
             }
             Ok(AxisSelection::Positions(listed.into()))
@@ -1519,13 +1525,15 @@ impl ZarrsArrayHandle {
     /// a positive one plus a reversal.
     ///
     /// `positions`, keyword-only, when given, holds one entry per dimension:
-    /// `None`, or a list of strictly increasing positions inside
-    /// `ranges[i]`, with `steps[i]` 1 (#162). Along such a dimension the
-    /// read selects those positions, and the result is every combination of
-    /// one selected position per dimension (an outer, or orthogonal,
-    /// selection). Only the chunks, and of a sharded array the inner chunks,
-    /// that hold a selected position are fetched. Sorting, removing
-    /// duplicates and the order the caller asked for are the caller's.
+    /// `None`, or a contiguous 1-D `uint64` `NumPy` array of strictly
+    /// increasing positions inside the dimension (#162), which stands in
+    /// for `ranges[i]` and `steps[i]` (those are then only checked as any
+    /// range is, not used). Along such a dimension the read selects those
+    /// positions, and the result is every combination of one selected
+    /// position per dimension (an outer, or orthogonal, selection). Only the
+    /// chunks, and of a sharded array the inner chunks, that hold a selected
+    /// position are fetched. Sorting, removing duplicates and the order the
+    /// caller asked for are the caller's.
     ///
     /// Returns a 1-D `NumPy` array of length `prod(len(selected_i))`, where
     /// `selected_i` is `range(start_i, stop_i, step_i)` or `positions[i]`;
@@ -1550,7 +1558,7 @@ impl ZarrsArrayHandle {
         py: Python<'py>,
         ranges: Vec<(u64, u64)>,
         steps: Option<Vec<u64>>,
-        positions: Option<Vec<Option<Vec<u64>>>>,
+        positions: Option<Vec<Option<PyReadonlyArray1<'py, u64>>>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if ranges.len() != self.array.dimensionality() {
             return Err(PyIndexError::new_err(format!(
@@ -1586,8 +1594,7 @@ impl ZarrsArrayHandle {
                 )));
             }
         }
-        let positions = positions.unwrap_or_else(|| vec![None; ranges.len()]);
-        let axes = selection_axes(&ranges, &steps, positions)?;
+        let axes = selection_axes(shape, &ranges, &steps, positions)?;
 
         // String-like dtypes (`string`, `fixed_length_utf32`) are handled ahead
         // of the numeric `for_each_supported_dtype!` macro (which is shared with
@@ -2472,12 +2479,7 @@ mod tests {
         /// The values of `array(shape, ..)` that `axes` selects: each element
         /// holds its own row-major index.
         fn expected_axes(shape: &[u64], axes: &[AxisSelection]) -> Vec<i32> {
-            let selected = axes
-                .iter()
-                .map(|axis| {
-                    std::iter::successors(axis.first_from(0), |&p| axis.first_from(p + 1)).collect()
-                })
-                .collect();
+            let selected = axes.iter().map(|axis| axis.positions().collect()).collect();
             super::super::row_major(selected)
                 .map(|p| {
                     let index = p.iter().zip(shape).fold(0, |flat, (&p, &n)| flat * n + p);

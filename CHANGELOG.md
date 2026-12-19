@@ -62,8 +62,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   negative positions from the end), reads its distinct positions in
   ascending order, evenly spaced ones as a stepped range and any others
   through the new keyword-only `positions=` of `ZarrsArrayHandle.read_subset`
-  (an `AxisSelection::Positions` in Rust, read by the stepped path of #118),
-  and restores the key's order and repeats. Lists on several dimensions
+  (one contiguous `uint64` NumPy array per dimension, copied once, with no
+  Python object per position; an `AxisSelection::Positions` in Rust, read by
+  the stepped path of #118), and restores the key's order and repeats. Lists on several dimensions
   select every combination of their positions (outer indexing), as with
   `engine="zarr"`. Values are unchanged. Measured on a release build, three
   scans of 1,000 (128 x 128 float32, one per chunk) went from 1,000 chunk
@@ -71,7 +72,14 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   10 whole shards (60.6 MB) to 6 requests (187 KB) sharded, with read time
   from about 23 ms to under 1 ms and peak memory from 74-94 MB to 2 MB;
   two of four 1 MiB inner chunks of one shard went from the whole shard
-  (4.3 MB) to the index and two ranges (2.2 MB). A pointwise
+  (4.3 MB) to the index and two ranges (2.2 MB). These gains are for lists
+  that leave chunks out. A dense list that touches every chunk of its range
+  (the positions of a boolean mask over half of 2,000,000 int8 in chunks of
+  100,000) reads the same chunks as before, in about the same time (6.5 ms
+  against 6.3 ms) and peak memory (5 to 8 MB against 5 to 8 MB); over half
+  the rows of a 2000 x 1000 float32 array it is a little faster (3.6 ms
+  against 3.9 ms) and needs about half the peak memory (11 MB against
+  20 MB). A pointwise
   (vectorized) selection now reads the outer selection of the distinct
   positions it names along each dimension instead of their covering range;
   zarr-python reads only the chunks holding a point (#176). Reads by slice,
