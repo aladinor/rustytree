@@ -6,6 +6,10 @@ store with one chunk per position along the stepped axis, that decoded every
 chunk in the gaps. Now only the chunks holding a selected position are
 fetched, and peak memory follows the selection.
 
+So does a selection by a list of positions, such as ``isel(t=[0, 63])``
+(#162), which xarray used to read as the slice from the first to the last
+position.
+
 Every value check compares rustytree with ``engine="zarr"`` (or NumPy) over
 the same data, on a local Zarr v3 store and a local icechunk repository.
 """
@@ -23,6 +27,8 @@ import pytest
 import xarray as xr
 import zarr
 from conftest import measurement_env, vars_by_name
+
+from xarray.core import indexing
 
 from rustytree._array import RustyBackendArray
 from rustytree._rustytree import open_datatree
@@ -164,6 +170,47 @@ def _keys(shape: tuple[int, ...]) -> list[tuple[slice, ...]]:
     return keys
 
 
+def _list_keys(shape: tuple[int, ...]) -> list[tuple[Any, ...]]:
+    """Lists of positions on one axis at a time: unsorted, repeated,
+    reversed, negative, at both ends, evenly spaced (read as a step), one
+    position, none, and a boolean mask; and lists on two axes at once, beside
+    a stepped slice and an integer."""
+    whole = [slice(None)] * len(shape)
+    keys: list[tuple[Any, ...]] = []
+    for axis, n in enumerate(shape):
+        lists: list[Any] = [
+            [0, n - 1],
+            [n - 1, 0],
+            [n // 2, 0, n // 2],
+            [-1, 0, -n],
+            [n - 1],
+            [],
+            sorted({0, 1, n // 2, n - 1}),
+            list(range(0, n, 3)),
+            np.arange(n) % 4 == 1,
+        ]
+        for listed in lists:
+            key = list(whole)
+            key[axis] = listed
+            keys.append(tuple(key))
+    for first in range(len(shape)):
+        for second in range(first + 1, len(shape)):
+            n, m = shape[first], shape[second]
+            for a, b in [
+                ([n - 1, 0, 1], [m // 2, m - 1]),
+                ([1, 1], slice(None, None, -2)),
+                (slice(1, None, 3), [m - 1, 0]),
+                ([0, n - 1], m // 2),
+            ]:
+                key = list(whole)
+                key[first], key[second] = a, b
+                keys.append(tuple(key))
+    return keys
+
+
+#: The keys of the value checks: stepped slices, and lists of positions (#162).
+KEYS = {"stepped": _keys, "lists": _list_keys}
+
 OPENS = {
     "default": {},
     "lazy_indexes": {"lazy_indexes": True},
@@ -171,11 +218,13 @@ OPENS = {
 }
 
 
+@pytest.mark.parametrize("keys", KEYS.values(), ids=KEYS.keys())
 @pytest.mark.parametrize("open_kwargs", OPENS.values(), ids=OPENS.keys())
-def test_stepped_isel_matches_zarr_engine(stores: tuple, open_kwargs: dict) -> None:
-    """Every stepped `isel` reads what `engine="zarr"` reads: values, shape
-    and dtype. On a `chunks={}` open dask fuses the stepped getitem into each
-    chunk's read."""
+def test_stepped_isel_matches_zarr_engine(stores: tuple, open_kwargs: dict, keys: Any) -> None:
+    """Every stepped `isel`, and every `isel` by lists of positions (in the
+    order and with the repeats the lists ask for), reads what
+    `engine="zarr"` reads: values, shape and dtype. On a `chunks={}` open
+    dask fuses the stepped getitem into each chunk's read."""
     if "chunks" in open_kwargs:
         pytest.importorskip("dask")
     source, zarr_store = stores
@@ -183,7 +232,7 @@ def test_stepped_isel_matches_zarr_engine(stores: tuple, open_kwargs: dict) -> N
     actual_ds = xr.open_dataset(source, engine="rustytree", cache=False, **open_kwargs)
     for name, spec in ARRAYS.items():
         dims = reference[name].dims
-        for key in _keys(spec.shape):
+        for key in keys(spec.shape):
             sel = dict(zip(dims, key, strict=True))
             expected = reference[name].isel(sel).values
             actual = actual_ds[name].isel(sel).values
@@ -199,33 +248,114 @@ def test_stepped_isel_matches_zarr_engine(stores: tuple, open_kwargs: dict) -> N
                 )
 
 
+@pytest.mark.parametrize("open_kwargs", OPENS.values(), ids=OPENS.keys())
+def test_sel_by_a_list_of_labels_matches_zarr_engine(stores: tuple, open_kwargs: dict) -> None:
+    """`.sel` with a list of labels, through the index (a lazy one with
+    `lazy_indexes=True`), selects what `engine="zarr"` selects."""
+    if "chunks" in open_kwargs:
+        pytest.importorskip("dask")
+    source, zarr_store = stores
+    reference = xr.open_dataset(zarr_store, engine="zarr", consolidated=False).load()
+    actual = xr.open_dataset(source, engine="rustytree", cache=False, **open_kwargs)
+    for labels in ([4900, 0, 300], [700, 700, 100], [4800]):
+        sel = {"long_1d_0": labels}
+        expected = reference["long_1d"].sel(sel)
+        got = actual["long_1d"].sel(sel)
+        np.testing.assert_array_equal(got.values, expected.values, err_msg=f"{labels}")
+        np.testing.assert_array_equal(got["long_1d_0"].values, labels)
+
+
+def test_positions_outside_the_axis_raise_index_error(stores: tuple) -> None:
+    """A position past either end raises `IndexError`, from `isel` as from
+    `engine="zarr"` (whose `BoundsCheckError` is one) and from
+    `_raw_indexing_method`, as do arrays that are not 1-D integer arrays."""
+    source, zarr_store = stores
+    reference = xr.open_dataset(zarr_store, engine="zarr", consolidated=False)
+    actual = xr.open_dataset(source, engine="rustytree", cache=False)
+    for positions in ([40], [1, 40]):
+        with pytest.raises(IndexError):
+            reference["one_1d"].isel(one_1d_0=positions).values  # noqa: B018
+        with pytest.raises(IndexError, match="out of bounds for axis 0 with size 40"):
+            actual["one_1d"].isel(one_1d_0=positions).values  # noqa: B018
+    arr = RustyBackendArray(vars_by_name(open_datatree(source))["one_1d"]["handle"])
+    for key in (np.array([-41]), np.array([40], dtype=np.uint64)):
+        with pytest.raises(IndexError, match="out of bounds"):
+            arr._raw_indexing_method((key,))
+    for key in (np.array([True, False] * 20), np.array([[0, 1]]), np.array([0.0])):
+        with pytest.raises(IndexError, match="must be a 1-D integer array"):
+            arr._raw_indexing_method((key,))
+
+
+def test_read_subset_checks_its_positions(stores: tuple) -> None:
+    """`read_subset(..., positions=...)` reads the listed positions of an
+    axis inside its range, and refuses a list that is not strictly
+    increasing, that leaves the range, whose step is not 1, or a list of
+    lists of the wrong length."""
+    source, _ = stores
+    handle = vars_by_name(open_datatree(source))["long_1d"]["handle"]
+    whole = handle.read_subset([(0, 50)])
+    got = handle.read_subset([(2, 49)], positions=[[2, 3, 17, 48]])
+    np.testing.assert_array_equal(got, whole[[2, 3, 17, 48]])
+    np.testing.assert_array_equal(handle.read_subset([(0, 50)], positions=[None]), whole)
+    assert handle.read_subset([(0, 50)], positions=[[]]).size == 0
+    for positions in ([[3, 1]], [[3, 3]]):
+        with pytest.raises(ValueError, match="strictly increasing"):
+            handle.read_subset([(0, 50)], positions=positions)
+    for ranges, positions in (([(2, 10)], [[1, 5]]), ([(2, 10)], [[5, 10]])):
+        with pytest.raises(IndexError, match="outside range"):
+            handle.read_subset(ranges, positions=positions)
+    with pytest.raises(ValueError, match="to be 1"):
+        handle.read_subset([(0, 50)], [2], positions=[[1, 5]])
+    with pytest.raises(IndexError, match="position lists"):
+        handle.read_subset([(0, 50)], positions=[None, None])
+
+
+def _position_keys(shape: tuple[int, ...]) -> list[tuple[Any, ...]]:
+    """Arrays of positions as a direct caller may pass them: in any order,
+    repeated, negative, of other integer dtypes, empty; beside a slice, a
+    negative-step slice and an integer."""
+    n = shape[0]
+    whole = (slice(None),) * (len(shape) - 1)
+    keys = [
+        (positions, *whole)
+        for positions in (
+            np.array([n - 1, 0, 0, -2]),
+            np.array([-n, n - 1], dtype=np.int32),
+            np.array([3, 1], dtype=np.uint64),
+            np.array([], dtype=np.intp),
+        )
+    ]
+    if len(shape) > 1:
+        m = shape[1]
+        keys += [
+            (np.array([1, 0]), np.array([m - 1, 0, m - 1]), *whole[1:]),
+            (np.array([2, 0]), slice(None, None, -2), *whole[1:]),
+            (-1, np.array([0, -1]), *whole[1:]),
+        ]
+    return keys
+
+
 def test_raw_indexing_matches_numpy(stores: tuple) -> None:
     """`_raw_indexing_method` itself, which a direct caller may hand a
-    negative step that xarray would otherwise rewrite, matches NumPy slicing
-    of the array `engine="zarr"` reads."""
+    negative step that xarray would otherwise rewrite, or arrays of
+    positions in any order (#162), matches outer indexing in NumPy of the
+    array `engine="zarr"` reads."""
     source, zarr_store = stores
     reference = xr.open_dataset(zarr_store, engine="zarr", consolidated=False).load()
     handles = vars_by_name(open_datatree(source))
     for name, spec in ARRAYS.items():
         arr = RustyBackendArray(handles[name]["handle"])
-        full = reference[name].values
-        for key in _keys(spec.shape):
+        full = indexing.NumpyIndexingAdapter(reference[name].values)
+        for key in _keys(spec.shape) + _position_keys(spec.shape):
             actual = arr._raw_indexing_method(key)
-            expected = full[key]
+            expected = full.oindex[indexing.OuterIndexer(key)]
             assert actual.shape == expected.shape, (name, key)
             np.testing.assert_array_equal(actual, expected, err_msg=f"{name}[{key}]")
 
 
-@pytest.mark.parametrize(
-    ("start", "stop", "step"), [(0, 40, 24), (3, 37, 7), (5, 30, 2), (39, 0, -6)]
-)
-def test_stepped_isel_fetches_no_chunk_in_the_gaps(
-    tmp_path: Path, start: int, stop: int, step: int
-) -> None:
-    """With one chunk per position, every chunk that holds no selected
-    position is corrupt, so fetching one would raise. The stepped read
-    succeeds with the right values, so it fetched exactly the
-    `len(range(start, stop, step))` selected chunks."""
+def _gap_store(tmp_path: Path, selected: Any) -> tuple[xr.Dataset, np.ndarray]:
+    """A 40 x 3 array, one chunk per row, every chunk outside `selected`
+    corrupt so that fetching one fails; the open dataset and the values."""
     path = tmp_path / "gaps.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     v = root.create_array(
@@ -238,11 +368,23 @@ def test_stepped_isel_fetches_no_chunk_in_the_gaps(
     )
     values = np.arange(120, dtype=np.float64).reshape(40, 3)
     v[:] = values
-    selected = range(start, stop, step)
     for t in set(range(40)) - set(selected):
         (path / "v" / "c" / str(t) / "0").write_bytes(b"\x00\x00")
+    return xr.open_dataset(str(path), engine="rustytree", cache=False), values
 
-    ds = xr.open_dataset(str(path), engine="rustytree", cache=False)
+
+@pytest.mark.parametrize(
+    ("start", "stop", "step"), [(0, 40, 24), (3, 37, 7), (5, 30, 2), (39, 0, -6)]
+)
+def test_stepped_isel_fetches_no_chunk_in_the_gaps(
+    tmp_path: Path, start: int, stop: int, step: int
+) -> None:
+    """With one chunk per position, every chunk that holds no selected
+    position is corrupt, so fetching one would raise. The stepped read
+    succeeds with the right values, so it fetched exactly the
+    `len(range(start, stop, step))` selected chunks."""
+    selected = range(start, stop, step)
+    ds, values = _gap_store(tmp_path, selected)
     np.testing.assert_array_equal(
         ds["v"].isel(t=slice(start, stop, step)).values, values[start:stop:step]
     )
@@ -252,21 +394,46 @@ def test_stepped_isel_fetches_no_chunk_in_the_gaps(
         ds["v"].isel(t=slice(low, high + 1)).values
 
 
-# Peak memory of one stepped read, measured in a fresh interpreter as in
-# `test_unwritten_chunks.py`: writing 5 to /proc/self/clear_refs resets the
-# peak-RSS mark (VmHWM), so the peak after the read less the RSS before it is
-# what the read added at its highest. Prints that growth and the result size,
-# in MB. Linux only.
+@pytest.mark.parametrize(
+    "positions", [[0, 13, 14, 39], [39, 2, 2, 17], [5, 30, 31, 32, 33], [0, 2, 4, 6]]
+)
+def test_list_isel_fetches_no_chunk_in_the_gaps(tmp_path: Path, positions: list[int]) -> None:
+    """A list of positions on an array that is not sharded, with one chunk
+    per position: every chunk that holds no selected position is corrupt, so
+    fetching one would raise. The read succeeds with the right values, so it
+    fetched only the chunks holding a position, as zarr-python does (#162):
+    unsorted and repeated positions, and evenly spaced ones (read as a step)
+    included."""
+    ds, values = _gap_store(tmp_path, positions)
+    np.testing.assert_array_equal(ds["v"].isel(t=positions).values, values[positions])
+    np.testing.assert_array_equal(
+        ds["v"].isel(t=positions, x=[2, 0]).values, values[positions][:, [2, 0]]
+    )
+    # Control: the slice from the first to the last position reaches a
+    # corrupt chunk.
+    with pytest.raises(ValueError, match="zarrs read failed"):
+        ds["v"].isel(t=slice(min(positions), max(positions) + 1)).values  # noqa: B018
+
+
+# Peak memory of one stepped read, or of a read of a list of positions,
+# measured in a fresh interpreter as in `test_unwritten_chunks.py`: writing 5
+# to /proc/self/clear_refs resets the peak-RSS mark (VmHWM), so the peak after
+# the read less the RSS before it is what the read added at its highest.
+# Prints that growth and the result size, in MB. Linux only.
 _PEAK_SCRIPT = """
 import sys
 import xarray as xr
+
+# Every 50th scan, and a list of 20 scans spread unevenly over the array,
+# from the first to the last.
+SELECTIONS = {"stepped": slice(0, None, 50), "list": [*range(0, 950, 50), 999]}
 
 def status_kb(field):
     with open("/proc/self/status") as f:
         return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
 
 ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False)
-var = ds["scans"].isel(t=slice(0, None, 50))
+var = ds["scans"].isel(t=SELECTIONS[sys.argv[2]])
 with open("/proc/self/clear_refs", "w") as f:
     f.write("5")
 before = status_kb("VmRSS")
@@ -274,10 +441,12 @@ values = var.values
 print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
 """
 
-#: Peak-memory growth allowed for the stepped read below, whose result is
-#: 1.25 MiB (20 scans) over a covering range of 59.4 MiB (951 scans of
-#: 128 x 128 float32). Measured locally: about 2 MiB; reading the covering
-#: range, as before #118, grew about 119 MiB.
+#: Peak-memory growth allowed for the reads below, whose result is 1.25 MiB
+#: (20 scans) over a covering range of 59.4 MiB (951 scans of 128 x 128
+#: float32) for the stepped read and 62.5 MiB (1,000 scans) for the list.
+#: Measured locally: about 2 MiB for the stepped read; reading the covering
+#: range, as before #118, grew about 119 MiB. The list: 4 to 6 MiB; read
+#: as its covering range, as before #162, about 65 MiB.
 _PEAK_LIMIT_MB = 16
 
 
@@ -298,13 +467,17 @@ def _write_scans(root: zarr.Group) -> None:
 
 
 @pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@pytest.mark.parametrize("selection", ["stepped", "list"])
 @pytest.mark.parametrize("kind", KINDS)
-def test_stepped_read_memory_follows_the_selection(tmp_path: Path, kind: str) -> None:
-    """Peak memory of a stepped read is the result plus the chunks in flight,
-    not the covering range from the first to the last selected scan."""
+def test_stepped_read_memory_follows_the_selection(
+    tmp_path: Path, kind: str, selection: str
+) -> None:
+    """Peak memory of a stepped read, or of a read of a list of positions
+    (#162), is the result plus the chunks in flight, not the covering range
+    from the first to the last selected scan."""
     source, _ = _build(kind, tmp_path, _write_scans)
     result = subprocess.run(
-        [sys.executable, "-c", _PEAK_SCRIPT, source],
+        [sys.executable, "-c", _PEAK_SCRIPT, source, selection],
         capture_output=True,
         text=True,
         check=True,
@@ -313,5 +486,5 @@ def test_stepped_read_memory_follows_the_selection(tmp_path: Path, kind: str) ->
     growth_mb, result_mb = map(float, result.stdout.split())
     assert result_mb == pytest.approx(1.25)
     assert growth_mb < _PEAK_LIMIT_MB, (
-        f"a stepped read of {result_mb:.2f} MB grew peak RSS by {growth_mb:.0f} MB"
+        f"a read of {result_mb:.2f} MB ({selection}) grew peak RSS by {growth_mb:.0f} MB"
     )

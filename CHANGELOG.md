@@ -50,6 +50,33 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- A selection by a list of positions (`isel(t=[0, 63])`, a boolean mask,
+  `.sel` with a list of labels) now reads only the chunks, and of a sharded
+  array only the inner chunks, that hold a selected position, as
+  zarr-python does ([#PR], #162). The backend array declared
+  `IndexingSupport.BASIC`, so xarray read the list as the slice from its
+  first to its last position and picked the positions in memory: every
+  chunk between them was fetched and the whole covering range allocated.
+  It now declares `IndexingSupport.OUTER`: `_raw_indexing_method` checks
+  an integer-array key as NumPy does (`IndexError` outside the axis,
+  negative positions from the end), reads its distinct positions in
+  ascending order, evenly spaced ones as a stepped range and any others
+  through the new keyword-only `positions=` of `ZarrsArrayHandle.read_subset`
+  (an `AxisSelection::Positions` in Rust, read by the stepped path of #118),
+  and restores the key's order and repeats. Lists on several dimensions
+  select every combination of their positions (outer indexing), as with
+  `engine="zarr"`. Values are unchanged. Measured on a release build, three
+  scans of 1,000 (128 x 128 float32, one per chunk) went from 1,000 chunk
+  requests (60.6 MB) to 3 (182 KB, zarr-python's count) unsharded, and from
+  10 whole shards (60.6 MB) to 6 requests (187 KB) sharded, with read time
+  from about 23 ms to under 1 ms and peak memory from 74-94 MB to 2 MB;
+  two of four 1 MiB inner chunks of one shard went from the whole shard
+  (4.3 MB) to the index and two ranges (2.2 MB). A pointwise
+  (vectorized) selection now reads the outer selection of the distinct
+  positions it names along each dimension instead of their covering range;
+  zarr-python reads only the chunks holding a point (#176). Reads by slice,
+  stepped slice and integer, and dask reads, send the same requests as
+  before.
 - Bump the pinned `icechunk` from 2.4.1 to 2.5.0 and `zarrs_icechunk` from
   0.7 to 0.8 (which requires `icechunk ~2.5.0`; 0.7 requires `~2.4.0`)
   ([#155]). An `icechunk` session passed to rustytree must now come from the
@@ -2113,3 +2140,4 @@ below.
 [#173]: https://github.com/aladinor/rustytree/pull/173
 [#174]: https://github.com/aladinor/rustytree/pull/174
 [#175]: https://github.com/aladinor/rustytree/pull/175
+[#PR]: https://github.com/aladinor/rustytree/pull/PR
