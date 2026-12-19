@@ -2376,10 +2376,13 @@ mod reads {
         }
     }
 
-    /// The rule above holds for an array whose name starts with `__`, opened
-    /// at the root of a store rooted at its node: its unpinned virtual shard
-    /// is looked up in the snapshot below the node, found able to change,
-    /// and its index read on every read.
+    /// An unpinned virtual shard of an array whose name starts with `__`,
+    /// opened through `locate` at the root of a store rooted at its node,
+    /// reads its rows' values before and after a rewrite, with requests
+    /// named under the node's path and its index read on every read. This
+    /// does not pin where the shard is looked up: a lookup at the store's
+    /// root finds nothing and also reads the index every time. The pinned
+    /// case below does.
     #[test]
     fn a_reserved_name_virtual_shard_that_can_change_reads_its_index_on_every_read() {
         let tmp = unique_temp_dir("partial-shards-virtual-reserved");
@@ -2408,6 +2411,43 @@ mod reads {
             assert_eq!(values.expect("read"), now[start..start + 4], "row {row}");
             assert!(requests.contains(&index), "row {row}: {requests:?}");
         }
+    }
+
+    /// A virtual shard pinned by its `ETag` of an array whose name starts
+    /// with `__` is found pinned only by a lookup in the snapshot below the
+    /// node (at the store's root the lookup finds nothing, and the index is
+    /// read on every read): its index is read once and kept, and once the
+    /// object is rewritten a read fails with icechunk's error.
+    #[test]
+    fn a_reserved_name_pinned_virtual_shard_keeps_its_index() {
+        let tmp = unique_temp_dir("partial-shards-virtual-reserved-pinned");
+        let runtime = crate::runtime::handle();
+        let (repo, file) = runtime.block_on(virtual_repo_at(&tmp, Pin::ETag, "/c/__v"));
+        let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/c/__v"));
+        assert!(array.path().is_root(), "opened through `locate`");
+        let kept = handle_at(&array, "/c/__v", contents);
+        let index = Request {
+            key: "c/__v/c/0/0".to_owned(),
+            ..virtual_index()
+        };
+        let (values, requests) = read_row(&store, &array, &kept, 5);
+        assert_eq!(values.expect("read"), vec![55; 4]);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests.contains(&index), "{requests:?}");
+        for (row, value) in BEFORE {
+            let (values, requests) = read_row(&store, &array, &kept, row);
+            assert_eq!(values.expect("read"), vec![value; 4]);
+            assert_eq!(requests.len(), 1, "the index is kept: {requests:?}");
+            assert!(!requests.contains(&index), "{requests:?}");
+        }
+
+        rewrite_shard(&file);
+        let (values, _) = read_row(&store, &array, &kept, 5);
+        let message = values.expect_err("a read of a changed object").to_string();
+        assert!(
+            message.contains("the checksum of the object owning the virtual chunk has changed"),
+            "{message}"
+        );
     }
 
     /// A virtual shard pinned by `ETag`, or by a modification time past the

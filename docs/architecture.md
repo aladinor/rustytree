@@ -144,10 +144,14 @@ holds the two pieces the walk uses instead:
   metadata costs the three metadata reads (`zarr.json`, `.zarray`, `.zgroup`)
   each time its parent is listed (twice in a default tree open without
   consolidated metadata), and is skipped. One holding Zarr v2 metadata or a
-  `zarr.json` that does not parse fails the open, as under an ordinary name
-  (`test_zarr_v2_metadata_under_a_reserved_name_is_refused_as_under_any`);
-  `engine="zarr"` ignores Zarr v2 metadata in a v3 tree. These names are
-  deliberately not special-cased.
+  bad `zarr.json` fails as under an ordinary name
+  (`test_zarr_v2_metadata_under_a_reserved_name_is_refused_as_under_any`):
+  a `.zgroup` fails a tree open (the Zarr v2 `NotImplementedError`) but not
+  `open_dataset` of its parent, where `open_single` skips child groups; a
+  `.zarray` fails both; so does a `zarr.json` that does not parse or holds
+  Zarr v2 metadata (`RuntimeError`). `engine="zarr"` ignores the `.zgroup`
+  and `.zarray` in a v3 tree. These names are deliberately not
+  special-cased.
 
 `s3://bucket/prefix` stores (issue #135): `AmazonS3Builder` takes only the
 bucket from an `s3://` URL, so `build_vanilla_s3` gives it `s3://bucket` and

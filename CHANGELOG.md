@@ -526,10 +526,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   tree open without consolidated metadata does twice (six reads) and
   `open_dataset(group=...)` of the parent once; there are none when the
   parent's consolidated metadata is used. One that holds Zarr v2 metadata
-  (`.zgroup`, `.zarray`) or a `zarr.json` that does not parse now fails the
-  open as it does under an ordinary name (the Zarr v2 `NotImplementedError`,
-  or a `RuntimeError` naming the key); `engine="zarr"` ignores the Zarr v2
-  metadata and also fails on the bad `zarr.json`.
+  or a bad `zarr.json` now fails as it does under an ordinary name: with a
+  `.zgroup`, a tree open raises the Zarr v2 `NotImplementedError` naming it,
+  while `open_dataset` of its parent still opens (a child group is not
+  read there); with a `.zarray`, both raise it; with a `zarr.json` that
+  does not parse or holds Zarr v2 metadata, both raise a `RuntimeError`.
+  `engine="zarr"` ignores the `.zgroup` and `.zarray`, and also fails on
+  the bad `zarr.json`.
 - A dataset opened on icechunk no longer keeps the shard index of a virtual
   shard that can change without icechunk noticing ([#168], #166). Such a
   shard is part of an object outside the repository, which another writer
