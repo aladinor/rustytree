@@ -503,7 +503,8 @@ the pull request (#149) reports the measurements.
 
 ## Lazy indexes
 
-`lazy_indexes=True` (on `open_datatree` and `open_dataset`) changes two
+`lazy_indexes=True` (on `open_datatree`, `open_groups_as_dict` and
+`open_dataset`) changes two
 steps of the open path above. The Rust call gets `eager_coords=False`, so
 step 3 skips the numeric 1-D self-named coordinates and they stay lazy
 behind their handles. Step 7 then builds each Dataset with its indexes in

@@ -28,8 +28,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `tools/review/models.json` sets the models. `docs/contributing.md` says
   how to run it. No code or test changes.
 - `xr.open_groups(engine="rustytree")`: the backend implements
-  `open_groups_as_dict`, which `xr.open_groups` calls; it raised
-  `NotImplementedError`, or `TypeError` with any keyword ([#172], #143). It
+  `open_groups_as_dict`, which `xr.open_groups` calls ([#172], #143). xarray's
+  stub ran instead: `NotImplementedError`, also with `drop_variables=` or
+  `chunks=`, and `TypeError` with `group=`, a decoder keyword or another
+  backend keyword. It
   returns one Dataset per group, each decoded on its own as `open_datatree`
   decodes it (decode plans and `lazy_indexes` included), with nothing
   inherited, aligned or merged, so a store whose groups do not align into a

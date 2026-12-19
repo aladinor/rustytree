@@ -148,11 +148,17 @@ An xarray limitation, with every engine (`engine="zarr"` included):
 the same dask name, so computing them together (`dask.compute(a, b)`, or one
 graph holding both) returns the first one's values for both. Open without
 `chunks` and chunk each Dataset afterwards, which names each group's arrays
-apart, or use `xr.open_datatree(chunks=...)`:
+apart, or use `xr.open_datatree(chunks=...)`. `ds.chunk()` with no
+argument puts each variable in one dask block; to follow the stored chunks
+as `open_groups(chunks={})` does, pass them from each variable's
+`encoding["preferred_chunks"]` (or the chunk sizes you want):
 
 ```python
-groups = {path: ds.chunk() for path, ds in
-          xr.open_groups(session.store, engine="rustytree").items()}
+groups = {
+    path: ds.chunk({dim: size for var in ds.variables.values()
+                    for dim, size in var.encoding.get("preferred_chunks", {}).items()})
+    for path, ds in xr.open_groups(session.store, engine="rustytree").items()
+}
 ```
 
 ## Lazy reads
@@ -496,11 +502,13 @@ reference date `datetime64` cannot hold), deciding the dtype itself needs
 cftime, so the lazy open fails at open with the default open's exception.
 
 The keyword works on
-`xr.open_datatree` (including a literal `group=` subtree open) and on
-`xr.open_dataset`. The default (`lazy_indexes=False`) is unchanged.
+`xr.open_datatree` (including a literal `group=` subtree open), on
+`xr.open_groups` and on `xr.open_dataset`. The default
+(`lazy_indexes=False`) is unchanged.
 
 **Pass `create_default_indexes=False` with it.** `create_default_indexes`
-is an xarray keyword of `xr.open_datatree` and `xr.open_dataset` (default
+is an xarray keyword of `xr.open_datatree`, `xr.open_groups` and
+`xr.open_dataset` (default
 `True`). After the backend returns, xarray goes over every group and gives
 each 1-D dimension coordinate that has no index yet a default
 `PandasIndex`. With `lazy_indexes=True` none is left without one: the
