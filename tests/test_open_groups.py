@@ -10,8 +10,6 @@ order is not fixed, so keys are compared sorted.
 
 from __future__ import annotations
 
-import threading
-from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -20,15 +18,16 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from conftest import DecodeCalls, same_value
 
-from rustytree import backend
 from rustytree import LazyIndex, to_pandas_indexes
 
 
 def _aligned_groups() -> dict[str, xr.Dataset]:
     """Groups that form a DataTree: CF times, a scaled integer with a fill
-    value, coordinates on several levels, and two groups (`/c`, `/d`) of one
-    layout, whose second decode is replayed from a plan (`_decode_plan`)."""
+    value, coordinates on several levels, a sibling `/ab` whose name starts
+    with `a`, and two groups (`/c`, `/d`) of one layout, whose second decode
+    is replayed from a plan (`_decode_plan`)."""
     return {
         "/": xr.Dataset(
             {"r": ("x", np.arange(3.0))}, coords={"x": [10, 20, 30]}, attrs={"level": "root"}
@@ -43,6 +42,7 @@ def _aligned_groups() -> dict[str, xr.Dataset]:
             attrs={"level": "a"},
         ),
         "/a/b": xr.Dataset({"vb": (("x", "y"), np.ones((3, 2)))}, attrs={"level": "a/b"}),
+        "/ab": xr.Dataset({"vab": ("x", np.arange(3.0) + 5)}, attrs={"level": "ab"}),
         "/c": xr.Dataset({"vc": ("z", np.arange(5.0))}, coords={"z": np.arange(5)}),
         "/d": xr.Dataset({"vc": ("z", np.arange(5.0) + 1)}, coords={"z": np.arange(5) * 2}),
     }
@@ -67,19 +67,31 @@ def _icechunk_repo(path: Path, groups: dict[str, xr.Dataset]) -> icechunk.Reposi
     return repo
 
 
+#: The groups `_sources` leaves uncommitted in a writable icechunk session.
+_UNCOMMITTED = ("/ab", "/d")
+
+
 def _sources(tmp_path: Path, kind: str, groups: dict[str, xr.Dataset]) -> tuple[Any, Any]:
     """The store holding ``groups``, as ``(rustytree source, zarr source)``:
-    a path for a plain store, a read-only Session and its store for an
-    icechunk repository."""
+    a path for a plain store; a read-only Session and its store for an
+    icechunk repository; for ``"writable"``, a writable Session and its store
+    in which the `_UNCOMMITTED` groups are written but not committed (the
+    walk of such a session also returns them for a ``group=`` they are not
+    under)."""
     if kind == "plain":
         path = tmp_path / "store.zarr"
         _write(str(path), groups)
         return str(path), str(path)
-    session = _icechunk_repo(tmp_path / "repo", groups).readonly_session("main")
+    if kind == "icechunk":
+        session = _icechunk_repo(tmp_path / "repo", groups).readonly_session("main")
+        return session, session.store
+    committed = {path: ds for path, ds in groups.items() if path not in _UNCOMMITTED}
+    session = _icechunk_repo(tmp_path / "repo", committed).writable_session("main")
+    _write(session.store, {path: groups[path] for path in _UNCOMMITTED if path in groups})
     return session, session.store
 
 
-@pytest.fixture(scope="module", params=["plain", "icechunk"])
+@pytest.fixture(scope="module", params=["plain", "icechunk", "writable"])
 def aligned(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 ) -> tuple[Any, Any]:
@@ -96,15 +108,6 @@ def _zarr(source: Any, **kwargs: Any) -> dict[str, xr.Dataset]:
     return xr.open_groups(source, engine="zarr", consolidated=False, **kwargs)
 
 
-def _same_value(a: Any, b: Any) -> bool:
-    """Equal values of equal types; NaN equals NaN (as in `test_encoding.py`)."""
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, (float, np.floating)) and np.isnan(a):
-        return bool(np.isnan(b))
-    return bool(a == b)
-
-
 def _assert_same_groups(actual: dict[str, xr.Dataset], expected: dict[str, xr.Dataset]) -> None:
     """The same keys and, per key, an identical Dataset with the same dtypes
     and encodings (``assert_identical`` compares neither)."""
@@ -116,7 +119,7 @@ def _assert_same_groups(actual: dict[str, xr.Dataset], expected: dict[str, xr.Da
             assert ours[name].dtype == var.dtype, (key, name)
             encoding = ours[name].encoding
             assert sorted(encoding) == sorted(var.encoding), (key, name)
-            assert all(_same_value(encoding[k], v) for k, v in var.encoding.items()), (
+            assert all(same_value(encoding[k], v) for k, v in var.encoding.items()), (
                 key,
                 name,
                 encoding,
@@ -169,10 +172,23 @@ def test_open_groups_dotdot_group_raises_value_error(aligned: tuple[Any, Any], g
 def test_open_groups_relative_keys(aligned: tuple[Any, Any]) -> None:
     """The keys themselves, so that a change on both sides is noticed."""
     rusty_source, _ = aligned
-    assert sorted(_rusty(rusty_source)) == ["/", "/a", "/a/b", "/c", "/d"]
-    assert sorted(_rusty(rusty_source, group="/")) == [".", "a", "a/b", "c", "d"]
+    assert sorted(_rusty(rusty_source)) == ["/", "/a", "/a/b", "/ab", "/c", "/d"]
+    assert sorted(_rusty(rusty_source, group="/")) == [".", "a", "a/b", "ab", "c", "d"]
     assert sorted(_rusty(rusty_source, group="/a")) == [".", "b"]
+    assert sorted(_rusty(rusty_source, group="ab")) == ["."]
     assert sorted(_rusty(rusty_source, group="a/b")) == ["."]
+
+
+@pytest.mark.parametrize("group", ["a", "/a/b", "c"])
+def test_open_groups_leaves_out_uncommitted_groups_outside_the_group(
+    tmp_path: Path, group: str
+) -> None:
+    """A writable icechunk session whose uncommitted groups (`/ab`, `/d`) lie
+    outside ``group``: the walk returns them, `open_groups` keeps only the
+    group and its descendants, as `engine="zarr"` does on the session's
+    store (they raised `ValueError` from `relative_to` before)."""
+    rusty_source, zarr_source = _sources(tmp_path, "writable", _aligned_groups())
+    _assert_same_groups(_rusty(rusty_source, group=group), _zarr(zarr_source, group=group))
 
 
 def test_open_groups_is_the_unassembled_tree(aligned: tuple[Any, Any]) -> None:
@@ -184,7 +200,7 @@ def test_open_groups_is_the_unassembled_tree(aligned: tuple[Any, Any]) -> None:
     _assert_same_groups(_rusty(rusty_source), expected)
 
 
-@pytest.mark.parametrize("kind", ["plain", "icechunk"])
+@pytest.mark.parametrize("kind", ["plain", "icechunk", "writable"])
 def test_open_groups_opens_groups_that_do_not_align(tmp_path: Path, kind: str) -> None:
     """A group whose `x` does not align with the root's: `open_datatree`
     raises for both engines, `open_groups` opens it as `engine="zarr"`
@@ -281,26 +297,9 @@ def test_open_groups_rejects_v2_implying_kwargs(
         _rusty(rusty_source, **kwargs)
 
 
-@pytest.fixture
-def decode_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int]]:
-    """Counts the calls of xarray's `decode_cf_variables` from rustytree's
-    decode: one per group layout when the others are replayed from a plan."""
-    calls = [0]
-    lock = threading.Lock()
-    original: Callable[..., Any] = backend.decode_cf_variables
-
-    def counting(*args: Any, **kwargs: Any) -> Any:
-        with lock:
-            calls[0] += 1
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(backend, "decode_cf_variables", counting)
-    yield calls
-
-
 @pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
 def test_open_groups_of_one_layout_decode_once(
-    tmp_path: Path, decode_calls: list[int], lazy_indexes: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lazy_indexes: bool
 ) -> None:
     """Many groups of one layout (CF times, a scaled integer with a fill
     value): xarray decodes the root and the first of them, every other one
@@ -326,6 +325,7 @@ def test_open_groups_of_one_layout_decode_once(
         sweep["time"].encoding = {"units": "seconds since 2024-05-01", "dtype": "int64"}
     path = tmp_path / "sweeps.zarr"
     _write(str(path), groups)
+    decode_calls = DecodeCalls(monkeypatch)
     rusty = _rusty(str(path), lazy_indexes=lazy_indexes)
-    assert decode_calls[0] == 2
+    assert decode_calls.count == 2
     _assert_same_groups({key: to_pandas_indexes(ds) for key, ds in rusty.items()}, _zarr(str(path)))

@@ -570,6 +570,20 @@ def _is_python_credentials_fetcher_error(exc: ValueError) -> bool:
     )
 
 
+def _rust_source_and_options(
+    filename_or_obj: Any, storage_options: dict[str, Any] | None
+) -> tuple[Any, dict[str, Any] | None]:
+    """The source the Rust walk takes (`_to_rust_source`) and the
+    ``storage_options`` it is given with it.
+
+    ``storage_options`` is meaningful only for vanilla S3 URLs; for an
+    icechunk source (bytes) the user already encoded credentials into the
+    session before serialising, so it is dropped rather than pretending to
+    honour it."""
+    source = _to_rust_source(filename_or_obj)
+    return source, None if isinstance(source, bytes) else storage_options
+
+
 def _rust_open_or_explain(rust_open: Any, source: Any, **kwargs: Any) -> Any:
     """Call the Rust `open_datatree`, translating the credentials-fetcher
     deserialize failure into an actionable error.
@@ -608,18 +622,22 @@ def _filter_by_glob(tree: dict[str, Any], pattern: str) -> dict[str, Any]:
     return {path: node for path, node in tree.items() if path in keep}
 
 
+def _in_subtree(path: str, root: str) -> bool:
+    """Whether the absolute ``path`` is ``root`` or under it. The walk of a
+    writable icechunk session also returns the session's uncommitted groups
+    outside ``root``."""
+    root = root.rstrip("/")
+    return path == root or path.startswith(root + "/")
+
+
 def _reroot(groups: dict[str, Dataset], root: str) -> dict[str, Dataset]:
     """Strip `root` from every absolute path, anchoring the result at "/"
-    to match `xr.open_datatree(group=...)`'s subtree contract."""
+    to match `xr.open_datatree(group=...)`'s subtree contract; a path outside
+    `root` is dropped."""
     root = root.rstrip("/")
-    prefix = root + "/"
-    out: dict[str, Dataset] = {}
-    for path, ds in groups.items():
-        if path == root:
-            out[ROOT] = ds
-        elif path.startswith(prefix):
-            out[ROOT + path[len(prefix) :]] = ds
-    return out
+    return {
+        ROOT + path[len(root) + 1 :]: ds for path, ds in groups.items() if _in_subtree(path, root)
+    }
 
 
 def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
@@ -998,7 +1016,8 @@ def _walk_groups(
     """The part of a tree open (``open_datatree``, ``open_groups_as_dict``)
     before any group is decoded: the keyword checks, the Rust walk of
     ``group``'s subtree, the ``group_filter`` glob, and the ``KeyError`` of a
-    missing ``group``, which names ``opener``."""
+    missing ``group`` (on a plain store the Rust walk raises it with its own
+    message; otherwise it is raised here and names ``opener``)."""
     _check_zarr_v3_only(zarr_format, consolidated)
     _validate_group_filter(group, group_filter)
     _warn_use_cftime_keyword(decode_times, use_cftime)
@@ -1007,18 +1026,10 @@ def _walk_groups(
     # class object) doesn't pay the cdylib load cost.
     from rustytree._rustytree import open_datatree as _rust_open
 
-    # `_to_rust_source` returns `bytes` for icechunk Session/Store
-    # inputs (cross-extension serialise round-trip) and `str` for
-    # path/URL inputs. The Rust side dispatches on type.
-    source = _to_rust_source(filename_or_obj)
-    # `storage_options` is meaningful only for vanilla S3 URLs; for
-    # icechunk-via-bytes the user already encoded credentials into
-    # the session before serialising. Drop it on the bytes path so
-    # we don't pretend to honour something we can't.
-    if isinstance(source, bytes):
-        storage_options_arg = None
-    else:
-        storage_options_arg = storage_options
+    # `bytes` for icechunk Session/Store inputs (cross-extension serialise
+    # round-trip) and `str` for path/URL inputs. The Rust side dispatches
+    # on type.
+    source, storage_options_arg = _rust_source_and_options(filename_or_obj, storage_options)
 
     # `group_filter` (xarray PR #11302 semantics): a glob pattern
     # matched against every group path, distinct from `group`'s
@@ -1274,8 +1285,16 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             consolidated=consolidated,
             lazy_indexes=lazy_indexes,
         )
+        tree = walk.tree
+        if group:
+            # Only the group and its descendants: the walk of a writable
+            # icechunk session also returns its uncommitted groups outside
+            # `group` (`open_datatree` drops them in `_reroot`). Filtered
+            # before the decode, so those are not decoded either. A truthy
+            # `group` is never None once normalised (`walk.group`).
+            tree = {path: node for path, node in tree.items() if _in_subtree(path, walk.group)}
         groups = _group_datasets(
-            walk.tree,
+            tree,
             mask_and_scale=mask_and_scale,
             decode_times=decode_times,
             concat_characters=concat_characters,
@@ -1286,8 +1305,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             lazy_indexes=lazy_indexes,
         )
         # `group` as passed, as in xarray's zarr backend: `""` gives absolute
-        # keys, `"/"` relative ones. `walk.group` is never None here. The
-        # keys are xarray's `"."` and `"b"`, not `_reroot`'s `"/"` and `"/b"`.
+        # keys, `"/"` relative ones. The keys are xarray's `"."` and `"b"`, not `_reroot`'s `"/"` and `"/b"`.
         if not group:
             return groups
         parent = PurePosixPath(walk.group)
@@ -1386,8 +1404,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             )
         group = _normalize_literal_group(group, datatree=False)
 
-        source = _to_rust_source(filename_or_obj)
-        storage_options_arg = None if isinstance(source, bytes) else storage_options
+        source, storage_options_arg = _rust_source_and_options(filename_or_obj, storage_options)
 
         tree = _rust_open_or_explain(
             _rust_open,
