@@ -439,7 +439,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   CI builds with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
   `CARGO_INCREMENTAL=0`, for a smaller target directory and caches.
 - "Dask and `chunks`" in `docs/usage.md` now says how to estimate what a
-  `chunks={}` open costs ([#PLACEHOLDER], #136): about 48 bytes and 0.15 to
+  `chunks={}` open costs ([#169], #136): about 48 bytes and 0.15 to
   0.2 µs per dask chunk along each dimension of each variable, the same with
   `engine="zarr"`, checked against the KLOT measurement of #136, and about
   1 kB per task when a computation materialises the graph. It adds that
@@ -1936,3 +1936,4 @@ below.
 [#158]: https://github.com/aladinor/rustytree/pull/158
 [#161]: https://github.com/aladinor/rustytree/pull/161
 [#165]: https://github.com/aladinor/rustytree/pull/165
+[#169]: https://github.com/aladinor/rustytree/pull/169
