@@ -11,22 +11,48 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-19
+
+A minor release. These changes can affect existing code; each is described
+in full in its entry below:
+
+- rustytree links Icechunk 2.5 ([#155]): an `icechunk` session passed to
+  rustytree must come from the Python package `icechunk>=2.5.0,<2.6`, so
+  the Python and Rust icechunk share a minor; a session from 2.4 is not
+  supported. rustytree also requires `xarray>=2026.12.0` ([#151]).
+- `group=` is normalised as `engine="zarr"` normalises it ([#170]):
+  `open_dataset(group="a/./b")` (any `.` segment) now raises `ValueError`,
+  and a backslash in `group=` is a separator (`"a\\b"` opens `/a/b`).
+- Groups and arrays whose names start with `__` now appear in the tree
+  ([#175]); a `__` directory holding Zarr v2 metadata or an invalid
+  `zarr.json` now fails the open, as one with an ordinary name does.
+- The main runtime keeps at most 64 blocking threads, for the whole process
+  ([#174]): local file operations beyond that wait for a free thread.
+- With `lazy_indexes=True`, an ancestor's dimension coordinate shadowed by
+  a descendant's variable of the same name is read at open by default
+  ([#171]).
+- A partial read of a sharded array reads only the inner chunks it touches
+  ([#161]). Shard indexes are kept across reads only on icechunk, and of a
+  virtual shard only when its reference pins the object's ETag or a
+  modification time more than an hour old ([#168]); on a plain store every
+  read reads the index again.
+- Default CF time decoding goes through xarray's
+  `CFDatetimeCoder(infer_dtype="metadata")` ([#150]): a coder passed as
+  `decode_times` is used as given, some dates that need cftime now raise
+  `ValueError`, and xarray's time warnings are issued a different number of
+  times.
+- For a sharded array `encoding["chunks"]` is the inner chunk shape, and
+  `to_zarr(..., zarr_format=2)` of a dataset opened with rustytree raises
+  `ValueError`, as after an `engine="zarr"` open ([#134]).
+- In a process forked after an open, a read of more than one chunk now
+  always hangs, also on a local store ([#140]); fork after an open remains
+  unsupported.
+- A warning xarray issues from the CF decode of a group is issued for the
+  first group of each planned group layout of an open, not for every group
+  ([#149]).
+
 ### Added
 
-- `REVIEW.md` and `tools/review/pr-review.workflow.js`: the guide and the
-  Claude Code Workflow script for a multi-agent review of a PR ([#165]).
-  The guide states, per area, what a failure looks like in rustytree (read
-  correctness against `engine="zarr"`, requests and memory, the backend
-  contract, wire formats, `unsafe` and FFI, security, dependencies, tests,
-  docs), the evidence rules, what is always flagged (a missing or wrong
-  `CHANGELOG.md` entry among them; Dependabot bumps within existing pins
-  are exempt), which paths a person must approve, and how review rounds,
-  fix commits and follow-up issues work. The script tiers a PR by its
-  changed paths and the changed Rust files that contain `unsafe`, runs one
-  finder per area plus a security pass and two skill audits, and keeps a
-  finding only when 2 of 3 verifiers judge it real.
-  `tools/review/models.json` sets the models. `docs/contributing.md` says
-  how to run it. No code or test changes.
 - `xr.open_groups(engine="rustytree")`: the backend implements
   `open_groups_as_dict`, which `xr.open_groups` calls ([#172], #143). xarray's
   stub ran instead: `NotImplementedError`, also with `drop_variables=` or
@@ -47,9 +73,30 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `docs/usage.md` with an xarray limitation of every engine:
   `xr.open_groups(chunks=...)` gives same-named variables of different
   groups one dask name.
+- `REVIEW.md` and `tools/review/pr-review.workflow.js`: the guide and the
+  Claude Code Workflow script for a multi-agent review of a PR ([#165]).
+  The guide states, per area, what a failure looks like in rustytree (read
+  correctness against `engine="zarr"`, requests and memory, the backend
+  contract, wire formats, `unsafe` and FFI, security, dependencies, tests,
+  docs), the evidence rules, what is always flagged (a missing or wrong
+  `CHANGELOG.md` entry among them; Dependabot bumps within existing pins
+  are exempt), which paths a person must approve, and how review rounds,
+  fix commits and follow-up issues work. The script tiers a PR by its
+  changed paths and the changed Rust files that contain `unsafe`, runs one
+  finder per area plus a security pass and two skill audits, and keeps a
+  finding only when 2 of 3 verifiers judge it real.
+  `tools/review/models.json` sets the models. `docs/contributing.md` says
+  how to run it. No code or test changes.
 
 ### Changed
 
+- rustytree now requires `xarray>=2026.12.0` ([#151]); the floor was
+  `2026.9.0`. Nothing else changes in this entry: it prepares the use of
+  `CFDatetimeCoder(infer_dtype=...)`, which xarray added in 2026.12.0
+  (xarray PR #11304). From that release `engine="zarr"` also reports a
+  sharded array's `preferred_chunks` as the shard shape, as rustytree does,
+  so the encoding comparison with `engine="zarr"` no longer leaves that key
+  out.
 - Bump the pinned `icechunk` from 2.4.1 to 2.5.0 and `zarrs_icechunk` from
   0.7 to 0.8 (which requires `icechunk ~2.5.0`; 0.7 requires `~2.4.0`)
   ([#155]). An `icechunk` session passed to rustytree must now come from the
@@ -82,44 +129,6 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   network-gated anonymous-S3 smoke (`RUSTYTREE_S3_SMOKE=1`). Session bytes
   written by icechunk-python 2.4.1 for a local repo still open under
   icechunk 2.5.0, but that is not supported: keep both sides on 2.5.
-- A read of part of a sharded array now reads the shard index and only the
-  inner chunks it touches, as zarr-python 3.4 does ([#161], #160). It used to
-  read every shard the selection touched whole: one 0.26 MB slot of a
-  16.8 MB shard read 16.8 MB (78 ms on a local store, against 2.0 ms now),
-  and one slot of a 288-slot shard of an icechunk store on S3 took 27 s and
-  494 MB over a home connection, against 0.4 to 0.9 s and 0.6 MB now
-  (zarr-python: 0.4 s, 1.2 MB). A shard whose inner chunks the selection all
-  touches is still read whole with one request. Of any other shard the read
-  fetches the index, then the byte ranges of the inner chunks holding a
-  selected position (stepped selections included), nearby ranges joined
-  into one request with zarr-python's limits (gaps up to 1 MiB, requests up
-  to 16 MiB, 10 at once per shard); the requests are the ones zarr-python
-  sends, key and range alike, on the new tests. Within one read each
-  shard's index is read once. On icechunk, whose session reads one
-  snapshot, a dataset also keeps the indexes it has read (up to 1 MiB per
-  array), so reading a time series one slot at a time reads each index once
-  (zarr-python reads it for every read; another slot of the same S3 shard
-  then takes 0.13 to 0.2 s). Of a virtual shard (part of an object outside
-  the repository, which can be rewritten), the index is kept only if the
-  reference pins the object's ETag, or a modification time more than an
-  hour past, so that icechunk refuses the read of a rewritten object with
-  an error; any other virtual shard's index is read on every read, as on a
-  plain store ([#168]). On a plain local or `s3://` store, which can be rewritten while the dataset is
-  open, every read reads the indexes again, as zarr-python does, so a
-  rewritten shard reads as it is now: one more small request per read. On
-  those stores a read of one byte range is now one ranged `GET` (it was a
-  `HEAD` and a `GET`). Unwritten inner chunks and shards still read as the
-  fill value; values are unchanged, and compared byte for byte with `engine="zarr"` on local Zarr v3 stores
-  and icechunk.
-  Arrays that are not sharded, and a sharded array whose codecs add
-  anything to `sharding_indexed`, read as before.
-- rustytree now requires `xarray>=2026.12.0` ([#151]); the floor was
-  `2026.9.0`. Nothing else changes in this entry: it prepares the use of
-  `CFDatetimeCoder(infer_dtype=...)`, which xarray added in 2026.12.0
-  (xarray PR #11304). From that release `engine="zarr"` also reports a
-  sharded array's `preferred_chunks` as the shard shape, as rustytree does,
-  so the encoding comparison with `engine="zarr"` no longer leaves that key
-  out.
 - For a sharded array, `encoding["chunks"]` is now the inner chunk shape,
   as `engine="zarr"` reports it, instead of the shard shape ([#134], #128).
   The shard shape is in the new `encoding["shards"]`.
@@ -137,106 +146,6 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `tree.map_over_datasets(lambda ds: ds.drop_encoding())`. Appends and
   region writes onto existing stores, and `to_netcdf`, are unchanged; see
   `docs/usage.md`, *Encoding*.
-- A read that touches several chunks now fetches and decodes them in parallel
-  ([#140], part of #97). `read_subset` runs its read with `block_on` on the
-  calling Python thread, and every chunk of a multi-chunk read was decoded
-  there, one after another, while no other fetch was polled, so one read used
-  one core whatever `max_concurrency` was. Now each chunk is fetched in its
-  own task on rustytree's runtime and decoded on a second, decode-only runtime
-  with one thread per logical CPU (`available_parallelism()`, which follows
-  cgroup CPU quotas) and never more than 16, at most 32 chunks of one read in
-  flight at once (fewer for a sharded array, which zarrs also decodes in
-  parallel within a chunk) and at most that many decodes at once. On a read
-  that cuts chunks or steps through them, only the selected elements leave the
-  decode thread. What a read holds besides its output is the encoded bytes of
-  the chunks in flight and one chunk being decoded per decoder: more than the
-  one chunk at a time of before for small selections of large chunks (a 0.9 MB
-  cut from 200 chunks of 480 KB grew peak RSS by 11 to 17 MB on a 12-CPU
-  laptop, about 1 MB per decoder, so about 19 MB at the cap of 16,
-  extrapolated, not measured on a larger host), less for large reads of whole
-  chunks, which no longer hold a second, converted copy of the result. The cap
-  bounds this on any host; it costs nothing on the 12-CPU laptop, and its cost
-  above 16 CPUs was not measured.
-  Whole chunks of a fixed-size dtype are decoded straight into their part of
-  the output through zarrs's `ArrayBytesFixedDisjointView`, and NumPy gets
-  those bytes as a view, without the copy zarrs's own read makes (`bool` keeps
-  the copy, which checks each byte). A read of one chunk, and a whole-chunk
-  read of a variable-length `string` array, still run on the calling thread.
-  Values, dtypes and shapes are unchanged: the new tests compare every numeric
-  dtype, big-endian and uncompressed chunks, unwritten and ragged edge chunks,
-  sharding, 0-D arrays and both string dtypes, read whole, by chunk, cut and
-  stepped, byte for byte with `engine="zarr"`, on a local Zarr v3 store and a
-  local Icechunk repository. The first chunk that fails fails the read with
-  its error; the other chunk tasks are aborted and awaited first, and a panic
-  in one reaches Python as a `PanicException`, as before. One behaviour
-  change: in a process forked after an open, a read of more than one chunk now
-  always hangs, also on a local store, where such reads used to work, because
-  its chunks run on runtime threads that a forked child does not have; fork
-  after an open remains unsupported (`spawn` and `forkserver` work).
-  `max_concurrency` still bounds the open (its metadata requests and how many
-  eager coordinate pre-fetches run at once), not lazy reads; the read limit is
-  a fixed constant with no setting. `unsafe_cell_slice` (already in
-  `Cargo.lock` through zarrs, same version) becomes a direct dependency; no
-  package is added to the lock. Measured on a 6-core, 12-thread laptop against
-  `main` (medians of 3 runs, one process each), one call reading 64 chunks of
-  (1, 720, 1832) `float32` + zstd from a local store: whole chunks 477 to 2
-  837 MB/s on Zarr v3 and 489 to 2 212 MB/s on Icechunk (zarr-python: 717 and
-  1 062); a selection cutting every chunk 559 to 1 137 and 540 to 1 035 MB/s;
-  every second element of the last axis 325 to 733 and 294 to 654 MB/s; a
-  one-chunk read unchanged. A default open of a local store of 61 groups with
-  multi-chunk coordinates, which pre-fetches them through the same read, takes
-  0.349 s instead of 0.387 s (Icechunk: 0.392 s instead of 0.449 s). Read
-  anonymously from `s3://nexrad-arco/KLOT` over the same laptop's network, a
-  64-chunk read was network-bound and about the same: 135 MB/s before, 140
-  after, zarr-python 141 (an earlier build of this change; medians of 3, wide
-  spread).
-- An Icechunk open no longer starts a thread per group ([#145], #137). The
-  walk built each group's arrays from the snapshot (CPU work, no I/O) as one
-  `spawn_blocking` job per group, all at once, and tokio's blocking pool
-  started a thread for nearly every group: 236 threads in the process right
-  after an open of a 185-group remote tree on a 12-CPU laptop, gone 10 s
-  later. The builds now run on the decode runtime of [#140], at most one per
-  logical CPU (and 16) at once; an open starts that runtime if no read has
-  (its threads are kept, as the main runtime's are). On a local 200-group
-  repository opened by path (1200 arrays, medians of 8 fresh processes) the
-  peak during the first open went from 261 to 82 threads, the walk from 12 to
-  9 ms, and the open took the same time (0.378 s before, 0.373 s after).
-  The threads of rayon's global pool, which zarrs starts from whichever
-  thread first needs it, are now named `rustytree-decode` instead of
-  `rustytree-tokio`. On local disk, file reads still run on the blocking pool
-  (`object_store`'s `LocalFileSystem`): the eager pre-fetch starts some, and
-  the walk of a plain Zarr store started hundreds on a large tree until
-  [#174] capped the pool; a remote store's reads do not use the pool.
-  `max_concurrency` is unchanged.
-- The main runtime keeps at most 64 blocking threads (`BLOCKING_THREADS` in
-  `src/runtime.rs`; tokio's default is 512), so an open or a read of a local
-  store no longer starts a thread per file read ([#174], #146).
-  `object_store`'s `LocalFileSystem` runs every file operation on that pool,
-  and the walk of a plain Zarr store reads the `zarr.json` of every group
-  and array at once: the first open of a local 200-group plain store peaked
-  at 253 threads in the process (226 to 360 over 16 runs), and 150 groups
-  added 130 to 499 threads, also on one CPU. It now peaks at 112, whatever
-  the number of groups. The cap is a fixed constant with no setting, above
-  what one read keeps in flight: 32 chunk fetches of an unsharded array
-  (checked at compile time), and at most 40 ranged requests of a read of a
-  sharded array by inner chunk (4 shards of 10, from zarrs's split of the
-  32 between shards and inner chunks; checked by a unit test).
-  Behaviour change: local file operations beyond the cap wait in tokio's
-  queue for a free thread, a queue they share with icechunk's own blocking
-  jobs and hyper's DNS lookups; this holds for every open and read of the
-  process (process-global). Measured on a 12-CPU laptop with release builds
-  (medians of 8 fresh processes, alternated with `main`): open and walk
-  times of 61- and 200-group plain and Icechunk stores are unchanged within
-  run-to-run noise (200-group plain store: first open 0.84 to 0.87 s on
-  both), as are caps of 32 and 128; a 64-chunk, 84 MB read of a local Zarr
-  v3, sharded or Icechunk array reads at the same 3.9 to 4.6 GB/s from one
-  thread or eight at once. Peak threads with eight reads at once: Zarr v3
-  132 instead of 300, Icechunk 132 instead of 249, sharded 114.5 instead of
-  107 (one read: Icechunk 124 instead of 237, the others about the same).
-  `max_concurrency`, its default of 32 and what it bounds are
-  unchanged: its docs (`docs/architecture.md`, `docs/usage.md`, comments in
-  `src/walk.rs`) now say it gates group discovery and the eager pre-fetches,
-  not the per-group metadata phase, lazy reads or the chunks of a read.
 - Default time decoding now uses xarray's public
   `xr.coders.CFDatetimeCoder(infer_dtype="metadata")` ([#150]), new in
   xarray 2026.12.0 (xarray PR #11304), the minimum [#151] already raised
@@ -257,7 +166,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   structure fingerprints of the lazy and the default open of
   `s3://nexrad-arco/KLOT` at snapshot `5F7N7BAV89G7F06VK21G` (185 groups,
   2,309 variables, 184 CF time variables, all inferred from metadata) are
-  identical to `main`'s. What a user can see change:
+  identical to those of the code before this change. What a user can see
+  change:
   - A `CFDatetimeCoder` passed as `decode_times` is now used as given. With
     its default `infer_dtype="data"` (for example
     `CFDatetimeCoder(time_unit="s")` or `CFDatetimeCoder(use_cftime=True)`)
@@ -368,8 +278,175 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     a `lazy_indexes=True` open already imported none.
   - The private `rustytree.backend._metadata_only_datetime_dtype`,
     `_TIME_DTYPE_CACHE`, `_TIME_DTYPE_CACHE_SIZE` and `_ArrayOnly` are
-    removed; no rustytree code reads or writes a private attribute of
-    `xarray.coding.times` any more.
+    removed; no rustytree code writes a private attribute of
+    `xarray.coding.times` any more (the decode records of [#149] read one,
+    `_decode_cf_datetime_as`).
+- The main runtime keeps at most 64 blocking threads (`BLOCKING_THREADS` in
+  `src/runtime.rs`; tokio's default is 512), so an open or a read of a local
+  store no longer starts a thread per file read ([#174], #146).
+  `object_store`'s `LocalFileSystem` runs every file operation on that pool,
+  and the walk of a plain Zarr store reads the `zarr.json` of every group
+  and array at once: the first open of a local 200-group plain store peaked
+  at 253 threads in the process (226 to 360 over 16 runs), and 150 groups
+  added 130 to 499 threads, also on one CPU. It now peaks at 112, whatever
+  the number of groups. The cap is a fixed constant with no setting, above
+  what one read keeps in flight: 32 chunk fetches of an unsharded array
+  (checked at compile time), and at most 40 ranged requests of a read of a
+  sharded array by inner chunk (4 shards of 10, from zarrs's split of the
+  32 between shards and inner chunks; checked by a unit test).
+  Behaviour change: local file operations beyond the cap wait in tokio's
+  queue for a free thread, a queue they share with icechunk's own blocking
+  jobs and hyper's DNS lookups; this holds for every open and read of the
+  process (process-global). Measured on a 12-CPU laptop with release builds
+  (medians of 8 fresh processes, alternated with the code before this
+  change): open and walk
+  times of 61- and 200-group plain and Icechunk stores are unchanged within
+  run-to-run noise (200-group plain store: first open 0.84 to 0.87 s on
+  both), as are caps of 32 and 128; a 64-chunk, 84 MB read of a local Zarr
+  v3, sharded or Icechunk array reads at the same 3.9 to 4.6 GB/s from one
+  thread or eight at once. Peak threads with eight reads at once: Zarr v3
+  132 instead of 300, Icechunk 132 instead of 249, sharded 114.5 instead of
+  107 (one read: Icechunk 124 instead of 237, the others about the same).
+  `max_concurrency`, its default of 32 and what it bounds are
+  unchanged: its docs (`docs/architecture.md`, `docs/usage.md`, comments in
+  `src/walk.rs`) now say it gates group discovery and the eager pre-fetches,
+  not the per-group metadata phase, lazy reads or the chunks of a read.
+- A read of part of a sharded array now reads the shard index and only the
+  inner chunks it touches, as zarr-python 3.4 does ([#161], #160). It used to
+  read every shard the selection touched whole: one 0.26 MB slot of a
+  16.8 MB shard read 16.8 MB (78 ms on a local store, against 2.0 ms now),
+  and one slot of a 288-slot shard of an icechunk store on S3 took 27 s and
+  494 MB over a home connection, against 0.4 to 0.9 s and 0.6 MB now
+  (zarr-python: 0.4 s, 1.2 MB). A shard whose inner chunks the selection all
+  touches is still read whole with one request. Of any other shard the read
+  fetches the index, then the byte ranges of the inner chunks holding a
+  selected position (stepped selections included), nearby ranges joined
+  into one request with zarr-python's limits (gaps up to 1 MiB, requests up
+  to 16 MiB, 10 at once per shard); the requests are the ones zarr-python
+  sends, key and range alike, on the new tests. Within one read each
+  shard's index is read once. On icechunk, whose session reads one
+  snapshot, a dataset also keeps the indexes it has read (up to 1 MiB per
+  array), so reading a time series one slot at a time reads each index once
+  (zarr-python reads it for every read; another slot of the same S3 shard
+  then takes 0.13 to 0.2 s). Of a virtual shard (part of an object outside
+  the repository, which can be rewritten), the index is kept only if the
+  reference pins the object's ETag, or a modification time more than an
+  hour past, so that icechunk refuses the read of a rewritten object with
+  an error; any other virtual shard's index is read on every read, as on a
+  plain store ([#168]). On a plain local or `s3://` store, which can be rewritten while the dataset is
+  open, every read reads the indexes again, as zarr-python does, so a
+  rewritten shard reads as it is now: one more small request per read. On
+  those stores a read of one byte range is now one ranged `GET` (it was a
+  `HEAD` and a `GET`). Unwritten inner chunks and shards still read as the
+  fill value; values are unchanged, and compared byte for byte with `engine="zarr"` on local Zarr v3 stores
+  and icechunk.
+  Arrays that are not sharded, and a sharded array whose codecs add
+  anything to `sharding_indexed`, read as before.
+- Of the shard indexes a dataset opened on icechunk keeps ([#161]), it does
+  not keep the index of a virtual shard that can change without icechunk
+  noticing ([#168], #166). Such a shard is part of an object outside the
+  repository, which another writer can rewrite while the dataset is open;
+  read with the index kept from the first read, the inner chunks that moved
+  would read as another inner chunk's values or as the fill value, with no
+  error (as they did between [#161] and [#168], which no release contains).
+  The index is kept only if the shard's reference pins the
+  object's ETag, or pins a modification time more than an hour before the
+  index read started (by this machine's clock): icechunk refuses to read
+  an object modified after the pinned second, so any later rewrite is then
+  refused with an error. A reference that pins neither, or pins
+  a time within that hour or in the future (which a rewrite stamped at or
+  before it still passes), has its index read on every read, as on a plain
+  store (one more small request per read of that shard), and the dataset
+  reads the shard as it is now, as a fresh `engine="zarr"` open does; a
+  later read, once the pin is an hour old, keeps it. Past the one-second
+  granularity of the pin, the hour must cover the sum of how far the
+  store's clock lags this machine's and how long a write takes to become
+  visible after the store stamps it (S3 stamps an upload when it starts):
+  with clocks within seconds of each other that leaves nearly the hour for
+  an upload, and with a clock 15 minutes off (where S3 starts refusing
+  signed requests) about 45 minutes; an object whose modification time is set back on purpose is outside what a
+  last-modified pin protects, for icechunk as for rustytree. Native and
+  inline shards keep their index, and a handle revived from a
+  pickle decides the same way. The check looks the shard's reference up in
+  the session the dataset reads through, the reference a writable session
+  holds uncommitted included, once per index read; it normally sends no
+  request (only if icechunk evicted that manifest from its cache since the
+  index read; on the S3 store of [#161] the requests of a read of one slot,
+  the next slot of the same shard and a slot of another shard are the same
+  as without the check, one by one). A lookup that fails keeps nothing.
+  Plain stores, arrays that are not sharded, whole shard reads and the
+  pickle state are not affected.
+- A read that touches several chunks now fetches and decodes them in parallel
+  ([#140], part of #97). `read_subset` runs its read with `block_on` on the
+  calling Python thread, and every chunk of a multi-chunk read was decoded
+  there, one after another, while no other fetch was polled, so one read used
+  one core whatever `max_concurrency` was. Now each chunk is fetched in its
+  own task on rustytree's runtime and decoded on a second, decode-only runtime
+  with one thread per logical CPU (`available_parallelism()`, which follows
+  cgroup CPU quotas) and never more than 16, at most 32 chunks of one read in
+  flight at once (fewer for a sharded array, which zarrs also decodes in
+  parallel within a chunk) and at most that many decodes at once. On a read
+  that cuts chunks or steps through them, only the selected elements leave the
+  decode thread. What a read holds besides its output is the encoded bytes of
+  the chunks in flight and one chunk being decoded per decoder: more than the
+  one chunk at a time of before for small selections of large chunks (a 0.9 MB
+  cut from 200 chunks of 480 KB grew peak RSS by 11 to 17 MB on a 12-CPU
+  laptop, about 1 MB per decoder, so about 19 MB at the cap of 16,
+  extrapolated, not measured on a larger host), less for large reads of whole
+  chunks, which no longer hold a second, converted copy of the result. The cap
+  bounds this on any host; it costs nothing on the 12-CPU laptop, and its cost
+  above 16 CPUs was not measured.
+  Whole chunks of a fixed-size dtype are decoded straight into their part of
+  the output through zarrs's `ArrayBytesFixedDisjointView`, and NumPy gets
+  those bytes as a view, without the copy zarrs's own read makes (`bool` keeps
+  the copy, which checks each byte). A read of one chunk, and a whole-chunk
+  read of a variable-length `string` array, still run on the calling thread.
+  Values, dtypes and shapes are unchanged: the new tests compare every numeric
+  dtype, big-endian and uncompressed chunks, unwritten and ragged edge chunks,
+  sharding, 0-D arrays and both string dtypes, read whole, by chunk, cut and
+  stepped, byte for byte with `engine="zarr"`, on a local Zarr v3 store and a
+  local Icechunk repository. The first chunk that fails fails the read with
+  its error; the other chunk tasks are aborted and awaited first, and a panic
+  in one reaches Python as a `PanicException`, as before. One behaviour
+  change: in a process forked after an open, a read of more than one chunk now
+  always hangs, also on a local store, where such reads used to work, because
+  its chunks run on runtime threads that a forked child does not have; fork
+  after an open remains unsupported (`spawn` and `forkserver` work).
+  `max_concurrency` still bounds the open (its metadata requests and how many
+  eager coordinate pre-fetches run at once), not lazy reads; the read limit is
+  a fixed constant with no setting. `unsafe_cell_slice` (already in
+  `Cargo.lock` through zarrs, same version) becomes a direct dependency; no
+  package is added to the lock. Measured on a 6-core, 12-thread laptop against
+  the code before this change (medians of 3 runs, one process each), one call reading 64 chunks of
+  (1, 720, 1832) `float32` + zstd from a local store: whole chunks 477 to 2
+  837 MB/s on Zarr v3 and 489 to 2 212 MB/s on Icechunk (zarr-python: 717 and
+  1 062); a selection cutting every chunk 559 to 1 137 and 540 to 1 035 MB/s;
+  every second element of the last axis 325 to 733 and 294 to 654 MB/s; a
+  one-chunk read unchanged. A default open of a local store of 61 groups with
+  multi-chunk coordinates, which pre-fetches them through the same read, takes
+  0.349 s instead of 0.387 s (Icechunk: 0.392 s instead of 0.449 s). Read
+  anonymously from `s3://nexrad-arco/KLOT` over the same laptop's network, a
+  64-chunk read was network-bound and about the same: 135 MB/s before, 140
+  after, zarr-python 141 (an earlier build of this change; medians of 3, wide
+  spread).
+- An Icechunk open no longer starts a thread per group ([#145], #137). The
+  walk built each group's arrays from the snapshot (CPU work, no I/O) as one
+  `spawn_blocking` job per group, all at once, and tokio's blocking pool
+  started a thread for nearly every group: 236 threads in the process right
+  after an open of a 185-group remote tree on a 12-CPU laptop, gone 10 s
+  later. The builds now run on the decode runtime of [#140], at most one per
+  logical CPU (and 16) at once; an open starts that runtime if no read has
+  (its threads are kept, as the main runtime's are). On a local 200-group
+  repository opened by path (1200 arrays, medians of 8 fresh processes) the
+  peak during the first open went from 261 to 82 threads, the walk from 12 to
+  9 ms, and the open took the same time (0.378 s before, 0.373 s after).
+  The threads of rayon's global pool, which zarrs starts from whichever
+  thread first needs it, are now named `rustytree-decode` instead of
+  `rustytree-tokio`. On local disk, file reads still run on the blocking pool
+  (`object_store`'s `LocalFileSystem`): the eager pre-fetch starts some, and
+  the walk of a plain Zarr store started hundreds on a large tree until
+  [#174] capped the pool; a remote store's reads do not use the pool.
+  `max_concurrency` is unchanged.
 - An `open_datatree` of more than one group decodes each group layout once
   ([#149], following #148). A layout is a group's variable names with, for
   each, its dtype, dimension names, attributes and codec setup; the walk now
@@ -433,9 +510,6 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   the first three, or when they do not behave as expected, every group is
   decoded by xarray; without one of the time functions, only the layouts
   whose time steps it would recognise are. Nothing in xarray is replaced.
-  With this change, [#150]'s statement that no rustytree code reads or
-  writes a private attribute of `xarray.coding.times` holds for writes
-  only: the records read `_decode_cf_datetime_as` to recognise a time step.
 
   Behaviour change: a warning xarray issues from its CF decode of a group (a
   `SerializationWarning` about several fill values, "Ambiguous reference
@@ -461,6 +535,27 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   with the number of groups that share a layout; it is measured in the pull
   request. `benchmarks/open_group_plan.py` compares cold opens between two
   interpreters.
+- "Dask and `chunks`" in `docs/usage.md` now says how to estimate what a
+  `chunks={}` open costs ([#169], #136): about 0.15 to 0.2 µs and 48 bytes
+  held after the open per dask chunk along each dimension of each variable,
+  the same with `engine="zarr"`, and about 1 kB per task when a computation
+  materialises the graph. The 48 bytes are memory held, not a bound on the
+  peak, which was not measured at KLOT's size. On KLOT the estimate matches
+  the full-tree open of 2026-12-02 (21 s, 6.5 GB held), which the section
+  now gives next to the 2026-11-30 runs that did not finish; the 13.9 GB
+  reached by one of those is marked unexplained. It adds that dask's private
+  caches keep part of that memory after the tree is dropped, and documents
+  `chunks="auto"`: a small graph, but a slower open on KLOT and a
+  `NotImplementedError` on lazy variable-length string variables (with
+  `engine="zarr"` too). An explicit `chunks={"<dim>": N}` stays the advice.
+  No behaviour change: `preferred_chunks` stays the stored chunk shape, as
+  with `engine="zarr"`.
+- Lockfile-only bumps from the Dependabot `cargo-minor` group ([#147],
+  [#154], [#159]): `unsafe_cell_slice` 0.2.2 → 0.2.4, `serde` 1.0.229 →
+  1.0.230, `serde_json` 1.0.154 → 1.0.157, `zarrs_object_store` 0.7.0 →
+  0.7.1, `chrono` 0.4.45 → 0.4.46, `tokio` 1.54.1 → 1.54.2 and
+  `tracing-subscriber` 0.3.23 → 0.3.24 (`zarrs_icechunk` 0.7.0 → 0.7.1,
+  then 0.8 with [#155]).
 - CI: the `pytest` jobs run the suite on 4 workers (`pytest -n 4`; the
   `dev` extra now includes `pytest-xdist`) and no longer wait for the
   `cargo` job ([#156]). Only pull request runs are cancelled by a newer
@@ -485,24 +580,126 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   aws-lc-sys and their dependents on every run without saving the result.
   CI builds with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
   `CARGO_INCREMENTAL=0`, for a smaller target directory and caches.
-- "Dask and `chunks`" in `docs/usage.md` now says how to estimate what a
-  `chunks={}` open costs ([#169], #136): about 0.15 to 0.2 µs and 48 bytes
-  held after the open per dask chunk along each dimension of each variable,
-  the same with `engine="zarr"`, and about 1 kB per task when a computation
-  materialises the graph. The 48 bytes are memory held, not a bound on the
-  peak, which was not measured at KLOT's size. On KLOT the estimate matches
-  the full-tree open of 2026-12-02 (21 s, 6.5 GB held), which the section
-  now gives next to the 2026-11-30 runs that did not finish; the 13.9 GB
-  reached by one of those is marked unexplained. It adds that dask's private
-  caches keep part of that memory after the tree is dropped, and documents
-  `chunks="auto"`: a small graph, but a slower open on KLOT and a
-  `NotImplementedError` on lazy variable-length string variables (with
-  `engine="zarr"` too). An explicit `chunks={"<dim>": N}` stays the advice.
-  No behaviour change: `preferred_chunks` stays the stored chunk shape, as
-  with `engine="zarr"`.
 
 ### Fixed
 
+- A local plain Zarr directory store now opens groups and arrays whose names
+  hold a non-ASCII character or one of `` % # [ ] { } ^ ~ * ? | < > " ` ``
+  ([#132], [#139], issue #123). `zarrs_object_store` percent-encodes
+  those characters in each key and `object_store`'s `LocalFileSystem` kept the
+  encoding in the file name it opened, so the key `é/zarr.json` looked for
+  `%C3%A9/zarr.json`, while zarr-python writes `é/zarr.json`. With
+  consolidated metadata at the root the open raised
+  `KeyError: 'not found: group /é not found in store'`; in every other case
+  (no consolidated metadata, a nested group, an array) the group or variable
+  was left out of the tree with no error. The local store now reads the file
+  whose name is the key itself, and the tree, `open_dataset(group=...)` and
+  the values match `engine="zarr"`. A group or array that exists and whose
+  name holds an ASCII control character (tab, newline), which
+  `LocalFileSystem` cannot address, raises `RuntimeError` naming it; a child
+  of a root with consolidated metadata used to raise a misleading `KeyError`.
+  A `group=` name that does not exist is still a `KeyError`, whatever it
+  holds. Icechunk repositories were not affected, and `s3://` stores are
+  unchanged.
+- Each variable's `encoding` now holds `compressors`, `filters`,
+  `serializer`, `shards` and `fill_value`, equal to what `engine="zarr"`
+  reports: zarr-python's own codec objects and fill-value scalars ([#134],
+  #128). Earlier releases left them out, so `to_zarr` on a tree opened with
+  rustytree wrote xarray's default codecs instead of the source's; it now
+  writes the source's codecs, fill values and shards. The Rust array handle
+  gains a `codec_metadata` getter (the array's metadata without attributes,
+  dimension names, shape and, unless sharded, chunk shape), and zarr-python
+  parses each distinct codec setup once per process. zarr-python is imported
+  at the first open that has an array; an open already imported it whenever
+  `icechunk` is installed, and without `icechunk` the first open of a process
+  takes about 100 ms longer (117-136 ms instead of 18-25 ms for a one-array
+  local store). The keys are left out, with no warning, where zarr-python is
+  not importable or cannot parse the codecs (for example `packbits`, which
+  rustytree reads and zarr-python does not know); the open and the reads
+  are unaffected. On a local plain Zarr store of 200 groups and 4,000 arrays
+  (9 interleaved opens each, on a laptop shared with other jobs), the median
+  open took 849 ms before, 856 ms with the codec cache filled and 906 ms with
+  it empty; the getter costs about 5 us per array.
+- A plain Zarr store opened by `s3://` URL now honours the prefix and reads
+  node names literally ([#141], issue #135). The prefix of
+  `s3://bucket/prefix` was dropped, because `object_store`'s S3 builder takes
+  only the bucket from the URL, so every key was read from the bucket root
+  and a store opened only at the root of a bucket; it is now applied to every
+  read and stripped from listings. Names holding a non-ASCII character or one
+  of `` % # [ ] { } ^ ~ * ? | < > " ` `` were percent-encoded twice on the way
+  to S3 (`é/zarr.json` was requested as the key `%C3%A9/zarr.json`), so with
+  consolidated metadata at the root the open raised `KeyError`, and otherwise
+  the group or variable was left out of the tree with no error. Each key is
+  now sent encoded once, and the tree, `open_dataset(group=...)` and the
+  values match `engine="zarr"`. When the store or `group=` is missing, the
+  `KeyError` names the object it looked for
+  (`s3://bucket/prefix/zarr.json`). A prefix `object_store` cannot represent
+  (`a//b`, a `.` or `..` segment, a control character) raises `ValueError`
+  instead of opening the bucket root, and a name holding a control character
+  raises `RuntimeError` naming it. A store at the bucket root with ordinary
+  names sends the same requests as before. Checked against a local S3
+  emulator, not AWS.
+- Opens running at the same time in several threads no longer leave
+  xarray's `xarray.coding.times._decode_cf_datetime_dtype` replaced for the
+  rest of the process ([#150]). Earlier releases swapped it for their own
+  version around each group's decode and put the saved function back
+  afterwards; when two decodes overlapped, the second saved the first's
+  replacement and put that back last, so every later CF time decode in the
+  process, `engine="zarr"` included, used rustytree's inference. With
+  default time decoding now passed to xarray as a coder, nothing in xarray
+  is replaced; rustytree itself changes no xarray or `warnings` state.
+  xarray's own time decoding enters `warnings.catch_warnings()`, which is
+  not thread-safe, so overlapping opens in threads can still leave entries
+  in `warnings.filters`, on any engine, as before this change. `tests/test_time_decoding.py` opens a tree 96 times from 8
+  threads with the interpreter's thread switch interval at 10 us, and
+  checks that every attribute of `xarray.coding.times` is the same object
+  afterwards and that every tree equals a lone open's; against the earlier
+  code it failed on each of 5 runs.
+- A literal `group=` is now normalised as `engine="zarr"` normalises it
+  (zarr-python's `normalize_path`) ([#170], issue #138). A backslash is a
+  separator: `group="a\\b"` opens `/a/b`, where it raised `KeyError`; a
+  leading `//` (`group="//a/b"`) opens `/a/b`, where it raised
+  `RuntimeError`; a `..` segment raises `ValueError`, where it raised
+  `RuntimeError`. Behaviour change: `open_dataset(group=...)` with a `.`
+  segment (`"a/./b"`, `"./a"`, `"."`) now raises `ValueError`, as with
+  `engine="zarr"`; it opened the group without the `.` before.
+  `open_datatree(group="a/./b")` still opens `/a/b`, as xarray's
+  `open_datatree` drops the `.` before zarr sees the path. A group made only
+  of separators (`"\\"`, `"/\\"`, `"\\\\"`) now opens the root, where it
+  raised `KeyError`; on a store with consolidated metadata `engine="zarr"`
+  raises `KeyError` for these (and for `"//"` in `open_dataset`) through a
+  zarr-python lookup quirk, and rustytree opens the root on purpose. A node
+  whose name holds a backslash can no longer be selected with `group=`, as
+  with `engine="zarr"`; on a store without consolidated metadata it is still
+  in the tree and `group_filter=` still matches it (with consolidated
+  metadata it is not in the tree, and a full open raises `KeyError` when a
+  nested `a/b` also exists, as before). `group_filter=` is unchanged.
+- A `lazy_indexes=True` tree open no longer drops a group's own variable
+  named like an ancestor's dimension coordinate ([#171], issue #152). When a
+  group held a variable `time` on other dimensions than `("time",)` (a data
+  variable, 1-D, 2-D or scalar, or a non-index coordinate) and an ancestor
+  had the dimension coordinate `time`, the variable was missing from the
+  group with the default `create_default_indexes=True` (and with
+  `create_default_indexes=False` when `chunks=` was passed), on a full-tree
+  open, a `group_filter` open, and for the groups below the new root of a
+  `group=` open, at any depth: the ancestor's `time` already had its
+  `LazyIndex` when xarray rebuilt each group from a view in which the
+  inherited coordinate hides the group's own. `open_datatree` now leaves
+  such a shadowed ancestor coordinate as `engine="zarr"` and a default open
+  hold it before xarray's default-index pass: its unread backend variable,
+  with no index. Every group has the variables of `engine="zarr"`.
+  Behaviour change, in that case only: with `create_default_indexes=True`
+  the shadowed coordinate is read at open (the pass gives it a
+  `PandasIndex`); with `create_default_indexes=False`, which kept the
+  variable before, the shadowed coordinate now has no index instead of an
+  unread `LazyIndex`, as with `engine="zarr"`: it stays unread, a selection
+  or a dask chunk of it reads only its own range, and the groups below it no
+  longer inherit it. Every other coordinate keeps its unread `LazyIndex`; a
+  tree without such a clash opens as before. `open_dataset` was not
+  affected. `chunks=` at open and a later `map_over_datasets` still drop the
+  variable on every engine, `engine="zarr"` included, once the ancestor's
+  coordinate is indexed; that is xarray behaviour, documented in
+  `docs/usage.md`.
 - Groups and arrays whose names start with `__` open as with
   `engine="zarr"` ([#175], #153). zarrs refuses such node paths (the Zarr v3
   specification reserves the prefix), so on a plain store a child of the
@@ -533,111 +730,6 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   does not parse or holds Zarr v2 metadata, both raise a `RuntimeError`.
   `engine="zarr"` ignores the `.zgroup` and `.zarray`, and also fails on
   the bad `zarr.json`.
-- A dataset opened on icechunk no longer keeps the shard index of a virtual
-  shard that can change without icechunk noticing ([#168], #166). Such a
-  shard is part of an object outside the repository, which another writer
-  can rewrite while the dataset is open; after [#161] the dataset read it
-  with the index it kept from its first read, so the inner chunks that
-  moved read as another inner chunk's values or as the fill value, with no
-  error. Now the index is kept only if the shard's reference pins the
-  object's ETag, or pins a modification time more than an hour before the
-  index read started (by this machine's clock): icechunk refuses to read
-  an object modified after the pinned second, so any later rewrite is then
-  refused with an error, as before. A reference that pins neither, or pins
-  a time within that hour or in the future (which a rewrite stamped at or
-  before it still passes), has its index read on every read, as on a plain
-  store (one more small request per read of that shard), and the dataset
-  reads the shard as it is now, as a fresh `engine="zarr"` open does; a
-  later read, once the pin is an hour old, keeps it. Past the one-second
-  granularity of the pin, the hour must cover the sum of how far the
-  store's clock lags this machine's and how long a write takes to become
-  visible after the store stamps it (S3 stamps an upload when it starts):
-  with clocks within seconds of each other that leaves nearly the hour for
-  an upload, and with a clock 15 minutes off (where S3 starts refusing
-  signed requests) about 45 minutes; an object whose modification time is set back on purpose is outside what a
-  last-modified pin protects, for icechunk as for rustytree. Native and
-  inline shards keep their index as before, and a handle revived from a
-  pickle decides the same way. The check looks the shard's reference up in
-  the session the dataset reads through, the reference a writable session
-  holds uncommitted included, once per index read; it normally sends no
-  request (only if icechunk evicted that manifest from its cache since the
-  index read; on the S3 store of [#161] the requests of a read of one slot,
-  the next slot of the same shard and a slot of another shard are the same
-  as before, one by one). A lookup that fails keeps nothing. Plain stores,
-  arrays that are not sharded, whole shard reads and the pickle state are
-  unchanged.
-- Opens running at the same time in several threads no longer leave
-  xarray's `xarray.coding.times._decode_cf_datetime_dtype` replaced for the
-  rest of the process ([#150]). Earlier releases swapped it for their own
-  version around each group's decode and put the saved function back
-  afterwards; when two decodes overlapped, the second saved the first's
-  replacement and put that back last, so every later CF time decode in the
-  process, `engine="zarr"` included, used rustytree's inference. With
-  default time decoding now passed to xarray as a coder, nothing in xarray
-  is replaced; rustytree itself changes no xarray or `warnings` state.
-  xarray's own time decoding enters `warnings.catch_warnings()`, which is
-  not thread-safe, so overlapping opens in threads can still leave entries
-  in `warnings.filters`, on any engine, as before this change. `tests/test_time_decoding.py` opens a tree 96 times from 8
-  threads with the interpreter's thread switch interval at 10 us, and
-  checks that every attribute of `xarray.coding.times` is the same object
-  afterwards and that every tree equals a lone open's; against the earlier
-  code it failed on each of 5 runs.
-- A local plain Zarr directory store now opens groups and arrays whose names
-  hold a non-ASCII character or one of `` % # [ ] { } ^ ~ * ? | < > " ` ``
-  ([#132], [#139], issue #123). `zarrs_object_store` percent-encodes
-  those characters in each key and `object_store`'s `LocalFileSystem` kept the
-  encoding in the file name it opened, so the key `é/zarr.json` looked for
-  `%C3%A9/zarr.json`, while zarr-python writes `é/zarr.json`. With
-  consolidated metadata at the root the open raised
-  `KeyError: 'not found: group /é not found in store'`; in every other case
-  (no consolidated metadata, a nested group, an array) the group or variable
-  was left out of the tree with no error. The local store now reads the file
-  whose name is the key itself, and the tree, `open_dataset(group=...)` and
-  the values match `engine="zarr"`. A group or array that exists and whose
-  name holds an ASCII control character (tab, newline), which
-  `LocalFileSystem` cannot address, raises `RuntimeError` naming it; a child
-  of a root with consolidated metadata used to raise a misleading `KeyError`.
-  A `group=` name that does not exist is still a `KeyError`, whatever it
-  holds. Icechunk repositories were not affected, and `s3://` stores are
-  unchanged.
-- A plain Zarr store opened by `s3://` URL now honours the prefix and reads
-  node names literally ([#141], issue #135). The prefix of
-  `s3://bucket/prefix` was dropped, because `object_store`'s S3 builder takes
-  only the bucket from the URL, so every key was read from the bucket root
-  and a store opened only at the root of a bucket; it is now applied to every
-  read and stripped from listings. Names holding a non-ASCII character or one
-  of `` % # [ ] { } ^ ~ * ? | < > " ` `` were percent-encoded twice on the way
-  to S3 (`é/zarr.json` was requested as the key `%C3%A9/zarr.json`), so with
-  consolidated metadata at the root the open raised `KeyError`, and otherwise
-  the group or variable was left out of the tree with no error. Each key is
-  now sent encoded once, and the tree, `open_dataset(group=...)` and the
-  values match `engine="zarr"`. When the store or `group=` is missing, the
-  `KeyError` names the object it looked for
-  (`s3://bucket/prefix/zarr.json`). A prefix `object_store` cannot represent
-  (`a//b`, a `.` or `..` segment, a control character) raises `ValueError`
-  instead of opening the bucket root, and a name holding a control character
-  raises `RuntimeError` naming it. A store at the bucket root with ordinary
-  names sends the same requests as before. Checked against a local S3
-  emulator, not AWS.
-- Each variable's `encoding` now holds `compressors`, `filters`,
-  `serializer`, `shards` and `fill_value`, equal to what `engine="zarr"`
-  reports: zarr-python's own codec objects and fill-value scalars ([#134],
-  #128). Earlier releases left them out, so `to_zarr` on a tree opened with
-  rustytree wrote xarray's default codecs instead of the source's; it now
-  writes the source's codecs, fill values and shards. The Rust array handle
-  gains a `codec_metadata` getter (the array's metadata without attributes,
-  dimension names, shape and, unless sharded, chunk shape), and zarr-python
-  parses each distinct codec setup once per process. zarr-python is imported
-  at the first open that has an array; an open already imported it whenever
-  `icechunk` is installed, and without `icechunk` the first open of a process
-  takes about 100 ms longer (117-136 ms instead of 18-25 ms for a one-array
-  local store). The keys are left out, with no warning, where zarr-python is
-  not importable or cannot parse the codecs (for example `packbits`, which
-  rustytree reads and zarr-python does not know); the open and the reads
-  are unaffected. On a local plain Zarr store of 200 groups and 4,000 arrays
-  (9 interleaved opens each, on a laptop shared with other jobs), the median
-  open took 849 ms before, 856 ms with the codec cache filled and 906 ms with
-  it empty; the getter costs about 5 us per array.
 - The peak-memory tests no longer measure differently depending on whether
   `tests/test_pickle.py` ran first ([#144], issue #142). Starting a
   `dask.distributed` cluster writes `MALLOC_TRIM_THRESHOLD_=65536` and three
@@ -647,25 +739,6 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   an environment without `MALLOC_*`, `GLIBC_TUNABLES` and those thread counts,
   and an autouse fixture puts `os.environ` back after every test. Test-only;
   no memory limit changed.
-- A literal `group=` is now normalised as `engine="zarr"` normalises it
-  (zarr-python's `normalize_path`) ([#170], issue #138). A backslash is a
-  separator: `group="a\\b"` opens `/a/b`, where it raised `KeyError`; a
-  leading `//` (`group="//a/b"`) opens `/a/b`, where it raised
-  `RuntimeError`; a `..` segment raises `ValueError`, where it raised
-  `RuntimeError`. Behaviour change: `open_dataset(group=...)` with a `.`
-  segment (`"a/./b"`, `"./a"`, `"."`) now raises `ValueError`, as with
-  `engine="zarr"`; it opened the group without the `.` before.
-  `open_datatree(group="a/./b")` still opens `/a/b`, as xarray's
-  `open_datatree` drops the `.` before zarr sees the path. A group made only
-  of separators (`"\\"`, `"/\\"`, `"\\\\"`) now opens the root, where it
-  raised `KeyError`; on a store with consolidated metadata `engine="zarr"`
-  raises `KeyError` for these (and for `"//"` in `open_dataset`) through a
-  zarr-python lookup quirk, and rustytree opens the root on purpose. A node
-  whose name holds a backslash can no longer be selected with `group=`, as
-  with `engine="zarr"`; on a store without consolidated metadata it is still
-  in the tree and `group_filter=` still matches it (with consolidated
-  metadata it is not in the tree, and a full open raises `KeyError` when a
-  nested `a/b` also exists, as before). `group_filter=` is unchanged.
 - Two `cargo test` runs at the same time on one machine (two worktrees, or
   agents building side by side) no longer fail at random ([#173], issue #167).
   Eight Rust unit tests created their store under a fixed path in the system
@@ -676,32 +749,6 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   per-process count, whose guard removes the directory when dropped, also when
   the test panics. `clippy.toml` disallows `std::env::temp_dir` outside that
   helper. Test-only.
-- A `lazy_indexes=True` tree open no longer drops a group's own variable
-  named like an ancestor's dimension coordinate ([#171], issue #152). When a
-  group held a variable `time` on other dimensions than `("time",)` (a data
-  variable, 1-D, 2-D or scalar, or a non-index coordinate) and an ancestor
-  had the dimension coordinate `time`, the variable was missing from the
-  group with the default `create_default_indexes=True` (and with
-  `create_default_indexes=False` when `chunks=` was passed), on a full-tree
-  open, a `group_filter` open, and for the groups below the new root of a
-  `group=` open, at any depth: the ancestor's `time` already had its
-  `LazyIndex` when xarray rebuilt each group from a view in which the
-  inherited coordinate hides the group's own. `open_datatree` now leaves
-  such a shadowed ancestor coordinate as `engine="zarr"` and a default open
-  hold it before xarray's default-index pass: its unread backend variable,
-  with no index. Every group has the variables of `engine="zarr"`.
-  Behaviour change, in that case only: with `create_default_indexes=True`
-  the shadowed coordinate is read at open (the pass gives it a
-  `PandasIndex`); with `create_default_indexes=False`, which kept the
-  variable before, the shadowed coordinate now has no index instead of an
-  unread `LazyIndex`, as with `engine="zarr"`: it stays unread, a selection
-  or a dask chunk of it reads only its own range, and the groups below it no
-  longer inherit it. Every other coordinate keeps its unread `LazyIndex`; a
-  tree without such a clash opens as before. `open_dataset` was not
-  affected. `chunks=` at open and a later `map_over_datasets` still drop the
-  variable on every engine, `engine="zarr"` included, once the ancestor's
-  coordinate is indexed; that is xarray behaviour, documented in
-  `docs/usage.md`.
 
 ## [0.6.0] - 2026-12-02
 
@@ -2004,7 +2051,8 @@ below.
   intentionally not normalized — relative-vs-absolute glob
   semantics differ in `PurePosixPath.match`.
 
-[Unreleased]: https://github.com/aladinor/rustytree/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/aladinor/rustytree/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/aladinor/rustytree/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/aladinor/rustytree/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/aladinor/rustytree/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/aladinor/rustytree/compare/v0.5.1...v0.5.2
@@ -2097,12 +2145,15 @@ below.
 [#141]: https://github.com/aladinor/rustytree/pull/141
 [#144]: https://github.com/aladinor/rustytree/pull/144
 [#145]: https://github.com/aladinor/rustytree/pull/145
+[#147]: https://github.com/aladinor/rustytree/pull/147
 [#149]: https://github.com/aladinor/rustytree/pull/149
 [#150]: https://github.com/aladinor/rustytree/pull/150
 [#151]: https://github.com/aladinor/rustytree/pull/151
+[#154]: https://github.com/aladinor/rustytree/pull/154
 [#155]: https://github.com/aladinor/rustytree/pull/155
 [#156]: https://github.com/aladinor/rustytree/pull/156
 [#158]: https://github.com/aladinor/rustytree/pull/158
+[#159]: https://github.com/aladinor/rustytree/pull/159
 [#161]: https://github.com/aladinor/rustytree/pull/161
 [#165]: https://github.com/aladinor/rustytree/pull/165
 [#168]: https://github.com/aladinor/rustytree/pull/168
