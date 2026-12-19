@@ -903,10 +903,12 @@ The win profile depends on backend and workload:
   decodes them in parallel on rustytree's runtime, up to 32 chunks in
   flight and one decode per logical CPU (at most 16) at once per read, so a
   single read is no longer limited to one core (#97). Those limits are
-  fixed. `max_concurrency=` bounds the open (its metadata requests,
-  and how many eager coordinate pre-fetches run at once); it does not bound
-  lazy reads after the open, nor the chunks within one read. A read of one
-  chunk runs on the calling thread.
+  fixed. `max_concurrency=` bounds group discovery during the open and
+  how many eager coordinate pre-fetches run at once; it does not bound the
+  per-group metadata requests of the open, lazy reads after the open, nor
+  the chunks within one read. On a local store every file operation runs on
+  one of at most 64 threads, a fixed cap (#146). A read of one chunk runs on
+  the calling thread.
 
 A formal benchmark suite (with reproducible methodology, p95 timings,
 and side-by-side `engine="zarr"` baselines) is planned as a follow-up.
