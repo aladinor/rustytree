@@ -171,7 +171,7 @@ fn open_datatree<'py>(
                 Ok((nodes, contents))
             })
         })?;
-        return nodes_to_pydict(py, &nodes, Some(&spec), contents);
+        return nodes_to_pydict(py, &nodes, Some(&spec), &contents);
     }
 
     // Fall through: string-shaped input (URL or path).
@@ -223,7 +223,7 @@ fn open_datatree<'py>(
 
     // Vanilla `s3://` / local stores are not picklable yet (no icechunk Session
     // to mirror) — hand the handles no reopen spec, so they refuse to pickle.
-    nodes_to_pydict(py, &nodes, None, contents)
+    nodes_to_pydict(py, &nodes, None, &contents)
 }
 
 /// Convert a Python dict of `storage_options` into an owned
@@ -260,7 +260,7 @@ fn nodes_to_pydict<'py>(
     py: Python<'py>,
     nodes: &[NodeData],
     spec: Option<&Arc<ReopenSpec>>,
-    contents: StoreContents,
+    contents: &StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let start = Instant::now();
     let dict = PyDict::new(py);
@@ -276,7 +276,7 @@ fn node_to_pydict<'py>(
     py: Python<'py>,
     node: &NodeData,
     spec: Option<&Arc<ReopenSpec>>,
-    contents: StoreContents,
+    contents: &StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("path", &node.path)?;
@@ -294,7 +294,7 @@ fn var_to_pydict<'py>(
     py: Python<'py>,
     var: &VarMeta,
     spec: Option<&Arc<ReopenSpec>>,
-    contents: StoreContents,
+    contents: &StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("name", &var.name)?;
@@ -309,7 +309,7 @@ fn var_to_pydict<'py>(
         var.array.clone(),
         runtime::handle().handle().clone(),
         spec.map(Arc::clone),
-        contents,
+        contents.clone(),
     );
     dict.set_item("handle", Py::new(py, handle)?)?;
     if let Some(eager) = &var.eager {

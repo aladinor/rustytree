@@ -34,6 +34,8 @@ use zarrs::array::{
 use zarrs_storage::byte_range::ByteRange;
 use zarrs_storage::{AsyncReadableListableStorageTraits, AsyncReadableStorage, StorageHandle};
 
+use crate::store::Snapshot;
+
 /// Two inner chunks of a shard whose byte ranges are at most this many bytes
 /// apart are fetched with one request: zarr-python's default
 /// `sharding_coalesce_max_gap_bytes` (1 MiB).
@@ -96,11 +98,19 @@ impl AxisSelection {
 ///
 /// How long the indexes are kept is the caller's choice: an array handle on
 /// a store that cannot change while it is open (an icechunk session) keeps
-/// one [`Shards`] for every read; any other read starts from
-/// [`Shards::for_read`], whose indexes last for that read only.
+/// one [`Shards`] for every read, made with [`Shards::keeping`], which keeps
+/// only the indexes of shards that cannot change; any other read starts
+/// from [`Shards::for_read`], whose indexes last for that read only.
 pub(crate) struct Shards {
     layout: Arc<Layout>,
     indexes: IndexCache,
+    /// For the [`Shards`] a handle keeps across reads: the snapshot that
+    /// says, as each index is read, whether its shard can change
+    /// ([`Snapshot::chunk_is_fixed`]). The index of a shard that can is
+    /// used by the reads waiting for it and then dropped, so the next read
+    /// reads it again. `None`: every index is kept for this [`Shards`]'s
+    /// life (one read).
+    snapshot: Option<Snapshot>,
 }
 
 /// The layout of an array's shards, from its sharding codec.
@@ -144,7 +154,18 @@ impl Shards {
         Some(Self {
             layout: Arc::new(layout),
             indexes: IndexCache::new(INDEX_CACHE_BYTES),
+            snapshot: None,
         })
+    }
+
+    /// These [`Shards`], to be kept across the reads of a handle on
+    /// `snapshot`: an index is kept past the read that read it only when
+    /// `snapshot` says its shard cannot change.
+    pub(crate) fn keeping(self, snapshot: Snapshot) -> Self {
+        Self {
+            snapshot: Some(snapshot),
+            ..self
+        }
     }
 
     /// The same layout with no index read yet: for one read, whose indexes
@@ -153,6 +174,7 @@ impl Shards {
         Self {
             layout: Arc::clone(&self.layout),
             indexes: IndexCache::new(INDEX_CACHE_BYTES),
+            snapshot: None,
         }
     }
 
@@ -234,14 +256,40 @@ impl Shards {
     /// Concurrent calls for one shard make one request that finds the index
     /// or finds the shard missing; after a request that fails, the next
     /// waiting call makes its own. A shard found missing is not remembered
-    /// past those calls, so a later read finds it once written.
+    /// past those calls, so a later read finds it once written; neither is
+    /// the index of a shard that can change under a kept [`Shards`] (see
+    /// [`Shards::keeping`]), so a later read reads it again.
     pub(crate) async fn index(
         &self,
         array: &Array<dyn AsyncReadableListableStorageTraits>,
         shard_indices: &[u64],
     ) -> Result<Option<Arc<ShardIndex>>, ArrayError> {
         self.indexes
-            .get_or_fetch(shard_indices, || self.fetch_index(array, shard_indices))
+            .get_or_fetch(shard_indices, || async {
+                // Taken before the index read: a last-modified pin is
+                // judged against the time the bytes may first have been
+                // read.
+                let read_from = std::time::SystemTime::now();
+                let Some(index) = self.fetch_index(array, shard_indices).await? else {
+                    return Ok(None);
+                };
+                // After the index read, which loaded the reference's
+                // manifest into icechunk's cache: the lookup normally sends
+                // no request of its own (only if that manifest was evicted
+                // from the cache in between).
+                let keep = match &self.snapshot {
+                    Some(snapshot) => {
+                        snapshot
+                            .chunk_is_fixed(&array.chunk_key(shard_indices), read_from)
+                            .await
+                    }
+                    None => true,
+                };
+                Ok(Some(Found {
+                    index: Arc::new(index),
+                    keep,
+                }))
+            })
             .await
     }
 
@@ -427,21 +475,35 @@ pub(crate) async fn storage(
 ///
 /// Each shard has a slot whose cell is filled by the first read that needs
 /// it; reads of the same shard at the same time wait for that one request
-/// instead of making their own, also when it finds the shard missing (after
-/// a request that fails, the next waiting read tries again). When
-/// the indexes held come to more than the budget, the least recently used
-/// are dropped, down to the budget, but the one just used always stays. A
-/// slot left without an index (the shard was missing, its index could not
-/// be read, or the read was dropped before it finished) is removed, so a
-/// later read asks the store again.
+/// instead of making their own, also when it finds the shard missing or
+/// finds an index not to keep (after a request that fails, the next waiting
+/// read tries again). When the indexes held come to more than the budget,
+/// the least recently used are dropped, down to the budget, but the one
+/// just used always stays. A slot left without an index to keep (the shard
+/// was missing, its index could not be read or may not be kept, or the read
+/// was dropped before it finished) is removed, so a later read asks the
+/// store again.
+///
+/// Lock order: the `state` lock is a `std` mutex, taken only between
+/// awaits and never held across one. The fetch runs inside the slot's
+/// cell (a `tokio` `OnceCell`), with no `state` lock held, and may take the
+/// icechunk session's read lock there ([`Snapshot::chunk_is_fixed`]).
 struct IndexCache {
     budget: usize,
     state: Mutex<CacheState>,
 }
 
+/// An index a fetch found, and whether the cache may keep it past the
+/// reads waiting for it.
+#[derive(Clone)]
+struct Found {
+    index: Arc<ShardIndex>,
+    keep: bool,
+}
+
 /// A slot's cell: empty until the first read of the shard's index ends,
 /// then the index, or `None` for a shard that was never written.
-type IndexCell = Arc<OnceCell<Option<Arc<ShardIndex>>>>;
+type IndexCell = Arc<OnceCell<Option<Found>>>;
 
 #[derive(Default)]
 struct CacheState {
@@ -488,7 +550,7 @@ impl IndexCache {
     ) -> Result<Option<Arc<ShardIndex>>, ArrayError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Option<ShardIndex>, ArrayError>>,
+        Fut: Future<Output = Result<Option<Found>, ArrayError>>,
     {
         let cell = {
             let mut state = self.lock();
@@ -512,35 +574,32 @@ impl IndexCache {
             slot.last_used = *clock;
             Arc::clone(&slot.cell)
         };
-        // Removes the slot on every way out but a found index, a dropped
-        // read included.
-        let _unfilled = UnfilledSlot {
+        // Removes the slot on every way out but a found index to keep, a
+        // dropped read included.
+        let _unkept = UnkeptSlot {
             cache: self,
             key,
             cell: &cell,
         };
-        let index = cell
-            .get_or_try_init(|| async { Ok::<_, ArrayError>(fetch().await?.map(Arc::new)) })
-            .await?
-            .clone();
-        if let Some(index) = &index {
+        let found = cell.get_or_try_init(fetch).await?.clone();
+        if let Some(Found { index, keep: true }) = &found {
             self.lock().hold(key, &cell, index.size(), self.budget);
         }
-        Ok(index)
+        Ok(found.map(|found| found.index))
     }
 }
 
 /// On drop, removes the slot of `key` if it still holds `cell` and `cell`
-/// holds no index.
-struct UnfilledSlot<'a> {
+/// holds no index to keep.
+struct UnkeptSlot<'a> {
     cache: &'a IndexCache,
     key: &'a [u64],
     cell: &'a IndexCell,
 }
 
-impl Drop for UnfilledSlot<'_> {
+impl Drop for UnkeptSlot<'_> {
     fn drop(&mut self) {
-        if matches!(self.cell.get(), Some(Some(_))) {
+        if matches!(self.cell.get(), Some(Some(Found { keep: true, .. }))) {
             return;
         }
         let mut state = self.cache.lock();
@@ -601,8 +660,9 @@ mod tests {
     use zarrs::array::ArrayError;
 
     use super::{
-        AxisSelection, COALESCE_MAX_BYTES, COALESCE_MAX_GAP_BYTES, INDEX_CACHE_BYTES, IndexCache,
-        RangeGroup, SLOT_OVERHEAD_BYTES, ShardIndex, Slot, axis_hits, coalesce, row_major,
+        AxisSelection, COALESCE_MAX_BYTES, COALESCE_MAX_GAP_BYTES, Found, INDEX_CACHE_BYTES,
+        IndexCache, RangeGroup, SLOT_OVERHEAD_BYTES, ShardIndex, Slot, axis_hits, coalesce,
+        row_major,
     };
 
     fn axis(start: u64, end: u64, by: u64) -> AxisSelection {
@@ -738,19 +798,36 @@ mod tests {
     }
 
     /// Run `get_or_fetch` for `key`, counting the fetch in `fetches`; the
-    /// fetch yields once before answering `answer`.
+    /// fetch yields once before answering `answer`, an index the cache may
+    /// keep.
     async fn get(
         cache: &IndexCache,
         key: u64,
         fetches: &AtomicUsize,
         answer: Result<Option<u64>, ()>,
     ) -> Result<Option<Arc<ShardIndex>>, ArrayError> {
+        get_keeping(cache, key, fetches, answer, true).await
+    }
+
+    /// [`get`], with an index the cache may keep only if `keep`.
+    async fn get_keeping(
+        cache: &IndexCache,
+        key: u64,
+        fetches: &AtomicUsize,
+        answer: Result<Option<u64>, ()>,
+        keep: bool,
+    ) -> Result<Option<Arc<ShardIndex>>, ArrayError> {
         cache
             .get_or_fetch(&[key], || async move {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 tokio::task::yield_now().await;
                 answer
-                    .map(|found| found.map(index_of))
+                    .map(|found| {
+                        found.map(|count| Found {
+                            index: Arc::new(index_of(count)),
+                            keep,
+                        })
+                    })
                     .map_err(|()| ArrayError::Other("unreadable".to_owned()))
             })
             .await
@@ -811,6 +888,39 @@ mod tests {
                 let again = usize::from(answer != Ok(Some(4)));
                 assert_eq!(fetches.load(Ordering::SeqCst), first + again, "{answer:?}");
             }
+        });
+    }
+
+    /// An index that may not be kept (its shard can change) is shared by
+    /// the reads waiting for it, as any other, and then dropped: it is never
+    /// counted, never pushes a kept index out, and the next read fetches it
+    /// again.
+    #[test]
+    fn an_index_not_to_keep_serves_only_the_reads_waiting_for_it() {
+        crate::runtime::handle().block_on(async {
+            let slot = 64 + SLOT_OVERHEAD_BYTES;
+            let cache = IndexCache::new(slot);
+            let fetches = AtomicUsize::new(0);
+            get(&cache, 1, &fetches, Ok(Some(4))).await.expect("read");
+            let (a, b) = futures::join!(
+                get_keeping(&cache, 2, &fetches, Ok(Some(4)), false),
+                get_keeping(&cache, 2, &fetches, Ok(Some(4)), false)
+            );
+            assert_eq!(fetches.load(Ordering::SeqCst), 2);
+            let (a, b) = (a.expect("read"), b.expect("read"));
+            assert!(Arc::ptr_eq(&a.expect("found"), &b.expect("found")));
+            assert_eq!(keys(&cache), [1]);
+            assert_eq!(cache.lock().held, slot);
+            for _ in 0..2 {
+                get_keeping(&cache, 2, &fetches, Ok(Some(4)), false)
+                    .await
+                    .expect("read")
+                    .expect("found");
+            }
+            assert_eq!(fetches.load(Ordering::SeqCst), 4);
+            get(&cache, 1, &fetches, Ok(Some(4))).await.expect("read");
+            assert_eq!(fetches.load(Ordering::SeqCst), 4, "the kept index stays");
+            assert_eq!(keys(&cache), [1]);
         });
     }
 
@@ -888,18 +998,29 @@ mod tests {
 /// read of the whole array.
 #[cfg(test)]
 mod reads {
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use futures::StreamExt;
 
-    use icechunk::Repository;
-    use icechunk::storage::new_local_filesystem_storage;
+    use icechunk::config::Credentials;
+    use icechunk::format::manifest::{
+        Checksum, ChunkPayload, SecondsSinceEpoch, VirtualChunkLocation, VirtualChunkRef,
+    };
+    use icechunk::format::{ChunkIndices, Path as IcechunkPath};
+    use icechunk::storage::{ETag, new_local_filesystem_storage};
+    use icechunk::virtual_chunks::VirtualChunkContainer;
+    use icechunk::{ObjectStoreConfig, Repository, RepositoryConfig};
     use zarrs::array::{
-        Array, ArrayMetadata, AsyncArrayShardedReadableExt, AsyncArrayShardedReadableExtCache,
+        Array, ArrayError, ArrayMetadata, AsyncArrayShardedReadableExt,
+        AsyncArrayShardedReadableExtCache, FromArrayBytes,
     };
     use zarrs_icechunk::AsyncIcechunkStore;
+    use zarrs_object_store::object_store::ObjectStoreExt;
+    use zarrs_object_store::object_store::local::LocalFileSystem;
+    use zarrs_object_store::object_store::path::Path as ObjPath;
     use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator};
     use zarrs_storage::store::AsyncMemoryStore;
     use zarrs_storage::{
@@ -913,7 +1034,8 @@ mod reads {
     use crate::array::{
         ZarrsArrayHandle, read_selection, read_stepped_selection, read_stepped_selection_with,
     };
-    use crate::store::StoreContents;
+    use crate::icechunk_store::IcechunkBundle;
+    use crate::store::{LAST_MODIFIED_MARGIN, StoreContents, WalkSource};
 
     /// One request a read made: the key, and its byte ranges (`None` for a
     /// whole-value `get`).
@@ -1485,16 +1607,37 @@ mod reads {
         handle: &ZarrsArrayHandle,
         ranges: &[(u64, u64)],
     ) -> (Vec<i32>, Vec<Request>) {
+        read_with(store, array, handle.shards_for_read().as_ref(), ranges)
+    }
+
+    /// Read `ranges` with `shards`, and return the values and the requests,
+    /// sorted.
+    fn read_with(
+        store: &Recording,
+        array: &Shared,
+        shards: Option<&Arc<Shards>>,
+        ranges: &[(u64, u64)],
+    ) -> (Vec<i32>, Vec<Request>) {
+        let (values, requests) = try_read_with(store, array, shards, ranges);
+        (values.expect("read"), requests)
+    }
+
+    /// [`read_with`] for any element type, and a read that may fail.
+    fn try_read_with<E>(
+        store: &Recording,
+        array: &Shared,
+        shards: Option<&Arc<Shards>>,
+        ranges: &[(u64, u64)],
+    ) -> (Result<Vec<E>, ArrayError>, Vec<Request>)
+    where
+        E: Clone + Send + Sync + 'static,
+        Vec<E>: FromArrayBytes,
+    {
         store.take();
-        let shards = handle.shards_for_read();
-        let values = crate::runtime::handle()
-            .block_on(read_stepped_selection_with::<i32>(
-                array,
-                shards.as_ref(),
-                ranges,
-                &[1, 1],
-            ))
-            .expect("read");
+        let steps = vec![1; ranges.len()];
+        let values = crate::runtime::handle().block_on(read_stepped_selection_with::<E>(
+            array, shards, ranges, &steps,
+        ));
         (values, sorted(store.take()))
     }
 
@@ -1531,7 +1674,7 @@ mod reads {
     fn a_plain_store_handle_reads_the_index_on_every_read() {
         let (store, array) = recorded("end", RAW);
         let mutable = handle(&array, StoreContents::Mutable);
-        let snapshot = handle(&array, StoreContents::Snapshot);
+        let kept = Arc::new(Shards::new(&array).expect("sharded"));
         assert!(mutable.shards_for_read().is_some());
         let rows = [(4, 6), (0, 2)];
         let (s, e) = span(&array, &[[2, 0]]);
@@ -1555,7 +1698,7 @@ mod reads {
                 ])
             );
         }
-        read_through(&store, &array, &snapshot, &rows);
+        read_with(&store, &array, Some(&kept), &rows);
 
         crate::runtime::handle().block_on(rewrite_shard_0(store.inner.clone()));
         let now = |ranges: &[(u64, u64)]| -> Vec<i32> {
@@ -1570,9 +1713,30 @@ mod reads {
             assert_eq!(values, now(&ranges), "{ranges:?}");
             assert!(requests.contains(&index(0, "end")), "{requests:?}");
         }
-        let (stale, requests) = read_through(&store, &array, &snapshot, &new_inner);
+        let (stale, requests) = read_with(&store, &array, Some(&kept), &new_inner);
         assert!(requests.is_empty(), "the kept index: {requests:?}");
         assert_eq!(stale, vec![FILL; 4], "a kept index reads the rewrite wrong");
+    }
+
+    /// A read-only session at the tip of `repo`'s main branch, as a
+    /// repository path opens it.
+    async fn tip_session(repo: &Repository) -> icechunk::session::Session {
+        repo.readonly_session(&icechunk::repository::VersionInfo::BranchTipRef(
+            "main".to_owned(),
+        ))
+        .await
+        .expect("read-only session")
+    }
+
+    /// Store the root group's metadata in `store`.
+    async fn root_group(store: &AsyncIcechunkStore) {
+        store
+            .set(
+                &StoreKey::new("zarr.json").expect("valid key"),
+                r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#.into(),
+            )
+            .await
+            .expect("store root group");
     }
 
     /// Commit to `repo`'s main branch: the root group and the array (`first`),
@@ -1584,13 +1748,7 @@ mod reads {
             .expect("writable session");
         let store = Arc::new(AsyncIcechunkStore::new(session));
         if first {
-            store
-                .set(
-                    &StoreKey::new("zarr.json").expect("valid key"),
-                    r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#.into(),
-                )
-                .await
-                .expect("store root group");
+            root_group(&store).await;
             write(store.clone(), metadata("end", RAW)).await;
         } else {
             rewrite_shard_0(store.clone()).await;
@@ -1605,23 +1763,32 @@ mod reads {
             .expect("commit");
     }
 
-    /// The array at the tip of `repo`'s main branch, through a read-only
-    /// session, as a repository path opens it, in a recording store.
-    async fn icechunk_open(repo: &Repository) -> (Arc<Recording>, Shared) {
-        let session = repo
-            .readonly_session(&icechunk::repository::VersionInfo::BranchTipRef(
-                "main".to_owned(),
-            ))
-            .await
-            .expect("read-only session");
+    /// The array at `path` at the tip of `repo`'s main branch, through a
+    /// read-only session, as a repository path opens it, in a recording
+    /// store, and the kind of that store, from the session it reads through.
+    async fn icechunk_open_at(
+        repo: &Repository,
+        path: &str,
+    ) -> (Arc<Recording>, Shared, StoreContents) {
+        let inner = Arc::new(AsyncIcechunkStore::new(tip_session(repo).await));
+        let contents = WalkSource::Icechunk(IcechunkBundle {
+            session: inner.session(),
+            store: inner.clone(),
+        })
+        .contents();
         let store = Arc::new(Recording {
-            inner: Arc::new(AsyncIcechunkStore::new(session)),
+            inner,
             requests: Mutex::new(Vec::new()),
             short: AtomicBool::new(false),
         });
         let readable: Arc<dyn AsyncReadableListableStorageTraits> = store.clone();
-        let array = Array::async_open(readable, "/a").await.expect("open");
-        (store, Arc::new(array))
+        let array = Array::async_open(readable, path).await.expect("open");
+        (store, Arc::new(array), contents)
+    }
+
+    /// [`icechunk_open_at`] the array of [`write`].
+    async fn icechunk_open(repo: &Repository) -> (Arc<Recording>, Shared, StoreContents) {
+        icechunk_open_at(repo, "/a").await
     }
 
     /// A handle revived from a pickle on a worker reopens the icechunk
@@ -1639,13 +1806,7 @@ mod reads {
                 .await
                 .expect("create repository");
             icechunk_commit(&repo, true).await;
-            repo.readonly_session(&icechunk::repository::VersionInfo::BranchTipRef(
-                "main".to_owned(),
-            ))
-            .await
-            .expect("read-only session")
-            .as_bytes()
-            .expect("session bytes")
+            tip_session(&repo).await.as_bytes().expect("session bytes")
         });
         let spec = crate::store::ReopenSpec::IcechunkSession { bytes };
         let revived = crate::array::reopen_handle(spec, "/a").expect("reopen");
@@ -1655,24 +1816,52 @@ mod reads {
 
     /// On icechunk a handle reads one snapshot and keeps each shard index it
     /// reads: the index is read once for the handle's life, and a commit that
-    /// rewrites the shard since leaves what the handle reads as it was.
+    /// rewrites the shard since leaves what the handle reads as it was. For
+    /// shards icechunk stores inline in the manifest (these are under its
+    /// default 512-byte threshold) and as objects of their own.
     #[test]
     fn an_icechunk_handle_keeps_its_snapshot_and_its_indexes() {
+        for inline in [true, false] {
+            an_icechunk_handle_keeps_its_snapshot_and_its_indexes_with(inline);
+        }
+    }
+
+    fn an_icechunk_handle_keeps_its_snapshot_and_its_indexes_with(inline: bool) {
         let tmp = temp_dir("snapshot");
         let runtime = crate::runtime::handle();
         let repo = runtime.block_on(async {
             let storage = new_local_filesystem_storage(&tmp)
                 .await
                 .expect("create local storage");
+            let config = RepositoryConfig {
+                inline_chunk_threshold_bytes: (!inline).then_some(0),
+                ..RepositoryConfig::default()
+            };
             let repo = Repository::create(storage)
+                .config(config)
                 .execute()
                 .await
                 .expect("create repository");
             icechunk_commit(&repo, true).await;
+            let payload = tip_session(&repo)
+                .await
+                .get_chunk_ref(
+                    &IcechunkPath::new("/a").expect("path"),
+                    &ChunkIndices(vec![0, 0]),
+                )
+                .await
+                .expect("lookup");
+            assert!(
+                matches!(
+                    (inline, &payload),
+                    (true, Some(ChunkPayload::Inline(_))) | (false, Some(ChunkPayload::Ref(_)))
+                ),
+                "inline: {inline}, {payload:?}"
+            );
             repo
         });
-        let (store, array) = runtime.block_on(icechunk_open(&repo));
-        let kept = handle(&array, StoreContents::Snapshot);
+        let (store, array, contents) = runtime.block_on(icechunk_open(&repo));
+        let kept = handle(&array, contents);
         let rows = [(4, 6), (0, 2)];
         let is_index = |request: &Request| request.ranges == index(0, "end").ranges;
 
@@ -1701,8 +1890,8 @@ mod reads {
         assert_eq!(requests.len(), 1, "{requests:?}");
 
         // A handle opened since reads the new snapshot.
-        let (store, array) = runtime.block_on(icechunk_open(&repo));
-        let fresh = handle(&array, StoreContents::Snapshot);
+        let (store, array, contents) = runtime.block_on(icechunk_open(&repo));
+        let fresh = handle(&array, contents);
         let (values, _) = read_through(&store, &array, &fresh, &rows);
         let now: Vec<i32> = (4..6)
             .flat_map(|r| (0..2).map(move |c| rewritten(r, c)))
@@ -1729,13 +1918,7 @@ mod reads {
                 .await
                 .expect("writable session");
             let store = Arc::new(AsyncIcechunkStore::new(session));
-            store
-                .set(
-                    &StoreKey::new("zarr.json").expect("valid key"),
-                    r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#.into(),
-                )
-                .await
-                .expect("store root group");
+            root_group(&store).await;
             write(store.clone(), metadata("end", ZSTD)).await;
             let readable: Arc<dyn AsyncReadableListableStorageTraits> = store;
             let array: Shared = Arc::new(Array::async_open(readable, "/a").await.expect("open"));
@@ -1755,5 +1938,441 @@ mod reads {
             }
         });
         std::fs::remove_dir_all(&tmp).expect("cleanup");
+    }
+
+    // ---- Virtual shards (#166) -------------------------------------------
+
+    /// The array of the virtual-shard tests, the review of #161's case: 8 x 4
+    /// `uint16`, one shard of 8 inner chunks of one row each, uncompressed,
+    /// the index at the end (with its crc32c checksum).
+    fn virtual_metadata() -> ArrayMetadata {
+        serde_json::from_str(
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 4],
+                "data_type": "uint16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 4]}},
+                "chunk_key_encoding": {"name": "default"},
+                "fill_value": 0,
+                "codecs": [{"name": "sharding_indexed", "configuration": {
+                    "chunk_shape": [1, 4],
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}},
+                                     {"name": "crc32c"}],
+                    "index_location": "end"}}]}"#,
+        )
+        .expect("valid array metadata")
+    }
+
+    /// The rows written before the rewrite, each filled with one value; the
+    /// others hold the fill value 0.
+    const BEFORE: [(u64, u16); 2] = [(2, 22), (5, 55)];
+    /// The rows after: another writer fills row 0 and rewrites row 5, and
+    /// row 2 goes back to the fill value, so the shard keeps its length (the
+    /// reference pins its offset and length) while its inner chunks move.
+    const AFTER: [(u64, u16); 2] = [(0, 11), (5, 77)];
+
+    /// The values of the array holding `rows`, row-major.
+    fn rows_of(rows: &[(u64, u16)]) -> Vec<u16> {
+        (0..8)
+            .flat_map(|r| {
+                let value = rows
+                    .iter()
+                    .find(|(row, _)| *row == r)
+                    .map_or(0, |&(_, v)| v);
+                [value; 4]
+            })
+            .collect()
+    }
+
+    /// The shard of the virtual-shard array holding `rows`, as zarrs writes
+    /// it.
+    async fn shard_bytes(rows: &[(u64, u16)]) -> Vec<u8> {
+        let memory = Arc::new(AsyncMemoryStore::new());
+        let array = Array::new_with_metadata(memory.clone(), "/v", virtual_metadata())
+            .expect("create array");
+        array
+            .async_store_chunk(&[0, 0], rows_of(rows))
+            .await
+            .expect("store shard");
+        memory
+            .get(&StoreKey::new("v/c/0/0").expect("key"))
+            .await
+            .expect("read shard")
+            .expect("shard written")
+            .to_vec()
+    }
+
+    /// What a virtual reference pins of the object it points into.
+    #[derive(Clone, Copy, Debug)]
+    enum Pin {
+        Nothing,
+        ETag,
+        /// The modification time of an object last modified more than
+        /// [`LAST_MODIFIED_MARGIN`] ago.
+        LastModified,
+        /// The second after the modification time of an object modified
+        /// now: a pin in the future, which a rewrite dated as the object
+        /// was still passes.
+        RecentLastModified,
+    }
+
+    /// The time `file` was last modified, rounded up to a whole second, as
+    /// a pin: a reference records seconds, and a read of an object modified
+    /// after the pinned second fails.
+    fn modified_second(file: &std::path::Path) -> u32 {
+        let modified = std::fs::metadata(file)
+            .and_then(|meta| meta.modified())
+            .expect("modification time")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch");
+        u32::try_from(modified.as_secs() + 1).expect("before 2106")
+    }
+
+    /// The checksum `pin` records for `file` as it is now.
+    async fn checksum(file: &std::path::Path, pin: Pin) -> Option<Checksum> {
+        match pin {
+            Pin::Nothing => None,
+            Pin::LastModified => {
+                let long_ago = std::time::SystemTime::now()
+                    - LAST_MODIFIED_MARGIN
+                    - std::time::Duration::from_mins(10);
+                set_modified(file, long_ago);
+                Some(Checksum::LastModified(SecondsSinceEpoch(modified_second(
+                    file,
+                ))))
+            }
+            Pin::RecentLastModified => Some(Checksum::LastModified(SecondsSinceEpoch(
+                modified_second(file),
+            ))),
+            Pin::ETag => {
+                let local = LocalFileSystem::new();
+                let meta = local
+                    .head(&ObjPath::from_filesystem_path(file).expect("object path"))
+                    .await
+                    .expect("head");
+                // `LocalFileSystem`'s ETags are quoted, and icechunk strips
+                // one pair of quotes off the pinned ETag before its
+                // conditional read, so a pin of the ETag as it is never
+                // matches a local file: quote it once more.
+                let e_tag = meta.e_tag.expect("an ETag");
+                Some(Checksum::ETag(ETag(format!("\"{e_tag}\""))))
+            }
+        }
+    }
+
+    /// A repository at `dir/repo` whose array `/v` is one virtual shard: a
+    /// reference, pinned by `pin`, to the whole of `dir/ext/shard`, which
+    /// holds [`BEFORE`], in a `file://` virtual chunk container the
+    /// repository authorizes. Returns the repository and the shard's file.
+    async fn virtual_repo(dir: &std::path::Path, pin: Pin) -> (Repository, PathBuf) {
+        let ext = dir.join("ext");
+        std::fs::create_dir_all(&ext).expect("create the container directory");
+        let ext = ext.canonicalize().expect("canonical path");
+        let file = ext.join("shard");
+        let bytes = shard_bytes(&BEFORE).await;
+        std::fs::write(&file, &bytes).expect("write the shard");
+
+        let prefix = format!("file://{}/", ext.display());
+        let mut config = RepositoryConfig::default();
+        config
+            .set_virtual_chunk_container(
+                VirtualChunkContainer::new(
+                    prefix.clone(),
+                    ObjectStoreConfig::LocalFileSystem(ext.clone()),
+                )
+                .expect("container"),
+            )
+            .expect("set container");
+        let storage = new_local_filesystem_storage(&dir.join("repo"))
+            .await
+            .expect("create local storage");
+        let repo = Repository::create(storage)
+            .config(config)
+            .authorize_virtual_chunk_access(HashMap::from([(
+                prefix,
+                Some(Credentials::LocalFileSystemAccess),
+            )]))
+            .execute()
+            .await
+            .expect("create repository");
+
+        let store = Arc::new(AsyncIcechunkStore::new(
+            repo.writable_session("main")
+                .await
+                .expect("writable session"),
+        ));
+        root_group(&store).await;
+        Array::new_with_metadata(store.clone(), "/v", virtual_metadata())
+            .expect("create array")
+            .async_store_metadata()
+            .await
+            .expect("store array metadata");
+        let reference = VirtualChunkRef {
+            location: VirtualChunkLocation::from_url(&format!("file://{}", file.display()))
+                .expect("location"),
+            offset: 0,
+            length: bytes.len() as u64,
+            checksum: checksum(&file, pin).await,
+        };
+        let session = store.session();
+        let mut session = session.write().await;
+        session
+            .set_chunk_ref(
+                IcechunkPath::new("/v").expect("path"),
+                ChunkIndices(vec![0, 0]),
+                Some(ChunkPayload::Virtual(reference)),
+            )
+            .await
+            .expect("set the virtual reference");
+        session
+            .commit("virtual shard")
+            .execute()
+            .await
+            .expect("commit");
+        (repo, file)
+    }
+
+    /// Date `file` as last modified at `when`.
+    fn set_modified(file: &std::path::Path, when: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.set_modified(when))
+            .expect("set the modification time");
+    }
+
+    /// Rewrite the shard in `file` to hold [`AFTER`], as another writer
+    /// would, and date it at `when`.
+    fn rewrite_shard_dated(file: &std::path::Path, when: std::time::SystemTime) {
+        let bytes = crate::runtime::handle().block_on(shard_bytes(&AFTER));
+        assert_eq!(
+            std::fs::metadata(file).expect("metadata").len(),
+            bytes.len() as u64,
+            "the rewrite keeps the referenced length"
+        );
+        std::fs::write(file, &bytes).expect("rewrite the shard");
+        set_modified(file, when);
+    }
+
+    /// Rewrite the shard in `file` to hold [`AFTER`], dated a minute after
+    /// the second a pin may record.
+    fn rewrite_shard(file: &std::path::Path) {
+        let pinned = modified_second(file);
+        rewrite_shard_dated(
+            file,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(pinned) + 60),
+        );
+    }
+
+    /// The index request of the virtual-shard array: 8 inner chunks of 16
+    /// bytes and a crc32c checksum, from the end.
+    fn virtual_index() -> Request {
+        Request {
+            key: "v/c/0/0".to_owned(),
+            ranges: Some(vec![ByteRange::Suffix(8 * 16 + 4)]),
+        }
+    }
+
+    /// Read row `row` of the virtual-shard array through `handle`: the
+    /// values and the requests.
+    fn read_row(
+        store: &Recording,
+        array: &Shared,
+        handle: &ZarrsArrayHandle,
+        row: u64,
+    ) -> (Result<Vec<u16>, ArrayError>, Vec<Request>) {
+        try_read_with::<u16>(
+            store,
+            array,
+            handle.shards_for_read().as_ref(),
+            &[(row, row + 1), (0, 4)],
+        )
+    }
+
+    /// The rows the array reads now through a handle opened now, read whole
+    /// by zarrs: what a fresh open returns.
+    fn fresh_rows(repo: &Repository) -> Vec<u16> {
+        crate::runtime::handle().block_on(async {
+            let (_, array, _) = icechunk_open_at(repo, "/v").await;
+            array
+                .async_retrieve_array_subset::<Vec<u16>>(&array.subset_all())
+                .await
+                .expect("read whole")
+        })
+    }
+
+    /// A virtual shard whose reference pins nothing, or pins a modification
+    /// time too recent to rule out a rewrite icechunk still accepts, can be
+    /// rewritten under an open handle with no error: the handle reads its
+    /// index on every read, as on a plain store, so after a rewrite that
+    /// moves the inner chunks (dated as the object was, which a recent pin
+    /// accepts) it reads what a handle opened since reads. The index is
+    /// read once within a read and kept by none.
+    #[test]
+    fn a_virtual_shard_that_can_change_reads_its_index_on_every_read() {
+        for pin in [Pin::Nothing, Pin::RecentLastModified] {
+            let tmp = temp_dir("virtual-changing");
+            let runtime = crate::runtime::handle();
+            let (repo, file) = runtime.block_on(virtual_repo(&tmp, pin));
+            let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/v"));
+            let opened = handle(&array, contents);
+            assert!(opened.keeps_shard_indexes());
+            // Values first, requests after: a kept index shows as wrong
+            // values once the shard is rewritten.
+            let mut before = Vec::new();
+            for (row, value) in BEFORE {
+                let (values, requests) = read_row(&store, &array, &opened, row);
+                assert_eq!(values.expect("read"), vec![value; 4], "{pin:?}");
+                before.push(requests);
+            }
+
+            let modified = std::fs::metadata(&file)
+                .and_then(|meta| meta.modified())
+                .expect("modification time");
+            rewrite_shard_dated(&file, modified);
+            let now = fresh_rows(&repo);
+            assert_eq!(now, rows_of(&AFTER), "{pin:?}");
+            let mut after = Vec::new();
+            for row in [5, 0, 2, 5, 7] {
+                let (values, requests) = read_row(&store, &array, &opened, row);
+                let start = usize::try_from(4 * row).expect("small");
+                assert_eq!(
+                    values.expect("read"),
+                    now[start..start + 4],
+                    "{pin:?}: row {row}"
+                );
+                after.push(requests);
+            }
+            for requests in before {
+                assert_eq!(requests.len(), 2, "{pin:?}: {requests:?}");
+                assert!(requests.contains(&virtual_index()), "{pin:?}: {requests:?}");
+            }
+            for requests in after {
+                assert!(requests.contains(&virtual_index()), "{pin:?}: {requests:?}");
+            }
+            // Rows of several inner chunks in one read: one index request.
+            let (values, requests) = try_read_with::<u16>(
+                &store,
+                &array,
+                opened.shards_for_read().as_ref(),
+                &[(0, 6), (0, 4)],
+            );
+            assert_eq!(values.expect("read"), now[..24], "{pin:?}");
+            assert_eq!(
+                requests.iter().filter(|r| **r == virtual_index()).count(),
+                1,
+                "{pin:?}: {requests:?}"
+            );
+            std::fs::remove_dir_all(&tmp).expect("cleanup");
+        }
+    }
+
+    /// A virtual shard pinned by `ETag`, or by a modification time past the
+    /// margin, cannot change under the handle without icechunk refusing the
+    /// read: its index is kept, as a native shard's,
+    /// and once the object is rewritten a read that fetches any of its
+    /// bytes fails with icechunk's error. A read the kept index answers
+    /// alone (an inner chunk it lists as never written) reads the fill
+    /// value, as the referenced version of the object holds it.
+    #[test]
+    fn a_pinned_virtual_shard_keeps_its_index_and_fails_once_rewritten() {
+        for pin in [Pin::ETag, Pin::LastModified] {
+            let tmp = temp_dir("virtual-pinned");
+            let runtime = crate::runtime::handle();
+            let (repo, file) = runtime.block_on(virtual_repo(&tmp, pin));
+            let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/v"));
+            let kept = handle(&array, contents);
+            let (values, requests) = read_row(&store, &array, &kept, 5);
+            assert_eq!(values.expect("read"), vec![55; 4], "{pin:?}");
+            assert_eq!(requests.len(), 2, "{pin:?}: {requests:?}");
+            assert!(requests.contains(&virtual_index()), "{pin:?}: {requests:?}");
+            for (row, value) in BEFORE {
+                let (values, requests) = read_row(&store, &array, &kept, row);
+                assert_eq!(values.expect("read"), vec![value; 4], "{pin:?}");
+                assert_eq!(
+                    requests.len(),
+                    1,
+                    "{pin:?}: the index is kept: {requests:?}"
+                );
+                assert!(!requests.contains(&virtual_index()), "{pin:?}");
+            }
+
+            rewrite_shard(&file);
+            for row in [2, 5] {
+                let (values, _) = read_row(&store, &array, &kept, row);
+                let message = values.expect_err("a read of a changed object").to_string();
+                assert!(
+                    message.contains(
+                        "the checksum of the object owning the virtual chunk has changed"
+                    ),
+                    "{pin:?}: {message}"
+                );
+            }
+            let (values, requests) = read_row(&store, &array, &kept, 0);
+            assert_eq!(values.expect("read"), vec![0; 4], "{pin:?}");
+            assert!(requests.is_empty(), "{pin:?}: {requests:?}");
+            // A handle opened since reads the index, and fails.
+            let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/v"));
+            let fresh = handle(&array, contents);
+            let (values, _) = read_row(&store, &array, &fresh, 0);
+            assert!(values.is_err(), "{pin:?}");
+            std::fs::remove_dir_all(&tmp).expect("cleanup");
+        }
+    }
+
+    /// A handle revived from session bytes (a pickle sent to a worker) looks
+    /// its shards up in the session it reopens, so it decides as the handle
+    /// it was pickled from: an unpinned virtual shard rewritten under it
+    /// reads as it is now.
+    #[test]
+    fn a_revived_handle_reads_an_unpinned_virtual_shard_as_it_is_now() {
+        let tmp = temp_dir("virtual-revived");
+        let runtime = crate::runtime::handle();
+        let (repo, file) = runtime.block_on(virtual_repo(&tmp, Pin::Nothing));
+        let bytes =
+            runtime.block_on(async { tip_session(&repo).await.as_bytes().expect("session bytes") });
+        let revived =
+            crate::array::reopen_handle(crate::store::ReopenSpec::IcechunkSession { bytes }, "/v")
+                .expect("reopen");
+        let read = |row: u64| -> Vec<u16> {
+            crate::runtime::handle()
+                .block_on(read_stepped_selection_with::<u16>(
+                    revived.array(),
+                    revived.shards_for_read().as_ref(),
+                    &[(row, row + 1), (0, 4)],
+                    &[1, 1],
+                ))
+                .expect("read")
+        };
+        assert_eq!(read(5), vec![55; 4]);
+        rewrite_shard(&file);
+        let now = fresh_rows(&repo);
+        for row in 0..8 {
+            let start = usize::try_from(4 * row).expect("small");
+            assert_eq!(read(row), now[start..start + 4], "row {row}");
+        }
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
+    }
+
+    /// When the lookup cannot say whether a shard can change (here it asks a
+    /// session that has no such array, so the lookup fails), the handle
+    /// keeps nothing and reads the index again on every read.
+    #[test]
+    fn a_shard_whose_kind_is_uncertain_is_read_like_a_plain_one() {
+        let (store, array) = recorded("end", RAW);
+        let (repo, bytes) = crate::icechunk_store::session_bytes_for_new_repo("uncertain");
+        let other =
+            crate::store::build_store_from_spec(&crate::store::ReopenSpec::IcechunkSession {
+                bytes,
+            })
+            .expect("session bytes")
+            .contents();
+        let opened = handle(&array, other);
+        let (s, e) = span(&array, &[[2, 0]]);
+        for _ in 0..2 {
+            let (values, requests) = read_through(&store, &array, &opened, &[(4, 6), (0, 2)]);
+            assert_eq!(values, expected(&[(4, 6), (0, 2)], &[1, 1]));
+            assert_eq!(requests, sorted(vec![index(0, "end"), range(0, s, e)]));
+        }
+        std::fs::remove_dir_all(&repo).expect("cleanup");
     }
 }
