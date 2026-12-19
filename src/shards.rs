@@ -110,6 +110,12 @@ impl AxisSelection {
         }
     }
 
+    /// Every selected position, ascending.
+    #[cfg(test)]
+    pub(crate) fn positions(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::successors(self.first_from(0), |&p| self.first_from(p + 1))
+    }
+
     /// The first selected position at or after `position`, if any.
     pub(crate) fn first_from(&self, position: u64) -> Option<u64> {
         match *self {
@@ -1304,12 +1310,7 @@ mod reads {
 
     /// The values `axes` selects of the array of `recorded`.
     fn expected_axes(axes: &[AxisSelection]) -> Vec<i32> {
-        let selected = axes
-            .iter()
-            .map(|axis| {
-                std::iter::successors(axis.first_from(0), |&p| axis.first_from(p + 1)).collect()
-            })
-            .collect();
+        let selected = axes.iter().map(|axis| axis.positions().collect()).collect();
         super::row_major(selected)
             .map(|p| value(p[0], p[1]))
             .collect()

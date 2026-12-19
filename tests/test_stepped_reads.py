@@ -173,8 +173,9 @@ def _keys(shape: tuple[int, ...]) -> list[tuple[slice, ...]]:
 def _list_keys(shape: tuple[int, ...]) -> list[tuple[Any, ...]]:
     """Lists of positions on one axis at a time: unsorted, repeated,
     reversed, negative, at both ends, evenly spaced (read as a step), one
-    position, none, and a boolean mask; and lists on two axes at once, beside
-    a stepped slice and an integer."""
+    position, none, an evenly spaced boolean mask (read as a step) and a
+    dense uneven one (read as positions); and lists on two axes at once,
+    beside a stepped slice and an integer."""
     whole = [slice(None)] * len(shape)
     keys: list[tuple[Any, ...]] = []
     for axis, n in enumerate(shape):
@@ -188,6 +189,7 @@ def _list_keys(shape: tuple[int, ...]) -> list[tuple[Any, ...]]:
             sorted({0, 1, n // 2, n - 1}),
             list(range(0, n, 3)),
             np.arange(n) % 4 == 1,
+            np.random.default_rng(axis).random(n) < 0.5,
         ]
         for listed in lists:
             key = list(whole)
@@ -265,6 +267,69 @@ def test_sel_by_a_list_of_labels_matches_zarr_engine(stores: tuple, open_kwargs:
         np.testing.assert_array_equal(got["long_1d_0"].values, labels)
 
 
+@pytest.mark.parametrize("open_kwargs", OPENS.values(), ids=OPENS.keys())
+def test_pointwise_isel_matches_zarr_engine(stores: tuple, open_kwargs: dict) -> None:
+    """A pointwise (vectorized) `isel`, by indexers that share a dimension,
+    selects what `engine="zarr"` selects: xarray reads the outer selection
+    of the positions it names along each axis and picks the points from it
+    (#176 tracks reading only the chunks that hold a point)."""
+    if "chunks" in open_kwargs:
+        pytest.importorskip("dask")
+    source, zarr_store = stores
+    reference = xr.open_dataset(zarr_store, engine="zarr", consolidated=False).load()
+    actual = xr.open_dataset(source, engine="rustytree", cache=False, **open_kwargs)
+    for name, spec in ARRAYS.items():
+        if len(spec.shape) < 2:
+            continue
+        dims = reference[name].dims
+        rng = np.random.default_rng(len(spec.shape))
+        points = [rng.integers(0, n, size=7) for n in spec.shape[:2]]
+        sel = {dim: xr.DataArray(p, dims="point") for dim, p in zip(dims, points, strict=False)}
+        expected = reference[name].isel(sel)
+        got = actual[name].isel(sel).values
+        assert got.shape == expected.shape, name
+        np.testing.assert_array_equal(got, expected.values, err_msg=name)
+
+
+class _Recorder:
+    """A stand-in for a `ZarrsArrayHandle` that records the `positions` of
+    each `read_subset` call and returns zeros of the selection's size."""
+
+    def __init__(self, shape: tuple[int, ...]) -> None:
+        self.shape, self.dtype, self.read_dtype = shape, "int32", "int32"
+        self.positions: list[Any] = []
+
+    def read_subset(self, ranges: Any, steps: Any = None, *, positions: Any = None) -> Any:
+        self.positions.append(positions)
+        steps = steps or [1] * len(ranges)
+        sizes = [
+            len(range(start, stop, step)) if listed is None else len(listed)
+            for (start, stop), step, listed in zip(
+                ranges, steps, positions or [None] * len(ranges), strict=True
+            )
+        ]
+        return np.zeros(int(np.prod(sizes)), dtype=np.int32)
+
+
+def test_uneven_lists_reach_rust_as_positions() -> None:
+    """Evenly spaced distinct positions (any two) are read as a stepped
+    range; three or more unevenly spaced ones are passed to `read_subset` as
+    a contiguous `uint64` array of positions, the path the "positions"
+    request cases of `tests/test_partial_shards.py` pin."""
+    handle = _Recorder((24, 16, 20))
+    arr = RustyBackendArray(handle)
+    whole = slice(None)
+    for key in ((np.array([1, 9]), whole, whole), (np.array([20, 1, 1]), whole, whole)):
+        arr._raw_indexing_method(key)
+        assert handle.positions[-1] is None, key
+    arr._raw_indexing_method((np.array([1, 9, 20]), whole, np.array([19, 0, 3])))
+    t, y, x = handle.positions[-1]
+    assert y is None
+    for got, want in ((t, [1, 9, 20]), (x, [0, 3, 19])):
+        assert got.dtype == np.uint64 and got.flags.c_contiguous
+        assert got.tolist() == want
+
+
 def test_positions_outside_the_axis_raise_index_error(stores: tuple) -> None:
     """A position past either end raises `IndexError`, from `isel` as from
     `engine="zarr"` (whose `BoundsCheckError` is one) and from
@@ -287,26 +352,34 @@ def test_positions_outside_the_axis_raise_index_error(stores: tuple) -> None:
 
 
 def test_read_subset_checks_its_positions(stores: tuple) -> None:
-    """`read_subset(..., positions=...)` reads the listed positions of an
-    axis inside its range, and refuses a list that is not strictly
-    increasing, that leaves the range, whose step is not 1, or a list of
-    lists of the wrong length."""
+    """`read_subset(..., positions=...)` reads the positions of a `uint64`
+    array along an axis, whose range and step it then does not use, and
+    refuses, with an error and no panic, an array that is not strictly
+    increasing, that reaches past the axis, that is not contiguous or not
+    `uint64`, or a list of arrays of the wrong length."""
     source, _ = stores
     handle = vars_by_name(open_datatree(source))["long_1d"]["handle"]
     whole = handle.read_subset([(0, 50)])
-    got = handle.read_subset([(2, 49)], positions=[[2, 3, 17, 48]])
-    np.testing.assert_array_equal(got, whole[[2, 3, 17, 48]])
+
+    def u64(*positions: int) -> np.ndarray:
+        return np.array(positions, dtype=np.uint64)
+
+    for ranges, steps in (([(0, 50)], None), ([(7, 9)], [3])):
+        got = handle.read_subset(ranges, steps, positions=[u64(2, 3, 17, 49)])
+        np.testing.assert_array_equal(got, whole[[2, 3, 17, 49]])
     np.testing.assert_array_equal(handle.read_subset([(0, 50)], positions=[None]), whole)
-    assert handle.read_subset([(0, 50)], positions=[[]]).size == 0
-    for positions in ([[3, 1]], [[3, 3]]):
+    assert handle.read_subset([(0, 50)], positions=[u64()]).size == 0
+    for positions in (u64(3, 1), u64(3, 3)):
         with pytest.raises(ValueError, match="strictly increasing"):
-            handle.read_subset([(0, 50)], positions=positions)
-    for ranges, positions in (([(2, 10)], [[1, 5]]), ([(2, 10)], [[5, 10]])):
-        with pytest.raises(IndexError, match="outside range"):
-            handle.read_subset(ranges, positions=positions)
-    with pytest.raises(ValueError, match="to be 1"):
-        handle.read_subset([(0, 50)], [2], positions=[[1, 5]])
-    with pytest.raises(IndexError, match="position lists"):
+            handle.read_subset([(0, 50)], positions=[positions])
+    with pytest.raises(IndexError, match="past dim size 50"):
+        handle.read_subset([(0, 50)], positions=[u64(5, 50)])
+    with pytest.raises(ValueError, match="contiguous"):
+        handle.read_subset([(0, 50)], positions=[u64(1, 2, 3, 4)[::2]])
+    for positions in (np.array([1, 5]), [1, 5]):
+        with pytest.raises(TypeError):
+            handle.read_subset([(0, 50)], positions=[positions])
+    with pytest.raises(IndexError, match="position arrays"):
         handle.read_subset([(0, 50)], positions=[None, None])
 
 
@@ -422,18 +495,24 @@ def test_list_isel_fetches_no_chunk_in_the_gaps(tmp_path: Path, positions: list[
 # Prints that growth and the result size, in MB. Linux only.
 _PEAK_SCRIPT = """
 import sys
+import numpy as np
 import xarray as xr
 
-# Every 50th scan, and a list of 20 scans spread unevenly over the array,
-# from the first to the last.
-SELECTIONS = {"stepped": slice(0, None, 50), "list": [*range(0, 950, 50), 999]}
+# Every 50th scan, a list of 20 scans spread unevenly over the array, from
+# the first to the last, and a dense boolean mask of about half of `flat`.
+SELECTIONS = {
+    "stepped": ("scans", {"t": slice(0, None, 50)}),
+    "list": ("scans", {"t": [*range(0, 950, 50), 999]}),
+    "mask": ("flat", {"n": np.random.default_rng(0).random(2_000_000) < 0.5}),
+}
 
 def status_kb(field):
     with open("/proc/self/status") as f:
         return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
 
 ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False)
-var = ds["scans"].isel(t=SELECTIONS[sys.argv[2]])
+name, selection = SELECTIONS[sys.argv[2]]
+var = ds[name].isel(selection)
 with open("/proc/self/clear_refs", "w") as f:
     f.write("5")
 before = status_kb("VmRSS")
@@ -441,19 +520,25 @@ values = var.values
 print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
 """
 
-#: Peak-memory growth allowed for the reads below, whose result is 1.25 MiB
-#: (20 scans) over a covering range of 59.4 MiB (951 scans of 128 x 128
-#: float32) for the stepped read and 62.5 MiB (1,000 scans) for the list.
-#: Measured locally: about 2 MiB for the stepped read; reading the covering
-#: range, as before #118, grew about 119 MiB. The list: 4 to 6 MiB; read
-#: as its covering range, as before #162, about 65 MiB.
+#: Peak-memory growth allowed for the reads below. The stepped read and the
+#: list read 1.25 MiB (20 scans) of a covering range of 59.4 MiB (951 scans
+#: of 128 x 128 float32) and 62.5 MiB (1,000 scans); the mask reads about
+#: 0.95 MiB, one int8 in two, of 2,000,000, by about 1,000,000 positions.
+#: Measured on release builds: the stepped read 4 to 6 MiB; the list 4 to
+#: 6 MiB, and about 65 MiB read as its covering range, as before #162; the
+#: mask 5 to 6 MiB (as before #162), and 74 to 93 MiB when its positions
+#: went to Rust as a Python list (#185, review round 1).
 _PEAK_LIMIT_MB = 16
 
 
 def _write_scans(root: zarr.Group) -> None:
-    """1,000 scans of 128 x 128 float32, one chunk each. Each scan is
-    constant, so the store is small on disk while every chunk still decodes
-    to its full 64 KiB."""
+    """1,000 scans of 128 x 128 float32, one chunk each, and `flat`,
+    2,000,000 int8 in chunks of 100,000. Each scan is constant, so the store
+    is small on disk while every chunk still decodes to its full 64 KiB."""
+    flat = root.create_array(
+        "flat", shape=(2_000_000,), chunks=(100_000,), dtype="int8", dimension_names=("n",)
+    )
+    flat[:] = (np.arange(2_000_000) % 100).astype("int8")
     scans = root.create_array(
         "scans",
         shape=(1000, 128, 128),
@@ -467,14 +552,15 @@ def _write_scans(root: zarr.Group) -> None:
 
 
 @pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
-@pytest.mark.parametrize("selection", ["stepped", "list"])
+@pytest.mark.parametrize("selection", ["stepped", "list", "mask"])
 @pytest.mark.parametrize("kind", KINDS)
 def test_stepped_read_memory_follows_the_selection(
     tmp_path: Path, kind: str, selection: str
 ) -> None:
     """Peak memory of a stepped read, or of a read of a list of positions
     (#162), is the result plus the chunks in flight, not the covering range
-    from the first to the last selected scan."""
+    from the first to the last selected scan; and a dense mask's million
+    positions cost a few bytes each, not a Python object each."""
     source, _ = _build(kind, tmp_path, _write_scans)
     result = subprocess.run(
         [sys.executable, "-c", _PEAK_SCRIPT, source, selection],
@@ -484,7 +570,11 @@ def test_stepped_read_memory_follows_the_selection(
         env=measurement_env(),
     )
     growth_mb, result_mb = map(float, result.stdout.split())
-    assert result_mb == pytest.approx(1.25)
+    if selection == "mask":
+        selected = int((np.random.default_rng(0).random(2_000_000) < 0.5).sum())
+        assert result_mb == pytest.approx(selected / 2**20)
+    else:
+        assert result_mb == pytest.approx(1.25)
     assert growth_mb < _PEAK_LIMIT_MB, (
         f"a read of {result_mb:.2f} MB ({selection}) grew peak RSS by {growth_mb:.0f} MB"
     )
