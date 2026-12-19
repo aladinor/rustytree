@@ -393,7 +393,10 @@ By default every dimension coordinate is read at open and indexed with a
 `PandasIndex`. On a large tree (hundreds of groups) that is most of the
 open time, although a session usually selects on one or two coordinates.
 `lazy_indexes=True` opens without reading the dimension coordinates (with
-one exception, below), string ones included: a vlen string coordinate stays
+two exceptions on a tree open, below: a child group's own copy of an
+ancestor's coordinate, and, with the default `create_default_indexes=True`,
+a shadowed coordinate), string ones included: a
+vlen string coordinate stays
 lazy like a numeric one and reports `StringDType` before and after its read,
 as `engine="zarr"` and a default open do, with or without `chunks`.
 Fixed-width (`<U`) string coordinates stay lazy too.
@@ -517,10 +520,11 @@ is an xarray keyword of `xr.open_datatree`, `xr.open_groups` and
 `xr.open_dataset` (default
 `True`). After the backend returns, xarray goes over every group and gives
 each 1-D dimension coordinate that has no index yet a default
-`PandasIndex`. With `lazy_indexes=True` none is left without one: the
-backend has already given every such coordinate its `LazyIndex`. So that
-pass changes nothing, but it still costs time, because xarray rebuilds
-every group, and the tree, to run it. Skipping it gives the same tree:
+`PandasIndex`. With `lazy_indexes=True` the backend has already given
+every such coordinate its `LazyIndex`, except a shadowed one (below). So
+that pass changes nothing else, but it still costs time, because xarray
+rebuilds every group, and the tree, to run it. Skipping it gives the same
+tree, unless a coordinate is shadowed:
 
 ```python
 dt = xr.open_datatree(session.store, engine="rustytree",
@@ -544,6 +548,31 @@ coordinates (in a tree shaped like KLOT, a sweep then has no `vcp_time`
 coordinate). It does not save the reads either: a default open still reads
 every dimension coordinate at open, for the indexes it then does not
 build.
+
+**A descendant variable named like an ancestor's dimension coordinate.**
+When a group holds its own variable `time` on other dimensions than
+`("time",)` (a data variable, scalar or not, or a non-index coordinate)
+and an ancestor group has the dimension coordinate `time`, the ancestor's
+coordinate is *shadowed*: a node's dataset view shows the inherited
+`time`, not the group's own. xarray's default-index pass rebuilds each
+group from that view, so an ancestor `time` that already had an index
+when the pass ran would lose the group's own `time` from the tree. With
+`lazy_indexes=True` the backend therefore leaves a shadowed coordinate as
+`engine="zarr"` and a default open hold it before that pass: its unread
+backend variable, with no index. The pass gives it a `PandasIndex`, which
+reads it at open, and every node has the variables of `engine="zarr"`.
+Every other coordinate keeps its unread `LazyIndex`. With
+`create_default_indexes=False` (no pass) a shadowed coordinate stays
+un-indexed and unread, as with `engine="zarr"`: a selection or a dask
+chunk of it reads only its own range, and the groups below it do not
+inherit it.
+
+The same loss happens later, on every engine, `engine="zarr"` included,
+once the ancestor's `time` is indexed: `chunks=` at open (xarray rebuilds
+the chunked tree with `DataTree.from_dict` from each group's dataset view)
+and any `map_over_datasets` on the tree drop the group's own `time`. This
+is xarray behaviour, not rustytree's; rename one of the two variables if
+you need both.
 
 A few operations need the labels themselves and so read the coordinate
 (once; later operations reuse that read): `ds.equals(other)` and

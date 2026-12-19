@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import pickle
 import shutil
+from collections.abc import Hashable
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +39,14 @@ from rustytree._index import (
     _LazyIndexingAdapter,
     _LazyIndexVariable,
     _LazyLabels,
+    lazy_indexed_coordinates,
+    unindexed_coordinate,
 )
-from rustytree.backend import RustytreeBackendEntrypoint
+from rustytree.backend import (
+    RustytreeBackendEntrypoint,
+    _close_nothing,
+    _unindex_shadowed_coordinates,
+)
 
 X_SHAPE = (4,)
 AZIMUTH_SHAPE = (8,)
@@ -2146,6 +2153,362 @@ def test_child_copy_of_ancestor_coordinate_is_read_at_a_tree_open(
     # two different LazyIndex objects and so reads both copies.
     assert track_raw_indexing_calls == [(X_SHAPE, np.dtype("float64"))] * 2
     assert dt.to_dataset().xindexes["x"].loaded
+
+
+# -- a descendant variable named like an ancestor's dimension coordinate (#152) --
+#
+# The root has the dimension coordinates `t` and `x`; a descendant has its own
+# variable `t` on other dimensions. A node's dataset view puts the inherited `t`
+# over the node's own, and xarray's default-index pass rebuilds each node from
+# that view, so an open whose root `t` is indexed before the pass loses the
+# descendant's `t`. `engine="zarr"` and a default open index it only in the pass.
+
+T_SHAPE = (3,)
+_SHADOW_ROOT_T: dict[str, tuple[Any, Any, dict[str, str]]] = {
+    "int": ("int64", np.array([10, 11, 12]), {}),
+    "datetime": ("int64", np.array([0, 1, 2]), {"units": "hours since 2020-01-01"}),
+    "vlen-str": (str, np.array(["a", "bb", "c"], dtype=object), {}),
+}
+# Per layout, the groups that hold their own `t`: its dimensions, and whether
+# it is a coordinate there rather than a data variable. A `t` on `("t",)` is the
+# group's own copy of the root's dimension coordinate.
+_SHADOW_LAYOUTS: dict[str, dict[str, tuple[tuple[str, ...], bool]]] = {
+    "child-1d": {"c": (("k",), False)},
+    "child-coordinate": {"c": (("k",), True)},
+    "grandchild-2d": {"c/g": (("k", "m"), False)},
+    "grandchild-scalar": {"c/g": ((), False)},
+    "two-depths": {"c": (("k",), False), "c/g": (("k", "m"), False)},
+    "middle-dimcopy": {"c": (("t",), True), "c/g": (("k",), False)},
+}
+_SHADOW_OPENS: dict[str, dict[str, Any]] = {
+    "tree": {},
+    "group_filter": {"group_filter": "/c/g"},
+    "group": {"group": "c"},
+    "decode_times=False": {"decode_times": False},
+    "drop_variables": {"drop_variables": ["on_x"]},
+}
+
+
+def _shadow_store(tmp_path: Path, kind: str, layout: str | None) -> Path:
+    """A root with the dimension coordinates `t` (``kind``) and `x` and a data
+    variable on each, a group `c` and a group `c/g`, each with a data variable
+    `v` on `k`, and the variables `t` that ``layout`` names (none with
+    ``layout=None``)."""
+    dtype, values, attrs = _SHADOW_ROOT_T[kind]
+    owners = {"": (("t",), True), **(_SHADOW_LAYOUTS[layout] if layout else {})}
+    path = tmp_path / f"shadow-{kind}-{layout}.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    root.create_array("x", shape=X_SHAPE, dtype="float64", dimension_names=("x",))[:] = ORIGINAL_X
+    root.create_array("on_x", shape=X_SHAPE, dtype="float64", dimension_names=("x",))[:] = 1.0
+    sizes = {"k": 2, "m": 3}
+    for name in ("", "c", "c/g"):
+        group = root.create_group(name) if name else root
+        if name:
+            v = group.create_array("v", shape=(2,), dtype="float64", dimension_names=("k",))
+            v[:] = [1.0, 2.0]
+        if name not in owners:
+            continue
+        dims, is_coord = owners[name]
+        if dims == ("t",):
+            t = group.create_array("t", shape=T_SHAPE, dtype=dtype, dimension_names=dims)
+            t[:] = values
+            t.attrs.update(attrs)
+            on_t = group.create_array("on_t", shape=T_SHAPE, dtype="float64", dimension_names=dims)
+            on_t[:] = 1.0
+        else:
+            shape = tuple(sizes[d] for d in dims)
+            t = group.create_array("t", shape=shape, dtype="float64", dimension_names=dims)
+            t[...] = np.arange(np.prod(shape, dtype=int), dtype="float64").reshape(shape) + 0.5
+            if is_coord:
+                v.attrs["coordinates"] = "t"
+    return path
+
+
+def _shadow_open(path: Path, engine: str, open_kwargs: dict[str, Any], cdi: bool) -> xr.DataTree:
+    """``path`` opened with ``engine``: `"zarr"`, `"rustytree"` (a default open)
+    or `"lazy"` (``lazy_indexes=True``)."""
+    kwargs: dict[str, Any] = {"create_default_indexes": cdi, **open_kwargs}
+    if engine != "zarr":
+        return _open(path, engine == "lazy", **kwargs)
+    # `engine="zarr"` has no `group_filter`: the test takes the same groups of
+    # a tree open (`DataTree.filter` would rebuild them from inherited views).
+    kwargs.pop("group_filter", None)
+    return xr.open_datatree(str(path), engine="zarr", consolidated=False, **kwargs)
+
+
+def _shadow_nodes(dt: xr.DataTree) -> dict[str, tuple[xr.Dataset, list[Hashable]]]:
+    """Each node's own Dataset, without its indexes, and its indexed names."""
+    return {
+        node.path: (
+            (ds := node.to_dataset(inherit=False)).drop_indexes(list(ds.xindexes)),
+            sorted(ds.xindexes),
+        )
+        for node in dt.subtree
+    }
+
+
+def _applies(layout: str, how: str) -> bool:
+    """Whether to run ``layout`` with the open ``how``. A `group="c"` open needs
+    a `t` below its new root. A new root that holds its own `t` on other
+    dimensions is left out: there a default and a lazy open already differed
+    before #152 (with ``create_default_indexes=False``) in whether that `t` is
+    a coordinate, from xarray's merge of the ancestors onto the root."""
+    owners = _SHADOW_LAYOUTS[layout]
+    return how != "group" or ("c/g" in owners and owners.get("c", (("t",),))[0] == ("t",))
+
+
+_SHADOW_CASES = [
+    (layout, how) for layout in _SHADOW_LAYOUTS for how in _SHADOW_OPENS if _applies(layout, how)
+]
+
+
+@pytest.mark.parametrize("cdi", [True, False], ids=["default-indexes", "no-default-indexes"])
+@pytest.mark.parametrize(
+    ("layout", "how"), _SHADOW_CASES, ids=["-".join(case) for case in _SHADOW_CASES]
+)
+@pytest.mark.parametrize("kind", list(_SHADOW_ROOT_T))
+def test_descendant_variable_named_like_an_ancestor_index_is_kept(
+    tmp_path: Path, kind: str, layout: str, how: str, cdi: bool
+) -> None:
+    path = _shadow_store(tmp_path, kind, layout)
+    trees = {
+        engine: _shadow_open(path, engine, _SHADOW_OPENS[how], cdi)
+        for engine in ("zarr", "rustytree", "lazy")
+    }
+    # Every node keeps the closer of a lazy open, the shadowed ancestors too
+    # (the merged root of a `group=` open has none, on a default open too).
+    closers = {node.path: node._close for node in trees["lazy"].subtree}
+    if how == "group":
+        assert closers.pop("/") is trees["rustytree"]._close is None
+    assert set(closers.values()) == {_close_nothing}
+    opens = {engine: _shadow_nodes(dt) for engine, dt in trees.items()}
+    if how == "group_filter":
+        opens["zarr"] = {p: opens["zarr"][p] for p in opens["rustytree"]}
+    assert list(opens["lazy"]) == list(opens["zarr"]) == list(opens["rustytree"])
+
+    # Each group's own `t` is there, on its own dimensions. (An equal copy of
+    # the root's `t` is inherited instead, on every engine.)
+    for group, (dims, is_coord) in _SHADOW_LAYOUTS[layout].items():
+        if dims == ("t",):
+            continue
+        node_path = {"c": "/", "c/g": "/g"}[group] if how == "group" else f"/{group}"
+        for engine, nodes in opens.items():
+            ds = nodes[node_path][0]
+            assert ds["t"].dims == dims, (engine, node_path)
+            assert ("t" in ds.coords) == is_coord, (engine, node_path)
+
+    for node_path, (ds, indexed) in opens["lazy"].items():
+        for engine in ("zarr", "rustytree"):
+            # A `group=` open merges the ancestors onto its root
+            # (`include_ancestor_coords`), which `engine="zarr"` does not:
+            # that root is compared with a default open only.
+            if engine == "zarr" and how == "group" and node_path == "/":
+                continue
+            reference, reference_indexed = opens[engine][node_path]
+            xr.testing.assert_identical(ds, reference)
+            if cdi:
+                assert indexed == reference_indexed, (engine, node_path)
+        if not cdi:
+            # Every `t` here is shadowed, so it has no index, as on the other
+            # opens; the root's `x` keeps its `LazyIndex`.
+            assert "t" not in indexed, node_path
+    if not cdi:
+        assert opens["lazy"]["/"][1] == ["x"]
+
+
+def _track_reads(monkeypatch: pytest.MonkeyPatch, shape: tuple[int, ...]) -> list[int]:
+    """The number of elements of each backend read of an array of ``shape``."""
+    from rustytree._array import RustyBackendArray
+
+    sizes: list[int] = []
+    original = RustyBackendArray._raw_indexing_method
+
+    def tracking(self: RustyBackendArray, key: tuple) -> np.ndarray:
+        out = original(self, key)
+        if self.shape == shape:
+            sizes.append(out.size)
+        return out
+
+    monkeypatch.setattr(RustyBackendArray, "_raw_indexing_method", tracking)
+    return sizes
+
+
+LONG_T_SHAPE = (4096,)
+# The `_SHADOW_ROOT_T` kinds, 4096 values long.
+_LONG_ROOT_T: dict[str, tuple[Any, Any, dict[str, str]]] = {
+    "int": ("int64", np.arange(4096), {}),
+    "datetime": ("int64", np.arange(4096), {"units": "hours since 2020-01-01"}),
+    "vlen-str": (str, np.array([f"s{i:04d}" for i in range(4096)], dtype=object), {}),
+}
+
+
+def _long_shadow_store(tmp_path: Path, kind: str = "int") -> Path:
+    """A root `t` of 4096 values of ``kind`` (`_LONG_ROOT_T`) in chunks of 128
+    and a group `c` with its own `t` on `k`."""
+    dtype, values, attrs = _LONG_ROOT_T[kind]
+    path = tmp_path / "long.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    t = root.create_array(
+        "t", shape=LONG_T_SHAPE, chunks=(128,), dtype=dtype, dimension_names=("t",)
+    )
+    t[:] = values
+    t.attrs.update(attrs)
+    child = root.create_group("c")
+    child.create_array("t", shape=(2,), dtype="float64", dimension_names=("k",))[:] = 0.5
+    return path
+
+
+@pytest.mark.parametrize("kind", list(_LONG_ROOT_T))
+def test_unindexed_shadowed_coordinate_reads_each_chunk_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # With no index, the shadowed coordinate is its backend variable, as with
+    # `engine="zarr"`: each dask chunk reads its own range, never the whole.
+    path = _long_shadow_store(tmp_path, kind)
+    sizes = _track_reads(monkeypatch, LONG_T_SHAPE)
+
+    dt = _open(path, True, create_default_indexes=False, chunks={})
+    assert sizes == []
+    assert "t" not in dt.xindexes
+    values = dt["t"].compute(scheduler="threads").values
+
+    assert sorted(sizes) == [128] * 32
+    expected = xr.open_datatree(
+        str(path), engine="zarr", consolidated=False, create_default_indexes=False, chunks={}
+    )["t"].values
+    assert values.dtype == expected.dtype
+    np.testing.assert_array_equal(values, expected)
+
+
+def test_unindexed_shadowed_coordinate_selection_reads_its_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _long_shadow_store(tmp_path)
+    sizes = _track_reads(monkeypatch, LONG_T_SHAPE)
+
+    dt = _open(path, True, create_default_indexes=False)
+    assert dt.to_dataset().isel(t=slice(10, 15))["t"].values.tolist() == list(range(10, 15))
+
+    assert sizes == [5]
+
+
+def _assert_plain_coordinate(out: xr.Variable, var: xr.Variable) -> None:
+    """``out`` is ``var`` as a plain `Variable`: same dims, dtype, attrs,
+    encoding and values."""
+    assert type(out) is xr.Variable
+    assert out.dims == var.dims
+    assert out.dtype == var.dtype
+    assert out.attrs == var.attrs
+    assert out.encoding == var.encoding
+    np.testing.assert_array_equal(out.values, var.values)
+
+
+@pytest.mark.parametrize("labels", ["read", "in-memory"])
+def test_unindexed_coordinate_of_known_labels_is_a_plain_variable(
+    multilevel_zarr_store: Path, labels: str
+) -> None:
+    # The fallback of `unindexed_coordinate`: no unread backend variable left.
+    ds = xr.open_dataset(str(multilevel_zarr_store), engine="rustytree", lazy_indexes=True)
+    if labels == "read":
+        ds["x"].values
+        var = ds.variables["x"]
+    else:
+        source = ds.variables["x"].to_base_variable().load()
+        var = lazy_indexed_coordinates({"x": source})["x"].variable
+    assert isinstance(var._data, _LazyIndexingAdapter)
+    assert var._data._labels.unread_variable is None
+
+    out = unindexed_coordinate(var)
+
+    _assert_plain_coordinate(out, var)
+    reference = xr.open_dataset(
+        str(multilevel_zarr_store), engine="zarr", consolidated=False, create_default_indexes=False
+    )
+    xr.testing.assert_identical(out, reference.variables["x"].to_base_variable())
+
+
+@pytest.mark.parametrize("cdi", [True, False], ids=["default-indexes", "no-default-indexes"])
+def test_empty_shadowed_coordinate_matches_engine_zarr(tmp_path: Path, cdi: bool) -> None:
+    # A length-0 coordinate's labels are known without a read, so it goes
+    # through the same fallback at an open.
+    path = tmp_path / "empty.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    root.create_array("t", shape=(0,), dtype="float64", dimension_names=("t",))
+    child = root.create_group("c")
+    child.create_array("t", shape=(2,), dtype="float64", dimension_names=("k",))[:] = 0.5
+
+    lazy = _shadow_nodes(_shadow_open(path, "lazy", {}, cdi))
+    zarr_open = _shadow_nodes(_shadow_open(path, "zarr", {}, cdi))
+
+    assert list(lazy) == list(zarr_open) == ["/", "/c"]
+    for node_path, (ds, indexed) in lazy.items():
+        xr.testing.assert_identical(ds, zarr_open[node_path][0])
+        assert indexed == zarr_open[node_path][1], node_path
+    assert lazy["/c"][0]["t"].dims == ("k",)
+
+
+@pytest.mark.parametrize("how", ["tree", "group_filter"])
+def test_shadowed_coordinate_alone_is_read_at_open(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple], how: str
+) -> None:
+    path = _shadow_store(tmp_path, "int", "grandchild-2d")
+    track_raw_indexing_calls.clear()
+
+    dt = _open(path, True, **_SHADOW_OPENS[how])
+
+    # xarray's default-index pass indexes the shadowed `t`, which reads it.
+    assert track_raw_indexing_calls == [(T_SHAPE, np.dtype("int64"))]
+    root = dt.to_dataset()
+    assert isinstance(root.xindexes["t"], PandasIndex)
+    assert isinstance(root.xindexes["x"], LazyIndex)
+    assert not root.xindexes["x"].loaded
+    assert dt["c/g"].to_dataset(inherit=False)["t"].dims == ("k", "m")
+
+
+def test_no_shadowing_keeps_every_index_lazy(
+    tmp_path: Path, track_raw_indexing_calls: list[tuple]
+) -> None:
+    path = _shadow_store(tmp_path, "int", None)
+    track_raw_indexing_calls.clear()
+
+    dt = _open_lazy(path)
+
+    assert track_raw_indexing_calls == []
+    root = dt.to_dataset()
+    for name in ("t", "x"):
+        assert isinstance(root.xindexes[name], LazyIndex)
+        assert not root.xindexes[name].loaded
+    groups = {node.path: node.to_dataset(inherit=False) for node in dt.subtree}
+    assert _unindex_shadowed_coordinates(groups) is groups
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="xarray: map_over_datasets drops a child variable named like an inherited "
+    "index coordinate, on every engine; see docs/usage.md",
+)
+def test_xarray_map_over_datasets_keeps_a_shadowed_child_variable() -> None:
+    root = xr.Dataset(coords={"t": ("t", np.arange(3))})
+    child = xr.Dataset({"t": ("k", np.arange(2.0)), "v": ("k", np.arange(2.0))})
+    dt = xr.DataTree.from_dict({"/": root, "/c": child})
+
+    out = dt.map_over_datasets(lambda ds: ds)
+
+    assert sorted(out["c"].to_dataset(inherit=False).variables) == ["t", "v"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="xarray: chunks= at open rebuilds the tree from each node's dataset view "
+    "(DataTree.from_dict), which drops a child variable named like an inherited "
+    "index coordinate, engine='zarr' included; see docs/usage.md",
+)
+def test_xarray_chunked_open_keeps_a_shadowed_child_variable(tmp_path: Path) -> None:
+    path = _shadow_store(tmp_path, "int", "child-1d")
+
+    dt = xr.open_datatree(str(path), engine="zarr", consolidated=False, chunks={})
+
+    assert "t" in dt["c"].to_dataset(inherit=False).variables
 
 
 # -- operations that read no coordinate ------------------------------------------

@@ -53,7 +53,11 @@ from xarray.core.variable import Variable
 
 from rustytree._array import RustyBackendArray, cast_to_read_dtype
 from rustytree._decode_plan import OpenPlans, record, replay
-from rustytree._index import attach_lazy_indexes, lazy_indexed_coordinates
+from rustytree._index import (
+    attach_lazy_indexes,
+    lazy_indexed_coordinates,
+    unindexed_coordinate,
+)
 
 ROOT = "/"
 
@@ -638,6 +642,47 @@ def _reroot(groups: dict[str, Dataset], root: str) -> dict[str, Dataset]:
     return {
         ROOT + path[len(root) + 1 :]: ds for path, ds in groups.items() if _in_subtree(path, root)
     }
+
+
+def _unindex_shadowed_coordinates(groups: dict[str, Dataset]) -> dict[str, Dataset]:
+    """``groups`` with the index of each ancestor coordinate that would hide
+    a descendant's own variable of the same name dropped.
+
+    A node's dataset view puts the coordinates it inherits over its own
+    variables of the same name, and xarray's default-index pass
+    (``map_over_datasets``) rebuilds each node from that view: a descendant
+    variable named like an indexed ancestor coordinate, on other dimensions,
+    would be lost (#152). On a default open no ancestor is indexed before the
+    pass, so nothing is hidden. With lazy indexes, only such a coordinate is
+    put back as a default open holds it, its unread backend variable without
+    an index (`unindexed_coordinate`), and the pass indexes it (a read);
+    every other coordinate keeps its unread `LazyIndex`.
+    """
+    indexed = {path: tuple(ds.xindexes) for path, ds in groups.items()}
+    shadowed: dict[str, set[Hashable]] = {}
+    for path, ds in groups.items():
+        own = ds.variables
+        ancestor = path
+        # The ancestors by string, not `PurePosixPath.parents`, which costs
+        # four times the rest of this function on a 200-group tree.
+        while ancestor != ROOT:
+            ancestor = ancestor.rpartition("/")[0] or ROOT
+            for name in indexed.get(ancestor, ()):
+                if name in own and own[name].dims != (name,):
+                    shadowed.setdefault(ancestor, set()).add(name)
+    if not shadowed:
+        return groups
+    out = dict(groups)
+    for ancestor, names in shadowed.items():
+        ds = groups[ancestor]
+        # `Coordinates` with no indexes: `assign_coords` would otherwise index
+        # (and read) a dimension coordinate.
+        unindexed = Coordinates(
+            {name: unindexed_coordinate(ds.variables[name]) for name in names}, indexes={}
+        )
+        out[ancestor] = ds.drop_indexes(list(names)).assign_coords(unindexed)
+        out[ancestor].set_close(ds._close)
+    return out
 
 
 def _datatree_from_groups(groups: dict[str, Dataset]) -> DataTree:
@@ -1237,6 +1282,8 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             groups[ROOT] = merge([groups[ROOT], *ancestor_dses], compat="override")
             if lazy_indexes:
                 groups[ROOT] = attach_lazy_indexes(groups[ROOT])
+        if lazy_indexes:
+            groups = _unindex_shadowed_coordinates(groups)
         return _datatree_from_groups(groups)
 
     def open_groups_as_dict(
