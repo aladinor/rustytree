@@ -283,8 +283,13 @@ def zarr_requests(
 #: inner chunk and shard (`gaps`), inner chunks too far apart to join
 #: (`far`), several inner chunks along more than one axis (`tiles`), strings,
 #: and an empty selection; and lists of positions (#162), sorted or not, with
-#: repeats, on one axis and on two, which read only the chunks, or the inner
-#: chunks, that hold a position, on sharded arrays and on `plain`.
+#: repeats, on one axis and on two or three, which read only the chunks, or
+#: the inner chunks, that hold a position, on sharded arrays and on `plain`.
+#: A list whose distinct positions are evenly spaced (any two, as in
+#: `[1, 9]` or `[20, 1, 1]`) is read as a stepped range; those cases pin that
+#: path. Three or more unevenly spaced positions (`[1, 9, 20]`) go to Rust
+#: as positions (`AxisSelection::Positions`); the cases marked "positions"
+#: pin that path.
 REQUEST_CASES: list[tuple[str, dict[str, Any]]] = [
     ("raw", {"t": 10}),
     ("raw", {"t": 10, "y": slice(0, 2)}),
@@ -308,16 +313,22 @@ REQUEST_CASES: list[tuple[str, dict[str, Any]]] = [
     ("far", {"tf": slice(0, 3)}),
     ("far", {"tf": 1, "yf": slice(0, 9)}),
     ("strings", {"n": slice(1, 4)}),
+    # Stepped: evenly spaced distinct positions.
     ("raw", {"t": [1, 9]}),
-    ("raw", {"t": [1, 9, 20]}),
     ("raw", {"t": [20, 1, 1]}),
-    ("zstd", {"t": [2, 14, 23]}),
     ("tiles", {"t": [0, 13], "x": [19, 0]}),
-    ("gaps", {"tg": [3, 17, 24]}),
     ("far", {"tf": [0, 3]}),
-    ("strings", {"n": [0, 5, 11]}),
     ("plain", {"t": [1, 9]}),
     ("plain", {"t": [1, 20], "y": [0, 15], "x": [0, 19]}),
+    # Positions.
+    ("raw", {"t": [1, 9, 20]}),
+    ("zstd", {"t": [2, 14, 23]}),
+    ("tiles", {"t": [0, 1, 13], "x": [19, 0, 3]}),
+    ("gaps", {"tg": [3, 17, 24]}),
+    ("far", {"tf": [0, 1, 3]}),
+    ("strings", {"n": [0, 5, 11]}),
+    ("plain", {"t": [1, 9, 20]}),
+    ("plain", {"t": [1, 2, 20], "y": [0, 3, 15], "x": [0, 1, 19]}),
 ]
 
 
