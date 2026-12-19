@@ -591,21 +591,26 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   group held a variable `time` on other dimensions than `("time",)` (a data
   variable, 1-D, 2-D or scalar, or a non-index coordinate) and an ancestor
   had the dimension coordinate `time`, the variable was missing from the
-  group on a full-tree open, a `group_filter` open, and for the groups below
-  the new root of a `group=` open, at any depth: the ancestor's `time`
-  already had its `LazyIndex` when xarray's default-index pass ran, and
-  that pass rebuilds each group from a view in which the inherited
-  coordinate hides the group's own. `open_datatree` now leaves such a
-  shadowed ancestor coordinate without a `LazyIndex`, as `engine="zarr"` and
-  a default open have it before that pass, so every group has the
-  variables of `engine="zarr"`. Behaviour change, in that case only: the
-  shadowed coordinate is read at open (the pass gives it a `PandasIndex`),
-  and with `create_default_indexes=False` it ends with no index, as with
-  `engine="zarr"`, so the groups below it no longer inherit it. Every other
-  coordinate keeps its unread `LazyIndex`; a tree without such a clash
-  opens as before. `open_dataset` was not affected. `chunks=` at open and a
-  later `map_over_datasets` still drop the variable on every engine,
-  `engine="zarr"` included; that is xarray behaviour, documented in
+  group with the default `create_default_indexes=True` (and with
+  `create_default_indexes=False` when `chunks=` was passed), on a full-tree
+  open, a `group_filter` open, and for the groups below the new root of a
+  `group=` open, at any depth: the ancestor's `time` already had its
+  `LazyIndex` when xarray rebuilt each group from a view in which the
+  inherited coordinate hides the group's own. `open_datatree` now leaves
+  such a shadowed ancestor coordinate as `engine="zarr"` and a default open
+  hold it before xarray's default-index pass: its unread backend variable,
+  with no index. Every group has the variables of `engine="zarr"`.
+  Behaviour change, in that case only: with `create_default_indexes=True`
+  the shadowed coordinate is read at open (the pass gives it a
+  `PandasIndex`); with `create_default_indexes=False`, which kept the
+  variable before, the shadowed coordinate now has no index instead of an
+  unread `LazyIndex`, as with `engine="zarr"`: it stays unread, a selection
+  or a dask chunk of it reads only its own range, and the groups below it no
+  longer inherit it. Every other coordinate keeps its unread `LazyIndex`; a
+  tree without such a clash opens as before. `open_dataset` was not
+  affected. `chunks=` at open and a later `map_over_datasets` still drop the
+  variable on every engine, `engine="zarr"` included, once the ancestor's
+  coordinate is indexed; that is xarray behaviour, documented in
   `docs/usage.md`.
 
 ## [0.6.0] - 2026-12-02

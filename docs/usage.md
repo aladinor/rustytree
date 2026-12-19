@@ -506,19 +506,22 @@ coordinate is *shadowed*: a node's dataset view shows the inherited
 `time`, not the group's own. xarray's default-index pass rebuilds each
 group from that view, so an ancestor `time` that already had an index
 when the pass ran would lose the group's own `time` from the tree. With
-`lazy_indexes=True` the backend therefore leaves a shadowed coordinate
-without a `LazyIndex`, as `engine="zarr"` and a default open do: the pass
-gives it a `PandasIndex`, which reads it at open, and every node has the
-variables of `engine="zarr"`. Every other coordinate keeps its unread
-`LazyIndex`. With `create_default_indexes=False` a shadowed coordinate
-ends with no index, as with `engine="zarr"`, so the groups below it do
-not inherit it.
+`lazy_indexes=True` the backend therefore leaves a shadowed coordinate as
+`engine="zarr"` and a default open hold it before that pass: its unread
+backend variable, with no index. The pass gives it a `PandasIndex`, which
+reads it at open, and every node has the variables of `engine="zarr"`.
+Every other coordinate keeps its unread `LazyIndex`. With
+`create_default_indexes=False` (no pass) a shadowed coordinate stays
+un-indexed and unread, as with `engine="zarr"`: a selection or a dask
+chunk of it reads only its own range, and the groups below it do not
+inherit it.
 
-The same loss happens later, on every engine, `engine="zarr"` included:
-`chunks=` at open (xarray chunks the tree with `map_over_datasets`) and
-any `map_over_datasets` on the tree drop the group's own `time` once the
-ancestor's is indexed. This is xarray behaviour, not rustytree's; rename
-one of the two variables if you need both.
+The same loss happens later, on every engine, `engine="zarr"` included,
+once the ancestor's `time` is indexed: `chunks=` at open (xarray rebuilds
+the chunked tree with `DataTree.from_dict` from each group's dataset view)
+and any `map_over_datasets` on the tree drop the group's own `time`. This
+is xarray behaviour, not rustytree's; rename one of the two variables if
+you need both.
 
 A few operations need the labels themselves and so read the coordinate
 (once; later operations reuse that read): `ds.equals(other)` and

@@ -506,7 +506,8 @@ split, `set_close`, `encoding`) and hands the coordinates to the `Dataset`
 constructor as `lazy_indexed_coordinates` (`python/rustytree/_index.py`)
 builds them: every coordinate xarray's default pass would index
 (`coord.dims == (name,)`) gets a `LazyIndex`. With them already indexed,
-xarray's `_maybe_create_default_indexes` reads nothing. (Attaching the
+xarray's `_maybe_create_default_indexes` reads nothing, except a shadowed
+coordinate (below), which is left un-indexed for it. (Attaching the
 indexes afterwards with `attach_lazy_indexes`, as `open_dataset` and the
 merged subtree root below still do, costs a `Dataset.assign_coords` per
 group: a copy and a merge of the whole Dataset.)
@@ -533,11 +534,16 @@ the descendant's variable is lost (#152); on a default open and with
 `engine="zarr"` no ancestor is indexed yet, so it survives. Right before
 building the tree, `open_datatree` therefore calls
 `_unindex_shadowed_coordinates` (`python/rustytree/backend.py`), which
-drops the `LazyIndex` of every such ancestor coordinate (after the merged
-subtree root got its indexes): the pass then gives it a `PandasIndex`,
-which reads it, and every node comes out as on a default open. The check
+puts every such ancestor coordinate back as a default open holds it (after
+the merged subtree root got its indexes): its unread backend variable,
+from `unindexed_coordinate` (`_index.py`), with no index and the group's
+closer kept. The pass then gives it a `PandasIndex`, which reads it, and
+every node comes out as on a default open; with
+`create_default_indexes=False` it stays unread, and a selection or dask
+chunk of it reads only its own range. The check
 looks up each indexed name of each group's ancestors among the group's
-variables: about 0.5 ms on a 205-group tree with 2005 variables.
+variables: about 0.5 ms on a 205-group tree with 2005 variables, 0.8 ms with
+one clash to put back.
 `open_dataset` builds no tree and needs no such step.
 
 Besides a shadowed coordinate, reads can remain at open from one place
