@@ -53,7 +53,11 @@ from xarray.core.variable import Variable
 
 from rustytree._array import RustyBackendArray, cast_to_read_dtype
 from rustytree._decode_plan import OpenPlans, record, replay
-from rustytree._index import attach_lazy_indexes, lazy_indexed_coordinates
+from rustytree._index import (
+    attach_lazy_indexes,
+    lazy_indexed_coordinates,
+    unindexed_coordinate,
+)
 
 ROOT = "/"
 
@@ -632,7 +636,8 @@ def _unindex_shadowed_coordinates(groups: dict[str, Dataset]) -> dict[str, Datas
     variable named like an indexed ancestor coordinate, on other dimensions,
     would be lost (#152). On a default open no ancestor is indexed before the
     pass, so nothing is hidden. With lazy indexes, only such a coordinate is
-    left un-indexed, as on a default open, and the pass indexes it (a read);
+    put back as a default open holds it, its unread backend variable without
+    an index (`unindexed_coordinate`), and the pass indexes it (a read);
     every other coordinate keeps its unread `LazyIndex`.
     """
     indexed = {path: tuple(ds.xindexes) for path, ds in groups.items()}
@@ -651,7 +656,14 @@ def _unindex_shadowed_coordinates(groups: dict[str, Dataset]) -> dict[str, Datas
         return groups
     out = dict(groups)
     for ancestor, names in shadowed.items():
-        out[ancestor] = out[ancestor].drop_indexes(list(names))
+        ds = groups[ancestor]
+        # `Coordinates` with no indexes: `assign_coords` would otherwise index
+        # (and read) a dimension coordinate.
+        unindexed = Coordinates(
+            {name: unindexed_coordinate(ds.variables[name]) for name in names}, indexes={}
+        )
+        out[ancestor] = ds.drop_indexes(list(names)).assign_coords(unindexed)
+        out[ancestor].set_close(ds._close)
     return out
 
 
