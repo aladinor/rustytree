@@ -16,6 +16,7 @@ it. Every open is compared with
 from __future__ import annotations
 
 import urllib.parse
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -175,3 +176,105 @@ def test_unusable_prefix_is_a_value_error(s3: S3Stub) -> None:
     with pytest.raises(ValueError, match="not a usable object key prefix"):
         xr.open_datatree(f"s3://{BUCKET}/a//b", engine="rustytree", storage_options=s3_options(s3))
     assert s3.requests == []
+
+
+# ---- Requests of an open (#153) ---------------------------------------------
+
+
+def _open_requests(s3: S3Stub, prefix: str, **kwargs: object) -> Counter[str]:
+    """The requests of one `open_datatree` (or `open_dataset`, with
+    `group=`) of the store at `prefix`: `get <key>` and `list <prefix>`, keys
+    and prefixes relative to the store, with how many times each was sent."""
+    s3.requests.clear()
+    url = f"s3://{BUCKET}/{prefix}"
+    if "group" in kwargs:
+        xr.open_dataset(url, engine="rustytree", storage_options=s3_options(s3), **kwargs)
+    else:
+        xr.open_datatree(url, engine="rustytree", storage_options=s3_options(s3), **kwargs)
+    sent: Counter[str] = Counter()
+    for line in s3.requests:
+        method, target, _ = line.split()
+        assert method == "GET", line
+        path, _, query = target.partition("?")
+        if query:
+            listed = urllib.parse.parse_qs(query)["prefix"][0]
+            sent[f"list {listed.removeprefix(prefix + '/')}"] += 1
+        else:
+            sent[f"get {urllib.parse.unquote(path).removeprefix(f'/{BUCKET}/{prefix}/')}"] += 1
+    return sent
+
+
+def _small(var: str = "t") -> xr.Dataset:
+    return xr.Dataset({var: ("x", np.arange(3.0))}, coords={"x": [1, 2, 3]})
+
+
+#: The requests of a default open of `{"/", "/g", "/g/in", "/h"}` and of an
+#: `open_dataset(group="/g")`, as rustytree sent them before the walk listed
+#: children itself (#153, measured on 0b0361f). The open must cost no more.
+OPEN_REQUESTS = {
+    "tree consolidated": {
+        "get zarr.json": 2, "get t/zarr.json": 1, "get x/zarr.json": 1, "get x/c/0": 1,
+        "get g/zarr.json": 2, "get g/t/zarr.json": 3, "list g/": 2,
+        "get g/in/zarr.json": 4, "get g/in/t/zarr.json": 3, "list g/in/": 2,
+        "get h/zarr.json": 2, "get h/t/zarr.json": 3, "list h/": 2,
+    },
+    "tree unconsolidated": {
+        "get zarr.json": 2, "get t/zarr.json": 3, "get x/zarr.json": 3, "get x/c/0": 1,
+        "list ": 2, "get g/zarr.json": 4, "get g/t/zarr.json": 3, "list g/": 2,
+        "get g/in/zarr.json": 4, "get g/in/t/zarr.json": 3, "list g/in/": 2,
+        "get h/zarr.json": 4, "get h/t/zarr.json": 3, "list h/": 2,
+    },
+    "group consolidated": {
+        "get g/zarr.json": 1, "get g/t/zarr.json": 2, "get g/in/zarr.json": 1, "list g/": 1,
+    },
+    "group unconsolidated": {
+        "get g/zarr.json": 1, "get g/t/zarr.json": 2, "get g/in/zarr.json": 1, "list g/": 1,
+    },
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("consolidated", [True, False], ids=["consolidated", "unconsolidated"])
+def test_an_open_sends_the_requests_it_sent(s3: S3Stub, tmp_path: Path, consolidated: bool) -> None:
+    """The walk lists a group's children itself since #153, with the
+    requests zarrs's listing sent: an open of a store with no `__` name
+    sends the very requests it sent before."""
+    tree = {"/": _small(), "/g": _small(), "/g/in": _small(), "/h": _small()}
+    path = tmp_path / "store.zarr"
+    xr.DataTree.from_dict(tree).to_zarr(path, zarr_format=3, consolidated=consolidated)
+    s3.put_tree(path, "store.zarr")
+    kind = "consolidated" if consolidated else "unconsolidated"
+    assert _open_requests(s3, "store.zarr") == OPEN_REQUESTS[f"tree {kind}"]
+    assert _open_requests(s3, "store.zarr", group="/g") == OPEN_REQUESTS[f"group {kind}"]
+
+
+@pytest.mark.parametrize("consolidated", [True, False], ids=["consolidated", "unconsolidated"])
+def test_reserved_names_cost_no_more_requests(
+    s3: S3Stub, tmp_path: Path, consolidated: bool
+) -> None:
+    """A tree whose groups and arrays are named with `__` is opened with the
+    requests of the same tree with ordinary names, name for name: the store
+    rooted at such a node adds none."""
+    sent = {}
+    for mark in ("", "__"):
+        tree = {
+            "/": _small(f"{mark}t"),
+            f"/{mark}g": _small(f"{mark}t"),
+            f"/{mark}g/{mark}in": _small(f"{mark}t"),
+        }
+        path = tmp_path / f"store{mark}.zarr"
+        xr.DataTree.from_dict(tree).to_zarr(path, zarr_format=3, consolidated=consolidated)
+        s3.put_tree(path, path.name)
+        opens = [
+            {},
+            {"lazy_indexes": True},
+            {"group": f"/{mark}g"},
+            {"group": f"/{mark}g/{mark}in"},
+        ]
+        sent[mark] = [_open_requests(s3, path.name, **kwargs) for kwargs in opens]
+        if mark:
+            sent[mark] = [
+                Counter({request.replace("__", ""): n for request, n in requests.items()})
+                for requests in sent[mark]
+            ]
+    assert sent["__"] == sent[""]
+    assert all(sent[""]), sent

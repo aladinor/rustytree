@@ -34,6 +34,7 @@ use crate::dtype_dispatch::for_each_supported_dtype;
 use crate::error::{Result, RustytreeError};
 use crate::glob::GlobPredicate;
 use crate::node::{EagerElements, NodeData, VarMeta};
+use crate::node_location::{child_nodes, locate};
 use crate::store::WalkSource;
 
 /// Cap on element count for eager pre-fetching numeric vars. Coords
@@ -120,28 +121,28 @@ pub(crate) async fn open_single(
     store: &AsyncReadableListableStorage,
     path: &str,
 ) -> Result<NodeData> {
-    let group = Group::async_open(store.clone(), path)
+    let (group_store, group_path) = locate(store, path);
+    let group = Group::async_open(group_store, group_path)
         .await
         .map_err(|err| map_group_open_err(path, "", err))?;
     refuse_v2_group(&group, path)?;
 
-    // `async_children` is what `async_child_array_paths` calls: it reads
-    // each child's metadata to tell arrays from groups. Calling it directly
-    // keeps that metadata, so a Zarr v2 array is refused here, before
-    // `Array::async_open`, at no extra request. Child groups are skipped:
-    // the recursive walk opens (and checks) the ones it visits.
-    let children = group
-        .async_children(false)
+    // `child_nodes` reads each child's metadata to tell arrays from groups,
+    // as zarrs's `async_children` does. Keeping that metadata, a Zarr v2
+    // array is refused here, before `Array::async_open`, at no extra
+    // request. Child groups are skipped: the recursive walk opens (and
+    // checks) the ones it visits.
+    let children = child_nodes(store, path, &group)
         .await
         .map_err(|err| RustytreeError::Other(format!("failed to list arrays in {path}: {err}")))?;
     let mut array_paths = Vec::new();
-    for child in children {
-        match child.metadata() {
-            NodeMetadata::Array(ArrayMetadata::V3(_)) => array_paths.push(child.path().clone()),
+    for (child, metadata) in children {
+        match metadata {
+            NodeMetadata::Array(ArrayMetadata::V3(_)) => array_paths.push(child),
             NodeMetadata::Array(ArrayMetadata::V2(_)) => {
                 return Err(RustytreeError::ZarrV2 {
                     kind: "array",
-                    path: child.path().to_string(),
+                    path: child,
                 });
             }
             NodeMetadata::Group(_) => {}
@@ -156,7 +157,7 @@ pub(crate) async fn open_single(
     let vars = try_join_all(
         array_paths
             .into_iter()
-            .map(|array_path| open_array_meta(store, array_path.to_string())),
+            .map(|array_path| open_array_meta(store, array_path)),
     )
     .await?;
 
@@ -434,11 +435,7 @@ async fn walk_icechunk_session_snapshot(
                 let mut vars = Vec::with_capacity(snaps.len());
                 for snap in snaps {
                     let array_path = ice_path_to_string(&snap.path);
-                    vars.push(build_var_meta_from_snapshot(
-                        &snap,
-                        &array_path,
-                        store.clone(),
-                    )?);
+                    vars.push(build_var_meta_from_snapshot(&snap, &array_path, &store)?);
                 }
                 Ok((parent_path, vars))
             })
@@ -524,7 +521,7 @@ fn parse_group_attrs(user_data: &[u8], path: &str) -> Result<BTreeMap<String, se
 fn build_var_meta_from_snapshot(
     snap: &icechunk::format::snapshot::NodeSnapshot,
     array_path: &str,
-    store: AsyncReadableListableStorage,
+    store: &AsyncReadableListableStorage,
 ) -> Result<VarMeta> {
     let metadata: ArrayMetadata = serde_json::from_slice(&snap.user_data).map_err(|err| {
         RustytreeError::Other(format!(
@@ -532,7 +529,8 @@ fn build_var_meta_from_snapshot(
         ))
     })?;
 
-    let array = Array::new_with_metadata(store, array_path, metadata).map_err(|err| {
+    let (array_store, at) = locate(store, array_path);
+    let array = Array::new_with_metadata(array_store, at, metadata).map_err(|err| {
         RustytreeError::Other(format!(
             "icechunk: failed to construct Array from snapshot for {array_path}: {err}"
         ))
@@ -564,6 +562,7 @@ fn build_var_meta_from_snapshot(
 
     Ok(VarMeta {
         name,
+        path: array_path.to_string(),
         dims,
         dtype,
         shape,
@@ -615,7 +614,7 @@ fn var_signature(
 /// any `max_concurrency` smaller than the tree depth — children fight the
 /// parent for permits the parent has no intent to drop until children
 /// return. The acquire/release window covers exactly the I/O that needs
-/// bounding (`Group::async_open` + `async_child_group_paths`).
+/// bounding (`Group::async_open` + `child_nodes`).
 fn discover_paths<'a>(
     store: &'a AsyncReadableListableStorage,
     path: String,
@@ -624,18 +623,19 @@ fn discover_paths<'a>(
     out: &'a mut Vec<String>,
 ) -> futures::future::BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        let child_paths = {
+        let children = {
             let _permit = semaphore
                 .acquire()
                 .await
                 .map_err(|_| RustytreeError::Other("walk semaphore closed unexpectedly".into()))?;
 
-            let group = Group::async_open(store.clone(), &path)
+            let (group_store, group_path) = locate(store, &path);
+            let group = Group::async_open(group_store, group_path)
                 .await
                 .map_err(|err| map_group_open_err(&path, " during walk", err))?;
             refuse_v2_group(&group, &path)?;
 
-            group.async_child_group_paths().await.map_err(|err| {
+            child_nodes(store, &path, &group).await.map_err(|err| {
                 RustytreeError::Other(format!("failed to list child groups in {path}: {err}"))
             })?
         };
@@ -648,9 +648,10 @@ fn discover_paths<'a>(
         // predicate can't reason about the pattern, every child is
         // walked (false positives are safe — Python's
         // `_filter_by_glob` post-filter is authoritative).
-        let child_strs: Vec<String> = child_paths
+        let child_strs: Vec<String> = children
             .into_iter()
-            .map(|p| p.to_string())
+            .filter(|(_, metadata)| matches!(metadata, NodeMetadata::Group(_)))
+            .map(|(p, _)| p)
             .filter(|p| glob.is_none_or(|g| g.could_descendant_match(p)))
             .collect();
         let mut sub_results: Vec<Vec<String>> = try_join_all(child_strs.into_iter().map(|c| {
@@ -688,11 +689,10 @@ async fn open_array_meta(
     store: &AsyncReadableListableStorage,
     array_path: String,
 ) -> Result<VarMeta> {
-    let array = Array::async_open(store.clone(), &array_path)
-        .await
-        .map_err(|err| {
-            RustytreeError::Other(format!("failed to open array {array_path}: {err}"))
-        })?;
+    let (array_store, at) = locate(store, &array_path);
+    let array = Array::async_open(array_store, at).await.map_err(|err| {
+        RustytreeError::Other(format!("failed to open array {array_path}: {err}"))
+    })?;
 
     let name = array_path
         .rsplit_once('/')
@@ -722,6 +722,7 @@ async fn open_array_meta(
 
     Ok(VarMeta {
         name,
+        path: array_path,
         dims,
         dtype,
         shape,
@@ -1020,6 +1021,7 @@ mod tests {
         let array = Array::new_with_metadata(store, "/a", metadata).expect("array builds");
         VarMeta {
             name: name.to_string(),
+            path: format!("/{name}"),
             dims: dims.iter().map(|d| (*d).to_string()).collect(),
             dtype: zarrs_dtype_to_numpy_str(array.data_type()),
             shape: shape.to_vec(),

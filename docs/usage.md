@@ -58,7 +58,10 @@ dt = xr.open_datatree("/path/to/repo", engine="rustytree", branch="main")
 #     root is a bare v2 array raises KeyError instead); use engine="zarr".
 #     The path of an s3:// URL is the store's key prefix in the bucket,
 #     used literally: "s3://bucket/a/é.zarr" reads the keys under
-#     "a/é.zarr/". Node names are read as the keys zarr-python writes.
+#     "a/é.zarr/". Node names are read as the keys zarr-python writes,
+#     names starting with "__" included: as with engine="zarr", the array
+#     "__values__" (xarray's name for a variable named None) reads as the
+#     variable None.
 dt = xr.open_datatree("s3://bucket/store.zarr", engine="rustytree",
                       storage_options={"region": "us-east-1"})
 

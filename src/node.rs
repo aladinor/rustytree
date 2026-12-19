@@ -47,6 +47,10 @@ pub(crate) enum EagerElements {
 pub(crate) struct VarMeta {
     /// Array name as it appears under the parent group (no leading slash).
     pub name: String,
+    /// The array's node path in the store (`/g/name`). Not always zarrs's
+    /// `Array::path` of `array`: a node whose name starts with `__` is opened
+    /// at `/` of a store rooted at it (see `node_location::locate`).
+    pub path: String,
     /// Dimension names from the array's `dimension_names` (synthesised as
     /// `dim_0`, `dim_1`, ... when the array doesn't declare them).
     pub dims: Vec<String>,

@@ -14,9 +14,12 @@ import pickle
 from pathlib import Path
 
 import icechunk
+import msgpack
 import numpy as np
 import pytest
 import xarray as xr
+
+from rustytree._array import RustyBackendArray
 
 # These tests open with `chunks={}`, which routes through xarray's dask chunk
 # manager — so they need dask. dask is optional for rustytree (a runtime dep of
@@ -88,6 +91,81 @@ def test_revived_handle_repickles(tiny_icechunk_repo: Path) -> None:
     np.testing.assert_array_equal(hop2.values, expected)
 
 
+@pytest.fixture
+def reserved_icechunk_repo(tmp_path: Path) -> Path:
+    """An icechunk repository holding a variable named `None` (stored as
+    the array `__values__`, xarray's `NONE_VAR_NAME`) at the root and in
+    `/c`, each with its own values (#153)."""
+    path = tmp_path / "repo"
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    kwargs = {"zarr_format": 3, "consolidated": False}
+    xr.Dataset({None: ("x", [1.0, 2.0, 3.0])}).to_zarr(session.store, **kwargs)
+    xr.Dataset({None: ("x", [10.0, 20.0, 30.0])}).to_zarr(
+        session.store, group="c", mode="a", **kwargs
+    )
+    session.commit("none variables")
+    return path
+
+
+def _handle(da: xr.DataArray):
+    """The `ZarrsArrayHandle` under a lazily read variable."""
+    data = da.variable._data
+    while not isinstance(data, RustyBackendArray):
+        data = data.array
+    return data._handle
+
+
+#: Each `None` variable of `reserved_icechunk_repo`: its group, its array's
+#: path and its values.
+RESERVED = [("/", "/__values__", [1.0, 2.0, 3.0]), ("c", "/c/__values__", [10.0, 20.0, 30.0])]
+
+
+@pytest.mark.parametrize(("group", "path", "values"), RESERVED, ids=["root", "nested"])
+def test_reserved_name_handle_pickles_to_its_own_node(
+    reserved_icechunk_repo: Path, group: str, path: str, values: list
+) -> None:
+    """The handle of an array named with `__`, opened at `/` of a store
+    rooted at it, pickles the array's own path and reopens that array, not
+    the root (whose values differ)."""
+    tree = xr.open_datatree(_readonly_store(reserved_icechunk_repo), engine="rustytree", chunks={})
+    variable = tree[group].dataset[None]
+    assert variable.values.tolist() == values
+
+    revived = pickle.loads(pickle.dumps(variable))
+    assert revived.values.tolist() == values
+    hop2 = pickle.loads(pickle.dumps(revived))
+    assert hop2.values.tolist() == values
+
+    # The state keeps its shape, `(reopen spec, array path)`, so a pickle of
+    # the previous version (the same pair) still loads.
+    lazy = xr.open_datatree(_readonly_store(reserved_icechunk_repo), engine="rustytree")
+    reconstructor, (state,) = _handle(lazy[group].dataset[None]).__reduce__()
+    spec, pickled_path = msgpack.unpackb(state)
+    assert pickled_path == path
+    again = reconstructor(msgpack.packb([spec, path]))
+    assert again.read_subset([(0, 3)]).tolist() == values
+
+
+def test_reopen_error_names_the_reserved_path(reserved_icechunk_repo: Path) -> None:
+    tree = xr.open_datatree(_readonly_store(reserved_icechunk_repo), engine="rustytree")
+    reconstructor, (state,) = _handle(tree["c"].dataset[None]).__reduce__()
+    spec, _ = msgpack.unpackb(state)
+    with pytest.raises(RuntimeError, match='reopen array "/c/__gone" on worker'):
+        reconstructor(msgpack.packb([spec, "/c/__gone"]))
+
+
+def test_reserved_name_on_a_plain_store_is_not_picklable(tmp_path: Path) -> None:
+    """As every handle of a plain store: the open reads the array, and
+    pickling it is refused as before."""
+    path = tmp_path / "store.zarr"
+    xr.Dataset({None: ("x", [1.0, 2.0])}).to_zarr(path, zarr_format=3, consolidated=False)
+    tree = xr.open_datatree(str(path), engine="rustytree", chunks={})
+    assert tree.dataset[None].values.tolist() == [1.0, 2.0]
+    with pytest.raises(ValueError, match="not picklable"):
+        pickle.dumps(tree.dataset[None])
+
+
 def test_corrupt_pickle_state_raises_valueerror() -> None:
     """The public reconstructor must surface a corrupt/truncated task-graph
     payload as a clean ``ValueError``, not a Rust panic that aborts the worker."""
@@ -135,3 +213,25 @@ def test_distributed_compute_matches_threaded(tiny_icechunk_repo: Path) -> None:
         got = float(tree["temp"].sum().compute())
 
     assert got == threaded
+
+
+@pytest.mark.distributed
+def test_distributed_compute_of_reserved_names(reserved_icechunk_repo: Path) -> None:
+    """The handles of `/__values__` and `/c/__values__` reopen on the
+    workers, each at its own node."""
+    distributed = pytest.importorskip("distributed")
+
+    tree = xr.open_datatree(_readonly_store(reserved_icechunk_repo), engine="rustytree", chunks={})
+    with (
+        distributed.LocalCluster(
+            processes=True,
+            n_workers=2,
+            threads_per_worker=1,
+            dashboard_address=None,
+        ) as cluster,
+        distributed.Client(cluster),
+    ):
+        root = float(tree.dataset[None].sum().compute())
+        nested = float(tree["c"].dataset[None].sum().compute())
+
+    assert (root, nested) == (6.0, 60.0)

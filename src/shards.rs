@@ -1587,6 +1587,7 @@ mod reads {
     fn handle(array: &Shared, contents: StoreContents) -> ZarrsArrayHandle {
         ZarrsArrayHandle::new(
             Arc::clone(array),
+            array.path().to_string(),
             crate::runtime::handle().handle().clone(),
             None,
             contents,

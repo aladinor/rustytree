@@ -140,13 +140,44 @@ pub(crate) enum StoreContents {
     Mutable,
 }
 
+impl StoreContents {
+    /// These contents as seen through a store rooted at `prefix` (a node
+    /// whose name starts with `__`, #153; see
+    /// [`crate::node_location::locate`]), whose keys are relative to it.
+    pub(crate) fn rooted_at(self, prefix: &StorePrefix) -> Self {
+        match self {
+            StoreContents::Snapshot(Snapshot { session, .. }) => {
+                StoreContents::Snapshot(Snapshot {
+                    session,
+                    root: prefix.clone(),
+                })
+            }
+            StoreContents::Mutable => StoreContents::Mutable,
+        }
+    }
+}
+
 /// The icechunk session a [`StoreContents::Snapshot`] store reads through:
 /// the one its zarrs store wraps, so a lookup here sees the chunk references
 /// the reads use, the session's uncommitted ones included.
 #[derive(Clone)]
-pub(crate) struct Snapshot(Arc<RwLock<Session>>);
+pub(crate) struct Snapshot {
+    session: Arc<RwLock<Session>>,
+    /// The prefix of the session's keys that the keys this snapshot is
+    /// asked about are relative to: the root, except for the handle of an
+    /// array read through a store rooted at it ([`StoreContents::rooted_at`],
+    /// which replaces it).
+    root: StorePrefix,
+}
 
 impl Snapshot {
+    fn new(session: Arc<RwLock<Session>>) -> Self {
+        Self {
+            session,
+            root: StorePrefix::root(),
+        }
+    }
+
     /// Whether the chunk stored under `key` reads the same bytes for as long
     /// as the session is open, or else fails, so an index read from it from
     /// `read_from` on can be kept (#166). `read_from` is when that index
@@ -158,10 +189,16 @@ impl Snapshot {
     /// version of icechunk does not have. See [`payload_is_fixed`] for the
     /// kinds.
     pub(crate) async fn chunk_is_fixed(&self, key: &StoreKey, read_from: SystemTime) -> bool {
-        let Some((path, coords)) = icechunk_chunk(key.as_str()) else {
+        let key = format!("{}{}", self.root.as_str(), key.as_str());
+        let Some((path, coords)) = icechunk_chunk(&key) else {
             return false;
         };
-        let payload = self.0.read().await.get_chunk_ref(&path, &coords).await;
+        let payload = self
+            .session
+            .read()
+            .await
+            .get_chunk_ref(&path, &coords)
+            .await;
         matches!(payload, Ok(Some(payload)) if payload_is_fixed(&payload, read_from))
     }
 }
@@ -252,7 +289,7 @@ impl WalkSource {
     pub(crate) fn contents(&self) -> StoreContents {
         match self {
             WalkSource::Icechunk(bundle) => {
-                StoreContents::Snapshot(Snapshot(Arc::clone(&bundle.session)))
+                StoreContents::Snapshot(Snapshot::new(Arc::clone(&bundle.session)))
             }
             WalkSource::Vanilla(_) => StoreContents::Mutable,
         }
@@ -916,8 +953,8 @@ mod tests {
     /// its zarrs store reads through.
     fn reads_its_own_snapshot(source: &WalkSource) -> bool {
         match (source, source.contents()) {
-            (WalkSource::Icechunk(bundle), StoreContents::Snapshot(Snapshot(session))) => {
-                Arc::ptr_eq(&bundle.session, &session)
+            (WalkSource::Icechunk(bundle), StoreContents::Snapshot(snapshot)) => {
+                Arc::ptr_eq(&bundle.session, &snapshot.session)
             }
             _ => false,
         }
@@ -1074,7 +1111,7 @@ mod tests {
                     .await
                     .expect("set the reference");
             }
-            let snapshot = Snapshot(session);
+            let snapshot = Snapshot::new(session);
             // The key, then whether it is fixed now and an hour on.
             for (key, expected) in [
                 ("a/c/0", [true, true]),
@@ -1097,6 +1134,90 @@ mod tests {
                 assert_eq!(fixed, expected, "{key}");
             }
         });
+    }
+
+    /// Issue #153: the handle of an array whose name starts with `__` reads
+    /// through a store rooted at the array, so the chunk keys it asks about
+    /// are relative to the array. Its snapshot, rooted there too, looks them
+    /// up under the array's own path, and finds the chunk the unrooted
+    /// snapshot would miss (the key relative to the array names a chunk of
+    /// the root group, which has none).
+    #[test]
+    fn a_rooted_snapshot_looks_up_chunks_below_its_root() {
+        use icechunk::format::ChunkId;
+        use icechunk::format::manifest::ChunkRef;
+        use zarrs_storage::AsyncWritableStorageTraits;
+
+        let tmp = crate::icechunk_store::unique_temp_dir("rooted-snapshot");
+        crate::runtime::handle().block_on(async {
+            let storage = icechunk::new_local_filesystem_storage(&tmp)
+                .await
+                .expect("create local storage");
+            let repo = icechunk::Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            let store = zarrs_icechunk::AsyncIcechunkStore::new(
+                repo.writable_session("main")
+                    .await
+                    .expect("writable session"),
+            );
+            let group = r#"{"zarr_format": 3, "node_type": "group"}"#;
+            for (key, metadata) in [
+                ("zarr.json", group),
+                ("c/zarr.json", group),
+                (
+                    "c/__a/zarr.json",
+                    r#"{"zarr_format": 3, "node_type": "array", "shape": [2],
+                        "data_type": "uint8",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+                        "chunk_key_encoding": {"name": "default"},
+                        "fill_value": 0,
+                        "codecs": [{"name": "bytes"}]}"#,
+                ),
+            ] {
+                store
+                    .set(&StoreKey::new(key).expect("key"), metadata.into())
+                    .await
+                    .expect("store metadata");
+            }
+            let session = store.session();
+            session
+                .write()
+                .await
+                .set_chunk_ref(
+                    IcechunkPath::new("/c/__a").expect("path"),
+                    ChunkIndices(vec![0]),
+                    Some(ChunkPayload::Ref(ChunkRef {
+                        id: ChunkId::random(),
+                        offset: 0,
+                        length: 1,
+                    })),
+                )
+                .await
+                .expect("set the reference");
+            let now = SystemTime::now();
+            let fixed = |contents: &StoreContents, key: &str| {
+                let StoreContents::Snapshot(snapshot) = contents else {
+                    panic!("a snapshot");
+                };
+                let (snapshot, key) = (snapshot.clone(), StoreKey::new(key).expect("key"));
+                async move { snapshot.chunk_is_fixed(&key, now).await }
+            };
+            let contents = StoreContents::Snapshot(Snapshot::new(session));
+            let rooted = contents
+                .clone()
+                .rooted_at(&StorePrefix::new("c/__a/").expect("prefix"));
+            assert!(fixed(&rooted, "c/0").await);
+            assert!(!fixed(&rooted, "c/1").await);
+            assert!(fixed(&contents, "c/__a/c/0").await);
+            assert!(!fixed(&contents, "c/0").await);
+            assert!(matches!(
+                StoreContents::Mutable.rooted_at(&StorePrefix::new("c/__a/").expect("prefix")),
+                StoreContents::Mutable
+            ));
+        });
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// A last-modified pin of second `T` is fixed for an index read started

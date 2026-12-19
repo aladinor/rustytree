@@ -51,14 +51,17 @@ use crate::store::{ReopenSpec, StoreContents};
 #[pyclass(module = "rustytree._rustytree", name = "ZarrsArrayHandle")]
 pub(crate) struct ZarrsArrayHandle {
     array: Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    /// The array's node path in the store (`/g/name`), the other half of the
+    /// pickle state. Not `array.path()`: an array whose name, or a group's
+    /// above it, starts with `__` is opened at `/` of a store rooted at it
+    /// (#153, see [`crate::node_location::locate`]).
+    path: String,
     runtime: Handle,
     /// How to reopen this array's store on a fresh process, so the handle can
     /// survive a pickle round-trip onto a `dask.distributed` worker (issue #44).
     /// `None` for store types not yet picklable (vanilla `s3://` / local) —
     /// `__reduce__` then raises a clear error rather than a panic. `Arc` so all
-    /// handles in one tree share one copy of the (potentially large) spec. The
-    /// array's own path (`array.path()`) supplies the other half of the pickle
-    /// state, so we don't store it separately.
+    /// handles in one tree share one copy of the (potentially large) spec.
     spec: Option<Arc<ReopenSpec>>,
     /// Whether the store can change while this handle reads it, decided
     /// where the store was built: on a [`StoreContents::Snapshot`] store the
@@ -76,14 +79,28 @@ pub(crate) struct ZarrsArrayHandle {
 }
 
 impl ZarrsArrayHandle {
+    /// A handle on `array`, the array at `path` of its store, opened through
+    /// [`crate::node_location::locate`]. On a store rooted at the array, the
+    /// handle's snapshot is rooted there too, so that it looks up the chunks
+    /// its reads name (`array.chunk_key`, relative to the array) under the
+    /// array's own path.
     pub(crate) fn new(
         array: Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+        path: String,
         runtime: Handle,
         spec: Option<Arc<ReopenSpec>>,
         contents: StoreContents,
     ) -> Self {
+        let contents = match crate::node_location::reserved_name_prefix(&path) {
+            Some(prefix) => {
+                debug_assert!(array.path().is_root(), "{path} opened through `locate`");
+                contents.rooted_at(&prefix)
+            }
+            None => contents,
+        };
         Self {
             array,
+            path,
             runtime,
             spec,
             contents,
@@ -1306,7 +1323,7 @@ impl ZarrsArrayHandle {
     fn codec_metadata(&self) -> PyResult<Option<String>> {
         match self.array.metadata() {
             ArrayMetadata::V3(metadata) => codec_metadata_json(metadata).map(Some).map_err(|err| {
-                PyValueError::new_err(format!("codec metadata of {}: {err}", self.array.path()))
+                PyValueError::new_err(format!("codec metadata of {}: {err}", self.path))
             }),
             ArrayMetadata::V2(_) => Ok(None),
         }
@@ -1335,12 +1352,11 @@ impl ZarrsArrayHandle {
                  (`dask.config.set(scheduler=\"threads\")`).",
             ));
         };
-        let state =
-            rmp_serde::to_vec(&(spec.as_ref(), self.array.path().as_str())).map_err(|err| {
-                PyValueError::new_err(format!(
-                    "rustytree: failed to serialise array handle: {err}"
-                ))
-            })?;
+        let state = rmp_serde::to_vec(&(spec.as_ref(), self.path.as_str())).map_err(|err| {
+            PyValueError::new_err(format!(
+                "rustytree: failed to serialise array handle: {err}"
+            ))
+        })?;
         let reconstructor = py
             .import("rustytree._rustytree")?
             .getattr("_reopen_array_handle")?;
@@ -1536,17 +1552,17 @@ pub(crate) fn reopen_handle(
     let (array, contents) = runtime.block_on(async {
         let source = crate::store::build_store_from_spec(&spec)?;
         let contents = source.contents();
-        let array = Array::async_open(source.into_store(), path)
-            .await
-            .map_err(|err| {
-                crate::error::RustytreeError::Other(format!(
-                    "rustytree: failed to reopen array {path:?} on worker: {err}"
-                ))
-            })?;
+        let (store, at) = crate::node_location::locate(&source.into_store(), path);
+        let array = Array::async_open(store, at).await.map_err(|err| {
+            crate::error::RustytreeError::Other(format!(
+                "rustytree: failed to reopen array {path:?} on worker: {err}"
+            ))
+        })?;
         Ok::<_, crate::error::RustytreeError>((Arc::new(array), contents))
     })?;
     Ok(ZarrsArrayHandle::new(
         array,
+        path.to_string(),
         runtime.handle().clone(),
         Some(Arc::new(spec)),
         contents,

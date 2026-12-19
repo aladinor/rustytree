@@ -1,4 +1,5 @@
-"""Group and array names with non-ASCII or reserved characters (issue #123).
+"""Group and array names with non-ASCII or reserved characters (issue #123),
+and names starting with `__` (issue #153).
 
 A plain Zarr directory store names each node's directory literally. Before
 the fix, rustytree's local store percent-encoded the key of a name holding a
@@ -6,6 +7,13 @@ non-ASCII character or one of `% # [ ] { } ^ ~ * ? | < > " `` ` and so looked
 for a file that does not exist: with consolidated metadata at the root the
 open raised `KeyError`, otherwise the group or variable was left out of the
 tree with no error. Every open here is compared with `engine="zarr"`.
+
+The Zarr v3 specification reserves the `__` prefix of node names, and zarrs
+refuses such a node path, so a group or array named so was left out (a child
+of the root, unconsolidated) or failed the open (anywhere else, and on
+icechunk). zarr-python reads them, and xarray writes one: a variable named
+`None` is stored as the array `__values__` (`NONE_VAR_NAME`), which
+`engine="zarr"` reads back as `None`.
 """
 
 from __future__ import annotations
@@ -18,6 +26,7 @@ import icechunk
 import numpy as np
 import pytest
 import xarray as xr
+import zarr
 
 #: One name per class of character. `%C3%A9` is a literal name, not an
 #: encoded `é`; `x#1` is the form `LocalFileSystem` treats specially in file
@@ -41,6 +50,9 @@ NAMES = {
     "pipe": "a|b",
     "backtick": "a`b",
     "space_plus": "a b+c",
+    "none_var_name": "__values__",
+    "reserved_prefix": "__foo",
+    "reserved_prefix_only": "__",
 }
 
 
@@ -149,3 +161,149 @@ def test_absent_name_is_a_key_error(tmp_path: Path, group: str, consolidated: bo
         xr.open_dataset(str(path), engine="rustytree", group=group)
     with pytest.raises(KeyError):
         xr.open_datatree(str(path), engine="rustytree", group=group)
+
+
+# ---- Names starting with `__` (#153) ---------------------------------------
+
+#: Where each kind of store is written, as `(what rustytree opens, what
+#: engine="zarr" opens, engine="zarr"'s keyword arguments)`.
+STORE_KINDS = ["consolidated", "unconsolidated", "icechunk"]
+
+
+def _write_any(tmp_path: Path, kind: str, write) -> tuple[object, object, dict]:
+    """Write a store of `kind` by calling `write` with a zarr-python store
+    or path; return what each engine opens."""
+    if kind == "icechunk":
+        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path)))
+        session = repo.writable_session("main")
+        write(session.store, consolidated=False)
+        session.commit("reserved names")
+        return str(tmp_path), repo.readonly_session("main").store, {"consolidated": False}
+    path = tmp_path / "store.zarr"
+    write(path, consolidated=kind == "consolidated")
+    return str(path), path, {}
+
+
+def _two_depths(store: object, consolidated: bool) -> None:
+    """The same `__` names at the root and in `/c`, with different data, so
+    a read through the wrong prefix returns the other node's values."""
+    xr.DataTree.from_dict(
+        {
+            "/": xr.Dataset({"__x": ("x", [1.0, 2.0, 3.0])}, coords={"x": [4, 5, 6]}),
+            "/c": xr.Dataset({"__x": ("x", [10.0, 20.0, 30.0]), "o": ("x", [7, 8, 9])}),
+            "/__g": xr.Dataset({"v": ("y", [1, 2])}, coords={"y": [0.5, 1.5]}),
+            "/c/__g": xr.Dataset({"v": ("y", [70, 80, 90])}, coords={"y": [5.0, 6.0, 7.0]}),
+        }
+    ).to_zarr(store, zarr_format=3, consolidated=consolidated)
+
+
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy_indexes"])
+@pytest.mark.parametrize("kind", STORE_KINDS)
+def test_same_reserved_names_at_two_depths(tmp_path: Path, kind: str, lazy_indexes: bool) -> None:
+    source, reference, zarr_kwargs = _write_any(tmp_path, kind, _two_depths)
+    # A lazy index is another type of index over the same values.
+    same = xr.testing.assert_equal if lazy_indexes else xr.testing.assert_identical
+
+    expected = xr.open_datatree(reference, engine="zarr", **zarr_kwargs)
+    actual = xr.open_datatree(source, engine="rustytree", lazy_indexes=lazy_indexes)
+    assert sorted(actual.groups) == ["/", "/__g", "/c", "/c/__g"]
+    same(actual.load(), expected.load())
+    # Not vacuous: the two nodes of each name hold different data.
+    assert actual["__x"].values.tolist() == [1.0, 2.0, 3.0]
+    assert actual["c"]["__x"].values.tolist() == [10.0, 20.0, 30.0]
+
+    for group in ("/", "/c", "/__g", "/c/__g"):
+        one = xr.open_dataset(source, engine="rustytree", group=group, lazy_indexes=lazy_indexes)
+        expected_one = xr.open_dataset(reference, engine="zarr", group=group, **zarr_kwargs)
+        same(one.load(), expected_one.load())
+    assert xr.open_dataset(source, engine="rustytree", group="/c/__g")["v"].values.tolist() == [
+        70,
+        80,
+        90,
+    ]
+
+
+def _sharded(store: object, consolidated: bool) -> None:
+    """A sharded array `__s` at the root and in `/c`, with different data."""
+    root = zarr.open_group(store, mode="w", zarr_format=3)
+    for group, offset in ((root, 0), (root.create_group("c"), 1000)):
+        arr = group.create_array(
+            "__s",
+            shape=(24, 6),
+            chunks=(2, 6),
+            shards=(12, 6),
+            dtype="int32",
+            fill_value=-1,
+            dimension_names=("t", "x"),
+        )
+        arr[:22] = np.arange(22 * 6, dtype="int32").reshape(22, 6) + offset
+    if consolidated:
+        zarr.consolidate_metadata(store)
+
+
+@pytest.mark.parametrize("kind", STORE_KINDS)
+def test_sharded_reserved_arrays_read_as_engine_zarr(tmp_path: Path, kind: str) -> None:
+    """Reads of part of a shard (one inner chunk, several, across shards,
+    stepped, an unwritten inner chunk) go through the store rooted at the
+    array, its shard index included."""
+    source, reference, zarr_kwargs = _write_any(tmp_path, kind, _sharded)
+    selections = [{"t": 5}, {"t": slice(3, 7)}, {"t": slice(10, 14)}, {"t": slice(None, None, 5)}]
+    selections += [{"t": slice(21, 24)}, {}]
+    read = {}
+    for group in ("/", "/c"):
+        actual = xr.open_dataset(source, engine="rustytree", group=group, cache=False)["__s"]
+        expected = xr.open_dataset(reference, engine="zarr", group=group, **zarr_kwargs)["__s"]
+        for selection in selections * 2:  # twice: the second reads with the kept indexes
+            got, want = actual.isel(selection).values, expected.isel(selection).values
+            assert got.tobytes() == want.tobytes(), (group, selection)
+        read[group] = actual.values
+    assert read["/c"][0, 0] == 1000 and read["/"][0, 0] == 0
+    assert read["/"][23, 0] == -1
+
+
+@pytest.mark.parametrize("consolidated", [True, False], ids=["consolidated", "unconsolidated"])
+def test_none_variable_written_by_xarray(tmp_path: Path, consolidated: bool) -> None:
+    """xarray stores a variable named `None` as the array `__values__` and
+    reads it back as `None`; so does rustytree, at the root and in a group,
+    and `drop_variables` drops it by the same name as `engine="zarr"`."""
+    path = tmp_path / "store.zarr"
+    kwargs = {"zarr_format": 3, "consolidated": consolidated}
+    xr.Dataset({None: ("x", [1.0, 2.0]), "o": ("x", [5, 6])}).to_zarr(path, **kwargs)
+    xr.Dataset({None: ("y", [3.0, 4.0, 5.0])}).to_zarr(path, group="g", mode="a", **kwargs)
+    assert (path / "__values__" / "zarr.json").is_file()
+    assert (path / "g" / "__values__" / "zarr.json").is_file()
+
+    expected = xr.open_datatree(path, engine="zarr")
+    for lazy_indexes in (False, True):
+        actual = xr.open_datatree(str(path), engine="rustytree", lazy_indexes=lazy_indexes)
+        xr.testing.assert_identical(actual.load(), expected.load())
+    assert actual["g"].dataset[None].values.tolist() == [3.0, 4.0, 5.0]
+    one = xr.open_dataset(str(path), engine="rustytree", group="/g")
+    xr.testing.assert_identical(one.load(), xr.open_dataset(path, engine="zarr", group="/g"))
+
+    for drop in (["__values__"], [None]):
+        want = xr.open_datatree(path, engine="zarr", drop_variables=drop)
+        got = xr.open_datatree(str(path), engine="rustytree", drop_variables=drop)
+        xr.testing.assert_identical(got.load(), want.load())
+        want_one = xr.open_dataset(path, engine="zarr", drop_variables=drop)
+        got_one = xr.open_dataset(str(path), engine="rustytree", drop_variables=drop)
+        xr.testing.assert_identical(got_one.load(), want_one.load())
+        assert (None in got_one.variables) == (drop != [None])
+
+
+def test_errors_name_the_reserved_path(tmp_path: Path) -> None:
+    """An error about a node opened through its rooted store names the
+    node's own path, not the `/` it has in that store."""
+    path = tmp_path / "store.zarr"
+    root = zarr.open_group(path, mode="w", zarr_format=3)
+    root.create_group("c").create_array("__x", shape=(2,), dtype="f8")
+    metadata = path / "c" / "__x" / "zarr.json"
+    broken = metadata.read_text().replace('"name": "bytes"', '"name": "no-such-codec"')
+    metadata.write_text(broken)
+
+    with pytest.raises(RuntimeError, match="failed to open array /c/__x: "):
+        xr.open_datatree(str(path), engine="rustytree")
+    with pytest.raises(RuntimeError, match="failed to open group /__nope during walk: "):
+        (path / "__nope").mkdir()
+        (path / "__nope" / "zarr.json").write_text("{}")
+        xr.open_datatree(str(path), engine="rustytree", group="/__nope")

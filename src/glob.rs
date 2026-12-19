@@ -2,7 +2,7 @@
 //!
 //! Compiled from the user's `group=` glob pattern. Used by
 //! `walk_recursive` to prune subtrees that *cannot* match the
-//! pattern — saving `Group::async_open` + `async_child_group_paths`
+//! pattern — saving `Group::async_open` + `node_location::child_nodes`
 //! per pruned subtree on vanilla Zarr v3, and `Array::new_with_metadata`
 //! + Phase C eager-fetch per skipped descendant on icechunk.
 //!
