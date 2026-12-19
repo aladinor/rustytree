@@ -285,34 +285,10 @@ pub(crate) fn clear_session_cache() {
     SESSION_CACHE.clear();
 }
 
-/// Create a fresh local repository under a temp dir of its own (see
-/// [`unique_temp_dir`](crate::test_support::unique_temp_dir)) named after
-/// `name` and return the dir, which removes the repository when dropped, and
-/// the bytes of a read-only session on its `main` branch.
-#[cfg(test)]
-pub(crate) fn session_bytes_for_new_repo(name: &str) -> (crate::test_support::TempDir, Vec<u8>) {
-    let tmp = crate::test_support::unique_temp_dir(&format!("session-cache-{name}"));
-    let bytes = crate::runtime::handle().block_on(async {
-        let storage = new_local_filesystem_storage(&tmp)
-            .await
-            .expect("create local storage");
-        let repo = Repository::create(storage)
-            .execute()
-            .await
-            .expect("create repository");
-        let session = repo
-            .readonly_session(&VersionInfo::BranchTipRef("main".to_string()))
-            .await
-            .expect("open readonly session");
-        session.as_bytes().expect("serialize session")
-    });
-    (tmp, bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::unique_temp_dir;
+    use crate::test_support::{session_bytes_for_new_repo, unique_temp_dir};
 
     #[test]
     fn detects_icechunk_layout() {

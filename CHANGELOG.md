@@ -586,15 +586,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   in the tree and `group_filter=` still matches it (with consolidated
   metadata it is not in the tree, and a full open raises `KeyError` when a
   nested `a/b` also exists, as before). `group_filter=` is unchanged.
-- Two `cargo test` runs at the same time on one machine (two worktrees, CI
-  retries) no longer fail at random ([#173], issue #167). Eight Rust unit
-  tests created their store under a fixed path in the system temp dir
-  (`std::env::temp_dir()`), so one run deleted or recreated the other's
-  directory mid-test. Every test now gets its directory from
-  `unique_temp_dir` (now in `src/test_support.rs`), named after the process
-  id and a per-process count, whose guard removes the directory when
-  dropped, also when the test panics. `clippy.toml` disallows
-  `std::env::temp_dir` outside that helper. Test-only.
+- Two `cargo test` runs at the same time on one machine (two worktrees, or
+  agents building side by side) no longer fail at random ([#173], issue #167).
+  Eight Rust unit tests created their store under a fixed path in the system
+  temp dir (`std::env::temp_dir()`), so one run deleted or recreated the
+  other's directory mid-test. Every test now gets its directory from
+  `unique_temp_dir` (now in `src/test_support.rs`, with the
+  `session_bytes_for_new_repo` fixture), named after the process id and a
+  per-process count, whose guard removes the directory when dropped, also when
+  the test panics. `clippy.toml` disallows `std::env::temp_dir` outside that
+  helper. Test-only.
 
 ## [0.6.0] - 2026-12-02
 

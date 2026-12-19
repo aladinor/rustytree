@@ -931,7 +931,7 @@ mod tests {
     /// prefix can.
     #[test]
     fn store_contents_follow_how_the_store_was_built() {
-        let (repo, bytes) = crate::icechunk_store::session_bytes_for_new_repo("store-contents");
+        let (repo, bytes) = crate::test_support::session_bytes_for_new_repo("store-contents");
         let spec = ReopenSpec::IcechunkSession { bytes };
         let source = build_store_from_spec(&spec).expect("session bytes");
         assert!(reads_its_own_snapshot(&source));
@@ -1168,7 +1168,7 @@ mod tests {
         // cache honours `RUSTYTREE_NO_SESSION_CACHE`; this test never sets it
         // (the bypass is covered in `icechunk_store`), but follows it if the
         // environment running the tests does.
-        let (_repo, bytes) = crate::icechunk_store::session_bytes_for_new_repo("store-spec");
+        let (_repo, bytes) = crate::test_support::session_bytes_for_new_repo("store-spec");
         let spec = ReopenSpec::IcechunkSession { bytes };
         let session = |spec: &ReopenSpec| match build_store_from_spec(spec) {
             Ok(WalkSource::Icechunk(bundle)) => bundle.session,

@@ -4,6 +4,10 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use icechunk::Repository;
+use icechunk::repository::VersionInfo;
+use icechunk::storage::new_local_filesystem_storage;
+
 /// A test's own directory under the system temp dir, from
 /// [`unique_temp_dir`]. It derefs to its [`Path`]; dropping it removes the
 /// directory and everything in it, also when the test panics.
@@ -43,6 +47,29 @@ pub(crate) fn unique_temp_dir(name: &str) -> TempDir {
     let tmp = std::env::temp_dir().join(format!("rustytree-{name}-{}-{call}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     TempDir(tmp)
+}
+
+/// Create a fresh local repository under a temp dir of its own (see
+/// [`unique_temp_dir`]) named after `name` and return the dir, which removes
+/// the repository when dropped, and the bytes of a read-only session on its
+/// `main` branch.
+pub(crate) fn session_bytes_for_new_repo(name: &str) -> (TempDir, Vec<u8>) {
+    let tmp = unique_temp_dir(&format!("session-cache-{name}"));
+    let bytes = crate::runtime::handle().block_on(async {
+        let storage = new_local_filesystem_storage(&tmp)
+            .await
+            .expect("create local storage");
+        let repo = Repository::create(storage)
+            .execute()
+            .await
+            .expect("create repository");
+        let session = repo
+            .readonly_session(&VersionInfo::BranchTipRef("main".to_string()))
+            .await
+            .expect("open readonly session");
+        session.as_bytes().expect("serialize session")
+    });
+    (tmp, bytes)
 }
 
 #[test]

@@ -2347,7 +2347,7 @@ mod reads {
     #[test]
     fn a_shard_whose_kind_is_uncertain_is_read_like_a_plain_one() {
         let (store, array) = recorded("end", RAW);
-        let (_repo, bytes) = crate::icechunk_store::session_bytes_for_new_repo("uncertain");
+        let (_repo, bytes) = crate::test_support::session_bytes_for_new_repo("uncertain");
         let other =
             crate::store::build_store_from_spec(&crate::store::ReopenSpec::IcechunkSession {
                 bytes,
