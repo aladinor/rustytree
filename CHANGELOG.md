@@ -443,7 +443,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 - A dataset opened on icechunk no longer keeps the shard index of a virtual
   shard whose reference pins neither the object's ETag nor its modification
-  time ([#PR], #166). Such a shard is part of an object outside the
+  time ([#168], #166). Such a shard is part of an object outside the
   repository, which another writer can rewrite while the dataset is open;
   after [#161] the dataset read it with the index it kept from its first
   read, so the inner chunks that moved read as another inner chunk's
@@ -1945,3 +1945,4 @@ below.
 [#158]: https://github.com/aladinor/rustytree/pull/158
 [#161]: https://github.com/aladinor/rustytree/pull/161
 [#165]: https://github.com/aladinor/rustytree/pull/165
+[#168]: https://github.com/aladinor/rustytree/pull/168
