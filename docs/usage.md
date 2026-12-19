@@ -680,14 +680,41 @@ total number of chunks. For comparison, the public MRMS store of
 dynamical.org (chunks `(648, 100, 100)`, 164 x 35 x 70 = 401,800 chunks per
 variable) opens with `chunks={}` in 1.1 s and 42 MB.
 
+Measured on KLOT on 2026-11-30, on a 30 GB laptop, anonymous read-only,
+each run under a memory cap. These are measurements of that store on that
+machine, not guarantees:
+
+| Open | Result |
+|---|---|
+| one sweep group, `chunks={}` | about 1.5 s, 100 to 130 MB added (same with `engine="zarr"`) |
+| full tree (185 nodes), `chunks={}`, 0.5.3 / `main` default / `main` lazy (`main` of 2026-11-30) | memory grows about 0.3 GB/s, over 5 GB at 20 s, never finishes; an uncapped run was killed by the kernel at 13.9 GB (see below: a later run finished) |
+| full tree, `lazy_indexes=True`, `chunks={"vcp_time": 24}` | 3.4 s, 0.53 GB; `DBZH` has 9,592 dask chunks of 127 MB |
+| full tree, `lazy_indexes=True`, `chunks={"vcp_time": -1}` | 2.35 s, 0.26 GB; one dask chunk along time |
+
+Dask versions 2023.12 to 2026.11 and the Frisky scheduler gave the same
+numbers.
+
+A later run finished. On 2026-12-02, with `main` after #130 and
+`lazy_indexes=True`, the full-tree `chunks={}` open took 21 s, and the
+process held 6.5 GB once it returned (#136); its peak was not recorded, and
+under a 3 GB cap it was killed. That is the same growth of about 0.3 GB/s as
+the runs above. The record does not say why the runs of 2026-11-30 did not
+finish, nor which version, mode or memory figure the 13.9 GB run had. Eleven
+pull requests were merged in between (#116 to #130); #130 only moved the
+icechunk pin, and none of them is described as changing what a `chunks={}`
+open builds. The 13.9 GB is unexplained.
+
 To estimate the cost before opening, add up, over every variable, its number
 of dask chunks along each dimension (a sum over dimensions, not a product).
-The open holds about 48 bytes and takes about 0.15 to 0.2 µs per unit of
-that sum, the same with `engine="zarr"`. KLOT has 1,709 variables along
-`vcp_time` (of 2,309 in 185 nodes), with 135.9 million stored chunks along
-it in total: about 6.5 GB and 20 to 27 s, against the 6.5 GB and 21 s
-measured for a full-tree `chunks={}` open on 2026-12-02 (#136), and the
-growth of about 0.3 GB/s of the capped runs in the table below. A
+Per unit of that sum the open takes about 0.15 to 0.2 µs and the process
+holds about 48 bytes once the open returns, the same with `engine="zarr"`.
+That is the memory held, not a bound on the peak: on small stores (1.6
+million dask chunks, 84 MB) the process peak during the open was no higher
+than what it held, but at KLOT's size the peak was not measured and can be
+higher. Do not size a machine for a `chunks={}` open of such a store; use
+one of the two ways below. KLOT has 1,709 variables along `vcp_time` (of
+2,309 in 185 nodes), with 135.9 million stored chunks along it in total,
+which gives about 6.5 GB held and 20 to 27 s, as measured on 2026-12-02. A
 computation then materialises the task graph of the arrays it touches, at
 about 1 kB per task: computing all of `DBZH` opened with `chunks={}` builds
 about 230,000 tasks, about 0.2 GB, before any data is read.
@@ -698,20 +725,6 @@ chunk tuples in two private caches (`dask.utils._cumsum` and
 exits. The per-chunk figures were measured on 2026-12-19 with dask
 2026.11.0, xarray 2026.12.0 and zarr 3.4.2 on small metadata-only stores,
 and the KLOT counts were read from its metadata the same day.
-
-Measured on KLOT on 2026-11-30, on a 30 GB laptop, anonymous read-only,
-each run under a memory cap. These are measurements of that store on that
-machine, not guarantees:
-
-| Open | Result |
-|---|---|
-| one sweep group, `chunks={}` | about 1.5 s, 100 to 130 MB added (same with `engine="zarr"`) |
-| full tree (185 nodes), `chunks={}`, 0.5.3 / `main` default / `main` lazy | memory grows about 0.3 GB/s, over 5 GB at 20 s, never finishes; an uncapped run was killed by the kernel at 13.9 GB |
-| full tree, `lazy_indexes=True`, `chunks={"vcp_time": 24}` | 3.4 s, 0.53 GB; `DBZH` has 9,592 dask chunks of 127 MB |
-| full tree, `lazy_indexes=True`, `chunks={"vcp_time": -1}` | 2.35 s, 0.26 GB; one dask chunk along time |
-
-Dask versions 2023.12 to 2026.11 and the Frisky scheduler gave the same
-numbers.
 
 Two ways to use dask on such a store:
 
@@ -773,15 +786,15 @@ raises no chunk-alignment warning.
 `chunks="auto"`, or `chunks={"<dim>": "auto"}`, also keeps the graph small:
 dask picks dask chunks near `array.chunk-size` (25 scans, 132 MB, for
 `DBZH`). It is slower to open, because dask still works through the stored
-chunks of every variable to choose them: on KLOT on 2026-12-19 (dask
-2026.11.0, xarray 2026.12.0, zarr 3.4.2, icechunk 2.5.0, same laptop), a
-full-tree open with `lazy_indexes=True` took 21.6 to 29.1 s with `"auto"`,
-against 2.9 s with `{"vcp_time": 24}`. It also fails on variable-length
-strings: when `"auto"` applies to a dimension of a string variable that is
-still lazy after the open (any but an index coordinate, and with
-`lazy_indexes=True` an index coordinate too), dask raises
-`NotImplementedError: Can not use auto rechunking with object dtype`, with
-`engine="zarr"` too. Prefer an explicit N.
+chunks of every variable to choose them: on KLOT on 2026-12-19 (the versions
+above, icechunk 2.5.0, same laptop), a full-tree open with
+`lazy_indexes=True` took 21.6 to 29.1 s with `"auto"`, against 2.9 s with
+`{"vcp_time": 24}`. It also fails on variable-length strings: when `"auto"`
+applies to a dimension of a string variable that is still lazy after the
+open (any but an index coordinate, and with `lazy_indexes=True` an index
+coordinate too), dask raises `NotImplementedError: Can not use auto
+rechunking with object dtype`, with `engine="zarr"` too. Prefer an explicit
+N.
 
 ## Distributed compute (`dask.distributed` / Coiled)
 
