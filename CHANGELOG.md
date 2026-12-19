@@ -504,7 +504,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Fixed
 
 - Groups and arrays whose names start with `__` open as with
-  `engine="zarr"` ([#TBD], #153). zarrs refuses such node paths (the Zarr v3
+  `engine="zarr"` ([#175], #153). zarrs refuses such node paths (the Zarr v3
   specification reserves the prefix), so on a plain store a child of the
   root named so was left out of the tree with no error (unconsolidated),
   and everywhere else the open failed with `RuntimeError: ... invalid node
@@ -2100,4 +2100,4 @@ below.
 [#173]: https://github.com/aladinor/rustytree/pull/173
 [#172]: https://github.com/aladinor/rustytree/pull/172
 [#171]: https://github.com/aladinor/rustytree/pull/171
-[#TBD]: https://github.com/aladinor/rustytree/pull/TBD
+[#175]: https://github.com/aladinor/rustytree/pull/175
