@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1108,6 +1109,177 @@ def test_subtree_via_group_kwarg_default_unchanged_paths(
     assert {n.path for n in sub.subtree} == {"/", "/sweep_0", "/sweep_1"}
 
 
+# ---- ancestor variables that do not fit the new root (#181, #182) ----
+#
+# The root has the dimension coordinates `t` (3) and `x` (4), a data variable
+# on each, a non-index coordinate `lat` on `t` and a scalar `k`; at depth 2 a middle group
+# `a` adds a data variable on each. The new root `c` (or `a/c`) has its own
+# `t`, which every variable on the ancestors' `t` clashes with, and a `v` on
+# `k`; its child `g` has a `w` on `k`.
+
+#: The new root's own `t` per layout: its dimensions and values, and whether it
+#: is a coordinate.
+_CLASH_LAYOUTS: dict[str, tuple[tuple[str, ...], list[Any] | int, bool]] = {
+    "scalar": ((), 5, False),  # #181
+    "data-on-k": (("k",), [0.5, 1.5], False),  # #182
+    "coordinate-on-k": (("k",), [0.5, 1.5], True),
+    # Its own copy of the dimension coordinate, of another length: the full
+    # tree does not open (the groups are not aligned), `engine="zarr"`'s
+    # `group=` open does.
+    "dimension-size": (("t",), [10, 20], True),
+}
+#: The ancestor variables each layout leaves out of the merged root; `t` is
+#: the new root's own.
+_CLASH_DROPPED = {"on_t", "lat", "mid_t", "k"}
+
+
+def _write_array(
+    group: zarr.Group, name: str, values: Any, dims: tuple[str, ...], **attrs: Any
+) -> None:
+    """Write ``values`` as the array ``name`` of ``group``, on ``dims``."""
+    data = np.asarray(values)
+    array = group.create_array(name, shape=data.shape, dtype=data.dtype, dimension_names=dims)
+    array[...] = data
+    array.attrs.update(attrs)
+
+
+def _write_clash_layout(root: zarr.Group, layout: str, depth: int) -> str:
+    """Write the layout described above; return the path of the new root."""
+    root.attrs["title"] = "root"
+    _write_array(root, "t", [10, 20, 30], ("t",), units="s")
+    _write_array(root, "lat", [4.5, 5.5, 6.5], ("t",))
+    _write_array(root, "on_t", [1.0, 2.0, 3.0], ("t",), coordinates="lat")
+    _write_array(root, "x", np.arange(4.0), ("x",))
+    _write_array(root, "on_x", np.arange(4.0) + 0.25, ("x",), units="m")
+    # Named like the new root's dimension `k`, not on it.
+    _write_array(root, "k", 7, ())
+    parent = root
+    if depth == 2:
+        parent = root.create_group("a")
+        _write_array(parent, "temp", np.arange(4.0) + 0.5, ("x",))
+        _write_array(parent, "mid_t", [7.0, 8.0, 9.0], ("t",))
+    new_root = parent.create_group("c")
+    new_root.attrs["id"] = "c"
+    dims, values, is_coord = _CLASH_LAYOUTS[layout]
+    _write_array(new_root, "t", values, dims)
+    _write_array(new_root, "v", [1.0, 2.0], ("k",), **({"coordinates": "t"} if is_coord else {}))
+    _write_array(new_root.create_group("g"), "w", [3.0, 4.0], ("k",))
+    return new_root.path
+
+
+def _clash_store(tmp_path: Path, kind: str, layout: str, depth: int) -> tuple[Any, str]:
+    """The store of ``layout`` (`"zarr"`, a path; `"icechunk"`, a read-only
+    session's store) and the path of its new root."""
+    if kind == "zarr":
+        path = tmp_path / "clash.zarr"
+        group = _write_clash_layout(
+            zarr.create_group(store=str(path), zarr_format=3), layout, depth
+        )
+        return str(path), group
+    import icechunk
+
+    storage = icechunk.local_filesystem_storage(str(tmp_path / "repo"))
+    repo = icechunk.Repository.create(storage)
+    session = repo.writable_session("main")
+    group = _write_clash_layout(
+        zarr.create_group(store=session.store, zarr_format=3), layout, depth
+    )
+    session.commit("init")
+    return repo.readonly_session("main").store, group
+
+
+def _own_dataset(node: xr.DataTree) -> xr.Dataset:
+    """``node``'s own variables, without their indexes (a `LazyIndex` and a
+    `PandasIndex` over the same labels compare equal through the values)."""
+    ds = node.to_dataset(inherit=False)
+    return ds.drop_indexes(list(ds.xindexes))
+
+
+@pytest.mark.parametrize("cdi", [True, False], ids=["default-indexes", "no-default-indexes"])
+@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize("layout", list(_CLASH_LAYOUTS))
+@pytest.mark.parametrize("kind", ["zarr", "icechunk"])
+def test_group_open_leaves_out_ancestor_variables_that_do_not_fit(
+    tmp_path: Path, kind: str, layout: str, depth: int, cdi: bool
+) -> None:
+    """A `group=` open merges onto its root every ancestor variable that fits
+    beside the root's own variables, and leaves out each that does not,
+    instead of failing (#181) or changing the status of the root's own
+    variable (#182). The root's own variables are `engine="zarr"`'s, each
+    ancestor variable is that of its group, and the coordinates are those of
+    the full tree's `inherit="all_coords"` view, but for the root's own and the
+    ones left out, on default and lazy opens alike, and every node keeps its
+    group's closer."""
+    from rustytree.backend import _close_nothing
+
+    store, group = _clash_store(tmp_path, kind, layout, depth)
+    ancestors = ["/", "/a"][:depth]
+    zarr_kwargs = {"engine": "zarr", "consolidated": False, "create_default_indexes": cdi}
+    trees = {
+        lazy: xr.open_datatree(
+            store, engine="rustytree", group=group, lazy_indexes=lazy, create_default_indexes=cdi
+        )
+        for lazy in (False, True)
+    }
+    reference = xr.open_datatree(store, group=group, **zarr_kwargs)
+    own = _own_dataset(reference)
+    # Each ancestor variable the merged root should hold, with its status, as
+    # `engine="zarr"` opens its group.
+    kept: dict[str, tuple[xr.Variable, bool]] = {}
+    for path in ancestors:
+        ds = xr.open_dataset(store, group=path, **zarr_kwargs)
+        for name, var in ds.variables.items():
+            if name not in own.variables and name not in _CLASH_DROPPED:
+                kept[str(name)] = (var, name in ds.coords)
+    assert set(kept) == {"x", "on_x", *(["temp"] if depth == 2 else [])}
+    assert ("t" in own.coords) == _CLASH_LAYOUTS[layout][2]
+    indexed = {"x", *(["t"] if layout == "dimension-size" else [])}
+    if cdi:
+        assert set(reference.xindexes) == indexed - {"x"}
+
+    for lazy, dt in trees.items():
+        root = _own_dataset(dt)
+        # The new root's own variables, with their status and the group's attrs.
+        xr.testing.assert_identical(root.drop_vars(list(kept)), own)
+        for name, (var, is_coord) in kept.items():
+            # As base variables: a lazy open's `x` is a `LazyIndex` variable.
+            xr.testing.assert_identical(
+                root[name].variable.to_base_variable(), var.to_base_variable()
+            )
+            assert (name in root.coords) == is_coord, (lazy, name)
+            assert root[name].encoding == var.encoding, (lazy, name)
+        for name in own.variables:
+            assert root[name].encoding == own[name].encoding, (lazy, name)
+        xr.testing.assert_identical(_own_dataset(dt["g"]), _own_dataset(reference["g"]))
+        assert {node._close for node in dt.subtree} == {_close_nothing}, lazy
+        if cdi:
+            assert set(dt.to_dataset(inherit=False).xindexes) == indexed, lazy
+
+    if layout != "dimension-size":
+        full = xr.open_datatree(store, **zarr_kwargs)[group].to_dataset(inherit="all_coords")
+        expected = {name for name in full.coords if name not in own.variables} - _CLASH_DROPPED
+        assert set(trees[False].dataset.coords) == expected | set(own.coords)
+
+
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
+def test_group_open_root_keeps_its_closer(multilevel_zarr_store: Path, lazy_indexes: bool) -> None:
+    """The merged root of a `group=` open has its group's closer, like every
+    other node (#182), and closing the tree leaves every node readable."""
+    from rustytree.backend import _close_nothing
+
+    dt = xr.open_datatree(
+        str(multilevel_zarr_store),
+        engine="rustytree",
+        group="/volume_a/sweep_0",
+        lazy_indexes=lazy_indexes,
+    )
+    assert dt._close is _close_nothing
+    dt.close()
+    np.testing.assert_array_equal(dt["temp"].values, np.arange(4.0))
+    np.testing.assert_array_equal(dt["x"].values, np.arange(4.0))
+    assert dt["dbz"].shape == (8, 16)
+
+
 # ---- no dask at open (#119) ----
 
 HOURS = "hours since 2020-01-01"
@@ -1328,8 +1500,8 @@ def test_opened_node_closers_are_the_helpers(
     group: str | None,
 ) -> None:
     """Through the backend's `open_datatree`, full tree and a literal `group=`
-    subtree (whose merged root has no closer), the nodes without a closer are
-    the ones `datatree_from_dict_with_io_cleanup` leaves without one."""
+    subtree (whose merged root keeps the subtree root's closer, #182), no node
+    is without a closer, as with `datatree_from_dict_with_io_cleanup`."""
     from xarray.backends.common import datatree_from_dict_with_io_cleanup
 
     from rustytree import backend
@@ -1342,7 +1514,7 @@ def test_opened_node_closers_are_the_helpers(
     built = closer_less(entrypoint.open_datatree(str(multilevel_zarr_store), **kwargs))
     monkeypatch.setattr(backend, "_datatree_from_groups", datatree_from_dict_with_io_cleanup)
     assert built == closer_less(entrypoint.open_datatree(str(multilevel_zarr_store), **kwargs))
-    assert built == (["/"] if group else [])
+    assert built == []
 
 
 def test_tree_of_closer_less_groups_pickles_after_load(multilevel_zarr_store: Path) -> None:

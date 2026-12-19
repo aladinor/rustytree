@@ -644,6 +644,64 @@ def _reroot(groups: dict[str, Dataset], root: str) -> dict[str, Dataset]:
     }
 
 
+def _merge_ancestors(root: Dataset, ancestors: Iterable[Dataset]) -> Dataset:
+    """``root`` with the variables of ``ancestors`` (closest first), data
+    variables and coordinates, merged in.
+
+    ``root``'s own variables win over the ancestors', and a closer ancestor's
+    over a farther one's; an ancestor variable that does not `_fits` beside
+    the variables kept so far is left out (#181, #182). So ``root``'s own
+    variables stay those of ``engine="zarr"``'s ``group=`` open, each a data
+    variable or a coordinate as there. The result has ``root``'s attrs and no
+    closer.
+    """
+    variables = dict(root.variables)
+    sizes = dict(root.sizes)
+    kept = [root]
+    for ds in ancestors:
+        # Checked against the variables kept before this ancestor: its own
+        # variables already fit together.
+        drop = [
+            name
+            for name, var in ds.variables.items()
+            if name in variables or not _fits(name, var, variables, sizes)
+        ]
+        ds = ds.drop_vars(drop)
+        variables.update(ds.variables)
+        sizes.update(ds.sizes)
+        kept.append(ds)
+    # No name is in two of `kept`, so nothing is overridden and no status is
+    # ambiguous; `compat="override"` only skips the comparison.
+    return merge(kept, compat="override")
+
+
+def _fits(
+    name: Hashable,
+    var: Variable,
+    variables: Mapping[Hashable, Variable],
+    sizes: Mapping[Hashable, int],
+) -> bool:
+    """Whether ``var``, named ``name``, can join ``variables`` (whose dimension
+    sizes are ``sizes``) unchanged. It cannot when:
+
+    - ``name`` is a dimension there and ``var`` is not on it alone, or
+    - one of its dimensions has another size there, or is named like a
+      variable that is not on that dimension alone.
+
+    xarray rejects a scalar ``t`` beside a variable on ``t``, and makes a ``t``
+    on other dimensions beside one a coordinate when it next rebuilds the
+    Dataset (``assign_coords``, the default-index pass)."""
+    if name in sizes and var.dims != (name,):
+        return False
+    for dim, size in var.sizes.items():
+        if sizes.get(dim, size) != size:
+            return False
+        other = variables.get(dim)
+        if other is not None and other.dims != (dim,):
+            return False
+    return True
+
+
 def _unindex_shadowed_coordinates(groups: dict[str, Dataset]) -> dict[str, Dataset]:
     """``groups`` with the index of each ancestor coordinate that would hide
     a descendant's own variable of the same name dropped.
@@ -1243,11 +1301,11 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         )
         if is_literal_subtree:
             groups = _reroot(groups, group)
-        # Promote ancestor groups onto the new root so a literal subtree
-        # open matches `dt_full[group].to_dataset(inherit="all_coords")`.
-        # `compat="override"`: new root wins over ancestors; closer
-        # ancestors win over farther (`PurePosixPath.parents` is
-        # closest-first).
+        # Promote the ancestor groups' variables onto the new root
+        # (`_merge_ancestors`): their coordinates, as
+        # `dt_full[group].to_dataset(inherit="all_coords")` has them, and,
+        # unlike that view, their data variables too, except those that do
+        # not fit. `PurePosixPath.parents` is closest-first.
         if merge_ancestors:
             # The merge runs on un-indexed Datasets, as on a default open,
             # so nothing is aligned and the subtree's own coordinates win.
@@ -1279,9 +1337,12 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 )
                 for ancestor in PurePosixPath(group).parents
             ]
-            groups[ROOT] = merge([groups[ROOT], *ancestor_dses], compat="override")
+            close = groups[ROOT]._close
+            groups[ROOT] = _merge_ancestors(groups[ROOT], ancestor_dses)
             if lazy_indexes:
                 groups[ROOT] = attach_lazy_indexes(groups[ROOT])
+            # Neither `merge` nor `assign_coords` keeps the closer (#182).
+            groups[ROOT].set_close(close)
         if lazy_indexes:
             groups = _unindex_shadowed_coordinates(groups)
         return _datatree_from_groups(groups)

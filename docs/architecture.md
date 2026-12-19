@@ -409,7 +409,7 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
 8. open_groups_as_dict returns the groups          → dict[str, Dataset]
      (keys relative to a given `group=`, "." for the group itself).
    open_datatree re-roots a literal `group=`, merges (by default) its ancestors'
-   coordinates, then
+   variables that fit (`_merge_ancestors`), then
    _datatree_from_groups(groups)                     → xr.DataTree
      (one node per group, attached to its parent through the
      `children` setter; as `datatree_from_dict_with_io_cleanup`,
@@ -606,8 +606,20 @@ group: a copy and a merge of the whole Dataset.)
 
 On a literal `group=` subtree open with `include_ancestor_coords=True`,
 `open_datatree` (`python/rustytree/backend.py`) merges the ancestors'
-Datasets onto the subtree root. That merge runs on un-indexed Datasets
-(the ancestors come from `_open_unindexed_dataset`, which skips the
+Datasets onto the subtree root (`_merge_ancestors`): every ancestor
+variable, coordinate or data variable, except one named like a variable the
+root or a closer ancestor already has, and one that does not fit beside the
+variables kept so far (`_fits`): a dimension of another length there, a
+dimension named like a variable that is not on it alone, or a name that is a
+dimension there it is not on alone. xarray rejects a scalar `t` beside a
+variable on `t` (#181), and turns a `t` on other dimensions beside one into
+a coordinate when it next rebuilds the Dataset (`assign_coords`, the
+default-index pass), which a default open with
+`create_default_indexes=False` does not do (#182): leaving those variables
+out keeps each of the root's own variables as `engine="zarr"` has it. Since
+no name is then in two of the merged Datasets, xarray's merge overrides
+nothing; the merged root keeps the subtree root's attrs and closer. That
+merge runs on un-indexed Datasets (the ancestors come from `_open_unindexed_dataset`, which skips the
 pre-fetch but attaches no index, and the subtree root is built without
 one), exactly as on a default open, and `attach_lazy_indexes` runs on the
 merged root afterwards. Merging Datasets that already carried a `LazyIndex`

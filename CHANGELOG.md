@@ -52,6 +52,35 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   zarr-python reads only the chunks holding a point (#176). Reads by slice,
   stepped slice and integer, and dask reads, send the same requests as
   before.
+- A literal `group=` open (`include_ancestor_coords=True`, the default) no
+  longer merges onto its root an ancestor variable that does not fit beside
+  the root's own variables ([#NN], #181, #182): one on a dimension of
+  another length there, on a dimension named like a variable that is not on
+  that dimension alone, or named like a dimension there that it is not on
+  alone. Where the root has its own `t` on other dimensions, the ancestors'
+  variables on `t` used to be merged in, and the root's `t` then came out a
+  coordinate on a lazy open and on a default one with the default
+  `create_default_indexes=True`, and a data variable on a default open with
+  `create_default_indexes=False`; those ancestor variables are now left out
+  and the root's `t` is a data variable or a coordinate as with
+  `engine="zarr"`, on every open. Ancestor data variables and coordinates
+  that fit are still merged in, as before. An ancestor variable named like
+  one of the root's is left out before the merge (the root's still wins), so
+  xarray's `UserWarning` "unable to unambiguously determine if these
+  variables should be coordinates or not" is no longer raised where the two
+  differ in status.
+
+### Fixed
+
+- A literal `group=` open whose root has a scalar variable named like a
+  dimension of an ancestor's variable (the root's `t` beside the
+  ancestor's data variable or non-index coordinate on `t`) no longer fails
+  with `ValueError: dimension 't' already exists as a scalar variable`
+  ([#NN], #181); one whose root has a dimension of another length than an
+  ancestor's variable on it no longer fails with `AlignmentError`. Such
+  ancestor variables are left out of the merged root (see Changed).
+- The merged root of a literal `group=` open keeps its group's closer
+  ([#NN], #182); it had none, while every other node has one.
 
 ## [0.7.0] - 2026-12-19
 
@@ -2235,3 +2264,4 @@ below.
 [#175]: https://github.com/aladinor/rustytree/pull/175
 [#184]: https://github.com/aladinor/rustytree/pull/184
 [#185]: https://github.com/aladinor/rustytree/pull/185
+[#NN]: https://github.com/aladinor/rustytree/pull/NN

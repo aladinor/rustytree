@@ -2106,20 +2106,18 @@ def test_group_open_of_a_child_copy_of_ancestor_coordinate_matches_default(
             path, lazy_indexes, group="child", include_ancestor_coords=include_ancestor_coords
         ).to_dataset()
 
+    # The child's own `x` wins, of another length too: the root's `x` is left
+    # out of the merge, which raised `AlignmentError` before #181.
     expected = _outcome(lambda: open_child(False))
-    if child_x == "different-length" and include_ancestor_coords:
-        assert expected is xr.AlignmentError
-    else:
-        assert expected[0] == (_CHILD_X[child_x], _CHILD_X[child_x])
+    assert expected[0] == (_CHILD_X[child_x], _CHILD_X[child_x])
     assert _outcome(lambda: open_child(True)) == expected
 
     # The ancestors merge un-indexed, as on a default open, so no copy is read.
-    if expected is not xr.AlignmentError:
-        track_raw_indexing_calls.clear()
-        ds = open_child(True)
-        assert isinstance(ds.xindexes["x"], LazyIndex)
-        assert not ds.xindexes["x"].loaded
-        assert track_raw_indexing_calls == []
+    track_raw_indexing_calls.clear()
+    ds = open_child(True)
+    assert isinstance(ds.xindexes["x"], LazyIndex)
+    assert not ds.xindexes["x"].loaded
+    assert track_raw_indexing_calls == []
 
 
 @pytest.mark.parametrize("child_x", list(_CHILD_X))
@@ -2247,25 +2245,9 @@ def _shadow_nodes(dt: xr.DataTree) -> dict[str, tuple[xr.Dataset, list[Hashable]
     }
 
 
-def _applies(layout: str, how: str) -> bool:
-    """Whether to run ``layout`` with the open ``how``. A `group="c"` open needs
-    a `t` below its new root. A new root that holds its own `t` on other
-    dimensions is left out: there a default and a lazy open already differed
-    before #152 (with ``create_default_indexes=False``) in whether that `t` is
-    a coordinate, from xarray's merge of the ancestors onto the root."""
-    owners = _SHADOW_LAYOUTS[layout]
-    return how != "group" or ("c/g" in owners and owners.get("c", (("t",),))[0] == ("t",))
-
-
-_SHADOW_CASES = [
-    (layout, how) for layout in _SHADOW_LAYOUTS for how in _SHADOW_OPENS if _applies(layout, how)
-]
-
-
 @pytest.mark.parametrize("cdi", [True, False], ids=["default-indexes", "no-default-indexes"])
-@pytest.mark.parametrize(
-    ("layout", "how"), _SHADOW_CASES, ids=["-".join(case) for case in _SHADOW_CASES]
-)
+@pytest.mark.parametrize("how", list(_SHADOW_OPENS))
+@pytest.mark.parametrize("layout", list(_SHADOW_LAYOUTS))
 @pytest.mark.parametrize("kind", list(_SHADOW_ROOT_T))
 def test_descendant_variable_named_like_an_ancestor_index_is_kept(
     tmp_path: Path, kind: str, layout: str, how: str, cdi: bool
@@ -2275,12 +2257,10 @@ def test_descendant_variable_named_like_an_ancestor_index_is_kept(
         engine: _shadow_open(path, engine, _SHADOW_OPENS[how], cdi)
         for engine in ("zarr", "rustytree", "lazy")
     }
-    # Every node keeps the closer of a lazy open, the shadowed ancestors too
-    # (the merged root of a `group=` open has none, on a default open too).
-    closers = {node.path: node._close for node in trees["lazy"].subtree}
-    if how == "group":
-        assert closers.pop("/") is trees["rustytree"]._close is None
-    assert set(closers.values()) == {_close_nothing}
+    # Every node keeps the closer of its group, on a lazy open the shadowed
+    # ancestors and the merged root of a `group=` open too (#182).
+    for engine in ("rustytree", "lazy"):
+        assert {node._close for node in trees[engine].subtree} == {_close_nothing}, engine
     opens = {engine: _shadow_nodes(dt) for engine, dt in trees.items()}
     if how == "group_filter":
         opens["zarr"] = {p: opens["zarr"][p] for p in opens["rustytree"]}

@@ -118,6 +118,22 @@ tree, and `group_filter=` matches it (`group_filter="/a\\b"`); with
 consolidated metadata it is not in the tree, and a full open raises
 `KeyError` when a nested `a/b` also exists.
 
+**Ancestor variables on a `group=` root.** Unlike `engine="zarr"`, an
+`xr.open_datatree` with a literal `group=` merges the variables of the
+group's ancestors onto the new root, unless `include_ancestor_coords=False`:
+their coordinates, as the full tree's
+`dt[group].to_dataset(inherit="all_coords")` has them, and their data
+variables too, which that view leaves out. The new root's own variables are
+those of `engine="zarr"`'s `group=` open, each a coordinate or a data
+variable as there; where an ancestor has a variable of the same name, the
+root's own wins, and a closer ancestor wins over a farther one. An ancestor
+variable that cannot sit beside the variables already on the root is left
+out: one on a dimension of another length there, one on a dimension named
+like a variable that is not on that dimension alone (the root's scalar `t`
+leaves out every ancestor variable on `t`), and one named like a dimension
+there that it is not on alone. With `include_ancestor_coords=False` the new
+root holds only its own variables, as with `engine="zarr"`.
+
 `xr.open_dataset` accepts only a literal `group=` — a single Dataset is
 the wrong return shape for a multi-match glob. Passing `group_filter=`
 to `open_dataset` raises `NotImplementedError` pointing at
@@ -612,7 +628,7 @@ coordinate matches its parent's, which compares two different `LazyIndex`
 objects by value. Those reads go one at a time through the lazy backend,
 where the default open pre-fetches the coordinates during the walk. A
 literal `group=` subtree open rooted at such a child does not read them: the
-merge that brings the ancestors' coordinates onto the subtree root
+merge that brings the ancestors' variables onto the subtree root
 (`include_ancestor_coords=True`, the default) runs before the lazy indexes
 are attached, as on a default open, so it compares nothing and the child's
 own coordinate wins.
