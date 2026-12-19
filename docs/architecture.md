@@ -937,17 +937,19 @@ calls (to populate `VarMeta`); the handle keeps the resulting
     icechunk evicted that manifest from its cache since the index read),
     and keeps the index of a native or inline shard, of a virtual shard
     whose reference pins its object's `ETag`, and of one whose reference
-    pins a modification time `T` more than `LAST_MODIFIED_MARGIN` (an hour)
-    before `T + 1 s` by the time the index read started. icechunk refuses to
+    pins a modification time `T`, when the index read started more than
+    `LAST_MODIFIED_MARGIN` (an hour) after `T + 1 s` by this machine's
+    clock. icechunk refuses to
     read an object modified after the pinned second (with
     `the checksum of the object owning the virtual chunk has changed`), and
     its HTTP-style and storage-backed fetchers compare the modification time
     floored to a second, so a rewrite stamped at or before `T`, or within
     the second after it, still reads with no error; past the margin, any
-    later rewrite is stamped later than that. The guarantee assumes the
-    store's clock is not behind this machine's by more than the margin, and
-    that the store stamps a write no more than the margin before it becomes
-    visible (S3 stamps an upload when it starts); an object whose
+    later rewrite is stamped later than that. The guarantee assumes that
+    how far the store's clock lags this machine's plus how long a write
+    takes to become visible after the store stamps it (S3 stamps an upload
+    when it starts) is no more than the margin: the two share the one hour
+    (a 15-minute skew leaves about 45 minutes of upload); an object whose
     modification time is set back on purpose (a local file with a forged
     mtime) is outside what a last-modified pin protects, for icechunk as for
     rustytree. Every other virtual shard (no pin, or a pin within the margin

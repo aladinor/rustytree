@@ -177,13 +177,13 @@ impl Snapshot {
 /// second after `T` passes those too. An index whose read started more
 /// than this margin after `T + 1 s`, by this machine's clock, comes from
 /// the object as it was then, and a later rewrite is stamped after
-/// `T + 1 s` and refused, as long
-/// as the store's clock is not behind this machine's by more than the
-/// margin and the store stamps a write no earlier than the margin before it
-/// becomes visible (S3 stamps an upload when it starts). An hour is wide:
-/// S3 refuses requests signed with a clock 15 minutes off, and NTP keeps
-/// clocks within seconds, so it leaves room for a skewed clock and an
-/// upload of up to about an hour. An object whose modification time is set
+/// `T + 1 s` and refused, as long as the store's clock lags this machine's
+/// by no more than the margin less the longest time between the stamp a
+/// write gets and the moment it becomes visible (S3 stamps an upload when
+/// it starts): the two share the one margin. An hour is wide: NTP keeps
+/// clocks within seconds, which leaves nearly the hour for an upload, and
+/// a clock 15 minutes off (where S3 starts refusing signed requests) still
+/// leaves about 45 minutes. An object whose modification time is set
 /// back on purpose (a local file with a forged mtime) is outside what a
 /// last-modified pin protects, for icechunk as for rustytree. The cost of
 /// the margin: the index of a shard pinned within the last hour is read on
@@ -988,10 +988,13 @@ mod tests {
 
     /// Which chunks a snapshot keeps an index for, by the reference the
     /// session holds for them (here in its change set, uncommitted): a
-    /// native object, an inline chunk and a virtual chunk whose reference
-    /// pins its object are fixed; an unpinned virtual chunk, a chunk with no
-    /// reference, a failed lookup (a group has no chunks) and a key icechunk
-    /// does not read as a chunk are not.
+    /// native object, an inline chunk, a virtual chunk whose reference pins
+    /// its object's `ETag`, and one whose reference pins a modification time
+    /// more than [`LAST_MODIFIED_MARGIN`] (plus its second) before the index
+    /// read are fixed; an unpinned virtual chunk, a last-modified pin within
+    /// the margin or in the future, a chunk with no reference, a failed
+    /// lookup (a group has no chunks) and a key icechunk does not read as a
+    /// chunk are not.
     #[test]
     fn a_snapshot_keeps_only_chunks_that_cannot_change() {
         use icechunk::format::ChunkId;
@@ -1100,9 +1103,9 @@ mod tests {
     }
 
     /// A last-modified pin of second `T` is fixed for an index read started
-    /// strictly later than `T + 1 s` plus the margin, by any clock given;
-    /// never at or before it, before the epoch, or for a pin of the last
-    /// second `u32` holds. An `ETag` pin is fixed whatever the time.
+    /// strictly later than `T + 1 s` plus the margin, by any clock given,
+    /// up to the last second `u32` holds; not at or before it, nor before
+    /// the epoch. An `ETag` pin is fixed whatever the time.
     #[test]
     fn a_last_modified_pin_is_fixed_only_past_the_margin() {
         let pinned = |checksum| {
@@ -1134,10 +1137,12 @@ mod tests {
             );
         }
         assert!(!payload_is_fixed(&modified(0), before_epoch));
-        let end_of_u32 = UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX));
-        assert!(!payload_is_fixed(
+        let last_edge =
+            UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX) + 1) + LAST_MODIFIED_MARGIN;
+        assert!(!payload_is_fixed(&modified(u32::MAX), last_edge));
+        assert!(payload_is_fixed(
             &modified(u32::MAX),
-            end_of_u32 + LAST_MODIFIED_MARGIN
+            last_edge + Duration::from_nanos(1)
         ));
         let e_tag = pinned(Checksum::ETag(icechunk::storage::ETag("e".into())));
         for read_from in [before_epoch, UNIX_EPOCH, edge] {

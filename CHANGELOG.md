@@ -453,11 +453,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   before it still passes), has its index read on every read, as on a plain
   store (one more small request per read of that shard), and the dataset
   reads the shard as it is now, as a fresh `engine="zarr"` open does; a
-  later read, once the pin is an hour old, keeps it. The hour covers the
-  one-second granularity of the pin, a store clock behind this machine's
-  (S3 refuses requests signed with a clock 15 minutes off) and an upload,
-  which S3 stamps when it starts, that takes up to about an hour; an
-  object whose modification time is set back on purpose is outside what a
+  later read, once the pin is an hour old, keeps it. Past the one-second
+  granularity of the pin, the hour must cover the sum of how far the
+  store's clock lags this machine's and how long a write takes to become
+  visible after the store stamps it (S3 stamps an upload when it starts):
+  with clocks within seconds of each other that leaves nearly the hour for
+  an upload, and with a clock 15 minutes off (where S3 starts refusing
+  signed requests) about 45 minutes; an object whose modification time is set back on purpose is outside what a
   last-modified pin protects, for icechunk as for rustytree. Native and
   inline shards keep their index as before, and a handle revived from a
   pickle decides the same way. The check looks the shard's reference up in
