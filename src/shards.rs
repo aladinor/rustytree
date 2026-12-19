@@ -69,26 +69,69 @@ const INDEX_CACHE_BYTES: usize = 1 << 20;
 /// tens of thousands of them.
 const SLOT_OVERHEAD_BYTES: usize = 256;
 
-/// The selected positions along one axis: `start, start + step, ...` below
-/// `stop`. A selection that is not stepped has a `step` of 1.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AxisSelection {
-    pub(crate) start: u64,
-    pub(crate) stop: u64,
-    pub(crate) step: u64,
+/// The selected positions along one axis.
+#[derive(Clone, Debug)]
+pub(crate) enum AxisSelection {
+    /// `start, start + step, ...` below `stop`. A selection that is not
+    /// stepped has a `step` of 1.
+    Stepped { start: u64, stop: u64, step: u64 },
+    /// These positions, strictly increasing (#162): a list of positions,
+    /// such as `isel(t=[0, 63])`, that is not evenly spaced.
+    Positions(Arc<[u64]>),
 }
 
 impl AxisSelection {
-    /// The first selected position at or after `position`, if any is below
-    /// `stop`.
+    /// The positions `start..stop`, every one of them.
+    pub(crate) fn range(start: u64, stop: u64) -> Self {
+        Self::Stepped {
+            start,
+            stop,
+            step: 1,
+        }
+    }
+
+    /// How many positions it selects.
+    pub(crate) fn len(&self) -> u64 {
+        match *self {
+            Self::Stepped { start, stop, step } => (stop - start).div_ceil(step),
+            Self::Positions(ref positions) => positions.len() as u64,
+        }
+    }
+
+    /// `(start, stop)` when it selects every position of that range.
+    pub(crate) fn as_range(&self) -> Option<(u64, u64)> {
+        match *self {
+            Self::Stepped {
+                start,
+                stop,
+                step: 1,
+            } => Some((start, stop)),
+            Self::Stepped { .. } | Self::Positions(_) => None,
+        }
+    }
+
+    /// Every selected position, ascending.
+    #[cfg(test)]
+    pub(crate) fn positions(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::successors(self.first_from(0), |&p| self.first_from(p + 1))
+    }
+
+    /// The first selected position at or after `position`, if any.
     pub(crate) fn first_from(&self, position: u64) -> Option<u64> {
-        let first = if position <= self.start {
-            self.start
-        } else {
-            let steps = (position - self.start).div_ceil(self.step);
-            self.start.checked_add(steps.checked_mul(self.step)?)?
-        };
-        (first < self.stop).then_some(first)
+        match *self {
+            Self::Stepped { start, stop, step } => {
+                let first = if position <= start {
+                    start
+                } else {
+                    let steps = (position - start).div_ceil(step);
+                    start.checked_add(steps.checked_mul(step)?)?
+                };
+                (first < stop).then_some(first)
+            }
+            Self::Positions(ref positions) => positions
+                .get(positions.partition_point(|&p| p < position))
+                .copied(),
+        }
     }
 }
 
@@ -666,11 +709,61 @@ mod tests {
     };
 
     fn axis(start: u64, end: u64, by: u64) -> AxisSelection {
-        AxisSelection {
+        AxisSelection::Stepped {
             start,
             stop: end,
             step: by,
         }
+    }
+
+    fn positions(positions: &[u64]) -> AxisSelection {
+        AxisSelection::Positions(positions.into())
+    }
+
+    #[test]
+    fn first_from_finds_the_next_listed_position() {
+        let a = positions(&[0, 3, 4, 17, 63]);
+        assert_eq!(a.first_from(0), Some(0));
+        assert_eq!(a.first_from(1), Some(3));
+        assert_eq!(a.first_from(3), Some(3));
+        assert_eq!(a.first_from(4), Some(4));
+        assert_eq!(a.first_from(5), Some(17));
+        assert_eq!(a.first_from(18), Some(63));
+        assert_eq!(a.first_from(63), Some(63));
+        assert_eq!(a.first_from(64), None);
+        assert_eq!(a.first_from(u64::MAX), None);
+        // One position; none.
+        assert_eq!(positions(&[9]).first_from(0), Some(9));
+        assert_eq!(positions(&[9]).first_from(10), None);
+        assert_eq!(positions(&[]).first_from(0), None);
+    }
+
+    #[test]
+    fn axis_hits_of_positions_are_the_inner_chunks_holding_one() {
+        // A shard at 64 holding 8 inner chunks of 8 (64..128).
+        // Positions at the first and the last element of the shard, and at
+        // both ends of one inner chunk (80 and 87 are inner chunk 2).
+        assert_eq!(
+            axis_hits(&positions(&[64, 80, 87, 127]), 64, 8, 8),
+            vec![0, 2, 7]
+        );
+        // On inner chunk boundaries: 71 ends inner chunk 0, 72 starts 1.
+        assert_eq!(axis_hits(&positions(&[71, 72]), 64, 8, 8), vec![0, 1]);
+        // Positions before and after the shard are not its own.
+        assert_eq!(
+            axis_hits(&positions(&[0, 63, 100, 128, 500]), 64, 8, 8),
+            vec![4]
+        );
+        // None in the shard.
+        assert_eq!(
+            axis_hits(&positions(&[0, 63, 128]), 64, 8, 8),
+            Vec::<u64>::new()
+        );
+        // One in every inner chunk: the shard is read whole.
+        assert_eq!(
+            axis_hits(&positions(&[64, 75, 80, 95, 96, 104, 119, 120]), 64, 8, 8),
+            (0..8).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -1030,9 +1123,9 @@ mod reads {
         StoreKeysPrefixes, StorePrefix,
     };
 
-    use super::Shards;
+    use super::{AxisSelection, Shards};
     use crate::array::{
-        ZarrsArrayHandle, read_selection, read_stepped_selection, read_stepped_selection_with,
+        ZarrsArrayHandle, read_axes, read_selection, read_stepped_selection_with, stepped_axes,
     };
     use crate::icechunk_store::IcechunkBundle;
     use crate::store::{LAST_MODIFIED_MARGIN, StoreContents, WalkSource};
@@ -1212,13 +1305,15 @@ mod reads {
     }
 
     fn expected(ranges: &[(u64, u64)], steps: &[u64]) -> Vec<i32> {
-        let rows = (ranges[0].0..ranges[0].1).step_by(usize::try_from(steps[0]).expect("small"));
-        rows.flat_map(|r| {
-            (ranges[1].0..ranges[1].1)
-                .step_by(usize::try_from(steps[1]).expect("small"))
-                .map(move |c| value(r, c))
-        })
-        .collect()
+        expected_axes(&stepped_axes(ranges, steps))
+    }
+
+    /// The values `axes` selects of the array of `recorded`.
+    fn expected_axes(axes: &[AxisSelection]) -> Vec<i32> {
+        let selected = axes.iter().map(|axis| axis.positions().collect()).collect();
+        super::row_major(selected)
+            .map(|p| value(p[0], p[1]))
+            .collect()
     }
 
     /// The byte range zarrs's own sharded reader finds for the inner chunk
@@ -1286,20 +1381,24 @@ mod reads {
         ranges: &[(u64, u64)],
         steps: &[u64],
     ) -> Vec<Request> {
+        read_axes_checked(store, array, shards, &stepped_axes(ranges, steps))
+    }
+
+    /// [`read`] of any selection.
+    fn read_axes_checked(
+        store: &Recording,
+        array: &Shared,
+        shards: Option<&Arc<Shards>>,
+        axes: &[AxisSelection],
+    ) -> Vec<Request> {
         store.take();
         let actual = crate::runtime::handle().block_on(async {
             match shards {
-                Some(shards) => {
-                    read_stepped_selection_with::<i32>(array, Some(shards), ranges, steps).await
-                }
-                None => read_stepped_selection::<i32>(array, ranges, steps).await,
+                Some(shards) => read_stepped_selection_with::<i32>(array, Some(shards), axes).await,
+                None => read_axes::<i32>(array, axes).await,
             }
         });
-        assert_eq!(
-            actual.expect("read"),
-            expected(ranges, steps),
-            "{ranges:?} by {steps:?}"
-        );
+        assert_eq!(actual.expect("read"), expected_axes(axes), "{axes:?}");
         sorted(store.take())
     }
 
@@ -1408,6 +1507,79 @@ mod reads {
         }
     }
 
+    /// Read the rows `rows` and the columns `columns`, each a list of
+    /// positions, with a new [`Shards`], check the values, and return the
+    /// requests, sorted.
+    fn read_listed(
+        store: &Recording,
+        array: &Shared,
+        rows: &[u64],
+        columns: &[u64],
+    ) -> Vec<Request> {
+        let axes = [
+            AxisSelection::Positions(rows.into()),
+            AxisSelection::Positions(columns.into()),
+        ];
+        read_axes_checked(store, array, None, &axes)
+    }
+
+    /// A list of positions (#162) reads, of each shard that holds one, the
+    /// index and the inner chunks that hold one, as zarr-python reads it; a
+    /// shard with one in every inner chunk is read whole.
+    #[test]
+    fn listed_positions_read_only_the_inner_chunks_holding_one() {
+        for location in ["end", "start"] {
+            let (store, array) = recorded(location, RAW);
+            // Rows 0 and 5 of shard 0 (inner chunk rows 0 and 2), 13 of
+            // shard 1 (row 6) and 26 of the ragged shard 3 (row 13).
+            let (s0, e0) = span(&array, &[[0, 0], [0, 1], [2, 0], [2, 1]]);
+            let (s1, e1) = span(&array, &[[6, 0], [6, 1]]);
+            let (s3, e3) = span(&array, &[[13, 0], [13, 1]]);
+            assert_eq!(
+                read_listed(&store, &array, &[0, 5, 13, 26], &[0, 1, 2, 3]),
+                sorted(vec![
+                    index(0, location),
+                    range(0, s0, e0),
+                    index(1, location),
+                    range(1, s1, e1),
+                    index(3, location),
+                    range(3, s3, e3),
+                ]),
+                "{location}"
+            );
+            // Column 3 alone: inner chunk column 1.
+            let (s0, e0) = span(&array, &[[2, 1]]);
+            let (s1, e1) = span(&array, &[[6, 1]]);
+            assert_eq!(
+                read_listed(&store, &array, &[5, 13], &[3]),
+                sorted(vec![
+                    index(0, location),
+                    range(0, s0, e0),
+                    index(1, location),
+                    range(1, s1, e1),
+                ]),
+                "{location}"
+            );
+            // A row in every inner chunk row of shard 1, and a column in
+            // each inner chunk column: the shard whole, with no index.
+            assert_eq!(
+                read_listed(&store, &array, &[8, 11, 12, 15], &[1, 2]),
+                vec![Request {
+                    key: "a/c/1/0".to_owned(),
+                    ranges: None,
+                }],
+                "{location}"
+            );
+            // The unwritten inner chunk (1, 0) and the unwritten shard 2:
+            // the indexes alone, and the fill value.
+            assert_eq!(
+                read_listed(&store, &array, &[3, 17], &[0]),
+                sorted(vec![index(0, location), index(2, location)]),
+                "{location}"
+            );
+        }
+    }
+
     /// A handle's [`Shards`] keep the indexes they read: a second read from
     /// the same shard fetches only its inner chunks, and so do reads of
     /// another shard after it.
@@ -1459,8 +1631,7 @@ mod reads {
         let short = crate::runtime::handle().block_on(read_stepped_selection_with::<i32>(
             &array,
             Some(&shards),
-            &[(10, 12), (0, 2)],
-            &[1, 1],
+            &stepped_axes(&[(10, 12), (0, 2)], &[1, 1]),
         ));
         let message = short.expect_err("a short read fails").to_string();
         assert!(message.contains("asked a/c/1/0 for 16 bytes"), "{message}");
@@ -1476,8 +1647,7 @@ mod reads {
             .block_on(read_stepped_selection_with::<i32>(
                 &array,
                 Some(&shards),
-                &[(4, 6), (0, 4)],
-                &[1, 1],
+                &stepped_axes(&[(4, 6), (0, 4)], &[1, 1]),
             ))
             .expect("read");
         assert_eq!(gone, vec![FILL; 8]);
@@ -1637,7 +1807,9 @@ mod reads {
         store.take();
         let steps = vec![1; ranges.len()];
         let values = crate::runtime::handle().block_on(read_stepped_selection_with::<E>(
-            array, shards, ranges, &steps,
+            array,
+            shards,
+            &stepped_axes(ranges, &steps),
         ));
         (values, sorted(store.take()))
     }
@@ -2030,10 +2202,13 @@ mod reads {
                 ([(0, 28), (0, 4)], [5, 3]),
                 ([(24, 28), (0, 4)], [1, 1]),
             ] {
-                let actual =
-                    read_stepped_selection_with::<i32>(&array, Some(&shards), &ranges, &steps)
-                        .await
-                        .unwrap_or_else(|err| panic!("{ranges:?} by {steps:?}: {err}"));
+                let actual = read_stepped_selection_with::<i32>(
+                    &array,
+                    Some(&shards),
+                    &stepped_axes(&ranges, &steps),
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{ranges:?} by {steps:?}: {err}"));
                 assert_eq!(actual, expected(&ranges, &steps), "{ranges:?} by {steps:?}");
             }
         });
@@ -2521,8 +2696,7 @@ mod reads {
                 .block_on(read_stepped_selection_with::<u16>(
                     revived.array(),
                     revived.shards_for_read().as_ref(),
-                    &[(row, row + 1), (0, 4)],
-                    &[1, 1],
+                    &stepped_axes(&[(row, row + 1), (0, 4)], &[1, 1]),
                 ))
                 .expect("read")
         };

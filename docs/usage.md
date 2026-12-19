@@ -193,6 +193,26 @@ its coordinates fetched, and a group that Python 3.12's filter keeps but the
 walk's matcher does not, for example `/sweep_0` for `**/sweep_0`, is not
 pre-fetched by the walk, so xarray reads its coordinates at open.)
 
+**What a read fetches.** A read fetches only the chunks that hold a
+selected element, and allocates only the result. A slice reads the chunks
+it overlaps. A stepped slice (`isel(t=slice(None, None, 24))`, `thin`) and
+a list of positions (`isel(t=[0, 63])`, a boolean mask, `.sel` with a list
+of labels) read only the chunks that hold a selected position, not the
+ones between them (#118, #162); lists on several dimensions select every
+combination of their positions, as `engine="zarr"` does. Of a sharded
+array whose only codec is `sharding_indexed`, a read of part of a shard
+reads the shard's index and then only the inner chunks that hold a
+selected position, nearby ones joined into one request, as zarr-python
+does; a shard with a selected position in every inner chunk is read whole,
+with one request. A pointwise selection (`isel(t=xr.Variable("p", [1, 20]),
+y=xr.Variable("p", [0, 15]))`) reads every combination of the positions it
+names along each dimension, and picks the points from that in memory;
+zarr-python reads only the chunks that hold a point (#176). On a
+`chunks=` open, dask reads a list selection by reading each dask chunk that
+holds a selected position whole, one backend read each, and picking the
+positions from it, with either engine; the dask chunks between are not
+read.
+
 Variable-length string variables (Zarr v3 `string`) are declared as numpy
 2's `StringDType`, with `encoding["dtype"]` set to it, as `engine="zarr"`
 declares them on xarray 2026.9, and they stay lazy: no chunk of one is read

@@ -8,7 +8,7 @@
 //! so xarray can call back through `read_subset` whenever it needs data.
 //!
 //! `read_subset` runs
-//! `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &ranges, &steps))`
+//! `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &axes))`
 //! with the GIL released (`Python::detach`) so concurrent loads from a
 //! Python thread pool overlap on the network rather than serialising
 //! through the GIL.
@@ -18,7 +18,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
 use futures::{StreamExt, TryStreamExt};
-use numpy::PyArray1;
+use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyIndexError, PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
@@ -145,8 +145,7 @@ impl ZarrsArrayHandle {
     fn read_string_subset<'py>(
         &self,
         py: Python<'py>,
-        ranges: &[(u64, u64)],
-        steps: &[u64],
+        axes: &[AxisSelection],
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let dtype = self.array.data_type();
         let is_string = dtype.is::<data_type::StringDataType>();
@@ -161,9 +160,7 @@ impl ZarrsArrayHandle {
         let strings = py.detach(|| -> PyResult<Vec<String>> {
             if is_string {
                 runtime
-                    .block_on(read_stepped_selection_with::<String>(
-                        &array, shards, ranges, steps,
-                    ))
+                    .block_on(read_stepped_selection_with::<String>(&array, shards, axes))
                     .map_err(|err| read_failed(&err))
             } else {
                 // zarrs decodes `fixed_length_utf32` into one `Vec<char>`
@@ -175,7 +172,7 @@ impl ZarrsArrayHandle {
                 // round-trips exactly (see `test_utf32_lone_surrogate_dropped`).
                 let rows: Vec<Vec<char>> = runtime
                     .block_on(read_stepped_selection_with::<Vec<char>>(
-                        &array, shards, ranges, steps,
+                        &array, shards, axes,
                     ))
                     .map_err(|err| read_failed(&err))?;
                 Ok(rows
@@ -191,6 +188,58 @@ impl ZarrsArrayHandle {
 /// The `PyErr` for a failed chunk read in `read_subset`.
 fn read_failed(err: &ArrayError) -> PyErr {
     PyValueError::new_err(format!("zarrs read failed: {err}"))
+}
+
+/// The selection `read_subset` reads: along a dimension with positions,
+/// those positions, which stand in for that dimension's range and step;
+/// along any other, the range of `ranges` stepped by `steps` (already
+/// checked, one per dimension). Each array of positions must be contiguous,
+/// strictly increasing and inside the dimension (`shape`). Its values are
+/// copied once, with no Python object per position.
+fn selection_axes(
+    shape: &[u64],
+    ranges: &[(u64, u64)],
+    steps: &[u64],
+    positions: Option<Vec<Option<PyReadonlyArray1<'_, u64>>>>,
+) -> PyResult<Vec<AxisSelection>> {
+    let positions = match positions {
+        None => ranges.iter().map(|_| None).collect(),
+        Some(positions) if positions.len() != ranges.len() => {
+            return Err(PyIndexError::new_err(format!(
+                "expected {} position arrays, got {}",
+                ranges.len(),
+                positions.len()
+            )));
+        }
+        Some(positions) => positions,
+    };
+    positions
+        .into_iter()
+        .zip(ranges.iter().zip(steps))
+        .enumerate()
+        .map(|(i, (listed, (&(start, stop), &step)))| {
+            let Some(listed) = listed else {
+                return Ok(AxisSelection::Stepped { start, stop, step });
+            };
+            let listed = listed.as_slice().map_err(|_| {
+                PyValueError::new_err(format!("positions[{i}] must be a contiguous array"))
+            })?;
+            if !listed.is_sorted_by(|a, b| a < b) {
+                return Err(PyValueError::new_err(format!(
+                    "positions[{i}] must be strictly increasing"
+                )));
+            }
+            if let Some(&last) = listed.last()
+                && last >= shape[i]
+            {
+                return Err(PyIndexError::new_err(format!(
+                    "positions[{i}] reach {last}, past dim size {}",
+                    shape[i]
+                )));
+            }
+            Ok(AxisSelection::Positions(listed.into()))
+        })
+        .collect()
 }
 
 /// Read the hyperrectangle `ranges` of `array` as a flat row-major `Vec`.
@@ -537,11 +586,7 @@ where
         .start()
         .iter()
         .zip(request.end_exc())
-        .map(|(&start, stop)| AxisSelection {
-            start,
-            stop,
-            step: 1,
-        })
+        .map(|(&start, stop)| AxisSelection::range(start, stop))
         .collect();
     let selection = CutSelection {
         request: request.clone(),
@@ -561,12 +606,16 @@ where
     Ok(out)
 }
 
-/// Read a stepped selection of `array` as a flat row-major `Vec`: along axis
-/// `i`, the positions `ranges[i].0, ranges[i].0 + steps[i], ...` below
-/// `ranges[i].1`.
+/// Read a stepped selection, or a selection of positions, of `array` as a
+/// flat row-major `Vec`: along axis `i`, the positions `axes[i]` selects
+/// (`start, start + step, ...` below `stop`, or a list of positions), every
+/// combination of one position per axis (an outer, or orthogonal,
+/// selection).
 ///
-/// `ranges` must be validated as for [`read_selection`], and every step must
-/// be at least 1. With every step 1 this is [`read_selection`]. Otherwise
+/// Every axis must be validated as for [`read_selection`]: a stepped one
+/// with `start <= stop <= shape` and a step of at least 1, a list with
+/// strictly increasing positions below the shape. With every axis a step-1
+/// range this is [`read_selection`]. Otherwise
 /// only the chunks that hold a selected position are fetched, each whole and
 /// with one request (of a sharded array, the inner chunks that hold one, as
 /// [`read_selection`] reads them), and the selected elements of each are
@@ -589,19 +638,30 @@ where
 pub(crate) async fn read_stepped_selection_with<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: Option<&Arc<Shards>>,
-    ranges: &[(u64, u64)],
-    steps: &[u64],
+    axes: &[AxisSelection],
 ) -> Result<Vec<E>, ArrayError>
 where
     E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
-    read_stepped_selection_output(array, shards, ranges, steps)
+    read_stepped_selection_output(array, shards, axes)
         .await?
         .into_elements(array.data_type())
 }
 
-/// [`read_stepped_selection_with`] with shard indexes kept for this read only.
+/// The stepped selection `range(start, stop, step)` along each axis, as
+/// [`AxisSelection`]s.
+#[cfg(test)]
+pub(crate) fn stepped_axes(ranges: &[(u64, u64)], steps: &[u64]) -> Vec<AxisSelection> {
+    ranges
+        .iter()
+        .zip(steps)
+        .map(|(&(start, stop), &step)| AxisSelection::Stepped { start, stop, step })
+        .collect()
+}
+
+/// [`read_stepped_selection_with`] of `range(start, stop, step)` along each
+/// axis, with shard indexes kept for this read only.
 #[cfg(test)]
 pub(crate) async fn read_stepped_selection<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
@@ -612,8 +672,21 @@ where
     E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
+    read_axes(array, &stepped_axes(ranges, steps)).await
+}
+
+/// [`read_stepped_selection_with`] with shard indexes kept for this read only.
+#[cfg(test)]
+pub(crate) async fn read_axes<E>(
+    array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    axes: &[AxisSelection],
+) -> Result<Vec<E>, ArrayError>
+where
+    E: Clone + Send + Sync + 'static,
+    Vec<E>: FromArrayBytes,
+{
     let shards = Shards::new(array).map(Arc::new);
-    read_stepped_selection_with(array, shards.as_ref(), ranges, steps).await
+    read_stepped_selection_with(array, shards.as_ref(), axes).await
 }
 
 /// [`read_stepped_selection_with`], returning bytes where
@@ -621,8 +694,7 @@ where
 async fn read_stepped_selection_output<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: Option<&Arc<Shards>>,
-    ranges: &[(u64, u64)],
-    steps: &[u64],
+    axes: &[AxisSelection],
 ) -> Result<ReadOutput<E>, ArrayError>
 where
     E: Clone + Send + Sync + 'static,
@@ -631,34 +703,23 @@ where
     // A step at least as long as its range selects `start` alone: read it as
     // a one-element range, so every remaining step is shorter than its range
     // and the step arithmetic below cannot overflow (#120 review).
-    let (ranges, steps): (Vec<(u64, u64)>, Vec<u64>) = ranges
+    let axes: Vec<AxisSelection> = axes
         .iter()
-        .zip(steps)
-        .map(|(&(start, stop), &step)| {
-            if step >= stop - start {
-                ((start, stop.min(start + 1)), 1)
-            } else {
-                ((start, stop), step)
+        .map(|axis| match *axis {
+            AxisSelection::Stepped { start, stop, step } if step >= stop - start => {
+                AxisSelection::range(start, stop.min(start + 1))
             }
+            AxisSelection::Stepped { .. } | AxisSelection::Positions(_) => axis.clone(),
         })
-        .unzip();
-    let (ranges, steps) = (ranges.as_slice(), steps.as_slice());
-    if steps.iter().all(|&step| step == 1) {
-        return read_selection_output(array, shards, ranges).await;
-    }
-    let out_shape: Vec<u64> = ranges
-        .iter()
-        .zip(steps)
-        .map(|(&(start, stop), &step)| (stop - start).div_ceil(step))
         .collect();
+    let ranges: Option<Vec<(u64, u64)>> = axes.iter().map(AxisSelection::as_range).collect();
+    if let Some(ranges) = ranges {
+        return read_selection_output(array, shards, &ranges).await;
+    }
+    let out_shape: Vec<u64> = axes.iter().map(AxisSelection::len).collect();
     if out_shape.contains(&0) {
         return Ok(ReadOutput::Elements(Vec::new()));
     }
-    let axes: Vec<AxisSelection> = ranges
-        .iter()
-        .zip(steps)
-        .map(|(&(start, stop), &step)| AxisSelection { start, stop, step })
-        .collect();
     // Per axis, the chunks along it that hold a selected position. The
     // chunks fetched are every combination of one from each axis.
     let runs = axes
@@ -701,7 +762,7 @@ fn axis_chunks(
 ) -> Result<Vec<u64>, ArrayError> {
     let dims = array.dimensionality();
     let mut chunks = Vec::new();
-    let mut position = selection.first_from(selection.start);
+    let mut position = selection.first_from(0);
     while let Some(p) = position {
         // The chunk holding `p`, with index 0 along every other axis.
         let mut probe = vec![0..1; dims];
@@ -721,14 +782,41 @@ fn axis_chunks(
     Ok(chunks)
 }
 
-/// The selected elements of one chunk along one axis: `count` elements at
-/// `first, first + step, ...` in the chunk go to `out_start, out_start + 1,
+/// The selected elements of one chunk along one axis: `count` elements of
+/// the chunk, at the offsets `source` gives, go to `out_start, out_start + 1,
 /// ...` in the output.
-struct Pick {
-    first: u64,
+struct Pick<'a> {
     out_start: u64,
     count: u64,
-    step: u64,
+    source: Source<'a>,
+}
+
+/// Where the selected elements of a [`Pick`] lie in the chunk, as offsets
+/// from the chunk's start along the axis.
+enum Source<'a> {
+    /// `first, first + step, ...`.
+    Stepped { first: u64, step: u64 },
+    /// `positions[j] - origin` for the `j`-th element: the positions of a
+    /// [`AxisSelection::Positions`] that fall in the chunk, which starts at
+    /// `origin` along the axis.
+    Positions { positions: &'a [u64], origin: u64 },
+}
+
+impl Pick<'_> {
+    /// Whether the selected elements are consecutive in the chunk.
+    fn is_unit(&self) -> bool {
+        matches!(self.source, Source::Stepped { step: 1, .. })
+    }
+
+    /// The offset in the chunk, along the axis, of the `j`-th selected
+    /// element (`j < count`).
+    fn offset(&self, j: usize) -> usize {
+        let offset = match self.source {
+            Source::Stepped { first, step } => first + j as u64 * step,
+            Source::Positions { positions, origin } => positions[j] - origin,
+        };
+        usize::try_from(offset).expect("indexes an allocated buffer")
+    }
 }
 
 /// Copy the selected elements of a decoded chunk into the output.
@@ -739,12 +827,12 @@ struct Pick {
 /// selected and where they go. Trailing unit-step axes are copied as one
 /// contiguous run per position of the leading axes, as far back as the
 /// trailing axes are whole in both buffers (the same runs
-/// [`copy_overlap`] copies); a stepped last axis is gathered element by
-/// element.
+/// [`copy_overlap`] copies); a stepped last axis, or one of listed
+/// positions, is gathered element by element.
 fn copy_stepped<E: Clone>(
     chunk: &[E],
     chunk_shape: &[u64],
-    picks: &[Pick],
+    picks: &[Pick<'_>],
     out: &mut [E],
     out_shape: &[u64],
 ) {
@@ -762,7 +850,7 @@ fn copy_stepped<E: Clone>(
     // that is not whole in both buffers.
     let mut inner = picks.len();
     let mut run = 1;
-    while inner > 0 && picks[inner - 1].step == 1 {
+    while inner > 0 && picks[inner - 1].is_unit() {
         inner -= 1;
         let pick = &picks[inner];
         run *= as_usize(pick.count);
@@ -770,18 +858,20 @@ fn copy_stepped<E: Clone>(
             break;
         }
     }
-    // With a stepped last axis there is no run: the last axis is gathered by
-    // the inner loop, and the leading axes are walked around it.
+    // With a stepped or listed last axis there is no run: the last axis is
+    // gathered by the inner loop, and the leading axes are walked around it.
     let gathered = inner == picks.len();
     let outer = if gathered { inner - 1 } else { inner };
     let offset = |axis: usize, j: usize| {
         let pick = &picks[axis];
         (
-            (as_usize(pick.first) + j * as_usize(pick.step)) * src_strides[axis],
+            pick.offset(j) * src_strides[axis],
             (as_usize(pick.out_start) + j) * dst_strides[axis],
         )
     };
-    let (src_base, dst_base) = (outer..picks.len()).fold((0, 0), |(s, d), axis| {
+    // Where the run starts in both buffers (nothing to add for a gathered
+    // last axis, whose every element the inner loop places itself).
+    let (src_base, dst_base) = (inner..picks.len()).fold((0, 0), |(s, d), axis| {
         let (ds, dd) = offset(axis, 0);
         (s + ds, d + dd)
     });
@@ -796,10 +886,22 @@ fn copy_stepped<E: Clone>(
             dst += dd;
         }
         if gathered {
+            // The source is matched once per row, not once per element.
             let last = &picks[outer];
-            let stride = as_usize(last.step) * src_strides[outer];
-            for j in 0..as_usize(last.count) {
-                out[dst + j].clone_from(&chunk[src + j * stride]);
+            let dst = dst + as_usize(last.out_start) * dst_strides[outer];
+            let stride = src_strides[outer];
+            match last.source {
+                Source::Stepped { first, step } => {
+                    let (src, stride) = (src + as_usize(first) * stride, as_usize(step) * stride);
+                    for j in 0..as_usize(last.count) {
+                        out[dst + j].clone_from(&chunk[src + j * stride]);
+                    }
+                }
+                Source::Positions { positions, origin } => {
+                    for (j, &p) in positions.iter().enumerate() {
+                        out[dst + j].clone_from(&chunk[src + as_usize(p - origin) * stride]);
+                    }
+                }
             }
         } else {
             out[dst..dst + run].clone_from_slice(&chunk[src..src + run]);
@@ -863,8 +965,9 @@ impl<E: Clone> ChunkSelection<E> for CutSelection {
     }
 }
 
-/// A stepped selection: the positions of `axes` in each chunk. The output
-/// has `out_shape`, one element per selected position.
+/// A stepped selection, or one of listed positions: the positions of `axes`
+/// in each chunk. The output has `out_shape`, one element per selected
+/// position.
 struct SteppedSelection<E> {
     axes: Vec<AxisSelection>,
     out_shape: Vec<u64>,
@@ -875,29 +978,68 @@ struct SteppedSelection<E> {
 impl<E> SteppedSelection<E> {
     /// The selected elements of the chunk at `subset`, per axis, with their
     /// place in the output.
-    fn picks(&self, subset: &ArraySubset) -> Vec<Pick> {
+    fn picks(&self, subset: &ArraySubset) -> Vec<Pick<'_>> {
         self.axes
             .iter()
             .zip(subset.start())
             .zip(subset.end_exc())
-            .map(|((axis, &start), end)| {
-                let end = end.min(axis.stop);
-                match axis.first_from(start).filter(|&p| p < end) {
-                    Some(p) => Pick {
-                        first: p - start,
-                        out_start: (p - axis.start) / axis.step,
-                        count: (end - p).div_ceil(axis.step),
-                        step: axis.step,
-                    },
-                    None => Pick {
-                        first: 0,
-                        out_start: 0,
-                        count: 0,
-                        step: axis.step,
-                    },
-                }
-            })
+            .map(|((axis, &start), end)| pick(axis, start, end))
             .collect()
+    }
+}
+
+/// The elements `axis` selects of a chunk that spans `start..end` along the
+/// axis, with their place in the output.
+fn pick(axis: &AxisSelection, start: u64, end: u64) -> Pick<'_> {
+    match *axis {
+        AxisSelection::Stepped {
+            start: first_selected,
+            stop,
+            step,
+        } => {
+            let end = end.min(stop);
+            match axis.first_from(start).filter(|&p| p < end) {
+                Some(p) => Pick {
+                    out_start: (p - first_selected) / step,
+                    count: (end - p).div_ceil(step),
+                    source: Source::Stepped {
+                        first: p - start,
+                        step,
+                    },
+                },
+                None => Pick {
+                    out_start: 0,
+                    count: 0,
+                    source: Source::Stepped { first: 0, step },
+                },
+            }
+        }
+        // The positions in the chunk are a run of the list, and so are
+        // their places in the output: from the first at or after `start`
+        // to the last before `end`. Consecutive ones (a block of a boolean
+        // mask) are picked as a step of 1, so they are copied in runs.
+        AxisSelection::Positions(ref positions) => {
+            let low = positions.partition_point(|&p| p < start);
+            let high = positions.partition_point(|&p| p < end);
+            let listed = &positions[low..high];
+            let source = match (listed.first(), listed.last()) {
+                (Some(&first), Some(&last)) if last - first == (high - low - 1) as u64 => {
+                    Source::Stepped {
+                        first: first - start,
+                        step: 1,
+                    }
+                }
+                _ => Source::Positions {
+                    positions: listed,
+                    origin: start,
+                },
+            };
+            Pick {
+                out_start: low as u64,
+                count: (high - low) as u64,
+                source,
+            }
+        }
     }
 }
 
@@ -1382,9 +1524,24 @@ impl ZarrsArrayHandle {
     /// exactly as without it. A negative step is the caller's to express as
     /// a positive one plus a reversal.
     ///
-    /// Returns a 1-D `NumPy` array of length `prod(len(range(start_i,
-    /// stop_i, step_i)))`; the Python adapter (`RustyBackendArray`) reshapes
-    /// to the requested shape.
+    /// `positions`, keyword-only, when given, holds one entry per dimension:
+    /// `None`, or a contiguous 1-D `uint64` `NumPy` array of strictly
+    /// increasing positions inside the dimension (#162), which stands in
+    /// for `ranges[i]` and `steps[i]` (those are then only checked as any
+    /// range is, not used). Along such a dimension the read selects those
+    /// positions, and the result is every combination of one selected
+    /// position per dimension (an outer, or orthogonal, selection). Only the
+    /// chunks, and of a sharded array the inner chunks, that hold a selected
+    /// position are fetched. Sorting, removing duplicates and the order the
+    /// caller asked for are the caller's. An array of another dtype or byte
+    /// order (`int64`, `>u8`) is refused by the argument conversion with a
+    /// `TypeError`; `RustyBackendArray` always passes the native `uint64`
+    /// view.
+    ///
+    /// Returns a 1-D `NumPy` array of length `prod(len(selected_i))`, where
+    /// `selected_i` is `range(start_i, stop_i, step_i)` or `positions[i]`;
+    /// the Python adapter (`RustyBackendArray`) reshapes to the requested
+    /// shape.
     ///
     /// Releases the GIL while the chunk read is in flight so concurrent
     /// loads from a `concurrent.futures` thread pool actually overlap on
@@ -1398,12 +1555,13 @@ impl ZarrsArrayHandle {
         clippy::needless_pass_by_value,
         reason = "PyO3 argument extraction requires owned types; cannot take &[(u64, u64)]"
     )]
-    #[pyo3(signature = (ranges, steps=None))]
+    #[pyo3(signature = (ranges, steps=None, *, positions=None))]
     fn read_subset<'py>(
         &self,
         py: Python<'py>,
         ranges: Vec<(u64, u64)>,
         steps: Option<Vec<u64>>,
+        positions: Option<Vec<Option<PyReadonlyArray1<'py, u64>>>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if ranges.len() != self.array.dimensionality() {
             return Err(PyIndexError::new_err(format!(
@@ -1439,11 +1597,12 @@ impl ZarrsArrayHandle {
                 )));
             }
         }
+        let axes = selection_axes(shape, &ranges, &steps, positions)?;
 
         // String-like dtypes (`string`, `fixed_length_utf32`) are handled ahead
         // of the numeric `for_each_supported_dtype!` macro (which is shared with
         // the eager-fetch path and stays numeric-only).
-        if let Some(result) = self.read_string_subset(py, &ranges, &steps)? {
+        if let Some(result) = self.read_string_subset(py, &axes)? {
             return Ok(result);
         }
 
@@ -1464,7 +1623,7 @@ impl ZarrsArrayHandle {
             // would, from a single code path.
             let output = py.detach(|| -> PyResult<ReadOutput<T>> {
                 runtime
-                    .block_on(read_stepped_selection_output::<T>(&array, shards, &ranges, &steps))
+                    .block_on(read_stepped_selection_output::<T>(&array, shards, &axes))
                     .map_err(|err| read_failed(&err))
             })?;
             match output {
@@ -2266,7 +2425,10 @@ mod tests {
             AsyncReadableListableStorageTraits, AsyncReadableWritableListableStorageTraits,
         };
 
-        use super::super::{Pick, copy_stepped, read_stepped_selection};
+        use super::super::{
+            AxisSelection, Pick, Source, copy_stepped, read_axes, read_stepped_selection,
+            stepped_axes,
+        };
 
         type Counted = PerformanceMetricsStorageAdapter<AsyncMemoryStore>;
 
@@ -2314,19 +2476,18 @@ mod tests {
 
         /// The selected positions' linear indices, which are their values.
         fn expected(shape: &[u64], ranges: &[(u64, u64)], steps: &[u64]) -> Vec<i32> {
-            let mut out = vec![0_u64];
-            for ((&(start, stop), &step), &n) in ranges.iter().zip(steps).zip(shape) {
-                out = out
-                    .iter()
-                    .flat_map(|&base| {
-                        (start..stop)
-                            .step_by(as_usize(step))
-                            .map(move |p| base * n + p)
-                    })
-                    .collect();
-            }
-            out.into_iter()
-                .map(|v| i32::try_from(v).expect("small"))
+            expected_axes(shape, &stepped_axes(ranges, steps))
+        }
+
+        /// The values of `array(shape, ..)` that `axes` selects: each element
+        /// holds its own row-major index.
+        fn expected_axes(shape: &[u64], axes: &[AxisSelection]) -> Vec<i32> {
+            let selected = axes.iter().map(|axis| axis.positions().collect()).collect();
+            super::super::row_major(selected)
+                .map(|p| {
+                    let index = p.iter().zip(shape).fold(0, |flat, (&p, &n)| flat * n + p);
+                    i32::try_from(index).expect("small")
+                })
                 .collect()
         }
 
@@ -2432,13 +2593,115 @@ mod tests {
             out
         }
 
-        fn pick(first: u64, out_start: u64, count: u64, step: u64) -> Pick {
+        fn pick(first: u64, out_start: u64, count: u64, step: u64) -> Pick<'static> {
             Pick {
-                first,
                 out_start,
                 count,
-                step,
+                source: Source::Stepped { first, step },
             }
+        }
+
+        /// The listed `positions` of a chunk starting at `origin`, to
+        /// `out_start, out_start + 1, ...`.
+        fn listed(positions: &[u64], origin: u64, out_start: u64) -> Pick<'_> {
+            Pick {
+                out_start,
+                count: positions.len() as u64,
+                source: Source::Positions { positions, origin },
+            }
+        }
+
+        #[test]
+        fn gathers_listed_positions() {
+            // Rows 0 and 2 (as positions 10 and 12 of a chunk at 10),
+            // columns 0, 1 and 3 (positions 4, 5, 7 of a chunk at 4).
+            assert_eq!(
+                copied(
+                    &[listed(&[10, 12], 10, 0), listed(&[4, 5, 7], 4, 0)],
+                    &[2, 3]
+                ),
+                vec![0, 1, 3, 8, 9, 11]
+            );
+            // Listed rows, whole: two runs of four, at an offset.
+            assert_eq!(
+                copied(&[listed(&[1, 2], 0, 1), pick(0, 0, 4, 1)], &[3, 4]),
+                vec![-1, -1, -1, -1, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
+            // Every row, listed columns 1 and 2 into columns 1..3 of a 3x3
+            // output.
+            assert_eq!(
+                copied(&[pick(0, 0, 3, 1), listed(&[1, 2], 0, 1)], &[3, 3]),
+                vec![-1, 1, 2, -1, 5, 6, -1, 9, 10]
+            );
+        }
+
+        /// `pick` of a list of positions: the run of the list that falls in
+        /// the chunk, as offsets in the chunk, with its place in the output,
+        /// at chunk boundaries and for a chunk holding none. Consecutive
+        /// positions are picked as a run.
+        #[test]
+        fn picks_the_listed_positions_in_a_chunk() {
+            let axis = AxisSelection::Positions([0, 7, 8, 15, 30, 40, 41, 42].into());
+            let picked = |start: u64, end: u64| {
+                let p = super::super::pick(&axis, start, end);
+                let offsets: Vec<usize> = (0..as_usize(p.count)).map(|j| p.offset(j)).collect();
+                (p.out_start, offsets, p.is_unit())
+            };
+            // Chunks of 8: the first and last element of a chunk.
+            assert_eq!(picked(0, 8), (0, vec![0, 7], false));
+            assert_eq!(picked(8, 16), (2, vec![0, 7], false));
+            // None between them; the one position alone; three in a row.
+            assert_eq!(picked(16, 24), (4, vec![], false));
+            assert_eq!(picked(24, 32), (4, vec![6], true));
+            assert_eq!(picked(40, 48), (5, vec![0, 1, 2], true));
+        }
+
+        /// A list of positions fetches exactly the chunks that hold one, and
+        /// returns their values in order: chunk size one, chunks longer than
+        /// the gaps, a position at each end of the array, a single position,
+        /// lists on two axes at once, and a list beside a stepped axis.
+        #[test]
+        fn listed_positions_fetch_only_the_chunks_holding_one() {
+            crate::runtime::handle().block_on(async {
+                let shape = [60, 9, 7];
+                let (store, array) = array(&shape, &[1, 4, 3]).await;
+                let whole = |n: u64| AxisSelection::range(0, n);
+                let list = |p: &[u64]| AxisSelection::Positions(p.into());
+                for (axes, chunks) in [
+                    // Rows 0, 3, 59 of 60 one-row chunks: three of 60.
+                    (vec![list(&[0, 3, 59]), whole(9), whole(7)], 3 * 3 * 3),
+                    (vec![list(&[17]), whole(9), whole(7)], 3 * 3),
+                    // Columns 0 and 8: chunks 0 and 2 of three; 1 and 6:
+                    // chunks 0 and 2 of three.
+                    (vec![list(&[5, 6]), list(&[0, 8]), list(&[1, 6])], 2 * 2 * 2),
+                    // Columns 4 and 7 share chunk 1.
+                    (vec![list(&[2]), list(&[4, 7]), whole(7)], 3),
+                    (
+                        vec![
+                            AxisSelection::Stepped {
+                                start: 1,
+                                stop: 60,
+                                step: 29,
+                            },
+                            list(&[1, 2]),
+                            list(&[6]),
+                        ],
+                        3,
+                    ),
+                ] {
+                    store.reset();
+                    let actual = read_axes::<i32>(&array, &axes).await.expect("read");
+                    assert_eq!(actual, expected_axes(&shape, &axes), "{axes:?}");
+                    assert_eq!(store.reads(), chunks, "{axes:?}");
+                }
+                // An empty list reads nothing.
+                store.reset();
+                let actual = read_axes::<i32>(&array, &[list(&[]), whole(9), whole(7)])
+                    .await
+                    .expect("read");
+                assert_eq!(actual, Vec::<i32>::new());
+                assert_eq!(store.reads(), 0);
+            });
         }
 
         #[test]

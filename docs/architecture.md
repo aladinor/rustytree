@@ -946,13 +946,21 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   keys are left out (`docs/usage.md`, *Encoding*);
   `test_ordinary_codecs_are_described` fails if that happens for an
   ordinary codec setup.
-- `read_subset(ranges, steps=None)` where `ranges = list[tuple[int, int]]`
-  (one `(start, stop)` per dim, exclusive stop) and `steps`, when given, is
-  one positive step per dim. Runs
-  `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &ranges, &steps))`
-  with the GIL released via `Python::detach`; with every step 1 (or no
-  `steps`) that is `read_selection`. Returns a 1-D NumPy array of the
-  matching primitive type, holding the selected elements only.
+- `read_subset(ranges, steps=None, *, positions=None)` where `ranges =
+  list[tuple[int, int]]` (one `(start, stop)` per dim, exclusive stop),
+  `steps`, when given, is one positive step per dim, and `positions`, when
+  given, is one entry per dim: `None`, or a contiguous 1-D `uint64` NumPy
+  array of strictly increasing positions inside the dim, which stands in
+  for that dim's range and step (#162). It is taken as a read-only borrow
+  (`PyReadonlyArray1<u64>`) and copied once into an `Arc<[u64]>`, with no
+  Python object per position. Each dim becomes an `AxisSelection`
+  (`src/shards.rs`): `Stepped { start, stop, step }`, or `Positions` for a
+  dim with positions. Runs
+  `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &axes))`
+  with the GIL released via `Python::detach`; with every dim a step-1 range
+  that is `read_selection`. Returns a 1-D NumPy array of the matching
+  primitive type, holding the selected elements only: every combination of
+  one selected position per dim (an outer, or orthogonal, selection).
 
   `read_selection` (`src/array.rs`, also used by the walk's eager
   pre-fetch) reads every chunk the selection touches whole, with one
@@ -996,15 +1004,20 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   fetching a chunk.
 
   `read_stepped_selection_with` (#118) selects `range(start, stop, step)`
-  along each axis. It finds, axis by axis, the chunks along that axis that
-  hold a selected position, and fetches every combination of them, each
-  whole with one request (of a sharded array, see *Sharded arrays* below),
-  concurrently with the same limits as `read_selection`; a
-  chunk that lies wholly in the gaps between selected positions is never
-  requested. Each fetched chunk's selected elements are copied into an
-  output the size of the selection that starts out holding the fill value:
-  trailing unit-step axes in contiguous runs, a stepped last axis element by
-  element. A chunk that was never written is skipped. The covering range
+  along each axis, or, along an axis of `AxisSelection::Positions`, the
+  listed positions (#162). It finds, axis by axis, the chunks along that
+  axis that hold a selected position (for a list, by binary search for the
+  first position at or after each chunk's start), and fetches every
+  combination of them, each whole with one request (of a sharded array, see
+  *Sharded arrays* below), concurrently with the same limits as
+  `read_selection`; a chunk that lies wholly in the gaps between selected
+  positions is never requested. Each fetched chunk's selected elements are
+  copied into an output the size of the selection that starts out holding
+  the fill value: trailing unit-step axes in contiguous runs, a stepped or
+  listed last axis element by element. The positions of a list that fall in
+  one chunk are a run of the list, so they fill a run of the output along
+  that axis; when they are consecutive in the chunk (a block of a boolean
+  mask) they are copied as a unit-step run. A chunk that was never written is skipped. The covering range
   from the first to the last selected position is never allocated, so peak
   memory is the selection plus the chunks being decoded at once. When the
   chunks along a stepped axis are longer than the step, every chunk of the
@@ -1018,7 +1031,7 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   other shard the read fetches the shard index (a suffix range of the
   index's size, or a range from the start when `index_location` is
   `start`) and then only the inner chunks holding a selected position,
-  stepped selections included: their byte ranges, sorted by offset, are
+  stepped selections and lists of positions included: their byte ranges, sorted by offset, are
   joined into one request while the gap between two is at most 1 MiB and
   the joined request at most 16 MiB (zarr-python's
   `sharding_coalesce_max_gap_bytes` and `sharding_coalesce_max_bytes`), and
@@ -1120,15 +1133,39 @@ calls (to populate `VarMeta`); the handle keeps the resulting
 Python-side, `RustyBackendArray(BackendArray)` adapts xarray's
 indexing protocol to the handle:
 
-- Advertises `IndexingSupport.BASIC` (slice + scalar-int per axis).
-  Fancy indexing flows through xarray's
-  `explicit_indexing_adapter` which decomposes it into a sequence of
-  basic reads.
-- `_raw_indexing_method` translates xarray's tuple-of-(slice|int)
-  into a `(start, stop)` range and a positive step per entry, calls
+- Advertises `IndexingSupport.OUTER` (#162): per axis a slice, a scalar
+  int, or a 1-D integer array of positions, the axes combined as outer
+  (orthogonal) indexing. xarray turns a boolean mask into its positions
+  before the backend, and decomposes a vectorized (pointwise) key into the
+  outer selection of the distinct positions it names along each axis, read
+  here, and a pointwise pick from it in memory (`explicit_indexing_adapter`;
+  zarr-python reads only the chunks holding a point, #176). With
+  `IndexingSupport.BASIC`, before #162, xarray read a list such as
+  `isel(t=[0, 63])` as the slice `0:64` and picked the positions in memory:
+  every chunk between the positions was fetched and the covering range
+  allocated.
+- `_raw_indexing_method` translates xarray's tuple of slices, ints and
+  arrays into a `(start, stop)` range and a positive step per entry, calls
   `handle.read_subset(ranges)` or, when any step is not 1,
-  `handle.read_subset(ranges, steps)`, then reshapes, flips the axes of
-  negative-step slices and squeezes axes selected by integer indexers.
+  `handle.read_subset(ranges, steps)`, or, when any entry is a list read as
+  positions, `handle.read_subset(ranges, steps, positions=positions)`, then
+  reshapes, flips the axes of negative-step slices, puts the positions of
+  an array key back in its own order and repeats, and squeezes axes
+  selected by integer indexers.
+- An array key is checked as NumPy checks one (`IndexError` for a position
+  outside the axis, negative positions counted from the end) and reduced to
+  its distinct positions, ascending (`np.unique(..., return_inverse=True)`
+  when it is not ascending already; xarray sorts its keys, but they may
+  repeat). One position, or evenly spaced ones, are read as a range with a
+  step, through the stepped path above; any other list is passed as
+  `positions`, the `uint64` view of the array, with no Python object per
+  position: a boolean mask can name millions. For a key already ascending,
+  as xarray's are, the check is one comparison pass, the bounds and the
+  even spacing are read off its ends in O(1), and the spacing is checked
+  element by element only when the ends allow it.
+  The key's order and repeats are restored with `np.take`
+  along the axis, a copy the size of the result, only when they differ
+  from the distinct ascending positions.
   This is the normalisation layer for the contract above: `slice.indices()`
   clamps the endpoints, and a reversed slice (`v[5:3]`) is folded to
   an empty range here rather than reaching Rust.

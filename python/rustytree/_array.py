@@ -28,16 +28,78 @@ def cast_to_read_dtype(arr: np.ndarray, read_dtype: np.dtype) -> np.ndarray:
     return arr.astype(read_dtype, copy=False)
 
 
+def _sorted_positions(
+    key: np.ndarray, axis: int, dim_size: int
+) -> tuple[np.ndarray, np.ndarray | None, int | None]:
+    """The distinct positions an integer-array `key` selects along `axis`
+    (of length `dim_size`), ascending, as `int64`; the indices into them
+    that give the key's own order and repeats, or None when the key is
+    already ascending with no repeats; and their spacing when it is even
+    (1 for one position), else None.
+
+    Negative positions count from the end, and a position outside the axis
+    raises `IndexError`, as NumPy indexing does. A dense key (the positions
+    of a boolean mask) can hold millions of positions, so this makes a few
+    passes over it and no Python object per position.
+    """
+    if key.ndim != 1 or key.dtype.kind not in "iu":
+        raise IndexError(
+            f"positions along axis {axis} must be a 1-D integer array, got {key.ndim}-D {key.dtype}"
+        )
+    if key.size == 0:
+        return np.empty(0, dtype=np.int64), None, 1
+    # One comparison pass for the usual key, ascending already (xarray
+    # sorts its keys); then the bounds from its ends, not two more passes.
+    ascending = _strictly_increasing(key)
+    low, high = (int(key[0]), int(key[-1])) if ascending else (int(key.min()), int(key.max()))
+    if low < -dim_size or high >= dim_size:
+        outside = (key < -dim_size) | (key >= dim_size)
+        raise IndexError(
+            f"index {key[outside][0]} is out of bounds for axis {axis} with size {dim_size}"
+        )
+    # Every position is now in `-dim_size..dim_size`, so `int64` holds it,
+    # also from `uint64`, and differences cannot wrap around.
+    key = key.astype(np.int64, copy=False)
+    if low < 0:
+        key = np.where(key < 0, key + dim_size, key)
+        ascending = _strictly_increasing(key)
+    order = None
+    if not ascending:
+        key, order = np.unique(key, return_inverse=True)
+    if len(key) < 2:
+        return key, order, 1
+    # Evenly spaced positions span `step * (n - 1)`: checked first, in O(1),
+    # so a dense uneven key (a boolean mask) costs no further pass.
+    step = int(key[1] - key[0])
+    even = int(key[-1] - key[0]) == step * (len(key) - 1) and bool((np.diff(key) == step).all())
+    return key, order, step if even else None
+
+
+def _strictly_increasing(key: np.ndarray) -> bool:
+    """Whether every element of the 1-D `key` is greater than the one before."""
+    return bool((key[1:] > key[:-1]).all())
+
+
+def _span(low: int, high: int, step: int) -> tuple[tuple[int, int], int]:
+    """The range and step `read_subset` reads for the positions `low, low +
+    step, ..., high` (ascending, `high - low` a multiple of `step`): from
+    `low` to `high` inclusive, one position a plain one-element range."""
+    return (low, high + 1), step if high > low else 1
+
+
 class RustyBackendArray(BackendArray):
     """Lazy view over a Rust-side `ZarrsArrayHandle`.
 
     The handle is opened once during the walk (so shape and dtype are
     cached cheaply); this wrapper only fetches chunk bytes when xarray
-    indexes into it. We advertise ``IndexingSupport.BASIC`` because
-    `ZarrsArrayHandle.read_subset` accepts slabs only, stepped or not;
-    fancy indexing (boolean masks, integer arrays) is handled by
-    xarray's `explicit_indexing_adapter`, which translates fancy indices
-    into a sequence of basic reads.
+    indexes into it. We advertise ``IndexingSupport.OUTER``:
+    `ZarrsArrayHandle.read_subset` reads, along each axis, a range (stepped
+    or not) or a list of positions, and every combination of one selected
+    position per axis, as zarr-python's orthogonal indexing does (#162).
+    xarray hands over a boolean mask as its positions, and reads a
+    vectorized (pointwise) key as the outer selection of the positions it
+    names along each axis, then picks the points from it in memory
+    (`explicit_indexing_adapter`).
     """
 
     __slots__ = ("_handle", "shape", "dtype", "_read_dtype")
@@ -75,7 +137,7 @@ class RustyBackendArray(BackendArray):
         return indexing.explicit_indexing_adapter(
             key,
             self.shape,
-            indexing.IndexingSupport.BASIC,
+            indexing.IndexingSupport.OUTER,
             self._raw_indexing_method,
         )
 
@@ -89,6 +151,11 @@ class RustyBackendArray(BackendArray):
         #            normally rewritten by xarray's `_decompose_slice` into
         #            a positive-step slice plus an in-memory reversal, but
         #            a direct caller may still pass one)
+        #   - 1-D integer ndarray  (positions along this axis, from an
+        #            `OuterIndexer`: `isel(t=[0, 63])`, or the positions of a
+        #            boolean mask or of a vectorized key; xarray sorts them,
+        #            but they may repeat, and a direct caller may pass any
+        #            order)
         # Translate every entry into an exclusive (start, stop) range and a
         # positive step, and remember which axes the int entries collapse so
         # we can squeeze them back out after the read. A stepped slice becomes
@@ -96,13 +163,39 @@ class RustyBackendArray(BackendArray):
         # step's magnitude: `read_subset` reads only the selected positions,
         # fetching only the chunks that hold one, so the gaps between them
         # are neither fetched nor allocated. A negative step selects the same
-        # positions in reverse, so its axis is reversed after the read.
+        # positions in reverse, so its axis is reversed after the read. An
+        # array of positions is read as its sorted distinct positions: evenly
+        # spaced ones as a stepped range, any others as a list `read_subset`
+        # reads the same way (#162); the key's own order and repeats are
+        # restored from the read afterwards.
         ranges: list[tuple[int, int]] = []
         steps: list[int] = []
+        positions: list[np.ndarray | None] = [None] * len(self.shape)
+        reordered_axes: list[tuple[int, np.ndarray]] = []
         reversed_axes: list[int] = []
         squeeze_axes: list[int] = []
         for axis, (entry, dim_size) in enumerate(zip(key, self.shape, strict=True)):
-            if isinstance(entry, slice):
+            if isinstance(entry, np.ndarray):
+                selected, order, step = _sorted_positions(entry, axis, dim_size)
+                if order is not None:
+                    reordered_axes.append((axis, order))
+                if len(selected) == 0:
+                    ranges.append((0, 0))
+                    steps.append(1)
+                elif step is not None:
+                    # One position, or evenly spaced ones: a stepped range.
+                    span, step = _span(int(selected[0]), int(selected[-1]), step)
+                    ranges.append(span)
+                    steps.append(step)
+                else:
+                    # Any other list is read as its positions, which stand
+                    # in for the range and step of the axis; Rust takes the
+                    # `uint64` view of the array as it is, with no copy and
+                    # no Python object per position.
+                    ranges.append((0, dim_size))
+                    steps.append(1)
+                    positions[axis] = np.ascontiguousarray(selected).view(np.uint64)
+            elif isinstance(entry, slice):
                 start, stop, step = entry.indices(dim_size)
                 if step == 1:
                     # A reversed slice is empty, not an error (`a[5:3] == []`).
@@ -125,13 +218,10 @@ class RustyBackendArray(BackendArray):
                 # step, `range(low, high + 1, abs(step))` is exactly the
                 # selected positions in ascending order. One position is a
                 # plain one-element range.
-                low, high = sorted((selected[0], selected[-1]))
-                ranges.append((low, high + 1))
-                if len(selected) == 1:
-                    steps.append(1)
-                    continue
-                steps.append(abs(step))
-                if step < 0:
+                span, abs_step = _span(*sorted((selected[0], selected[-1])), abs(step))
+                ranges.append(span)
+                steps.append(abs_step)
+                if step < 0 and len(selected) > 1:
                     reversed_axes.append(axis)
             else:
                 # Integer index — clamp into a single-element slab and
@@ -143,18 +233,25 @@ class RustyBackendArray(BackendArray):
                 steps.append(1)
                 squeeze_axes.append(axis)
 
-        if all(step == 1 for step in steps):
+        if any(listed is not None for listed in positions):
+            flat = self._handle.read_subset(ranges, steps, positions=positions)
+        elif all(step == 1 for step in steps):
             flat = self._handle.read_subset(ranges)
         else:
             flat = self._handle.read_subset(ranges, steps)
         out_shape = tuple(
-            len(range(start, stop, step)) for (start, stop), step in zip(ranges, steps, strict=True)
+            len(range(start, stop, step)) if listed is None else len(listed)
+            for (start, stop), step, listed in zip(ranges, steps, positions, strict=True)
         )
         out = flat.reshape(out_shape)
         if reversed_axes:
             # A view: the read holds only the selected positions, so it pins
             # no more memory than the result itself.
             out = np.flip(out, axis=tuple(reversed_axes))
+        for axis, order in reordered_axes:
+            # The key's order and repeats, from its distinct positions: a
+            # copy the size of the result.
+            out = np.take(out, order, axis=axis)
         if squeeze_axes:
             out = out.squeeze(axis=tuple(squeeze_axes))
         # String-like dtypes come back from Rust as an `object` array of Python
