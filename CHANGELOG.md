@@ -586,6 +586,27 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   in the tree and `group_filter=` still matches it (with consolidated
   metadata it is not in the tree, and a full open raises `KeyError` when a
   nested `a/b` also exists, as before). `group_filter=` is unchanged.
+- A `lazy_indexes=True` tree open no longer drops a group's own variable
+  named like an ancestor's dimension coordinate ([#NN], issue #152). When a
+  group held a variable `time` on other dimensions than `("time",)` (a data
+  variable, 1-D, 2-D or scalar, or a non-index coordinate) and an ancestor
+  had the dimension coordinate `time`, the variable was missing from the
+  group on a full-tree open, a `group_filter` open, and for the groups below
+  the new root of a `group=` open, at any depth: the ancestor's `time`
+  already had its `LazyIndex` when xarray's default-index pass ran, and
+  that pass rebuilds each group from a view in which the inherited
+  coordinate hides the group's own. `open_datatree` now leaves such a
+  shadowed ancestor coordinate without a `LazyIndex`, as `engine="zarr"` and
+  a default open have it before that pass, so every group has the
+  variables of `engine="zarr"`. Behaviour change, in that case only: the
+  shadowed coordinate is read at open (the pass gives it a `PandasIndex`),
+  and with `create_default_indexes=False` it ends with no index, as with
+  `engine="zarr"`, so the groups below it no longer inherit it. Every other
+  coordinate keeps its unread `LazyIndex`; a tree without such a clash
+  opens as before. `open_dataset` was not affected. `chunks=` at open and a
+  later `map_over_datasets` still drop the variable on every engine,
+  `engine="zarr"` included; that is xarray behaviour, documented in
+  `docs/usage.md`.
 
 ## [0.6.0] - 2026-12-02
 
@@ -1992,3 +2013,4 @@ below.
 [#168]: https://github.com/aladinor/rustytree/pull/168
 [#169]: https://github.com/aladinor/rustytree/pull/169
 [#170]: https://github.com/aladinor/rustytree/pull/170
+[#NN]: https://github.com/aladinor/rustytree/pull/NN

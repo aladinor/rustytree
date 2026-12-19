@@ -522,8 +522,27 @@ would align them, and outer-join a child's own copy of an ancestor's
 coordinate with the ancestor's, where the default open lets the child's
 copy win.
 
-Reads can remain at open from one place that compares coordinates by
-value: DataTree's parent/child alignment check, made when step 8 attaches
+So xarray's default-index pass does read one kind of coordinate: a
+shadowed one. A node's dataset view puts an inherited coordinate over the
+node's own variable of the same name, and the pass
+(`map_over_datasets(_maybe_create_default_indexes)` in
+`xarray/backends/api.py`) rebuilds each node from that view. When a
+descendant group has its own variable `name` on dimensions other than
+`(name,)` and an ancestor's `name` is already indexed when the pass runs,
+the descendant's variable is lost (#152); on a default open and with
+`engine="zarr"` no ancestor is indexed yet, so it survives. Right before
+building the tree, `open_datatree` therefore calls
+`_unindex_shadowed_coordinates` (`python/rustytree/backend.py`), which
+drops the `LazyIndex` of every such ancestor coordinate (after the merged
+subtree root got its indexes): the pass then gives it a `PandasIndex`,
+which reads it, and every node comes out as on a default open. The check
+looks up each indexed name of each group's ancestors among the group's
+variables: about 0.5 ms on a 205-group tree with 2005 variables.
+`open_dataset` builds no tree and needs no such step.
+
+Besides a shadowed coordinate, reads can remain at open from one place
+that compares coordinates by value: DataTree's parent/child alignment
+check, made when step 8 attaches
 each node to its parent (as in `DataTree.from_dict`).
 Each node gets its own `LazyIndex`, so when a child group stores its own
 copy of an ancestor's dimension coordinate, the check calls
