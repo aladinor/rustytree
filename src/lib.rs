@@ -31,6 +31,7 @@ mod node;
 // what compiles those registrations into the cdylib. See the module docs.
 mod py_credentials;
 mod runtime;
+mod shards;
 mod store;
 mod url;
 mod walk;

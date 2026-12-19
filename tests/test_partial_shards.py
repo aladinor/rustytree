@@ -1,0 +1,405 @@
+"""Reads of part of a shard (issue #160).
+
+A read that selects part of a shard reads the shard's index and only the
+byte ranges of the inner chunks it touches, as zarr-python 3.4 does; a
+read that touches every inner chunk of a shard reads the shard whole.
+rustytree used to read every shard a selection touched whole.
+
+The values are compared with ``engine="zarr"`` byte for byte, on a plain
+Zarr v3 store and on icechunk. The requests are compared with the ones
+zarr-python makes for the same read: on the S3 stand-in (``s3`` in
+``conftest.py``), each object request rustytree sends must be one of
+zarr-python's, key and byte range alike.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from collections import Counter
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import icechunk
+import numpy as np
+import pytest
+import xarray as xr
+import zarr
+import zarr.storage._local
+from conftest import S3_BUCKET, S3Stub, measurement_env, s3_options
+from zarr.abc.store import RangeByteRequest, SuffixByteRequest
+
+#: `t` is 24 long in shards of 12, so there are two shards along it; every
+#: inner chunk is one `t` slot.
+T, Y, X = 24, 16, 20
+
+
+def _write_layout(root: zarr.Group) -> None:
+    """Sharded arrays on dims ``(t, y, x)`` (and ``n`` for strings).
+
+    - ``raw``: uncompressed, the index at the end (zarr-python's default).
+    - ``zstd``: inner chunks compressed, the index at the start.
+    - ``tiles``: inner chunks of 3 x 8 x 10, so a shard holds 4 x 2 x 2.
+    - ``gaps``: some inner chunks and the whole second shard never written,
+      and a ragged last shard (25 long in shards of 8).
+    - ``strings``: variable-length strings.
+    - ``far``: uncompressed inner chunks of just over 1 MiB, so two that
+      are not neighbours are further apart than zarr-python joins.
+    """
+    rng = np.random.default_rng(160)
+    dims = ("t", "y", "x")
+    raw = root.create_array(
+        "raw",
+        shape=(T, Y, X),
+        chunks=(1, Y, X),
+        shards=(12, Y, X),
+        dtype="uint16",
+        compressors=None,
+        fill_value=0,
+        dimension_names=dims,
+    )
+    raw[...] = rng.integers(1, 60_000, size=(T, Y, X), dtype="uint16")
+    zstd = root.create_array(
+        "zstd",
+        shape=(T, Y, X),
+        chunks=(1, Y, X),
+        shards={"shape": (12, Y, X), "index_location": "start"},
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=dims,
+    )
+    zstd[...] = np.round(rng.normal(size=(T, Y, X)), 2).astype("float32")
+    tiles = root.create_array(
+        "tiles",
+        shape=(T, Y, X),
+        chunks=(3, 8, 10),
+        shards=(12, Y, X),
+        dtype="int32",
+        fill_value=-1,
+        dimension_names=dims,
+    )
+    tiles[...] = np.arange(T * Y * X, dtype="int32").reshape(T, Y, X)
+    gaps = root.create_array(
+        "gaps",
+        shape=(25, Y, X),
+        chunks=(2, Y, X),
+        shards=(8, Y, X),
+        dtype="float64",
+        fill_value=np.nan,
+        dimension_names=("tg", "y", "x"),
+    )
+    values = rng.normal(size=(25, Y, X))
+    gaps[0:2] = values[0:2]
+    gaps[4:8] = values[4:8]  # inner chunk 2..4 of the first shard: unwritten
+    gaps[16:25] = values[16:25]  # the second shard, 8..16: unwritten
+    strings = root.create_array(
+        "strings",
+        shape=(12,),
+        chunks=(2,),
+        shards=(6,),
+        dtype=str,
+        fill_value="",
+        dimension_names=("n",),
+    )
+    strings[...] = np.array([f"s{i}" * (i % 3 + 1) for i in range(12)])
+    far = root.create_array(
+        "far",
+        shape=(4, 1024, 1056),
+        chunks=(1, 1024, 1056),
+        shards=(4, 1024, 1056),
+        dtype="uint8",
+        compressors=None,
+        fill_value=0,
+        dimension_names=("tf", "yf", "xf"),
+    )
+    far[...] = rng.integers(1, 255, size=(4, 1024, 1056), dtype="uint8")
+
+
+def _icechunk_repo(path: Path) -> icechunk.Repository:
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    _write_layout(zarr.create_group(store=session.store, zarr_format=3))
+    session.commit("sharded")
+    return repo
+
+
+@pytest.fixture(scope="module")
+def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Any, Any]]:
+    """Each store as ``(what rustytree opens, what engine="zarr" opens)``."""
+    base = tmp_path_factory.mktemp("partial_shards")
+    vanilla = base / "store.zarr"
+    _write_layout(zarr.create_group(store=str(vanilla), zarr_format=3))
+    repo = _icechunk_repo(base / "repo")
+    session = repo.readonly_session("main").store
+    return {
+        "vanilla": (str(vanilla), str(vanilla)),
+        "icechunk-path": (str(base / "repo"), session),
+        "icechunk-session": (session, session),
+    }
+
+
+#: Selections, by dim, that cut through shards in every way: one inner chunk,
+#: part of one, several, across shards, stepped (and reversed), and whole
+#: shards. Dims a selection leaves out are read whole.
+SELECTIONS: list[dict[str, Any]] = [
+    {"t": 5},
+    {"t": 5, "y": slice(3, 9)},
+    {"t": slice(2, 6)},
+    {"t": slice(10, 14)},
+    {"t": slice(None, None, 5)},
+    {"t": slice(None, None, -7)},
+    {"t": [1, 9, 20]},
+    {"t": slice(0, 12)},
+    {"t": slice(0, 12), "x": slice(0, 3)},
+    {"t": slice(0, 13)},
+    {"y": slice(4, 12), "x": 7},
+    {"t": slice(5, 5)},
+    {},
+]
+GAP_SELECTIONS: list[dict[str, Any]] = [
+    {"tg": 0},
+    {"tg": slice(1, 5)},
+    {"tg": 3},
+    {"tg": slice(9, 12)},
+    {"tg": slice(6, 18)},
+    {"tg": slice(17, 25)},
+    {"tg": slice(24, 25)},
+    {"tg": slice(None, None, 3)},
+    {"tg": slice(None, None, -4)},
+    {},
+]
+STRING_SELECTIONS: list[dict[str, Any]] = [
+    {"n": 3},
+    {"n": slice(1, 4)},
+    {"n": slice(5, 8)},
+    {"n": slice(None, None, 4)},
+    {"n": slice(0, 6)},
+    {},
+]
+CASES = (
+    [("raw", sel) for sel in SELECTIONS]
+    + [("zstd", sel) for sel in SELECTIONS]
+    + [("tiles", sel) for sel in SELECTIONS]
+    + [("gaps", sel) for sel in GAP_SELECTIONS]
+    + [("strings", sel) for sel in STRING_SELECTIONS]
+    + [("far", {"tf": slice(0, 4, 3)}), ("far", {"tf": 2, "yf": slice(0, 9)})]
+)
+
+
+def _open(source: Any, engine: str) -> xr.Dataset:
+    kwargs = {"consolidated": False} if engine == "zarr" else {}
+    return xr.open_dataset(source, engine=engine, cache=False, chunks=None, **kwargs)
+
+
+@pytest.mark.parametrize("kind", ["vanilla", "icechunk-path", "icechunk-session"])
+def test_reads_match_engine_zarr_byte_for_byte(stores: dict, kind: str) -> None:
+    source, reference = stores[kind]
+    actual, expected = _open(source, "rustytree"), _open(reference, "zarr")
+    for name, selection in CASES:
+        got = actual[name].isel(selection).values
+        want = expected[name].isel(selection).values
+        what = f"{kind}: {name}[{selection}]"
+        assert got.dtype == want.dtype, what
+        assert got.shape == want.shape, what
+        if got.dtype.kind in "OT":
+            assert got.tolist() == want.tolist(), what
+        else:
+            assert got.tobytes() == want.tobytes(), what
+
+
+# ---- Requests -------------------------------------------------------------
+
+
+def _range_header(byte_range: Any) -> str | None:
+    """A zarr-python byte request as the `Range` header it stands for."""
+    if byte_range is None:
+        return None
+    if isinstance(byte_range, RangeByteRequest):
+        return f"bytes={byte_range.start}-{byte_range.end - 1}"
+    assert isinstance(byte_range, SuffixByteRequest), byte_range
+    return f"bytes=-{byte_range.suffix}"
+
+
+@pytest.fixture
+def zarr_requests(
+    monkeypatch: pytest.MonkeyPatch, stores: dict
+) -> Iterator[list[tuple[str, str | None]]]:
+    """The chunk requests zarr-python makes of the vanilla store, as
+    ``(key, Range header)``.
+
+    Recorded at `zarr.storage._local._get`, which every read of a
+    `LocalStore` goes through (`get`, `get_sync`, `get_partial_values`),
+    with zarr's default codec pipeline. zarr-python joins the byte ranges of
+    a shard read since 3.4.
+    """
+    pytest.importorskip("zarr", minversion="3.4")
+    root = Path(stores["vanilla"][1])
+    seen: list[tuple[str, str | None]] = []
+    original = zarr.storage._local._get
+
+    def get(path: Path, prototype: Any, byte_range: Any) -> Any:
+        key = Path(path).relative_to(root).as_posix()
+        if "/c/" in key:
+            seen.append((key, _range_header(byte_range)))
+        return original(path, prototype, byte_range)
+
+    monkeypatch.setattr(zarr.storage._local, "_get", get)
+    with zarr.config.set({"codec_pipeline.path": "zarr.core.codec_pipeline.BatchedCodecPipeline"}):
+        yield seen
+
+
+#: Reads whose requests are compared: one inner chunk, part of one, several
+#: adjacent and apart, across two shards, stepped, whole shards, an unwritten
+#: inner chunk and shard (`gaps`), inner chunks too far apart to join
+#: (`far`), several inner chunks along more than one axis (`tiles`), strings,
+#: and an empty selection.
+#:
+#: A list of positions is left out: rustytree's backend takes basic indexing
+#: only, so xarray reads a list such as ``[1, 9]`` as the slice ``1:10`` and
+#: picks the positions from it, while zarr-python reads positions 1 and 9.
+REQUEST_CASES: list[tuple[str, dict[str, Any]]] = [
+    ("raw", {"t": 10}),
+    ("raw", {"t": 10, "y": slice(0, 2)}),
+    ("raw", {"t": slice(2, 6)}),
+    ("raw", {"t": slice(1, 10, 8)}),
+    ("raw", {"t": slice(10, 14)}),
+    ("raw", {"t": slice(None, None, 5)}),
+    ("raw", {"t": slice(12, 24)}),
+    ("raw", {"t": slice(0, 24), "x": 3}),
+    ("raw", {"t": slice(5, 5)}),
+    ("zstd", {"t": 4}),
+    ("zstd", {"t": slice(11, 13)}),
+    ("zstd", {"t": slice(0, 12)}),
+    ("tiles", {"y": slice(0, 8)}),
+    ("tiles", {"t": slice(None, None, 3)}),
+    ("tiles", {"t": 4, "x": slice(12, 14)}),
+    ("gaps", {"tg": 3}),
+    ("gaps", {"tg": 10}),
+    ("gaps", {"tg": slice(17, 25)}),
+    ("far", {"tf": slice(0, 4, 3)}),
+    ("far", {"tf": slice(0, 3)}),
+    ("far", {"tf": 1, "yf": slice(0, 9)}),
+    ("strings", {"n": slice(1, 4)}),
+]
+
+
+@pytest.mark.parametrize(("name", "selection"), REQUEST_CASES)
+def test_requests_are_zarr_pythons(
+    s3: S3Stub,
+    stores: dict,
+    zarr_requests: list,
+    name: str,
+    selection: dict[str, Any],
+) -> None:
+    """Over S3, a read on a freshly opened dataset sends the chunk requests
+    zarr-python's read of the same selection sends: the same keys and byte
+    ranges, each a `GET` with one range, and no `HEAD`."""
+    path = Path(stores["vanilla"][1])
+    s3.put_tree(path, "store.zarr")
+    url = f"s3://{S3_BUCKET}/store.zarr"
+    expected = _open(str(path), "zarr")[name].isel(selection).values
+    want = Counter((f"store.zarr/{key}", r) for key, r in zarr_requests)
+    assert want or expected.size == 0, "zarr-python's reads went past the recorder"
+
+    actual = xr.open_dataset(url, engine="rustytree", cache=False, storage_options=s3_options(s3))
+    s3.reads.clear()
+    got = actual[name].isel(selection).values
+    if got.dtype.kind in "OT":
+        assert got.tolist() == expected.tolist()
+    else:
+        assert got.tobytes() == expected.tobytes()
+    chunk_reads = [read for read in s3.reads if "/c/" in read.key]
+    assert all(read.method == "GET" for read in chunk_reads), chunk_reads
+    assert Counter((read.key, read.range) for read in chunk_reads) == want
+
+
+@pytest.mark.parametrize(("name", "index"), [("raw", "bytes=-196"), ("zstd", "bytes=0-195")])
+def test_a_handle_reads_each_shard_index_once(
+    s3: S3Stub, stores: dict, name: str, index: str
+) -> None:
+    """A time series through one shard on one dataset reads the shard's index
+    once (12 inner chunks of 16 bytes and a checksum, at the end of a `raw`
+    shard, at the start of a `zstd` one); the reads after the first fetch
+    their inner chunk alone."""
+    s3.put_tree(Path(stores["vanilla"][1]), "store.zarr")
+    url = f"s3://{S3_BUCKET}/store.zarr"
+    ds = xr.open_dataset(url, engine="rustytree", cache=False, storage_options=s3_options(s3))
+    s3.reads.clear()
+    for t in range(12):
+        ds[name].isel(t=t).values
+    chunk_reads = [read for read in s3.reads if "/c/" in read.key]
+    assert [read.range for read in chunk_reads].count(index) == 1, chunk_reads
+    assert len(chunk_reads) == 13, chunk_reads
+    slots = [read for read in chunk_reads if read.range != index]
+    assert all(read.method == "GET" for read in chunk_reads), chunk_reads
+    if name == "raw":
+        # Each slot is one inner chunk: 16 x 20 uint16.
+        assert {_length(read.range) for read in slots} == {Y * X * 2}, chunk_reads
+    else:
+        assert all(read.range and _length(read.range) > 0 for read in slots), chunk_reads
+
+
+def _length(header: str | None) -> int:
+    assert header is not None
+    first, last = header.removeprefix("bytes=").split("-")
+    return int(last) - int(first) + 1
+
+
+#: The issue's reproducer, in a fresh interpreter: the bytes the process reads
+#: (`rchar` of `/proc/self/io`) over a read of one `t` slot of a shard of 64
+#: of them, and over a read of the whole shard. A slot of the other shard is
+#: read first, so what the store reads once per array (icechunk's manifest)
+#: falls before the measured reads, and the measured shard's index after.
+_RCHAR_SCRIPT = """
+import sys
+from pathlib import Path
+import xarray as xr
+
+def rchar():
+    for line in Path("/proc/self/io").read_text().splitlines():
+        if line.startswith("rchar:"):
+            return int(line.split()[1])
+
+v = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False)["v"]
+v.isel(t=100).values
+before = rchar()
+one = v.isel(t=10).values
+middle = rchar()
+whole = v.isel(t=slice(0, 64)).values
+print(middle - before, rchar() - middle, one.nbytes, whole.nbytes)
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self/io").exists(), reason="needs Linux /proc")
+@pytest.mark.parametrize("kind", ["vanilla", "icechunk"])
+def test_issue_reproducer_reads_one_inner_chunk(tmp_path: Path, kind: str) -> None:
+    """Issue #160: reading one inner chunk of a 64-chunk shard read the whole
+    shard (16.8 MB for a 0.26 MB slot). It must read about the slot and the
+    index; the whole shard still reads about the shard."""
+    data = np.random.default_rng(0).integers(0, 255, size=(128, 128, 128), dtype="uint8")
+    ds = xr.Dataset({"v": (("t", "y", "x"), data)}, coords={"t": np.arange(128)})
+    encoding = {"v": {"chunks": (1, 128, 128), "shards": (64, 128, 128)}}
+    if kind == "vanilla":
+        source = str(tmp_path / "sharded.zarr")
+        ds.to_zarr(source, zarr_format=3, consolidated=False, encoding=encoding)
+    else:
+        source = str(tmp_path / "repo")
+        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(source))
+        session = repo.writable_session("main")
+        ds.to_zarr(session.store, zarr_format=3, consolidated=False, encoding=encoding)
+        session.commit("issue")
+    result = subprocess.run(
+        [sys.executable, "-c", _RCHAR_SCRIPT, source],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=measurement_env(),
+    )
+    one_read, whole_read, slot, shard = map(int, result.stdout.split())
+    assert slot == 128 * 128
+    # The slot (random bytes, which zstd stores a little larger than they
+    # are) and the index (64 x 16 bytes and a checksum), with room for the
+    # store's own small reads; the whole shard is 64 times the slot.
+    assert one_read < 2 * slot + 64 * 16 + 4, (one_read, slot)
+    assert whole_read > shard / 2, (whole_read, shard)
