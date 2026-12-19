@@ -223,6 +223,20 @@ def test_same_reserved_names_at_two_depths(tmp_path: Path, kind: str, lazy_index
     ]
 
 
+@pytest.mark.parametrize("kind", STORE_KINDS)
+def test_open_groups_reads_reserved_names_as_engine_zarr(tmp_path: Path, kind: str) -> None:
+    """`xr.open_groups` (#172) returns the `__` groups and variables at both
+    depths as `engine="zarr"` does."""
+    source, reference, zarr_kwargs = _write_any(tmp_path, kind, _two_depths)
+    expected = xr.open_groups(reference, engine="zarr", **zarr_kwargs)
+    actual = xr.open_groups(source, engine="rustytree")
+    assert sorted(actual) == sorted(expected) == ["/", "/__g", "/c", "/c/__g"]
+    for group, dataset in expected.items():
+        xr.testing.assert_identical(actual[group].load(), dataset.load())
+    assert actual["/c/__g"]["v"].values.tolist() == [70, 80, 90]
+    assert actual["/c"]["__x"].values.tolist() == [10.0, 20.0, 30.0]
+
+
 def _sharded(store: object, consolidated: bool) -> None:
     """A sharded array `__s` at the root and in `/c`, with different data."""
     root = zarr.open_group(store, mode="w", zarr_format=3)

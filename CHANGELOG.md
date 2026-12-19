@@ -2105,8 +2105,8 @@ below.
 [#168]: https://github.com/aladinor/rustytree/pull/168
 [#169]: https://github.com/aladinor/rustytree/pull/169
 [#170]: https://github.com/aladinor/rustytree/pull/170
-[#174]: https://github.com/aladinor/rustytree/pull/174
-[#173]: https://github.com/aladinor/rustytree/pull/173
-[#172]: https://github.com/aladinor/rustytree/pull/172
 [#171]: https://github.com/aladinor/rustytree/pull/171
+[#172]: https://github.com/aladinor/rustytree/pull/172
+[#173]: https://github.com/aladinor/rustytree/pull/173
+[#174]: https://github.com/aladinor/rustytree/pull/174
 [#175]: https://github.com/aladinor/rustytree/pull/175
