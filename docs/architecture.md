@@ -71,7 +71,9 @@ The three icechunk rows read one snapshot and the two plain rows a store
 another process can rewrite: that is the store's `StoreContents`
 (`src/store.rs`), decided where it is built (`WalkSource::contents`) and
 carried to every array handle, and it decides how long a handle keeps the
-shard indexes it reads (see *Sharded arrays* below).
+shard indexes it reads (see *Sharded arrays* below). For the icechunk rows
+it carries the session the store reads through, which tells, per shard,
+the virtual ones that can still change (#166).
 
 Detection cues:
 - **Python object**: `isinstance(obj, icechunk.{Session,IcechunkStore})` → bytes-roundtrip path.
@@ -925,15 +927,27 @@ calls (to populate `VarMeta`); the handle keeps the resulting
     what the handle reads, indexes included, as it was. A session's bytes,
     taken when the dataset is opened, carry its uncommitted writes as they
     were then; writes made on the live session after that do not reach the
-    handle. The exception is a virtual shard (an object outside the
+    handle. The exception is a virtual shard (part of an object outside the
     repository) whose reference pins neither its `ETag` nor its
-    modification time: it can be rewritten like a plain store, and a kept
-    index then reads it wrong (reopen the dataset after such a rewrite; a
-    pinned reference makes icechunk fail the read of a changed object
-    instead). The indexes are kept up to 1 MiB per handle, each counted
-    with 256 bytes for keeping it, the least recently used dropped first
-    (the one just read is always kept). They are not pickled: a handle
-    revived on a worker starts with none.
+    modification time: that object can be rewritten like a plain store, so
+    its index is read on every read, as on a plain store, and never kept
+    (#166). The decision is made per shard when its index is read
+    (`Snapshot::chunk_is_fixed` in `src/store.rs`): the handle looks the
+    shard's reference up in the session it reads through (after the index
+    read, which loaded the manifest into icechunk's cache, so the lookup
+    sends no request), and keeps the index of a native or inline shard and
+    of a virtual shard whose reference pins its object; a failed lookup or
+    a reference of an unknown kind keeps nothing. A pinned reference makes
+    icechunk refuse to read the object once it has changed, with an error
+    (`the checksum of the object owning the virtual chunk has changed`), so
+    any read through a kept index that fetches the shard's bytes fails
+    instead of reading them at old offsets; a read the kept index answers
+    alone (an inner chunk it lists as never written) reads the fill value,
+    as the referenced version of the object holds it. The indexes are kept
+    up to 1 MiB per handle, each counted with 256 bytes for keeping it, the
+    least recently used dropped first (the one just read is always kept).
+    They are not pickled: a handle revived on a worker starts with none,
+    and decides per shard through the session it reopens.
   - On a plain store (local or `s3://`), which another process can rewrite
     while the dataset is open, each read reads the indexes it needs again,
     as zarr-python does, and drops them after. Kept across reads, an index
