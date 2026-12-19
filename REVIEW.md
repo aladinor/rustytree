@@ -59,7 +59,7 @@ rustytree is a read-only xarray DataTree backend (`engine="rustytree"`): a Rust/
 
 **Docs**: *they lie.*
 - A file:line, measurement or behavioural claim in `docs/`, `README.md`, a docstring or `CHANGELOG.md` does not match the code.
-- A timing or throughput figure in `docs/`, `README.md`, `CHANGELOG.md` or the PR body was taken on a dev build (`maturin develop` without `--release`) where a release build could be used, or does not say which build it comes from (`docs/contributing.md`, *Measurements*). Byte and request counts are exempt.
+- A timing or throughput figure the PR adds or changes breaks the rule in `docs/contributing.md`, *Measurements* (release builds, stated). Figures that predate it are pre-existing (#188).
 - A documented command would not run as written.
 
 ## Evidence rules

@@ -1095,8 +1095,8 @@ calls (to populate `VarMeta`); the handle keeps the resulting
     16 bytes per inner chunk plus a checksum: for one slot of the 64-slot
     shard of the issue's case, read 64 times through one handle, 1028
     bytes and at most 0.06 ms more per read on a 12-CPU laptop (release
-    builds: 0.37 to 0.42 ms against 0.36 to 0.37 ms for a build patched
-    to keep the index);
+    builds, per-read medians of 12 opens, 3 rounds: 0.37 to 0.42 ms
+    against 0.36 to 0.37 ms for a build patched to keep the index);
     on object storage, one more round trip per read.
 
   `read_selection` on its own (the walk's eager pre-fetch) keeps the

@@ -32,6 +32,15 @@ should not.
      `pyproject.toml` would tautologically compare the package
      against itself, whereas a literal asserts the bump actually
      landed everywhere it had to.
+
+   Then the `rustytree` package entry in `Cargo.lock`: edit its
+   `version` line only (0.7.0 did it with `sed`), and check that no
+   dependency moved and that Cargo accepts the lock as it is:
+   ```bash
+   git diff Cargo.lock                                    # one line
+   cargo metadata --locked --format-version 1 >/dev/null  # fails if the lock needs changes
+   ```
+   (#187 proposes deriving the version from `Cargo.toml` alone.)
 3. Roll the CHANGELOG: rename `## [Unreleased]` to
    `## [X.Y.Z] - YYYY-MM-DD`, add a fresh empty `## [Unreleased]`
    block above it, and update the link refs at the bottom of the
@@ -68,19 +77,17 @@ matrix before the real tag push.
 
 ## Enable PyPI publishing
 
-PyPI publishing requires trusted-publishing setup. One-time:
+Done: the `pypi-publish` job in `release.yml` is live, and every
+`vX.Y.Z` tag push publishes to PyPI in addition to the GitHub Release
+(0.6.0 was published that way). How it is set up, for reference:
 
-1. Create the project on PyPI (`rustytree`).
-2. Configure trusted publishing for the GitHub repo
+1. The project on PyPI is `rustytree-xarray`.
+2. Trusted publishing is configured on PyPI for the GitHub repo
    `aladinor/rustytree`, the workflow file `release.yml`, and the
    environment name `pypi`. See
    [PyPI's docs](https://docs.pypi.org/trusted-publishers/).
-3. Add a `pypi` environment in repo Settings → Environments
-   (no secrets required — trusted publishing uses OIDC).
-4. Uncomment the `pypi-publish` job in `release.yml`.
-
-After that, every `vX.Y.Z` tag push publishes to PyPI in addition to
-the GitHub Release.
+3. The `pypi` environment exists in repo Settings → Environments
+   (no secrets: trusted publishing uses OIDC).
 
 ## Hotfix releases
 
@@ -92,9 +99,10 @@ For a `0.x.y → 0.x.(y+1)` hotfix:
 
 ## After a release
 
-- Yanking: if a release is broken, `pip` users can avoid it via
-  `gh release edit vX.Y.Z --draft` (hides the release) and, once
-  PyPI is enabled, `pypi yank --version X.Y.Z` (server-side mark).
+- Yanking: if a release is broken, `gh release edit vX.Y.Z --draft`
+  hides the GitHub Release, and on PyPI an owner yanks the version on
+  the project page (`https://pypi.org/manage/project/rustytree-xarray/releases/`,
+  *Options* → *Yank*), which makes `pip` skip it unless pinned exactly.
   Don't `git tag -d` a pushed tag — it makes downstream installs
   inscrutable.
 - Bug reports against a released version: tag them with

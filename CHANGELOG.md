@@ -22,7 +22,19 @@ in full in its entry below:
   supported. rustytree also requires `xarray>=2026.12.0` ([#151]).
 - `group=` is normalised as `engine="zarr"` normalises it ([#170]):
   `open_dataset(group="a/./b")` (any `.` segment) now raises `ValueError`,
-  and a backslash in `group=` is a separator (`"a\\b"` opens `/a/b`).
+  and so does a `..` segment (it raised `RuntimeError`); a backslash in
+  `group=` is a separator (`"a\\b"` opens `/a/b`), so a node whose name
+  holds a backslash can no longer be selected with `group=`; `"//a/b"`
+  opens `/a/b`.
+- A plain Zarr store opened as `s3://bucket/prefix` now opens the store at
+  the prefix ([#141]); earlier releases dropped the prefix and opened the
+  bucket root, a different tree. A prefix `object_store` cannot represent
+  (`a//b`, a `.` or `..` segment, a control character) raises `ValueError`.
+- On a local store, a group or array whose name holds a control character
+  (tab, newline) raises `RuntimeError` naming it ([#132], [#139]); under a
+  root with consolidated metadata it raised a misleading `KeyError`. Names
+  holding a non-ASCII or reserved character, which were left out of the
+  tree, now open.
 - Groups and arrays whose names start with `__` now appear in the tree
   ([#175]); a `__` directory holding Zarr v2 metadata or an invalid
   `zarr.json` now fails the open, as one with an ordinary name does.
@@ -41,9 +53,12 @@ in full in its entry below:
   `decode_times` is used as given, some dates that need cftime now raise
   `ValueError`, and xarray's time warnings are issued a different number of
   times.
-- For a sharded array `encoding["chunks"]` is the inner chunk shape, and
+- `encoding` now holds the codec keys `engine="zarr"` reports, so `to_zarr`
+  of a tree opened with rustytree writes the source's codecs, fill values
+  and shards instead of xarray's defaults ([#134]). For a sharded array
+  `encoding["chunks"]` is the inner chunk shape, and
   `to_zarr(..., zarr_format=2)` of a dataset opened with rustytree raises
-  `ValueError`, as after an `engine="zarr"` open ([#134]).
+  `ValueError`, as after an `engine="zarr"` open.
 - In a process forked after an open, a read of more than one chunk now
   always hangs, also on a local store ([#140]); fork after an open remains
   unsupported.
@@ -315,7 +330,8 @@ in full in its entry below:
   inner chunks it touches, as zarr-python 3.4 does ([#161], #160). It used to
   read every shard the selection touched whole: one 0.26 MB slot of a
   16.8 MB shard read 16.8 MB (on a local store, release builds on a 12-CPU
-  laptop: 11 to 12 ms, against 0.5 ms now and 1.5 ms with zarr-python), and
+  laptop, medians of 15 fresh opens: 11 to 12 ms, against 0.5 ms now and
+  1.5 ms with zarr-python), and
   one slot of a 288-slot shard of an icechunk store on S3 took 27 s and
   494 MB over a home connection, against 0.4 to 0.9 s and 0.6 MB now
   (zarr-python: 0.4 s, 1.2 MB; dev builds, times set by the network). A
@@ -418,7 +434,8 @@ in full in its entry below:
   eager coordinate pre-fetches run at once), not lazy reads; the read limit is
   a fixed constant with no setting. `unsafe_cell_slice` (already in
   `Cargo.lock` through zarrs, same version) becomes a direct dependency; no
-  package is added to the lock. Measured on a 6-core, 12-thread laptop against
+  package is added to the lock. Measured with release builds on a 6-core,
+  12-thread laptop against
   the code before this change (medians of 3 runs, one process each), one call reading 64 chunks of
   (1, 720, 1832) `float32` + zstd from a local store: whole chunks 477 to 2
   837 MB/s on Zarr v3 and 489 to 2 212 MB/s on Icechunk (zarr-python: 717 and
@@ -439,7 +456,8 @@ in full in its entry below:
   later. The builds now run on the decode runtime of [#140], at most one per
   logical CPU (and 16) at once; an open starts that runtime if no read has
   (its threads are kept, as the main runtime's are). On a local 200-group
-  repository opened by path (1200 arrays, medians of 8 fresh processes) the
+  repository opened by path (1200 arrays, release builds, medians of 8 fresh
+  processes) the
   peak during the first open went from 261 to 82 threads, the walk from 12 to
   9 ms, and the open took the same time (0.378 s before, 0.373 s after).
   The threads of rayon's global pool, which zarrs starts from whichever
