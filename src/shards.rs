@@ -1585,9 +1585,15 @@ mod reads {
 
     /// A handle on `array`, as an open makes it on a store of `contents`.
     fn handle(array: &Shared, contents: StoreContents) -> ZarrsArrayHandle {
+        handle_at(array, &array.path().to_string(), contents)
+    }
+
+    /// [`handle`] for the array at `path` in its store, which an array
+    /// opened through `locate` (at its own root) does not know.
+    fn handle_at(array: &Shared, path: &str, contents: StoreContents) -> ZarrsArrayHandle {
         ZarrsArrayHandle::new(
             Arc::clone(array),
-            array.path().to_string(),
+            path.to_owned(),
             crate::runtime::handle().handle().clone(),
             None,
             contents,
@@ -1723,15 +1729,69 @@ mod reads {
         .expect("read-only session")
     }
 
+    /// A group's metadata.
+    const GROUP: &str = r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#;
+
     /// Store the root group's metadata in `store`.
     async fn root_group(store: &AsyncIcechunkStore) {
         store
             .set(
                 &StoreKey::new("zarr.json").expect("valid key"),
-                r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#.into(),
+                GROUP.into(),
             )
             .await
             .expect("store root group");
+    }
+
+    /// Store the root group's metadata in `store`, and a group's at each node
+    /// above `path`.
+    async fn groups_above(store: &AsyncIcechunkStore, path: &str) {
+        root_group(store).await;
+        let names: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        for depth in 1..names.len() {
+            store
+                .set(
+                    &StoreKey::new(format!("{}/zarr.json", names[..depth].join("/")))
+                        .expect("valid key"),
+                    GROUP.into(),
+                )
+                .await
+                .expect("store group");
+        }
+    }
+
+    /// Commit to `repo`'s main branch the array of [`write`] at `path`, a
+    /// path zarrs refuses to write at: the keys zarrs writes at `/a`, moved
+    /// below `path`, and a group at each node above it.
+    async fn icechunk_commit_at(repo: &Repository, path: &str) {
+        let memory = Arc::new(AsyncMemoryStore::new());
+        write(memory.clone(), metadata("end", RAW)).await;
+        let store = AsyncIcechunkStore::new(
+            repo.writable_session("main")
+                .await
+                .expect("writable session"),
+        );
+        groups_above(&store, path).await;
+        // The array's metadata before its chunks, which icechunk files under it.
+        let mut keys = memory.list().await.expect("list");
+        keys.sort_by_key(|key| !key.as_str().ends_with("zarr.json"));
+        for key in keys {
+            let bytes = memory.get(&key).await.expect("read").expect("a listed key");
+            let below = key.as_str().strip_prefix("a/").expect("a key of `/a`");
+            let moved = format!("{}/{below}", path.trim_start_matches('/'));
+            store
+                .set(&StoreKey::new(moved).expect("valid key"), bytes)
+                .await
+                .expect("store");
+        }
+        store
+            .session()
+            .write()
+            .await
+            .commit("write")
+            .execute()
+            .await
+            .expect("commit");
     }
 
     /// Commit to `repo`'s main branch: the root group and the array (`first`),
@@ -1759,7 +1819,8 @@ mod reads {
     }
 
     /// The array at `path` at the tip of `repo`'s main branch, through a
-    /// read-only session, as a repository path opens it, in a recording
+    /// read-only session, as a repository path opens it (through `locate`,
+    /// so at its own root when its path is one zarrs refuses), in a recording
     /// store, and the kind of that store, from the session it reads through.
     async fn icechunk_open_at(
         repo: &Repository,
@@ -1777,7 +1838,8 @@ mod reads {
             short: AtomicBool::new(false),
         });
         let readable: Arc<dyn AsyncReadableListableStorageTraits> = store.clone();
-        let array = Array::async_open(readable, path).await.expect("open");
+        let (readable, at) = crate::node_location::locate(&readable, path);
+        let array = Array::async_open(readable, at).await.expect("open");
         (store, Arc::new(array), contents)
     }
 
@@ -1891,6 +1953,52 @@ mod reads {
             .flat_map(|r| (0..2).map(move |c| rewritten(r, c)))
             .collect();
         assert_eq!(values, now);
+    }
+
+    /// An array whose name starts with `__` opens at the root of a store
+    /// rooted at its node (zarrs refuses the name), and its handle looks its
+    /// shards up in the snapshot below that node: it keeps each shard index
+    /// as any icechunk handle does. Looked up at the store's root, the shard
+    /// would not be found, and the index read again on every read.
+    #[test]
+    fn a_reserved_name_handle_keeps_its_indexes() {
+        let tmp = temp_dir("reserved");
+        let runtime = crate::runtime::handle();
+        let repo = runtime.block_on(async {
+            let storage = new_local_filesystem_storage(&tmp)
+                .await
+                .expect("create local storage");
+            let repo = Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            icechunk_commit_at(&repo, "/c/__s").await;
+            repo
+        });
+        let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/c/__s"));
+        assert!(array.path().is_root(), "opened through `locate`");
+        let kept = handle_at(&array, "/c/__s", contents);
+        assert!(kept.keeps_shard_indexes());
+        let rows = [(4, 6), (0, 2)];
+        let is_index = |request: &Request| request.ranges == index(0, "end").ranges;
+
+        let (values, requests) = read_through(&store, &array, &kept, &rows);
+        assert_eq!(values, expected(&rows, &[1, 1]));
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(
+            requests.iter().filter(|r| is_index(r)).count(),
+            1,
+            "{requests:?}"
+        );
+        assert!(
+            requests.iter().all(|r| r.key == "c/__s/c/0/0"),
+            "{requests:?}"
+        );
+        let (values, requests) = read_through(&store, &array, &kept, &rows);
+        assert_eq!(values, expected(&rows, &[1, 1]));
+        assert_eq!(requests.len(), 1, "the index is kept: {requests:?}");
+        assert!(!is_index(&requests[0]), "{requests:?}");
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// On icechunk, a ranged read of an unwritten shard or inner chunk reads
@@ -2056,6 +2164,13 @@ mod reads {
     /// holds [`BEFORE`], in a `file://` virtual chunk container the
     /// repository authorizes. Returns the repository and the shard's file.
     async fn virtual_repo(dir: &std::path::Path, pin: Pin) -> (Repository, PathBuf) {
+        virtual_repo_at(dir, pin, "/v").await
+    }
+
+    /// [`virtual_repo`] with the array at `path`, which may be a path zarrs
+    /// refuses to write at: its metadata is stored as is, with a group at
+    /// each node above it.
+    async fn virtual_repo_at(dir: &std::path::Path, pin: Pin, path: &str) -> (Repository, PathBuf) {
         let ext = dir.join("ext");
         std::fs::create_dir_all(&ext).expect("create the container directory");
         let ext = ext.canonicalize().expect("canonical path");
@@ -2092,10 +2207,15 @@ mod reads {
                 .await
                 .expect("writable session"),
         ));
-        root_group(&store).await;
-        Array::new_with_metadata(store.clone(), "/v", virtual_metadata())
-            .expect("create array")
-            .async_store_metadata()
+        groups_above(&store, path).await;
+        store
+            .set(
+                &StoreKey::new(format!("{}/zarr.json", path.trim_start_matches('/')))
+                    .expect("valid key"),
+                serde_json::to_vec(&virtual_metadata())
+                    .expect("serialize")
+                    .into(),
+            )
             .await
             .expect("store array metadata");
         let reference = VirtualChunkRef {
@@ -2109,7 +2229,7 @@ mod reads {
         let mut session = session.write().await;
         session
             .set_chunk_ref(
-                IcechunkPath::new("/v").expect("path"),
+                IcechunkPath::new(path).expect("path"),
                 ChunkIndices(vec![0, 0]),
                 Some(ChunkPayload::Virtual(reference)),
             )
@@ -2180,11 +2300,11 @@ mod reads {
         )
     }
 
-    /// The rows the array reads now through a handle opened now, read whole
-    /// by zarrs: what a fresh open returns.
-    fn fresh_rows(repo: &Repository) -> Vec<u16> {
+    /// The rows the array at `path` reads now through a handle opened now,
+    /// read whole by zarrs: what a fresh open returns.
+    fn fresh_rows(repo: &Repository, path: &str) -> Vec<u16> {
         crate::runtime::handle().block_on(async {
-            let (_, array, _) = icechunk_open_at(repo, "/v").await;
+            let (_, array, _) = icechunk_open_at(repo, path).await;
             array
                 .async_retrieve_array_subset::<Vec<u16>>(&array.subset_all())
                 .await
@@ -2221,7 +2341,7 @@ mod reads {
                 .and_then(|meta| meta.modified())
                 .expect("modification time");
             rewrite_shard_dated(&file, modified);
-            let now = fresh_rows(&repo);
+            let now = fresh_rows(&repo, "/v");
             assert_eq!(now, rows_of(&AFTER), "{pin:?}");
             let mut after = Vec::new();
             for row in [5, 0, 2, 5, 7] {
@@ -2255,6 +2375,41 @@ mod reads {
                 "{pin:?}: {requests:?}"
             );
         }
+    }
+
+    /// The rule above holds for an array whose name starts with `__`, opened
+    /// at the root of a store rooted at its node: its unpinned virtual shard
+    /// is looked up in the snapshot below the node, found able to change,
+    /// and its index read on every read.
+    #[test]
+    fn a_reserved_name_virtual_shard_that_can_change_reads_its_index_on_every_read() {
+        let tmp = temp_dir("virtual-reserved");
+        let runtime = crate::runtime::handle();
+        let (repo, file) = runtime.block_on(virtual_repo_at(&tmp, Pin::Nothing, "/c/__v"));
+        let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/c/__v"));
+        assert!(array.path().is_root(), "opened through `locate`");
+        let opened = handle_at(&array, "/c/__v", contents);
+        let index = Request {
+            key: "c/__v/c/0/0".to_owned(),
+            ..virtual_index()
+        };
+        for (row, value) in BEFORE {
+            let (values, requests) = read_row(&store, &array, &opened, row);
+            assert_eq!(values.expect("read"), vec![value; 4]);
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            assert!(requests.contains(&index), "{requests:?}");
+        }
+
+        rewrite_shard(&file);
+        let now = fresh_rows(&repo, "/c/__v");
+        assert_eq!(now, rows_of(&AFTER));
+        for row in [5, 0, 2] {
+            let (values, requests) = read_row(&store, &array, &opened, row);
+            let start = usize::try_from(4 * row).expect("small");
+            assert_eq!(values.expect("read"), now[start..start + 4], "row {row}");
+            assert!(requests.contains(&index), "row {row}: {requests:?}");
+        }
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// A virtual shard pinned by `ETag`, or by a modification time past the
@@ -2335,7 +2490,7 @@ mod reads {
         };
         assert_eq!(read(5), vec![55; 4]);
         rewrite_shard(&file);
-        let now = fresh_rows(&repo);
+        let now = fresh_rows(&repo, "/v");
         for row in 0..8 {
             let start = usize::try_from(4 * row).expect("small");
             assert_eq!(read(row), now[start..start + 4], "row {row}");
