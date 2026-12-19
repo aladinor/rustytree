@@ -587,7 +587,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   metadata it is not in the tree, and a full open raises `KeyError` when a
   nested `a/b` also exists, as before). `group_filter=` is unchanged.
 - A `lazy_indexes=True` tree open no longer drops a group's own variable
-  named like an ancestor's dimension coordinate ([#NN], issue #152). When a
+  named like an ancestor's dimension coordinate ([#171], issue #152). When a
   group held a variable `time` on other dimensions than `("time",)` (a data
   variable, 1-D, 2-D or scalar, or a non-index coordinate) and an ancestor
   had the dimension coordinate `time`, the variable was missing from the
@@ -2013,4 +2013,4 @@ below.
 [#168]: https://github.com/aladinor/rustytree/pull/168
 [#169]: https://github.com/aladinor/rustytree/pull/169
 [#170]: https://github.com/aladinor/rustytree/pull/170
-[#NN]: https://github.com/aladinor/rustytree/pull/NN
+[#171]: https://github.com/aladinor/rustytree/pull/171
