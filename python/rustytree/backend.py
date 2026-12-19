@@ -627,9 +627,8 @@ def _filter_by_glob(tree: dict[str, Any], pattern: str) -> dict[str, Any]:
 
 
 def _in_subtree(path: str, root: str) -> bool:
-    """Whether the absolute ``path`` is ``root`` or under it. The walk of a
-    writable icechunk session also returns the session's uncommitted groups
-    outside ``root``."""
+    """Whether the absolute ``path`` is ``root`` or under it, by whole path
+    segments (``/ab`` is not under ``/a``)."""
     root = root.rstrip("/")
     return path == root or path.startswith(root + "/")
 
@@ -1332,16 +1331,8 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             consolidated=consolidated,
             lazy_indexes=lazy_indexes,
         )
-        tree = walk.tree
-        if group:
-            # Only the group and its descendants: the walk of a writable
-            # icechunk session also returns its uncommitted groups outside
-            # `group` (`open_datatree` drops them in `_reroot`). Filtered
-            # before the decode, so those are not decoded either. A truthy
-            # `group` is never None once normalised (`walk.group`).
-            tree = {path: node for path, node in tree.items() if _in_subtree(path, walk.group)}
         groups = _group_datasets(
-            tree,
+            walk.tree,
             mask_and_scale=mask_and_scale,
             decode_times=decode_times,
             concat_characters=concat_characters,

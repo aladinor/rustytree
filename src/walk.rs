@@ -349,12 +349,20 @@ async fn walk_icechunk_session_snapshot(
     // parent group. The second pass needs the first's keys, so we
     // can't fuse them.
     //
-    // Two filters apply during materialisation. icechunk's
+    // Three filters apply during materialisation. icechunk's
     // `list_nodes` always returns the full subtree (from the snapshot,
     // fetched on a new session's first call and in memory on a cached
     // one), so we filter at construction time — the win is skipping
     // the CPU-bound `Array::new_with_metadata` for nodes we'd
     // otherwise drop.
+    //   - Always: keep only the root group, its descendant groups and
+    //     the arrays under them (`in_subtree`). On a writable session,
+    //     icechunk 2.5's `list_nodes` also returns every uncommitted node
+    //     of the session wherever it lies (`updated_nodes` chains the
+    //     change set's new nodes without a parent filter; its own callers
+    //     filter them), so a `group=` walk would otherwise keep new groups
+    //     outside the root and fail on a new array whose parent group is
+    //     outside it (#178).
     //   - `recursive=false`: keep only the root group itself + arrays
     //     whose immediate parent is `root_path`.
     //   - `glob=Some(_)`: keep only groups whose path could be an
@@ -369,6 +377,9 @@ async fn walk_icechunk_session_snapshot(
         match &snap.node_data {
             IceNodeData::Group => {
                 let path = ice_path_to_string(&snap.path);
+                if !in_subtree(&path, &root_normalized) {
+                    continue;
+                }
                 if !recursive && path != root_normalized {
                     continue;
                 }
@@ -390,6 +401,9 @@ async fn walk_icechunk_session_snapshot(
             IceNodeData::Array { .. } => {
                 let array_path = ice_path_to_string(&snap.path);
                 let parent = parent_of(&array_path);
+                if !in_subtree(&parent, &root_normalized) {
+                    continue;
+                }
                 if !recursive && parent != root_normalized {
                     continue;
                 }
@@ -487,6 +501,17 @@ fn parent_of(path: &str) -> String {
         Some(("", _)) | None => "/".to_string(),
         Some((parent, _)) => parent.to_string(),
     }
+}
+
+/// Whether the absolute, normalised `path` is `root` or a descendant of
+/// it, by whole path segments: `/ab` is not under `/a`. The rule icechunk's
+/// own snapshot iterator applies to the nodes under a group, and the one
+/// `_in_subtree` applies in Python.
+fn in_subtree(path: &str, root: &str) -> bool {
+    root == "/"
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Parse a group's `user_data` bytes (the `zarr.json` payload) into a
@@ -961,17 +986,24 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        eager_phase, map_group_open_err, normalize_path, parent_of, should_eager_fetch,
-        var_signature, walk_recursive, walk_via_zarrs,
+        eager_phase, in_subtree, map_group_open_err, normalize_path, parent_of, should_eager_fetch,
+        var_signature, walk_icechunk_session_snapshot, walk_recursive, walk_via_zarrs,
     };
     use crate::array::zarrs_dtype_to_numpy_str;
     use crate::error::RustytreeError;
     use crate::glob::GlobPredicate;
     use crate::node::{NodeData, VarMeta};
     use crate::store::WalkSource;
+    use crate::test_support::unique_temp_dir;
+    use icechunk::Repository;
+    use icechunk::repository::VersionInfo;
+    use icechunk::session::Session;
+    use icechunk::storage::new_local_filesystem_storage;
+    use tokio::sync::RwLock;
     use tokio::sync::Semaphore;
     use zarrs::array::{Array, ArrayMetadata};
     use zarrs::group::GroupCreateError;
+    use zarrs_icechunk::AsyncIcechunkStore;
     use zarrs_object_store::AsyncObjectStore;
     use zarrs_object_store::object_store::memory::InMemory;
     use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
@@ -1088,18 +1120,24 @@ mod tests {
     /// Write `zarr.json` for a group at `path` (`""` for the root, else
     /// `/a/b`).
     async fn put_group(store: &AsyncMemoryStore, path: &str) {
-        let key = if path.is_empty() {
-            "zarr.json".to_string()
-        } else {
-            format!("{}/zarr.json", path.trim_start_matches('/'))
-        };
         store
-            .set(
-                &StoreKey::new(&key).expect("valid key"),
-                r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#.into(),
-            )
+            .set(&zarr_json_key(path), GROUP_ZARR_JSON.into())
             .await
             .expect("store group");
+    }
+
+    const GROUP_ZARR_JSON: &str = r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#;
+
+    /// The `zarr.json` key of the node at `path` (`""` or `/` for the root,
+    /// else `/a/b`).
+    fn zarr_json_key(path: &str) -> StoreKey {
+        let prefix = path.trim_start_matches('/');
+        let key = if prefix.is_empty() {
+            "zarr.json".to_string()
+        } else {
+            format!("{prefix}/zarr.json")
+        };
+        StoreKey::new(&key).expect("valid key")
     }
 
     /// A group holding every kind of variable the eager predicate
@@ -1372,6 +1410,168 @@ mod tests {
             "compressor": null, "fill_value": 0, "order": "C", "filters": null,
         });
         assert_eq!(signature_of(&v2), None);
+    }
+
+    #[test]
+    fn in_subtree_matches_whole_path_segments() {
+        for (path, root, expected) in [
+            ("/a", "/a", true),
+            ("/a/b", "/a", true),
+            ("/a/b/c", "/a", true),
+            ("/ab", "/a", false),
+            ("/ab/c", "/a", false),
+            ("/", "/a", false),
+            ("/b", "/a", false),
+            ("/a", "/a/b", false),
+            ("/a/bc", "/a/b", false),
+            ("/", "/", true),
+            ("/ab", "/", true),
+        ] {
+            assert_eq!(in_subtree(path, root), expected, "{path} under {root}");
+        }
+    }
+
+    /// Write, through an icechunk store, the `zarr.json` of each group
+    /// (`/` for the root) and of each one-chunk `int32` array of shape `[2]`.
+    async fn put_icechunk_nodes(store: &AsyncIcechunkStore, groups: &[&str], arrays: &[&str]) {
+        let array =
+            serde_json::to_vec(&array_metadata("int32", &[2], &["x"])).expect("array metadata");
+        for (paths, metadata) in [(groups, GROUP_ZARR_JSON.as_bytes()), (arrays, &array[..])] {
+            for path in paths {
+                store
+                    .set(&zarr_json_key(path), metadata.to_vec().into())
+                    .await
+                    .expect("store node");
+            }
+        }
+    }
+
+    /// Each group the icechunk walk of `root` returns, with the names of its
+    /// arrays.
+    async fn walk_session(
+        session: &Arc<RwLock<Session>>,
+        root: &str,
+        recursive: bool,
+    ) -> Vec<(String, Vec<String>)> {
+        let store: AsyncReadableListableStorage =
+            Arc::new(AsyncIcechunkStore::from(session.clone()));
+        let nodes = walk_icechunk_session_snapshot(session, &store, root, recursive, None)
+            .await
+            .expect("walk");
+        nodes
+            .into_iter()
+            .map(|node| {
+                let mut vars: Vec<String> =
+                    node.vars.iter().map(|v| v.name().to_string()).collect();
+                vars.sort_unstable();
+                (node.path, vars)
+            })
+            .collect()
+    }
+
+    fn tree(expected: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+        expected
+            .iter()
+            .map(|(path, vars)| {
+                (
+                    (*path).to_string(),
+                    vars.iter().map(|v| (*v).to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// #178: on a writable session, icechunk's `list_nodes(root)` also
+    /// returns every uncommitted node of the session, wherever it lies. The
+    /// walk keeps only `root` and its descendants: no uncommitted group
+    /// outside it (`/ab` beside `/a`, `/d/e`), and no failure on an
+    /// uncommitted array whose parent group is outside it (`/b/u` under a
+    /// committed group, `/a/v2` and `/r` in the ancestors of `/a/c`), which
+    /// raised "arrays under ... have no parent group". Uncommitted nodes
+    /// inside `root` are kept, and a read-only session walks as before.
+    #[test]
+    fn icechunk_walk_keeps_only_the_subtree_of_a_writable_session() {
+        let dir = unique_temp_dir("walk-uncommitted");
+        crate::runtime::handle().block_on(async {
+            let storage = new_local_filesystem_storage(&dir)
+                .await
+                .expect("create local storage");
+            let repo = Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            let first = AsyncIcechunkStore::new(
+                repo.writable_session("main")
+                    .await
+                    .expect("writable session"),
+            );
+            put_icechunk_nodes(&first, &["/", "/a", "/a/c", "/b"], &["/a/v", "/a/c/cv"]).await;
+            first
+                .session()
+                .write()
+                .await
+                .commit("init")
+                .execute()
+                .await
+                .expect("commit");
+
+            let readonly = Arc::new(RwLock::new(
+                repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string()))
+                    .await
+                    .expect("read-only session"),
+            ));
+            let committed_a = tree(&[("/a", &["v"]), ("/a/c", &["cv"])]);
+            assert_eq!(walk_session(&readonly, "/a", true).await, committed_a);
+            assert_eq!(
+                walk_session(&readonly, "/", true).await,
+                tree(&[("/", &[]), ("/a", &["v"]), ("/a/c", &["cv"]), ("/b", &[]),])
+            );
+
+            let second = AsyncIcechunkStore::new(
+                repo.writable_session("main")
+                    .await
+                    .expect("writable session"),
+            );
+            put_icechunk_nodes(
+                &second,
+                &["/ab", "/d", "/d/e", "/a/n"],
+                &["/ab/w", "/b/u", "/d/e/de", "/a/n/nv", "/a/v2", "/r"],
+            )
+            .await;
+            let writable = second.session();
+            for (root, recursive, expected) in [
+                (
+                    "/a",
+                    true,
+                    tree(&[("/a", &["v", "v2"]), ("/a/c", &["cv"]), ("/a/n", &["nv"])]),
+                ),
+                ("/a", false, tree(&[("/a", &["v", "v2"])])),
+                ("/a/c", true, tree(&[("/a/c", &["cv"])])),
+                ("/a/n", true, tree(&[("/a/n", &["nv"])])),
+                ("/b", true, tree(&[("/b", &["u"])])),
+                ("/d", true, tree(&[("/d", &[]), ("/d/e", &["de"])])),
+                (
+                    "/",
+                    true,
+                    tree(&[
+                        ("/", &["r"]),
+                        ("/a", &["v", "v2"]),
+                        ("/a/c", &["cv"]),
+                        ("/a/n", &["nv"]),
+                        ("/ab", &["w"]),
+                        ("/b", &["u"]),
+                        ("/d", &[]),
+                        ("/d/e", &["de"]),
+                    ]),
+                ),
+            ] {
+                assert_eq!(
+                    walk_session(&writable, root, recursive).await,
+                    expected,
+                    "root={root} recursive={recursive}"
+                );
+            }
+        });
     }
 
     #[test]

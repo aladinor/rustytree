@@ -53,6 +53,28 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   stepped slice and integer, and dask reads, send the same requests as
   before.
 
+### Fixed
+
+- An open of a `group=` on a writable icechunk session with uncommitted
+  changes outside that group ([#NN], #178). icechunk's
+  `Session::list_nodes(group)` returns the committed nodes under the group
+  and every uncommitted node of the session, wherever it lies, and the walk
+  kept them all. An uncommitted array whose parent group lay outside the
+  requested group (a new `/b/u` under a committed `/b`, or a new array in
+  an ancestor of the group, the root included) failed `open_datatree` and
+  `open_groups` with
+  `RuntimeError: icechunk: arrays under /b have no parent group`, where
+  `engine="zarr"` opens the group; an uncommitted group outside it (a
+  sibling `/ab` of `/a`) was walked, its coordinates pre-fetched and, in
+  `open_datatree`, decoded, then dropped. The walk now keeps only the group
+  and its descendants, by whole path segments, so the tree, the groups and
+  the values match `engine="zarr"` on the session's store. Uncommitted
+  nodes inside the group, deleted nodes and nodes moved in or out of it
+  show as before; `open_dataset(group=...)`, `group="/"`, `group_filter`
+  and read-only sessions are unchanged, and an open sends the same
+  requests. `open_groups` no longer filters the walk's groups itself
+  (#172 added that filter for the uncommitted groups).
+
 ## [0.7.0] - 2026-12-19
 
 A minor release. These changes can affect existing code; each is described
@@ -2235,3 +2257,4 @@ below.
 [#175]: https://github.com/aladinor/rustytree/pull/175
 [#184]: https://github.com/aladinor/rustytree/pull/184
 [#185]: https://github.com/aladinor/rustytree/pull/185
+[#NN]: https://github.com/aladinor/rustytree/pull/NN
