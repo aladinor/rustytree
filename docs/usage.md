@@ -1,8 +1,9 @@
 # Usage
 
-`rustytree` registers as a backend for `xr.open_datatree` /
-`xr.open_dataset` via xarray's plugin discovery. After install,
-`engine="rustytree"` is available with no further configuration.
+`rustytree` registers as a backend for `xr.open_datatree`,
+`xr.open_groups` and `xr.open_dataset` via xarray's plugin discovery.
+After install, `engine="rustytree"` is available with no further
+configuration.
 
 ## Install
 
@@ -101,7 +102,7 @@ A literal `group=` is normalised as `engine="zarr"` normalises it
 (zarr-python's `normalize_path`): a backslash is a separator, so
 `group="a\\b"` opens `/a/b`; leading, trailing and repeated slashes are
 dropped; a `.` or `..` segment raises `ValueError`. `xr.open_datatree`
-first joins the group onto `/` as xarray does, which drops a `.`
+and `xr.open_groups` first join the group onto `/` as xarray does, which drops a `.`
 segment, so `open_datatree(group="a/./b")` opens `/a/b` where
 `open_dataset(group="a/./b")` raises, as with `engine="zarr"`. One
 deliberate difference: a group made only of separators other than `""`
@@ -118,6 +119,41 @@ consolidated metadata it is not in the tree, and a full open raises
 the wrong return shape for a multi-match glob. Passing `group_filter=`
 to `open_dataset` raises `NotImplementedError` pointing at
 `open_datatree`.
+
+## `open_groups`
+
+`xr.open_groups` returns a `dict` of one Dataset per group, for stores
+whose groups do not align into a DataTree (`open_datatree` raises
+`ValueError: group '/...' is not aligned with its parents` on those). Each
+group is decoded on its own, as `open_datatree` decodes it, but nothing is
+inherited, aligned or merged: no ancestor coordinates, so
+`include_ancestor_coords` is not accepted. It takes the other keywords of
+`open_datatree`, `lazy_indexes` included. The keys are those of
+`engine="zarr"`: absolute paths (`"/"`, `"/VCP-12"`, ...), or, with a
+`group=` (`"/"` too), paths relative to it, `"."` for the group itself.
+With `group_filter=` the keys are the groups `open_datatree` would keep,
+the matches and their ancestors, by absolute path; no match gives an empty
+`dict`. A missing `group=` raises `KeyError` as for the other entry points
+(`engine="zarr"` raises `GroupNotFoundError`).
+
+```python
+groups = xr.open_groups(session.store, engine="rustytree")
+groups["/VCP-12/sweep_0"]
+sub = xr.open_groups(session.store, engine="rustytree", group="/VCP-12")
+sorted(sub)  # ['.', 'sweep_0', 'sweep_1', ...]
+```
+
+An xarray limitation, with every engine (`engine="zarr"` included):
+`xr.open_groups(chunks=...)` gives same-named variables of different groups
+the same dask name, so computing them together (`dask.compute(a, b)`, or one
+graph holding both) returns the first one's values for both. Open without
+`chunks` and chunk each Dataset afterwards, which names each group's arrays
+apart, or use `xr.open_datatree(chunks=...)`:
+
+```python
+groups = {path: ds.chunk() for path, ds in
+          xr.open_groups(session.store, engine="rustytree").items()}
+```
 
 ## Lazy reads
 

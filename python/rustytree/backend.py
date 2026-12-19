@@ -965,6 +965,134 @@ def _node_to_dataset(
     return ds
 
 
+class _GroupWalk(NamedTuple):
+    """The walk of a tree open (`_walk_groups`)."""
+
+    #: What the Rust walk was given (`_to_rust_source`): `bytes` for an
+    #: icechunk Session or Store, `str` otherwise.
+    source: Any
+    #: The ``group`` keyword in canonical form (`_normalize_literal_group`).
+    group: str | None
+    #: ``{absolute group path: NodeData}``, filtered by ``group_filter``.
+    tree: dict[str, Any]
+    #: The ``drop_variables`` keyword as a list (`_drop_variables_list`).
+    drop_variables: list[Any] | None
+
+
+def _walk_groups(
+    opener: str,
+    filename_or_obj: Any,
+    *,
+    drop_variables: str | Iterable[str] | None,
+    group: str | None,
+    group_filter: str | None,
+    branch: str | None,
+    storage_options: dict[str, Any] | None,
+    max_concurrency: int | None,
+    decode_times: _DecodeTimes,
+    use_cftime: _UseCftime,
+    zarr_format: int | None,
+    consolidated: bool | None,
+    lazy_indexes: bool,
+) -> _GroupWalk:
+    """The part of a tree open (``open_datatree``, ``open_groups_as_dict``)
+    before any group is decoded: the keyword checks, the Rust walk of
+    ``group``'s subtree, the ``group_filter`` glob, and the ``KeyError`` of a
+    missing ``group``, which names ``opener``."""
+    _check_zarr_v3_only(zarr_format, consolidated)
+    _validate_group_filter(group, group_filter)
+    _warn_use_cftime_keyword(decode_times, use_cftime)
+    drop_variables = _drop_variables_list(drop_variables)
+    # Lazy-imported so plugin discovery (which only needs the entrypoint
+    # class object) doesn't pay the cdylib load cost.
+    from rustytree._rustytree import open_datatree as _rust_open
+
+    # `_to_rust_source` returns `bytes` for icechunk Session/Store
+    # inputs (cross-extension serialise round-trip) and `str` for
+    # path/URL inputs. The Rust side dispatches on type.
+    source = _to_rust_source(filename_or_obj)
+    # `storage_options` is meaningful only for vanilla S3 URLs; for
+    # icechunk-via-bytes the user already encoded credentials into
+    # the session before serialising. Drop it on the bytes path so
+    # we don't pretend to honour something we can't.
+    if isinstance(source, bytes):
+        storage_options_arg = None
+    else:
+        storage_options_arg = storage_options
+
+    # `group_filter` (xarray PR #11302 semantics): a glob pattern
+    # matched against every group path, distinct from `group`'s
+    # exact-path re-rooting. The Rust walk accepts the pattern as a
+    # conservative prefix predicate to prune subtrees that can't match.
+    # Python's `_filter_by_glob` is the source of truth — it runs after
+    # the walk and drops any over-walked nodes the Rust prune was
+    # conservative about. `group` and `group_filter` are mutually
+    # exclusive (see `_validate_group_filter`).
+    group = _normalize_literal_group(group, datatree=True)
+
+    tree = _rust_open_or_explain(
+        _rust_open,
+        source,
+        **_build_rust_kwargs(
+            group=group,
+            branch=branch,
+            storage_options=storage_options_arg,
+            max_concurrency=max_concurrency,
+            glob=group_filter,
+            eager_coords=False if lazy_indexes else None,
+            drop_variables=drop_variables,
+        ),
+    )
+
+    if group_filter is not None:
+        tree = _filter_by_glob(tree, group_filter)
+    elif group and group != ROOT and group not in tree:
+        # Missing-literal-path: silent-empty is misleading (matches
+        # the user-visible behaviour of `open_dataset`, which already
+        # raises). `group_filter` is exempt — an empty match is valid
+        # for it per xarray PR #11302's semantics.
+        raise KeyError(f"rustytree.{opener}: group {group!r} not found in store")
+    return _GroupWalk(source, group, tree, drop_variables)
+
+
+def _group_datasets(
+    tree: dict[str, Any],
+    *,
+    mask_and_scale: bool,
+    decode_times: _DecodeTimes,
+    concat_characters: bool,
+    decode_coords: bool | str,
+    drop_variables: list[Any] | None,
+    use_cftime: _UseCftime,
+    decode_timedelta: _DecodeTimedelta,
+    lazy_indexes: bool,
+    unindexed: str | None = None,
+) -> dict[str, Dataset]:
+    """One Dataset per group of ``tree``, by absolute path, each decoded on
+    its own (no inheritance, no alignment). With ``lazy_indexes``, every
+    group but ``unindexed`` gets its `LazyIndex` objects."""
+    # One set of caches for the whole open: each variable setup is made
+    # once per signature and each group layout decoded once by xarray
+    # (`_decode_plan`). Dropped with the open, so nothing is shared
+    # between opens or threads. A one-group open has nothing to share.
+    plans = OpenPlans() if len(tree) > 1 else None
+    return {
+        path: _node_to_dataset(
+            node,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+            lazy_indexes=lazy_indexes and path != unindexed,
+            plans=plans,
+        )
+        for path, node in tree.items()
+    }
+
+
 class RustytreeBackendEntrypoint(BackendEntrypoint):
     """xarray backend that opens Zarr DataTrees via the rustytree Rust core."""
 
@@ -1020,59 +1148,21 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         include_ancestor_coords: bool = True,
         lazy_indexes: bool = False,
     ) -> DataTree:
-        _check_zarr_v3_only(zarr_format, consolidated)
-        _validate_group_filter(group, group_filter)
-        _warn_use_cftime_keyword(decode_times, use_cftime)
-        drop_variables = _drop_variables_list(drop_variables)
-        # Lazy-imported so plugin discovery (which only needs the entrypoint
-        # class object) doesn't pay the cdylib load cost.
-        from rustytree._rustytree import open_datatree as _rust_open
-
-        # `_to_rust_source` returns `bytes` for icechunk Session/Store
-        # inputs (cross-extension serialise round-trip) and `str` for
-        # path/URL inputs. The Rust side dispatches on type.
-        source = _to_rust_source(filename_or_obj)
-        # `storage_options` is meaningful only for vanilla S3 URLs; for
-        # icechunk-via-bytes the user already encoded credentials into
-        # the session before serialising. Drop it on the bytes path so
-        # we don't pretend to honour something we can't.
-        if isinstance(source, bytes):
-            storage_options_arg = None
-        else:
-            storage_options_arg = storage_options
-
-        # `group_filter` (xarray PR #11302 semantics): a glob pattern
-        # matched against every group path, distinct from `group`'s
-        # exact-path re-rooting. The Rust walk accepts the pattern as a
-        # conservative prefix predicate to prune subtrees that can't match.
-        # Python's `_filter_by_glob` is the source of truth — it runs after
-        # the walk and drops any over-walked nodes the Rust prune was
-        # conservative about. `group` and `group_filter` are mutually
-        # exclusive (see `_validate_group_filter`).
-        group = _normalize_literal_group(group, datatree=True)
-
-        tree = _rust_open_or_explain(
-            _rust_open,
-            source,
-            **_build_rust_kwargs(
-                group=group,
-                branch=branch,
-                storage_options=storage_options_arg,
-                max_concurrency=max_concurrency,
-                glob=group_filter,
-                eager_coords=False if lazy_indexes else None,
-                drop_variables=drop_variables,
-            ),
+        source, group, tree, drop_variables = _walk_groups(
+            "open_datatree",
+            filename_or_obj,
+            drop_variables=drop_variables,
+            group=group,
+            group_filter=group_filter,
+            branch=branch,
+            storage_options=storage_options,
+            max_concurrency=max_concurrency,
+            decode_times=decode_times,
+            use_cftime=use_cftime,
+            zarr_format=zarr_format,
+            consolidated=consolidated,
+            lazy_indexes=lazy_indexes,
         )
-
-        if group_filter is not None:
-            tree = _filter_by_glob(tree, group_filter)
-        elif group and group != ROOT and group not in tree:
-            # Missing-literal-path: silent-empty is misleading (matches
-            # the user-visible behaviour of `open_dataset`, which already
-            # raises). `group_filter` is exempt — an empty match is valid
-            # for it per xarray PR #11302's semantics.
-            raise KeyError(f"rustytree.open_datatree: group {group!r} not found in store")
 
         # `group_filter` results stay rooted at "/" — matched paths may
         # span ancestors with no common non-root prefix; only a literal
@@ -1081,28 +1171,20 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # already implies no filter — no need to re-test it here.)
         is_literal_subtree = bool(group) and group != ROOT
         merge_ancestors = include_ancestor_coords and is_literal_subtree
-        # One set of caches for the whole open: each variable setup is made
-        # once per signature and each group layout decoded once by xarray
-        # (`_decode_plan`). Dropped with the open, so nothing is shared
-        # between opens or threads. A one-group open has nothing to share.
-        plans = OpenPlans() if len(tree) > 1 else None
-        groups: dict[str, Dataset] = {
-            path: _node_to_dataset(
-                node,
-                mask_and_scale=mask_and_scale,
-                decode_times=decode_times,
-                concat_characters=concat_characters,
-                decode_coords=decode_coords,
-                drop_variables=drop_variables,
-                use_cftime=use_cftime,
-                decode_timedelta=decode_timedelta,
-                # The subtree root that takes the ancestor merge gets its
-                # lazy indexes after the merge (below).
-                lazy_indexes=lazy_indexes and not (merge_ancestors and path == group),
-                plans=plans,
-            )
-            for path, node in tree.items()
-        }
+        groups = _group_datasets(
+            tree,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+            lazy_indexes=lazy_indexes,
+            # The subtree root that takes the ancestor merge gets its lazy
+            # indexes after the merge (below).
+            unindexed=group if merge_ancestors else None,
+        )
         if is_literal_subtree:
             groups = _reroot(groups, group)
         # Promote ancestor groups onto the new root so a literal subtree
@@ -1145,6 +1227,71 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             if lazy_indexes:
                 groups[ROOT] = attach_lazy_indexes(groups[ROOT])
         return _datatree_from_groups(groups)
+
+    def open_groups_as_dict(
+        self,
+        filename_or_obj: Any,
+        *,
+        drop_variables: str | Iterable[str] | None = None,
+        group: str | None = None,
+        group_filter: str | None = None,
+        branch: str | None = None,
+        storage_options: dict[str, Any] | None = None,
+        max_concurrency: int | None = None,
+        mask_and_scale: bool = True,
+        decode_times: _DecodeTimes = True,
+        concat_characters: bool = True,
+        decode_coords: bool | str = True,
+        use_cftime: _UseCftime = None,
+        decode_timedelta: _DecodeTimedelta = None,
+        zarr_format: int | None = None,
+        consolidated: bool | None = None,
+        lazy_indexes: bool = False,
+    ) -> dict[str, Dataset]:
+        """One Dataset per group, as ``xr.open_groups`` asks of a backend.
+
+        The groups `open_datatree` builds its tree from, before any tree
+        step: no group inherits from or is aligned with another, and no
+        ancestor is merged in (``engine="zarr"`` merges none either), so
+        groups that cannot form a DataTree still open. Keys mirror
+        ``engine="zarr"``: absolute paths, or, with a ``group`` (``"/"``
+        included), paths relative to it, ``"."`` for the group itself.
+        ``group_filter`` keeps the groups ``open_datatree`` would: the
+        matches and their ancestors, by absolute path.
+        """
+        walk = _walk_groups(
+            "open_groups",
+            filename_or_obj,
+            drop_variables=drop_variables,
+            group=group,
+            group_filter=group_filter,
+            branch=branch,
+            storage_options=storage_options,
+            max_concurrency=max_concurrency,
+            decode_times=decode_times,
+            use_cftime=use_cftime,
+            zarr_format=zarr_format,
+            consolidated=consolidated,
+            lazy_indexes=lazy_indexes,
+        )
+        groups = _group_datasets(
+            walk.tree,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=walk.drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+            lazy_indexes=lazy_indexes,
+        )
+        # `group` as passed, as in xarray's zarr backend: `""` gives absolute
+        # keys, `"/"` relative ones. `walk.group` is never None here. The
+        # keys are xarray's `"."` and `"b"`, not `_reroot`'s `"/"` and `"/b"`.
+        if not group:
+            return groups
+        parent = PurePosixPath(walk.group)
+        return {str(PurePosixPath(path).relative_to(parent)): ds for path, ds in groups.items()}
 
     def open_dataset(
         self,
