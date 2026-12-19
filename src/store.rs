@@ -1148,7 +1148,7 @@ mod tests {
         use icechunk::format::manifest::ChunkRef;
         use zarrs_storage::AsyncWritableStorageTraits;
 
-        let tmp = crate::icechunk_store::unique_temp_dir("rooted-snapshot");
+        let tmp = crate::test_support::unique_temp_dir("rooted-snapshot");
         crate::runtime::handle().block_on(async {
             let storage = icechunk::new_local_filesystem_storage(&tmp)
                 .await
@@ -1217,7 +1217,6 @@ mod tests {
                 StoreContents::Mutable
             ));
         });
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// A last-modified pin of second `T` is fixed for an index read started

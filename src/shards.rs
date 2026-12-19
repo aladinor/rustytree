@@ -1962,7 +1962,7 @@ mod reads {
     /// would not be found, and the index read again on every read.
     #[test]
     fn a_reserved_name_handle_keeps_its_indexes() {
-        let tmp = temp_dir("reserved");
+        let tmp = unique_temp_dir("partial-shards-reserved");
         let runtime = crate::runtime::handle();
         let repo = runtime.block_on(async {
             let storage = new_local_filesystem_storage(&tmp)
@@ -1998,7 +1998,6 @@ mod reads {
         assert_eq!(values, expected(&rows, &[1, 1]));
         assert_eq!(requests.len(), 1, "the index is kept: {requests:?}");
         assert!(!is_index(&requests[0]), "{requests:?}");
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// On icechunk, a ranged read of an unwritten shard or inner chunk reads
@@ -2383,7 +2382,7 @@ mod reads {
     /// and its index read on every read.
     #[test]
     fn a_reserved_name_virtual_shard_that_can_change_reads_its_index_on_every_read() {
-        let tmp = temp_dir("virtual-reserved");
+        let tmp = unique_temp_dir("partial-shards-virtual-reserved");
         let runtime = crate::runtime::handle();
         let (repo, file) = runtime.block_on(virtual_repo_at(&tmp, Pin::Nothing, "/c/__v"));
         let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/c/__v"));
@@ -2409,7 +2408,6 @@ mod reads {
             assert_eq!(values.expect("read"), now[start..start + 4], "row {row}");
             assert!(requests.contains(&index), "row {row}: {requests:?}");
         }
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// A virtual shard pinned by `ETag`, or by a modification time past the
