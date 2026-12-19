@@ -587,7 +587,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   metadata it is not in the tree, and a full open raises `KeyError` when a
   nested `a/b` also exists, as before). `group_filter=` is unchanged.
 - Two `cargo test` runs at the same time on one machine (two worktrees, CI
-  retries) no longer fail at random ([#PR], issue #167). Eight Rust unit
+  retries) no longer fail at random ([#173], issue #167). Eight Rust unit
   tests created their store under a fixed path in the system temp dir
   (`std::env::temp_dir()`), so one run deleted or recreated the other's
   directory mid-test. Every test now gets its directory from
@@ -2001,4 +2001,4 @@ below.
 [#168]: https://github.com/aladinor/rustytree/pull/168
 [#169]: https://github.com/aladinor/rustytree/pull/169
 [#170]: https://github.com/aladinor/rustytree/pull/170
-[#PR]: https://github.com/aladinor/rustytree/pull/PR
+[#173]: https://github.com/aladinor/rustytree/pull/173
