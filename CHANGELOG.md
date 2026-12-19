@@ -552,6 +552,25 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   an environment without `MALLOC_*`, `GLIBC_TUNABLES` and those thread counts,
   and an autouse fixture puts `os.environ` back after every test. Test-only;
   no memory limit changed.
+- A literal `group=` is now normalised as `engine="zarr"` normalises it
+  (zarr-python's `normalize_path`) ([#170], issue #138). A backslash is a
+  separator: `group="a\\b"` opens `/a/b`, where it raised `KeyError`; a
+  leading `//` (`group="//a/b"`) opens `/a/b`, where it raised
+  `RuntimeError`; a `..` segment raises `ValueError`, where it raised
+  `RuntimeError`. Behaviour change: `open_dataset(group=...)` with a `.`
+  segment (`"a/./b"`, `"./a"`, `"."`) now raises `ValueError`, as with
+  `engine="zarr"`; it opened the group without the `.` before.
+  `open_datatree(group="a/./b")` still opens `/a/b`, as xarray's
+  `open_datatree` drops the `.` before zarr sees the path. A group made only
+  of separators (`"\\"`, `"/\\"`, `"\\\\"`) now opens the root, where it
+  raised `KeyError`; on a store with consolidated metadata `engine="zarr"`
+  raises `KeyError` for these (and for `"//"` in `open_dataset`) through a
+  zarr-python lookup quirk, and rustytree opens the root on purpose. A node
+  whose name holds a backslash can no longer be selected with `group=`, as
+  with `engine="zarr"`; on a store without consolidated metadata it is still
+  in the tree and `group_filter=` still matches it (with consolidated
+  metadata it is not in the tree, and a full open raises `KeyError` when a
+  nested `a/b` also exists, as before). `group_filter=` is unchanged.
 
 ## [0.6.0] - 2026-12-02
 
@@ -1955,4 +1974,6 @@ below.
 [#158]: https://github.com/aladinor/rustytree/pull/158
 [#161]: https://github.com/aladinor/rustytree/pull/161
 [#165]: https://github.com/aladinor/rustytree/pull/165
+[#170]: https://github.com/aladinor/rustytree/pull/170
 [#168]: https://github.com/aladinor/rustytree/pull/168
+

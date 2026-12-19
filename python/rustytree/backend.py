@@ -471,29 +471,28 @@ def _check_zarr_v3_only(zarr_format: int | None, consolidated: bool | None) -> N
         )
 
 
-def _normalize_literal_group(group: str | None) -> str | None:
-    """Normalise a literal group path to absolute, canonical form.
+def _normalize_literal_group(group: str | None, *, datatree: bool) -> str | None:
+    """Normalise a literal ``group=`` to the absolute path ``engine="zarr"``
+    opens, or raise ``ValueError`` where it raises.
 
-    ``group`` is always an exact path (globs travel through
-    ``group_filter``), so there is no pattern to preserve here.
-
-    Rules:
-      - ``None`` → ``None`` (no group selection).
-      - Empty string → ``"/"`` (treat as root, matching xarray's
-        ``open_*`` convention).
-      - Otherwise: prepend ``/`` if absent, then canonicalise via
-        ``PurePosixPath`` to collapse ``//`` runs and strip trailing
-        slashes. icechunk's path validator and our Rust walk both
-        emit canonical paths; without normalisation, a user-supplied
-        ``/foo//bar`` or ``/foo/`` would miss the lookup.
+    The rule is zarr-python's ``normalize_path`` (``zarr/storage/_utils.py``):
+    a backslash is a separator, empty segments are dropped, and a ``.`` or
+    ``..`` segment is an error. ``datatree=True`` first joins the group onto
+    ``/`` as xarray's ``open_datatree`` does, which drops a ``.`` segment
+    written with slashes. ``None`` (no group selection) stays ``None``.
     """
     if group is None:
-        return group
-    if group == "":
-        return ROOT
-    if not group.startswith("/"):
-        group = "/" + group
-    return str(PurePosixPath(group))
+        return None
+    # `PurePosixPath` stands in for xarray's `NodePath`, its subclass: they
+    # differ only on a leading `//`, an empty segment dropped below anyway.
+    path = str(PurePosixPath(ROOT) / group) if datatree else group
+    segments = [segment for segment in path.replace("\\", "/").split("/") if segment]
+    if {".", ".."} & set(segments):
+        raise ValueError(
+            f"group {group!r} is invalid because it contains '.' or '..' "
+            "segments (as with engine='zarr')"
+        )
+    return ROOT + "/".join(segments)
 
 
 def _to_rust_source(filename_or_obj: Any) -> Any:
@@ -1050,7 +1049,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # the walk and drops any over-walked nodes the Rust prune was
         # conservative about. `group` and `group_filter` are mutually
         # exclusive (see `_validate_group_filter`).
-        group = _normalize_literal_group(group)
+        group = _normalize_literal_group(group, datatree=True)
 
         tree = _rust_open_or_explain(
             _rust_open,
@@ -1238,7 +1237,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 "Dataset, so a multi-match glob has no defined target. Use "
                 "`xr.open_datatree(group_filter=...)` instead."
             )
-        group = _normalize_literal_group(group)
+        group = _normalize_literal_group(group, datatree=False)
 
         source = _to_rust_source(filename_or_obj)
         storage_options_arg = None if isinstance(source, bytes) else storage_options
