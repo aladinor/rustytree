@@ -19,9 +19,10 @@ open pre-fetches self-named coordinates, and on local disk every file read
 runs on tokio's blocking pool (``object_store``'s ``LocalFileSystem``), which
 starts more threads when its threads are busy: with two such coordinates per
 group, the open of 150 groups added up to 99 blocking threads on one or two
-CPUs or on busy CPUs, with this fix in place. Without them, the per-group
-array build is the only per-group work of the open, which is what is
-measured.
+CPUs or on busy CPUs, measured with the fix for #137 in place and before #146
+capped the pool at 64 threads. Under the cap that can still be far more than
+``MAX_ADDED_THREADS``. Without them, the per-group array build is the only
+per-group work of the open, which is what is measured.
 
 The child's environment is ``measurement_env()`` (no allocator settings,
 none of the thread counts ``dask.distributed`` leaves behind) without any
@@ -57,6 +58,8 @@ import icechunk
 import pytest
 import zarr
 from conftest import measurement_env
+
+pytestmark = pytest.mark.skipif(not Path("/proc/self/task").exists(), reason="needs Linux /proc")
 
 #: Groups holding arrays in the large repository. Each is one job of the
 #: walk; before #137 each started a blocking thread.
@@ -118,30 +121,11 @@ print(peak - before - 1)
 """
 
 
-def _repo(path: Path, groups: int) -> Path:
-    """An icechunk repository with ``groups`` groups under the root, each
-    holding two data variables over dimensions ``y`` and ``x``, which have no
-    coordinate arrays (so a default open pre-fetches nothing)."""
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
-    root = zarr.create_group(store=session.store, zarr_format=3)
-    for i in range(groups):
-        group = root.create_group(f"g{i}")
-        for name in ("v", "w"):
-            data = group.create_array(
-                name, shape=(4, 3), chunks=(4, 3), dtype="float32", dimension_names=("y", "x")
-            )
-            data[:] = i
-    session.commit("groups")
-    return path
-
-
-def _plain_store(path: Path, groups: int, coords: bool) -> Path:
-    """A plain Zarr v3 store on local disk with ``groups`` groups under the
-    root, each holding three data variables over ``y`` and ``x`` and, with
+def _fill(root: zarr.Group, groups: int, names: tuple[str, ...], coords: bool) -> None:
+    """Add ``groups`` groups ``g0``, ``g1``, ... under ``root``, each holding
+    the data variables ``names`` over dimensions ``y`` and ``x`` and, with
     ``coords``, the coordinates ``y`` and ``x`` (which a default open
-    pre-fetches)."""
-    root = zarr.open_group(str(path), mode="w", zarr_format=3)
+    pre-fetches; without them it pre-fetches nothing)."""
     for i in range(groups):
         group = root.create_group(f"g{i}")
         if coords:
@@ -150,11 +134,28 @@ def _plain_store(path: Path, groups: int, coords: bool) -> Path:
                     name, shape=(size,), chunks=(size,), dtype="float64", dimension_names=(name,)
                 )
                 coord[:] = range(size)
-        for name in ("a", "b", "c"):
+        for name in names:
             data = group.create_array(
                 name, shape=(4, 3), chunks=(4, 3), dtype="float32", dimension_names=("y", "x")
             )
             data[:] = i
+
+
+def _repo(path: Path, groups: int) -> Path:
+    """An icechunk repository with ``groups`` groups under the root, each
+    holding two data variables and no coordinate arrays."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    _fill(zarr.create_group(store=session.store, zarr_format=3), groups, ("v", "w"), coords=False)
+    session.commit("groups")
+    return path
+
+
+def _plain_store(path: Path, groups: int, coords: bool) -> Path:
+    """A plain Zarr v3 store on local disk with ``groups`` groups under the
+    root, each holding three data variables and, with ``coords``, the
+    coordinates ``y`` and ``x``."""
+    _fill(zarr.open_group(str(path), mode="w", zarr_format=3), groups, ("a", "b", "c"), coords)
     return path
 
 
@@ -177,7 +178,6 @@ def _child_env() -> dict[str, str]:
     return {key: value for key, value in measurement_env().items() if "THREADS" not in key}
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").exists(), reason="needs Linux /proc")
 def test_open_threads_do_not_grow_with_groups(tmp_path: Path) -> None:
     small = _repo(tmp_path / "small", 1)
     large = _repo(tmp_path / "large", GROUPS)
@@ -187,7 +187,6 @@ def test_open_threads_do_not_grow_with_groups(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").exists(), reason="needs Linux /proc")
 @pytest.mark.parametrize("coords", [False, True], ids=["data-only", "with-coords"])
 def test_plain_store_open_threads_stay_under_the_blocking_cap(tmp_path: Path, coords: bool) -> None:
     small = _plain_store(tmp_path / "small.zarr", 1, coords)

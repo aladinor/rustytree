@@ -205,7 +205,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   (`zarr.core.sync`, `threading.max_workers`). The cap is at least
   `READ_CONCURRENCY` (a compile-time assertion), so the up to 32 chunk
   fetches of one read of an unsharded array never wait for a thread when
-  nothing else runs.
+  nothing else runs. A read of a sharded array by inner chunk keeps at
+  most 40 ranged requests in flight (4 shards of `RANGE_CONCURRENCY` = 10,
+  from zarrs's split of the 32 between shards and inner chunks, checked by
+  a test in `runtime.rs`), also under the cap.
   Measured on a 12-CPU laptop (release builds, medians of 8 fresh
   processes, main and the cap alternated): the first open of a local
   200-group plain store (`benchmarks/synthetic_tree.py`) peaked at 112
@@ -214,8 +217,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   beyond run-to-run noise (0.84 to 0.87 s and about 0.2 s of walk at 200
   groups), nor did caps of 32 or 128. A 64-chunk read of 84 MB from a local
   Zarr v3, sharded or Icechunk array read at the same speed (3.9 to 4.6
-  GB/s, one thread or eight at once); with eight at once the process
-  peaked at 132 threads instead of 300.
+  GB/s, one thread or eight at once). Peak threads with eight reads at
+  once: Zarr v3 132 instead of 300, Icechunk 132 instead of 249, sharded
+  114.5 instead of 107; with one read, Icechunk 124 instead of 237, Zarr v3
+  106.5 against 104 and sharded 67 on both.
 - A `tokio::sync::Semaphore` (`max_concurrency=` kwarg of
   `xr.open_datatree`, default permits = **32**) caps the vanilla walk's
   group discovery (in-flight `Group::async_open` and child listings) and

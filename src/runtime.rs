@@ -41,18 +41,30 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 /// `object_store`'s `LocalFileSystem` runs every file operation of a local
 /// store as a `spawn_blocking` job on this runtime (a `get` is two: open,
 /// then read), and the walk of a plain Zarr store reads the `zarr.json` of
-/// every group and array at once, so without a cap an open of a 200-group
-/// local store started about 500 threads (#146). Jobs beyond the cap wait in
+/// every group and array at once, so without a cap an open of a large local
+/// store started hundreds of threads (#146; measured in
+/// `docs/architecture.md`, *Concurrency model*). Jobs beyond the cap wait in
 /// tokio's queue for a free thread. The queue is shared with every other
 /// `spawn_blocking` job on this runtime: icechunk's own (asset decodes) and
 /// hyper's DNS lookups.
 ///
 /// A fixed constant, like zarr-python's single executor for local file I/O.
-/// It is at least [`READ_CONCURRENCY`], so the chunk fetches of one
-/// multi-chunk read of a local store (at most that many in flight, each one
-/// blocking job at a time) never wait for a thread when nothing else runs.
+/// A single read of a local store never needs more threads than this, so
+/// with nothing else running its requests never wait for one (each request
+/// is one blocking job at a time):
+/// - a multi-chunk read of an unsharded array keeps at most
+///   [`READ_CONCURRENCY`] chunk fetches in flight (asserted below);
+/// - a read of a sharded array by inner chunk keeps up to
+///   [`RANGE_CONCURRENCY`] ranged requests per shard in flight, and zarrs's
+///   split of [`READ_CONCURRENCY`] between shards and inner chunks
+///   (`concurrency_chunks_and_codec`) puts at most 4 shards in flight when
+///   a shard has 8 or more inner chunks, and more shards only when each has
+///   fewer inner chunks (so fewer requests): at most 40 requests in all.
+///   That bound rests on zarrs's split, not on a constant of ours; the test
+///   `partial_shard_reads_stay_under_the_cap` checks it.
 ///
 /// [`READ_CONCURRENCY`]: crate::chunk_tasks::READ_CONCURRENCY
+/// [`RANGE_CONCURRENCY`]: crate::shards::RANGE_CONCURRENCY
 pub(crate) const BLOCKING_THREADS: usize = 64;
 
 const _: () = assert!(BLOCKING_THREADS >= crate::chunk_tasks::READ_CONCURRENCY);
@@ -157,5 +169,37 @@ mod tests {
             most <= BLOCKING_THREADS,
             "{most} blocking jobs ran at once, cap {BLOCKING_THREADS}"
         );
+    }
+
+    /// The most ranged requests one read of a sharded array by inner chunk
+    /// keeps in flight fits under [`BLOCKING_THREADS`]: shards in flight
+    /// (zarrs's split of [`READ_CONCURRENCY`], as `array::split_concurrency`
+    /// computes it, with the sharding codec's recommended concurrency of up
+    /// to one per inner chunk) times the requests per shard (at most
+    /// [`RANGE_CONCURRENCY`], and never more than the inner chunks).
+    ///
+    /// [`READ_CONCURRENCY`]: crate::chunk_tasks::READ_CONCURRENCY
+    /// [`RANGE_CONCURRENCY`]: crate::shards::RANGE_CONCURRENCY
+    #[test]
+    fn partial_shard_reads_stay_under_the_cap() {
+        use crate::chunk_tasks::READ_CONCURRENCY;
+        use crate::shards::RANGE_CONCURRENCY;
+        use zarrs::array::CodecOptions;
+        use zarrs::array::concurrency::{RecommendedConcurrency, concurrency_chunks_and_codec};
+
+        let mut most = 0;
+        for inner_chunks in 1..=256 {
+            for shards in 2..=256 {
+                let (in_flight, _) = concurrency_chunks_and_codec(
+                    READ_CONCURRENCY,
+                    shards,
+                    &CodecOptions::default(),
+                    &RecommendedConcurrency::new_maximum(inner_chunks),
+                );
+                most = most.max(in_flight * RANGE_CONCURRENCY.min(inner_chunks));
+            }
+        }
+        assert_eq!(most, 4 * RANGE_CONCURRENCY, "the bound the docs state");
+        assert!(most <= BLOCKING_THREADS);
     }
 }

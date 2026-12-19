@@ -196,8 +196,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   and array at once: the first open of a local 200-group plain store peaked
   at 253 threads in the process (226 to 360 over 16 runs), and 150 groups
   added 130 to 499 threads, also on one CPU. It now peaks at 112, whatever
-  the number of groups. The cap is a fixed constant, at least the 32 chunks
-  one read keeps in flight (checked at compile time), with no setting.
+  the number of groups. The cap is a fixed constant with no setting, above
+  what one read keeps in flight: 32 chunk fetches of an unsharded array
+  (checked at compile time), and at most 40 ranged requests of a read of a
+  sharded array by inner chunk (4 shards of 10, from zarrs's split of the
+  32 between shards and inner chunks; checked by a unit test).
   Behaviour change: local file operations beyond the cap wait in tokio's
   queue for a free thread, a queue they share with icechunk's own blocking
   jobs and hyper's DNS lookups; this holds for every open and read of the
@@ -207,8 +210,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   run-to-run noise (200-group plain store: first open 0.84 to 0.87 s on
   both), as are caps of 32 and 128; a 64-chunk, 84 MB read of a local Zarr
   v3, sharded or Icechunk array reads at the same 3.9 to 4.6 GB/s from one
-  thread or eight at once (eight at once peaked at 132 threads instead of
-  300). `max_concurrency`, its default of 32 and what it bounds are
+  thread or eight at once. Peak threads with eight reads at once: Zarr v3
+  132 instead of 300, Icechunk 132 instead of 249, sharded 114.5 instead of
+  107 (one read: Icechunk 124 instead of 237, the others about the same).
+  `max_concurrency`, its default of 32 and what it bounds are
   unchanged: its docs (`docs/architecture.md`, `docs/usage.md`, comments in
   `src/walk.rs`) now say it gates group discovery and the eager pre-fetches,
   not the per-group metadata phase, lazy reads or the chunks of a read.
