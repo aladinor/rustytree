@@ -14,12 +14,10 @@ import pickle
 from pathlib import Path
 
 import icechunk
-import msgpack
 import numpy as np
 import pytest
 import xarray as xr
-
-from rustytree._array import RustyBackendArray
+from conftest import handle_of
 
 # These tests open with `chunks={}`, which routes through xarray's dask chunk
 # manager — so they need dask. dask is optional for rustytree (a runtime dep of
@@ -57,10 +55,11 @@ def test_datatree_variable_pickles(tiny_icechunk_repo: Path) -> None:
 def test_nested_group_arrays_pickle_and_read_identically(
     multilevel_icechunk_repo: Path,
 ) -> None:
-    """Reopen uses the array's *absolute* store path (``array.path()``). Exercise
-    nested groups — a bug that stored a group-relative name or mangled the
-    leading slash would make ``Array::async_open`` fail on the worker for these
-    but pass for root-level arrays."""
+    """Reopen uses the array's *absolute* store path: the node path the
+    handle stores (not ``array.path()``, which is ``/`` for an array opened
+    at its own root, #153). Exercise nested groups — a bug that stored a
+    group-relative name or mangled the leading slash would make the reopen
+    fail on the worker for these but pass for root-level arrays."""
     tree = xr.open_datatree(
         _readonly_store(multilevel_icechunk_repo), engine="rustytree", chunks={}
     )
@@ -108,14 +107,6 @@ def reserved_icechunk_repo(tmp_path: Path) -> Path:
     return path
 
 
-def _handle(da: xr.DataArray):
-    """The `ZarrsArrayHandle` under a lazily read variable."""
-    data = da.variable._data
-    while not isinstance(data, RustyBackendArray):
-        data = data.array
-    return data._handle
-
-
 #: Each `None` variable of `reserved_icechunk_repo`: its group, its array's
 #: path and its values.
 RESERVED = [("/", "/__values__", [1.0, 2.0, 3.0]), ("c", "/c/__values__", [10.0, 20.0, 30.0])]
@@ -138,9 +129,11 @@ def test_reserved_name_handle_pickles_to_its_own_node(
     assert hop2.values.tolist() == values
 
     # The state keeps its shape, `(reopen spec, array path)`, so a pickle of
-    # the previous version (the same pair) still loads.
+    # the previous version (the same pair) still loads. msgpack comes with
+    # `distributed`, which rustytree does not require.
+    msgpack = pytest.importorskip("msgpack")
     lazy = xr.open_datatree(_readonly_store(reserved_icechunk_repo), engine="rustytree")
-    reconstructor, (state,) = _handle(lazy[group].dataset[None]).__reduce__()
+    reconstructor, (state,) = handle_of(lazy[group].dataset[None]).__reduce__()
     spec, pickled_path = msgpack.unpackb(state)
     assert pickled_path == path
     again = reconstructor(msgpack.packb([spec, path]))
@@ -148,8 +141,9 @@ def test_reserved_name_handle_pickles_to_its_own_node(
 
 
 def test_reopen_error_names_the_reserved_path(reserved_icechunk_repo: Path) -> None:
+    msgpack = pytest.importorskip("msgpack")
     tree = xr.open_datatree(_readonly_store(reserved_icechunk_repo), engine="rustytree")
-    reconstructor, (state,) = _handle(tree["c"].dataset[None]).__reduce__()
+    reconstructor, (state,) = handle_of(tree["c"].dataset[None]).__reduce__()
     spec, _ = msgpack.unpackb(state)
     with pytest.raises(RuntimeError, match='reopen array "/c/__gone" on worker'):
         reconstructor(msgpack.packb([spec, "/c/__gone"]))

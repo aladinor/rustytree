@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import KTWX_PATH, KTWX_SKIP_REASON, ktwx_repo_available
+from conftest import KTWX_PATH, KTWX_SKIP_REASON, handle_of, ktwx_repo_available
 
 
 class _Float32Handle:
@@ -113,24 +113,14 @@ def test_open_does_not_fetch_chunks(tiny_zarr_store: Path) -> None:
     wrapper, so this test verifies the indirect signal: each var's
     underlying data chain ends in a `RustyBackendArray`. xarray nests
     `LazilyIndexedArray` inside `MemoryCachedArray` and
-    `CopyOnWriteArray`, so we walk the `.array` chain to find the
-    `RustyBackendArray` at the bottom — its presence proves the lazy
+    `CopyOnWriteArray`, so `handle_of` walks the `.array` chain to find
+    the `RustyBackendArray` at the bottom — its presence proves the lazy
     adapter is wired and chunks haven't been materialised.
     """
-    from rustytree._array import RustyBackendArray
-
     dt = xr.open_datatree(str(tiny_zarr_store), engine="rustytree")
     for var in dt.dataset.data_vars.values():
-        node = var.variable._data
-        # Walk the `.array` chain (each lazy wrapper holds the next
-        # layer in `.array`) until we find the backend array.
-        while not isinstance(node, RustyBackendArray):
-            assert hasattr(node, "array"), (
-                f"data_var {var.name}: expected RustyBackendArray in chain, "
-                f"got {type(node).__name__} with no .array"
-            )
-            node = node.array
-        # If we got here, the chain ends in our adapter — i.e. lazy.
+        # Asserts the chain ends in our adapter — i.e. lazy.
+        handle_of(var)
 
 
 def test_unsupported_scheme_propagates_clearly() -> None:

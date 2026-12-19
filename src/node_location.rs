@@ -20,6 +20,8 @@
 
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use zarrs::array::ArrayMetadata;
 use zarrs::config::{UseConsolidatedMetadata, global_config};
 use zarrs::group::{Group, GroupMetadata};
@@ -302,10 +304,7 @@ async fn node_metadata(
     prefix: &StorePrefix,
     path: &str,
 ) -> Result<NodeMetadata, NodeCreateError> {
-    let key = key_in(prefix, "zarr.json")?;
-    if let Some(bytes) = store.get(&key).await? {
-        let metadata: NodeMetadata = serde_json::from_slice(&bytes)
-            .map_err(|err| StorageError::InvalidMetadata(key, err.to_string()))?;
+    if let Some(metadata) = parsed::<NodeMetadata>(store, key_in(prefix, "zarr.json")?).await? {
         return match metadata {
             NodeMetadata::Array(ArrayMetadata::V3(_))
             | NodeMetadata::Group(GroupMetadata::V3(_)) => Ok(metadata),
@@ -315,28 +314,51 @@ async fn node_metadata(
             }
         };
     }
-    let attributes_key = key_in(prefix, ".zattrs")?;
-    let key = key_in(prefix, ".zarray")?;
-    if let Some(bytes) = store.get(&key).await? {
-        let mut metadata: ArrayMetadataV2 = serde_json::from_slice(&bytes)
-            .map_err(|err| StorageError::InvalidMetadata(key, err.to_string()))?;
-        if let Some(attributes) = store.get(&attributes_key).await? {
-            metadata.attributes = serde_json::from_slice(&attributes)
-                .map_err(|err| StorageError::InvalidMetadata(attributes_key, err.to_string()))?;
-        }
+    let array = v2_metadata(store, prefix, ".zarray", |m: &mut ArrayMetadataV2, a| {
+        m.attributes = a;
+    });
+    if let Some(metadata) = array.await? {
         return Ok(NodeMetadata::Array(ArrayMetadata::V2(metadata)));
     }
-    let key = key_in(prefix, ".zgroup")?;
-    if let Some(bytes) = store.get(&key).await? {
-        let mut metadata: GroupMetadataV2 = serde_json::from_slice(&bytes)
-            .map_err(|err| StorageError::InvalidMetadata(key, err.to_string()))?;
-        if let Some(attributes) = store.get(&attributes_key).await? {
-            metadata.attributes = serde_json::from_slice(&attributes)
-                .map_err(|err| StorageError::InvalidMetadata(attributes_key, err.to_string()))?;
-        }
+    let group = v2_metadata(store, prefix, ".zgroup", |m: &mut GroupMetadataV2, a| {
+        m.attributes = a;
+    });
+    if let Some(metadata) = group.await? {
         return Ok(NodeMetadata::Group(GroupMetadata::V2(metadata)));
     }
     Err(NodeCreateError::MissingMetadata(path.to_string()))
+}
+
+/// The Zarr v2 metadata `name` below `prefix`, if there is one, with the
+/// attributes of the `.zattrs` beside it, if there is one, set by
+/// `set_attributes`.
+async fn v2_metadata<T: DeserializeOwned>(
+    store: &AsyncReadableListableStorage,
+    prefix: &StorePrefix,
+    name: &str,
+    set_attributes: fn(&mut T, Map<String, Value>),
+) -> Result<Option<T>, StorageError> {
+    let Some(mut metadata) = parsed::<T>(store, key_in(prefix, name)?).await? else {
+        return Ok(None);
+    };
+    if let Some(attributes) = parsed(store, key_in(prefix, ".zattrs")?).await? {
+        set_attributes(&mut metadata, attributes);
+    }
+    Ok(Some(metadata))
+}
+
+/// The JSON value at `key` parsed as a `T`, if there is one; a value that
+/// does not parse is invalid metadata at `key`.
+async fn parsed<T: DeserializeOwned>(
+    store: &AsyncReadableListableStorage,
+    key: StoreKey,
+) -> Result<Option<T>, StorageError> {
+    let Some(bytes) = store.get(&key).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|err| StorageError::InvalidMetadata(key, err.to_string()))
 }
 
 #[cfg(test)]

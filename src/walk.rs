@@ -536,10 +536,6 @@ fn build_var_meta_from_snapshot(
         ))
     })?;
 
-    let name = array_path
-        .rsplit_once('/')
-        .map_or_else(|| array_path.to_string(), |(_, last)| last.to_string());
-
     let dims: Vec<String> = array.dimension_names().as_ref().map_or_else(
         || {
             (0..array.shape().len())
@@ -561,7 +557,6 @@ fn build_var_meta_from_snapshot(
     let sig = var_signature(&array, &dtype, &dims, &attrs);
 
     Ok(VarMeta {
-        name,
         path: array_path.to_string(),
         dims,
         dtype,
@@ -694,10 +689,6 @@ async fn open_array_meta(
         RustytreeError::Other(format!("failed to open array {array_path}: {err}"))
     })?;
 
-    let name = array_path
-        .rsplit_once('/')
-        .map_or_else(|| array_path.clone(), |(_, last)| last.to_string());
-
     let dims: Vec<String> = array.dimension_names().as_ref().map_or_else(
         || {
             (0..array.shape().len())
@@ -721,7 +712,6 @@ async fn open_array_meta(
     let sig = var_signature(&array, &dtype, &dims, &attrs);
 
     Ok(VarMeta {
-        name,
         path: array_path,
         dims,
         dtype,
@@ -737,7 +727,7 @@ async fn open_array_meta(
 /// rather than deferred to xarray's lazy backend.
 ///
 /// The one trigger is a **1-D self-named dim coord**
-/// (`var.dims == [var.name]`), and only while `eager_coords` is true:
+/// (`var.dims == [var.name()]`), and only while `eager_coords` is true:
 /// xarray promotes these into `Index` objects, and index construction
 /// reads the values, which would otherwise hit our lazy backend
 /// once-per-coord-per-node. (CF time-likes are a related, formerly
@@ -772,7 +762,7 @@ fn should_eager_fetch(
     eager_coords: bool,
     drop_variables: &BTreeSet<String>,
 ) -> bool {
-    if drop_variables.contains(&var.name) {
+    if drop_variables.contains(var.name()) {
         return false;
     }
     // `shape` is empty for 0-D scalars; `iter().product()` gives 1.
@@ -810,7 +800,7 @@ fn should_eager_fetch(
 /// name (e.g. `x` with `dims == ["x"]`) — the shape xarray's
 /// `_maybe_create_default_indexes` promotes into an `Index`.
 fn is_self_named_1d(var: &VarMeta) -> bool {
-    var.dims.len() == 1 && var.dims[0] == var.name
+    var.dims.len() == 1 && var.dims[0] == var.name()
 }
 
 /// Read the entire array's elements eagerly. Used by Phase C to
@@ -1018,10 +1008,10 @@ mod tests {
     fn var_meta(name: &str, dims: &[&str], data_type: &str, shape: &[u64]) -> VarMeta {
         let store: AsyncReadableListableStorage = Arc::new(AsyncObjectStore::new(InMemory::new()));
         let metadata = array_metadata(data_type, shape, dims);
-        let array = Array::new_with_metadata(store, "/a", metadata).expect("array builds");
+        let path = format!("/{name}");
+        let array = Array::new_with_metadata(store, &path, metadata).expect("array builds");
         VarMeta {
-            name: name.to_string(),
-            path: format!("/{name}"),
+            path,
             dims: dims.iter().map(|d| (*d).to_string()).collect(),
             dtype: zarrs_dtype_to_numpy_str(array.data_type()),
             shape: shape.to_vec(),
@@ -1159,7 +1149,7 @@ mod tests {
         node.vars
             .iter()
             .filter(|v| v.eager.is_some())
-            .map(|v| v.name.as_str())
+            .map(VarMeta::name)
             .collect()
     }
 

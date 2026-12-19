@@ -300,7 +300,7 @@ fn var_to_pydict<'py>(
     contents: &StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    dict.set_item("name", &var.name)?;
+    dict.set_item("name", var.name())?;
     dict.set_item("dims", &var.dims)?;
     dict.set_item("dtype", &var.dtype)?;
     dict.set_item("shape", &var.shape)?;

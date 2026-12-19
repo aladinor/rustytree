@@ -45,11 +45,10 @@ pub(crate) enum EagerElements {
 /// Metadata snapshot for a single array within a group, plus a live
 /// `Arc<Array>` so subsequent reads don't re-open the array.
 pub(crate) struct VarMeta {
-    /// Array name as it appears under the parent group (no leading slash).
-    pub name: String,
-    /// The array's node path in the store (`/g/name`). Not always zarrs's
-    /// `Array::path` of `array`: a node whose name starts with `__` is opened
-    /// at `/` of a store rooted at it (see `node_location::locate`).
+    /// The array's node path in the store (`/g/name`), whose last name is
+    /// [`VarMeta::name`]. Not always zarrs's `Array::path` of `array`: a
+    /// node whose name starts with `__` is opened at `/` of a store rooted
+    /// at it (see `node_location::locate`).
     pub path: String,
     /// Dimension names from the array's `dimension_names` (synthesised as
     /// `dim_0`, `dim_1`, ... when the array doesn't declare them).
@@ -79,6 +78,16 @@ pub(crate) struct VarMeta {
     /// metadata, which the walk refuses anyway): such a variable is set up
     /// on its own and its group is decoded by xarray.
     pub sig: Option<String>,
+}
+
+impl VarMeta {
+    /// Array name as it appears under the parent group (no leading slash):
+    /// the last name of [`VarMeta::path`].
+    pub(crate) fn name(&self) -> &str {
+        self.path
+            .rsplit_once('/')
+            .map_or(self.path.as_str(), |(_, last)| last)
+    }
 }
 
 /// Metadata snapshot for a single group.

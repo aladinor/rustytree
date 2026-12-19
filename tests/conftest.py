@@ -18,13 +18,16 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from xml.sax.saxutils import escape
 
 import icechunk
 import numpy as np
 import pytest
 import zarr
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 # ---- KTWX opt-in smoke repo ----------------------------------------
 #
@@ -103,6 +106,26 @@ def vars_by_name(tree: dict, group: str = "/") -> dict[str, dict]:
     their own copy.
     """
     return {var["name"]: var for var in tree[group]["vars"]}
+
+
+def handle_of(da: xr.DataArray) -> Any:
+    """The `ZarrsArrayHandle` under a lazily read variable.
+
+    xarray wraps the backend array in lazy adapters (`LazilyIndexedArray`
+    inside `MemoryCachedArray` and `CopyOnWriteArray`), each holding the next
+    in `.array`; the chain must end in a `RustyBackendArray`, which holds the
+    handle. Lives here because three modules were carrying their own copy.
+    """
+    from rustytree._array import RustyBackendArray
+
+    data = da.variable._data
+    while not isinstance(data, RustyBackendArray):
+        assert hasattr(data, "array"), (
+            f"{da.name}: expected a RustyBackendArray in the chain, "
+            f"got {type(data).__name__} with no .array"
+        )
+        data = data.array
+    return data._handle
 
 
 # ---- Process environment ---------------------------------------------
