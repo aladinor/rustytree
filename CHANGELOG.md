@@ -79,20 +79,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   snapshot, a dataset also keeps the indexes it has read (up to 1 MiB per
   array), so reading a time series one slot at a time reads each index once
   (zarr-python reads it for every read; another slot of the same S3 shard
-  then takes 0.13 to 0.2 s). One icechunk case is not covered: a virtual
-  shard (held in an object outside the repository) whose reference pins
-  neither its ETag nor its modification time is read as whatever that
-  object holds now, so once the object is rewritten a dataset opened before
-  reads it with the old index, wrongly; reopen the dataset after such a
-  rewrite. A pinned reference is safe: icechunk then refuses the read of a
-  changed object with an error instead of returning its new bytes. On a
-  plain local or `s3://` store, which can be rewritten while the dataset is
+  then takes 0.13 to 0.2 s). Of a virtual shard (part of an object outside
+  the repository, which can be rewritten), the index is kept only if the
+  reference pins the object's ETag, or a modification time more than an
+  hour past, so that icechunk refuses the read of a rewritten object with
+  an error; any other virtual shard's index is read on every read, as on a
+  plain store ([#168]). On a plain local or `s3://` store, which can be rewritten while the dataset is
   open, every read reads the indexes again, as zarr-python does, so a
   rewritten shard reads as it is now: one more small request per read. On
   those stores a read of one byte range is now one ranged `GET` (it was a
   `HEAD` and a `GET`). Unwritten inner chunks and shards still read as the
-  fill value; values are unchanged, outside the virtual-shard case above,
-  and compared byte for byte with `engine="zarr"` on local Zarr v3 stores
+  fill value; values are unchanged, and compared byte for byte with `engine="zarr"` on local Zarr v3 stores
   and icechunk.
   Arrays that are not sharded, and a sharded array whose codecs add
   anything to `sharding_indexed`, read as before.
@@ -441,6 +438,39 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- A dataset opened on icechunk no longer keeps the shard index of a virtual
+  shard that can change without icechunk noticing ([#168], #166). Such a
+  shard is part of an object outside the repository, which another writer
+  can rewrite while the dataset is open; after [#161] the dataset read it
+  with the index it kept from its first read, so the inner chunks that
+  moved read as another inner chunk's values or as the fill value, with no
+  error. Now the index is kept only if the shard's reference pins the
+  object's ETag, or pins a modification time more than an hour before the
+  index read started (by this machine's clock): icechunk refuses to read
+  an object modified after the pinned second, so any later rewrite is then
+  refused with an error, as before. A reference that pins neither, or pins
+  a time within that hour or in the future (which a rewrite stamped at or
+  before it still passes), has its index read on every read, as on a plain
+  store (one more small request per read of that shard), and the dataset
+  reads the shard as it is now, as a fresh `engine="zarr"` open does; a
+  later read, once the pin is an hour old, keeps it. Past the one-second
+  granularity of the pin, the hour must cover the sum of how far the
+  store's clock lags this machine's and how long a write takes to become
+  visible after the store stamps it (S3 stamps an upload when it starts):
+  with clocks within seconds of each other that leaves nearly the hour for
+  an upload, and with a clock 15 minutes off (where S3 starts refusing
+  signed requests) about 45 minutes; an object whose modification time is set back on purpose is outside what a
+  last-modified pin protects, for icechunk as for rustytree. Native and
+  inline shards keep their index as before, and a handle revived from a
+  pickle decides the same way. The check looks the shard's reference up in
+  the session the dataset reads through, the reference a writable session
+  holds uncommitted included, once per index read; it normally sends no
+  request (only if icechunk evicted that manifest from its cache since the
+  index read; on the S3 store of [#161] the requests of a read of one slot,
+  the next slot of the same shard and a slot of another shard are the same
+  as before, one by one). A lookup that fails keeps nothing. Plain stores,
+  arrays that are not sharded, whole shard reads and the pickle state are
+  unchanged.
 - Opens running at the same time in several threads no longer leave
   xarray's `xarray.coding.times._decode_cf_datetime_dtype` replaced for the
   rest of the process ([#150]). Earlier releases swapped it for their own
@@ -1945,3 +1975,5 @@ below.
 [#161]: https://github.com/aladinor/rustytree/pull/161
 [#165]: https://github.com/aladinor/rustytree/pull/165
 [#170]: https://github.com/aladinor/rustytree/pull/170
+[#168]: https://github.com/aladinor/rustytree/pull/168
+
