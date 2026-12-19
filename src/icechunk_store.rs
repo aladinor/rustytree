@@ -285,24 +285,13 @@ pub(crate) fn clear_session_cache() {
     SESSION_CACHE.clear();
 }
 
-/// A temp dir path named after `name`, the process id and a per-process
-/// count, so no two calls, and no two concurrent test runs, share one. Any
-/// leftover at the path is removed.
-#[cfg(test)]
-pub(crate) fn unique_temp_dir(name: &str) -> std::path::PathBuf {
-    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let tmp = std::env::temp_dir().join(format!("rustytree-{name}-{}-{call}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    tmp
-}
-
 /// Create a fresh local repository under a temp dir of its own (see
-/// [`unique_temp_dir`]) named after `name` and return the bytes of a
-/// read-only session on its `main` branch.
+/// [`unique_temp_dir`](crate::test_support::unique_temp_dir)) named after
+/// `name` and return the dir, which removes the repository when dropped, and
+/// the bytes of a read-only session on its `main` branch.
 #[cfg(test)]
-pub(crate) fn session_bytes_for_new_repo(name: &str) -> (std::path::PathBuf, Vec<u8>) {
-    let tmp = unique_temp_dir(&format!("session-cache-{name}"));
+pub(crate) fn session_bytes_for_new_repo(name: &str) -> (crate::test_support::TempDir, Vec<u8>) {
+    let tmp = crate::test_support::unique_temp_dir(&format!("session-cache-{name}"));
     let bytes = crate::runtime::handle().block_on(async {
         let storage = new_local_filesystem_storage(&tmp)
             .await
@@ -323,21 +312,19 @@ pub(crate) fn session_bytes_for_new_repo(name: &str) -> (std::path::PathBuf, Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::unique_temp_dir;
 
     #[test]
     fn detects_icechunk_layout() {
-        let tmp = std::env::temp_dir().join("rustytree-icechunk-detect-test");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = unique_temp_dir("icechunk-detect");
         std::fs::create_dir_all(tmp.join("snapshots")).expect("create snapshots/");
         std::fs::write(tmp.join("repo"), b"placeholder").expect("create repo file");
         assert!(looks_like_icechunk_repo(&tmp));
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
     fn rejects_non_icechunk_dirs() {
-        let tmp = std::env::temp_dir().join("rustytree-icechunk-reject-test");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = unique_temp_dir("icechunk-reject");
         std::fs::create_dir_all(&tmp).expect("create tmp dir");
         assert!(!looks_like_icechunk_repo(&tmp));
         // snapshots/ alone is not enough.
@@ -346,7 +333,6 @@ mod tests {
         // repo as a directory (not a file) is not enough.
         std::fs::create_dir(tmp.join("repo")).expect("create repo/ as dir");
         assert!(!looks_like_icechunk_repo(&tmp));
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
@@ -358,8 +344,7 @@ mod tests {
     #[test]
     fn open_local_icechunk_opens_freshly_created_repo() {
         // End-to-end open of a real on-disk repo.
-        let tmp = std::env::temp_dir().join("rustytree-icechunk-open-test");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = unique_temp_dir("icechunk-open");
         crate::runtime::handle().block_on(async {
             let storage = new_local_filesystem_storage(&tmp)
                 .await
@@ -373,13 +358,11 @@ mod tests {
                 .expect("open freshly created repository");
             assert!(bundle.session.read().await.read_only());
         });
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
     fn open_local_icechunk_errors_when_no_repo_exists() {
-        let tmp = std::env::temp_dir().join("rustytree-icechunk-open-missing-test");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = unique_temp_dir("icechunk-open-missing");
         std::fs::create_dir_all(&tmp).expect("create tmp dir");
         let result = crate::runtime::handle().block_on(open_local_icechunk(&tmp, "main"));
         let Err(RustytreeError::Other(msg)) = result else {
@@ -389,7 +372,6 @@ mod tests {
             msg.contains("failed to open repository"),
             "unexpected message: {msg}"
         );
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
@@ -415,19 +397,18 @@ mod tests {
 
     #[test]
     fn session_cache_shares_one_session_for_equal_bytes() {
-        let (tmp, bytes) = session_bytes_for_new_repo("share");
+        let (_repo, bytes) = session_bytes_for_new_repo("share");
         let cache = SessionCache::new();
         let first = open(&cache, &bytes, true);
         let second = open(&cache, &bytes, true);
         assert!(Arc::ptr_eq(&first.session, &second.session));
         assert!(Arc::ptr_eq(&first.store, &second.store));
         assert_eq!(cache.len(), 1);
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
     fn session_cache_disabled_builds_fresh_sessions() {
-        let (tmp, bytes) = session_bytes_for_new_repo("disabled");
+        let (_repo, bytes) = session_bytes_for_new_repo("disabled");
         let cache = SessionCache::new();
         let first = open(&cache, &bytes, false);
         let second = open(&cache, &bytes, false);
@@ -437,7 +418,6 @@ mod tests {
             0,
             "a bypassed lookup must not populate the cache"
         );
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
@@ -449,7 +429,7 @@ mod tests {
 
     #[test]
     fn session_cache_evicts_least_recently_used() {
-        let (tmp, bytes) = session_bytes_for_new_repo("evict");
+        let (_repo, bytes) = session_bytes_for_new_repo("evict");
         let cache = SessionCache::new();
         let bundle = open(&cache, &bytes, false);
         // The eviction logic only compares keys, so synthetic keys sharing one
@@ -467,14 +447,13 @@ mod tests {
         assert!(cache.get(&key(1)).is_none(), "LRU entry must be evicted");
         assert!(cache.get(&key(0)).is_some(), "a hit must refresh recency");
         assert!(cache.get(&key(SESSION_CACHE_CAPACITY)).is_some());
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
     fn session_cache_insert_of_existing_key_keeps_first_bundle() {
         // Two threads that both miss on the same key each build a bundle; the
         // second insert must hand back the first so both share one session.
-        let (tmp, bytes) = session_bytes_for_new_repo("race");
+        let (_repo, bytes) = session_bytes_for_new_repo("race");
         let cache = SessionCache::new();
         let first = open(&cache, &bytes, false);
         let second = open(&cache, &bytes, false);
@@ -483,12 +462,11 @@ mod tests {
         assert!(Arc::ptr_eq(&kept.session, &first.session));
         assert!(Arc::ptr_eq(&returned.session, &first.session));
         assert_eq!(cache.len(), 1);
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
     fn session_cache_clear_drops_every_entry() {
-        let (tmp, bytes) = session_bytes_for_new_repo("clear");
+        let (_repo, bytes) = session_bytes_for_new_repo("clear");
         let cache = SessionCache::new();
         let before = open(&cache, &bytes, true);
         assert_eq!(cache.len(), 1);
@@ -496,7 +474,6 @@ mod tests {
         assert_eq!(cache.len(), 0);
         let after = open(&cache, &bytes, true);
         assert!(!Arc::ptr_eq(&before.session, &after.session));
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
