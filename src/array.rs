@@ -1533,7 +1533,10 @@ impl ZarrsArrayHandle {
     /// position per dimension (an outer, or orthogonal, selection). Only the
     /// chunks, and of a sharded array the inner chunks, that hold a selected
     /// position are fetched. Sorting, removing duplicates and the order the
-    /// caller asked for are the caller's.
+    /// caller asked for are the caller's. An array of another dtype or byte
+    /// order (`int64`, `>u8`) is refused by the argument conversion with a
+    /// `TypeError`; `RustyBackendArray` always passes the native `uint64`
+    /// view.
     ///
     /// Returns a 1-D `NumPy` array of length `prod(len(selected_i))`, where
     /// `selected_i` is `range(start_i, stop_i, step_i)` or `positions[i]`;

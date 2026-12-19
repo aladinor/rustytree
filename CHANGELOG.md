@@ -27,22 +27,26 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   through the new keyword-only `positions=` of `ZarrsArrayHandle.read_subset`
   (one contiguous `uint64` NumPy array per dimension, copied once, with no
   Python object per position; an `AxisSelection::Positions` in Rust, read by
-  the stepped path of #118), and restores the key's order and repeats. Lists on several dimensions
-  select every combination of their positions (outer indexing), as with
-  `engine="zarr"`. Values are unchanged. Measured on a release build, three
+  the stepped path of #118), and restores the key's order and repeats.
+  Lists on several dimensions select every combination of their positions
+  (outer indexing), as with `engine="zarr"`. Values are unchanged.
+  Measured on release builds (`maturin build --release` of this change and
+  of the commit before it) on a 12-thread Intel i7-9750H laptop, from a
+  local-disk store, each figure the range over three runs of the median of
+  7 warm reads in a fresh process, peak memory the growth of peak RSS over
+  the first read; requests over the S3 stand-in of the test suite. Three
   scans of 1,000 (128 x 128 float32, one per chunk) went from 1,000 chunk
   requests (60.6 MB) to 3 (182 KB, zarr-python's count) unsharded, and from
   10 whole shards (60.6 MB) to 6 requests (187 KB) sharded, with read time
-  from about 23 ms to under 1 ms and peak memory from 74-94 MB to 2 MB;
+  from 22-25 ms to under 1 ms and peak memory from 74-117 MB to 2-3 MB;
   two of four 1 MiB inner chunks of one shard went from the whole shard
   (4.3 MB) to the index and two ranges (2.2 MB). These gains are for lists
   that leave chunks out. A dense list that touches every chunk of its range
-  (the positions of a boolean mask over half of 2,000,000 int8 in chunks of
-  100,000) reads the same chunks as before, in about the same time (6.5 ms
-  against 6.3 ms) and peak memory (5 to 8 MB against 5 to 8 MB); over half
-  the rows of a 2000 x 1000 float32 array it is a little faster (3.6 ms
-  against 3.9 ms) and needs about half the peak memory (11 MB against
-  20 MB). A pointwise
+  reads the same chunks as before: over the positions of a boolean mask of
+  half of 2,000,000 int8 in chunks of 100,000, in 6.4-6.8 ms against
+  6.1-6.2 ms and 8 MB against 6-8 MB of peak memory; over half the rows of
+  a 2000 x 1000 float32 array, in 3.1-3.4 ms against 3.8-4.3 ms and 12 MB
+  against 19-20 MB (about 60%). A pointwise
   (vectorized) selection now reads the outer selection of the distinct
   positions it names along each dimension instead of their covering range;
   zarr-python reads only the chunks holding a point (#176). Reads by slice,

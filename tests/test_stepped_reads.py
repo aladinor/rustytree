@@ -386,9 +386,17 @@ def test_read_subset_checks_its_positions(stores: tuple) -> None:
 def _position_keys(shape: tuple[int, ...]) -> list[tuple[Any, ...]]:
     """Arrays of positions as a direct caller may pass them: in any order,
     repeated, negative, of other integer dtypes, empty; beside a slice, a
-    negative-step slice and an integer."""
+    negative-step slice and an integer.
+
+    Two distinct positions are evenly spaced, so they take the stepped
+    path; the keys of three or more unevenly spaced positions, of every
+    integer dtype and byte order, a read-only array and a strided view,
+    reach `read_subset(positions=)`, which reads the positions as native
+    `uint64`."""
     n = shape[0]
     whole = (slice(None),) * (len(shape) - 1)
+    read_only = np.array([0, 2, 3])
+    read_only.flags.writeable = False
     keys = [
         (positions, *whole)
         for positions in (
@@ -396,6 +404,15 @@ def _position_keys(shape: tuple[int, ...]) -> list[tuple[Any, ...]]:
             np.array([-n, n - 1], dtype=np.int32),
             np.array([3, 1], dtype=np.uint64),
             np.array([], dtype=np.intp),
+            np.array([-n, 1, n - 1], dtype=np.int32),
+            np.array([3, 1, 0], dtype=np.uint64),
+            np.array([0, 1, n - 1], dtype=">i8"),
+            np.array([n - 1, 0, 1], dtype=">u4"),
+            np.array([n - 1, 2, 0, 3], dtype=np.int8),
+            np.array([5, 0, 1], dtype=np.uint8),
+            np.array([-1, 0, 2], dtype=np.int16),
+            read_only,
+            np.array([0, 9, 1, 9, 4, 9])[::2],
         )
     ]
     if len(shape) > 1:
