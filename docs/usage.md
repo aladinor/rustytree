@@ -149,17 +149,23 @@ the same dask name, so computing them together (`dask.compute(a, b)`, or one
 graph holding both) returns the first one's values for both. Open without
 `chunks` and chunk each Dataset afterwards, which names each group's arrays
 apart, or use `xr.open_datatree(chunks=...)`. `ds.chunk()` with no
-argument puts each variable in one dask block; to follow the stored chunks
-as `open_groups(chunks={})` does, pass them from each variable's
-`encoding["preferred_chunks"]` (or the chunk sizes you want):
+argument puts each variable in one dask block. To give each data variable
+its own stored chunks, the dask chunks `open_groups(chunks={})` gives it,
+chunk it by its `encoding["preferred_chunks"]` (a variable without them
+gets one block; a 0-d variable stays as it is, as with `chunks={}`):
 
 ```python
-groups = {
-    path: ds.chunk({dim: size for var in ds.variables.values()
-                    for dim, size in var.encoding.get("preferred_chunks", {}).items()})
-    for path, ds in xr.open_groups(session.store, engine="rustytree").items()
-}
+def chunk_as_stored(ds):
+    return ds.assign({name: var.chunk(var.encoding.get("preferred_chunks", {}))
+                      for name, var in ds.data_vars.items()})
+
+groups = {path: chunk_as_stored(ds) for path, ds in
+          xr.open_groups(session.store, engine="rustytree").items()}
 ```
+
+This chunks data variables only. Dimension coordinates are not chunked
+(`chunks={}` does not chunk them either); other coordinates stay lazy, not
+dask arrays, where `chunks={}` would chunk them too.
 
 ## Lazy reads
 

@@ -329,3 +329,52 @@ def test_open_groups_of_one_layout_decode_once(
     rusty = _rusty(str(path), lazy_indexes=lazy_indexes)
     assert decode_calls.count == 2
     _assert_same_groups({key: to_pandas_indexes(ds) for key, ds in rusty.items()}, _zarr(str(path)))
+
+
+def _chunk_as_stored(ds: xr.Dataset) -> xr.Dataset:
+    """The workaround `docs/usage.md` prints (`chunk_as_stored`), as ruff formats it."""
+    return ds.assign(
+        {
+            name: var.chunk(var.encoding.get("preferred_chunks", {}))
+            for name, var in ds.data_vars.items()
+        }
+    )
+
+
+def test_documented_chunk_workaround_matches_open_groups_chunks(tmp_path: Path) -> None:
+    """The workaround for xarray's `open_groups(chunks=...)` naming
+    same-named variables of different groups alike (docs/usage.md): each data
+    variable gets the dask chunks `engine="zarr"`'s `open_groups(chunks={})`
+    gives it, a whole-stored dimension coordinate listed after a chunked
+    variable included, and the arrays of two groups compute apart."""
+    import dask
+
+    path = tmp_path / "chunks.zarr"
+    xr.Dataset().to_zarr(str(path), zarr_format=3, consolidated=False, mode="w")
+    for group, value in [("a", 0.0), ("b", 1.0)]:
+        xr.Dataset(
+            {
+                "v": ("x", np.full(8, value)),
+                "w": (("x", "y"), np.full((8, 6), value + 10)),
+                "s": ((), value + 20),
+            },
+            coords={"x": np.arange(8)},
+        ).to_zarr(
+            str(path),
+            group=group,
+            mode="a",
+            zarr_format=3,
+            consolidated=False,
+            encoding={"v": {"chunks": (2,)}, "w": {"chunks": (4, 3)}, "x": {"chunks": (8,)}},
+        )
+    expected = xr.open_groups(str(path), engine="zarr", consolidated=False, chunks={})
+    groups = {key: _chunk_as_stored(ds) for key, ds in _rusty(str(path)).items()}
+    for key in ("/a", "/b"):
+        for name in ("v", "w", "s", "x"):
+            assert groups[key][name].chunks == expected[key][name].chunks, (key, name)
+    assert groups["/a"]["v"].chunks == ((2, 2, 2, 2),)
+    a, b = groups["/a"]["v"].data, groups["/b"]["v"].data
+    assert a.name != b.name
+    values_a, values_b = dask.compute(a, b, scheduler="synchronous")
+    np.testing.assert_array_equal(values_a, np.zeros(8))
+    np.testing.assert_array_equal(values_b, np.ones(8))
