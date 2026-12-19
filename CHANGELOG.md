@@ -14,7 +14,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Changed
 
 - A read of part of a sharded array now reads the shard index and only the
-  inner chunks it touches, as zarr-python 3.4 does ([#PR], #160). It used to
+  inner chunks it touches, as zarr-python 3.4 does ([#161], #160). It used to
   read every shard the selection touched whole: one 0.26 MB slot of a
   16.8 MB shard read 16.8 MB (78 ms on a local store, against 1.8 ms now),
   and one slot of a 288-slot shard on S3 took 27 s and 494 MB over a home
@@ -1863,3 +1863,4 @@ below.
 [#151]: https://github.com/aladinor/rustytree/pull/151
 [#156]: https://github.com/aladinor/rustytree/pull/156
 [#158]: https://github.com/aladinor/rustytree/pull/158
+[#161]: https://github.com/aladinor/rustytree/pull/161
