@@ -14,11 +14,11 @@ import os
 import re
 import threading
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from xml.sax.saxutils import escape
 
 import icechunk
@@ -52,6 +52,46 @@ def ktwx_repo_available() -> bool:
 
 #: Reason string shared by the KTWX `skipif` marks.
 KTWX_SKIP_REASON = f"no icechunk repo at {KTWX_PATH} (set RUSTYTREE_SKIP_KTWX=1 to skip explicitly)"
+
+
+def same_value(a: Any, b: Any) -> bool:
+    """Equal values of equal types; NaN equals NaN. For comparing `encoding`
+    entries, whose float ``fill_value`` may be NaN."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (float, np.floating)) and np.isnan(a):
+        return bool(np.isnan(b))
+    return bool(a == b)
+
+
+class DecodeCalls:
+    """Counts the calls of xarray's `decode_cf_variables`, through rustytree's
+    decode (`backend._node_to_dataset`) and through xarray's store
+    entrypoint, which an open without plans and without `lazy_indexes`
+    delegates to."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import xarray.conventions
+
+        from rustytree import backend
+
+        self.count = 0
+        lock = threading.Lock()
+
+        def counting(original: Callable[..., Any]) -> Callable[..., Any]:
+            def decode(*args: Any, **kwargs: Any) -> Any:
+                with lock:
+                    self.count += 1
+                return original(*args, **kwargs)
+
+            return decode
+
+        monkeypatch.setattr(backend, "decode_cf_variables", counting(backend.decode_cf_variables))
+        monkeypatch.setattr(
+            xarray.conventions,
+            "decode_cf_variables",
+            counting(xarray.conventions.decode_cf_variables),
+        )
 
 
 def vars_by_name(tree: dict, group: str = "/") -> dict[str, dict]:
