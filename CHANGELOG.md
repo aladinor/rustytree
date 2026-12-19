@@ -518,9 +518,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   sends the same requests as before, one by one, and every other path
   reaches zarrs unchanged. A pickled array handle carries the array's own
   path, as before (the state is unchanged); on icechunk, a sharded array
-  named so keeps its shard indexes as any other. A store with a
-  directory starting with `__` that holds no Zarr node (a child of the
-  root) now costs the three metadata reads any such directory costs.
+  named so keeps its shard indexes as any other. A directory starting with
+  `__` is now read as one with any other name: zarrs skipped it unread (a
+  child of the root) or failed the open on it (deeper down). One that holds
+  no Zarr node is skipped after three metadata reads (`zarr.json`,
+  `.zarray`, `.zgroup`) each time its parent is listed, which a default
+  tree open without consolidated metadata does twice (six reads) and
+  `open_dataset(group=...)` of the parent once; there are none when the
+  parent's consolidated metadata is used. One that holds Zarr v2 metadata
+  (`.zgroup`, `.zarray`) or a `zarr.json` that does not parse now fails the
+  open as it does under an ordinary name (the Zarr v2 `NotImplementedError`,
+  or a `RuntimeError` naming the key); `engine="zarr"` ignores the Zarr v2
+  metadata and also fails on the bad `zarr.json`.
 - A dataset opened on icechunk no longer keeps the shard index of a virtual
   shard that can change without icechunk noticing ([#168], #166). Such a
   shard is part of an object outside the repository, which another writer

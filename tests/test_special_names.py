@@ -307,3 +307,27 @@ def test_errors_name_the_reserved_path(tmp_path: Path) -> None:
         (path / "__nope").mkdir()
         (path / "__nope" / "zarr.json").write_text("{}")
         xr.open_datatree(str(path), engine="rustytree", group="/__nope")
+
+
+def test_zarr_v2_metadata_under_a_reserved_name_is_refused_as_under_any(tmp_path: Path) -> None:
+    """A directory below a v3 root holding Zarr v2 group metadata is refused
+    by a tree open, naming it, whether or not its name starts with `__`.
+    zarrs skipped a `__` directory unread, so before the fix the open went
+    on without it; rustytree now reads it as it reads any other directory.
+    (`engine="zarr"` ignores v2 metadata in a v3 tree under either name.)"""
+    outcomes = {}
+    for name in ["x", "__x"]:
+        path = tmp_path / name / "store.zarr"
+        root = zarr.open_group(path, mode="w", zarr_format=3)
+        root.create_array("v", shape=(2,), dtype="f8", dimension_names=["d"])[:] = [1.0, 2.0]
+        (path / name).mkdir()
+        (path / name / ".zgroup").write_text('{"zarr_format": 2}')
+        with pytest.raises(NotImplementedError) as refused:
+            xr.open_datatree(str(path), engine="rustytree")
+        outcomes[name] = (
+            str(refused.value).replace(f"/{name}.", "/<name>."),
+            xr.open_dataset(str(path), engine="rustytree"),
+        )
+    assert "found Zarr v2 group metadata at /<name>." in outcomes["x"][0]
+    assert outcomes["__x"][0] == outcomes["x"][0]
+    xr.testing.assert_identical(outcomes["__x"][1], outcomes["x"][1])

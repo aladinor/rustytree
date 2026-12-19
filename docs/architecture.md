@@ -139,6 +139,16 @@ holds the two pieces the walk uses instead:
   requests of the same tree with ordinary names. The icechunk walk lists from
   the snapshot and does not use it.
 
+  A `__` directory is read as one with any other name, where zarrs skipped
+  it unread (a child of the root) or failed on it (deeper down). One with no
+  metadata costs the three metadata reads (`zarr.json`, `.zarray`, `.zgroup`)
+  each time its parent is listed (twice in a default tree open without
+  consolidated metadata), and is skipped. One holding Zarr v2 metadata or a
+  `zarr.json` that does not parse fails the open, as under an ordinary name
+  (`test_zarr_v2_metadata_under_a_reserved_name_is_refused_as_under_any`);
+  `engine="zarr"` ignores Zarr v2 metadata in a v3 tree. These names are
+  deliberately not special-cased.
+
 `s3://bucket/prefix` stores (issue #135): `AmazonS3Builder` takes only the
 bucket from an `s3://` URL, so `build_vanilla_s3` gives it `s3://bucket` and
 applies the prefix with `PrefixStore`, built from the literal prefix
