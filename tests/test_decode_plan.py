@@ -52,6 +52,8 @@ import xarray as xr
 import zarr
 from xarray.core import indexing
 
+from conftest import DecodeCalls
+
 from rustytree import _decode_plan, _rustytree, backend
 
 HOURS = "hours since 2020-01-01"
@@ -1067,34 +1069,6 @@ def _many_layouts_store(path: Path, groups_per_layout: int) -> Path:
     return path
 
 
-class _DecodeCalls:
-    """Counts the calls of xarray's `decode_cf_variables`, through rustytree's
-    decode (`backend._node_to_dataset`) and through xarray's store
-    entrypoint, which an open without plans and without `lazy_indexes`
-    delegates to."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import xarray.conventions
-
-        self.count = 0
-        lock = threading.Lock()
-
-        def counting(original: Callable[..., Any]) -> Callable[..., Any]:
-            def decode(*args: Any, **kwargs: Any) -> Any:
-                with lock:
-                    self.count += 1
-                return original(*args, **kwargs)
-
-            return decode
-
-        monkeypatch.setattr(backend, "decode_cf_variables", counting(backend.decode_cf_variables))
-        monkeypatch.setattr(
-            xarray.conventions,
-            "decode_cf_variables",
-            counting(xarray.conventions.decode_cf_variables),
-        )
-
-
 def _assert_identical_trees(actual: xr.DataTree, expected: xr.DataTree) -> None:
     """``xr.testing.assert_identical`` of every node's own Dataset, and the
     same dtypes, encodings and index types (which it does not compare)."""
@@ -1119,7 +1093,7 @@ def test_plans_are_active_on_a_default_open_with_cf_times(
     the root and the first group of each of the three layouts, and nothing
     else; without plans it decodes every group. The trees are identical."""
     store = _many_layouts_store(tmp_path / "many.zarr", groups_per_layout=4)
-    calls = _DecodeCalls(monkeypatch)
+    calls = DecodeCalls(monkeypatch)
     counts = _Counts(monkeypatch)
     with_plans = _open(str(store), True, monkeypatch, lazy_indexes=lazy_indexes)
     assert calls.count == 1 + 3

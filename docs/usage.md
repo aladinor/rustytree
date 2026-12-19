@@ -1,8 +1,9 @@
 # Usage
 
-`rustytree` registers as a backend for `xr.open_datatree` /
-`xr.open_dataset` via xarray's plugin discovery. After install,
-`engine="rustytree"` is available with no further configuration.
+`rustytree` registers as a backend for `xr.open_datatree`,
+`xr.open_groups` and `xr.open_dataset` via xarray's plugin discovery.
+After install, `engine="rustytree"` is available with no further
+configuration.
 
 ## Install
 
@@ -101,7 +102,7 @@ A literal `group=` is normalised as `engine="zarr"` normalises it
 (zarr-python's `normalize_path`): a backslash is a separator, so
 `group="a\\b"` opens `/a/b`; leading, trailing and repeated slashes are
 dropped; a `.` or `..` segment raises `ValueError`. `xr.open_datatree`
-first joins the group onto `/` as xarray does, which drops a `.`
+and `xr.open_groups` first join the group onto `/` as xarray does, which drops a `.`
 segment, so `open_datatree(group="a/./b")` opens `/a/b` where
 `open_dataset(group="a/./b")` raises, as with `engine="zarr"`. One
 deliberate difference: a group made only of separators other than `""`
@@ -118,6 +119,53 @@ consolidated metadata it is not in the tree, and a full open raises
 the wrong return shape for a multi-match glob. Passing `group_filter=`
 to `open_dataset` raises `NotImplementedError` pointing at
 `open_datatree`.
+
+## `open_groups`
+
+`xr.open_groups` returns a `dict` of one Dataset per group, for stores
+whose groups do not align into a DataTree (`open_datatree` raises
+`ValueError: group '/...' is not aligned with its parents` on those). Each
+group is decoded on its own, as `open_datatree` decodes it, but nothing is
+inherited, aligned or merged: no ancestor coordinates, so
+`include_ancestor_coords` is not accepted. It takes the other keywords of
+`open_datatree`, `lazy_indexes` included. The keys are those of
+`engine="zarr"`: absolute paths (`"/"`, `"/VCP-12"`, ...), or, with a
+`group=` (`"/"` too), paths relative to it, `"."` for the group itself.
+With `group_filter=` the keys are the groups `open_datatree` would keep,
+the matches and their ancestors, by absolute path; no match gives an empty
+`dict`. A missing `group=` raises `KeyError` as for the other entry points
+(`engine="zarr"` raises `GroupNotFoundError`).
+
+```python
+groups = xr.open_groups(session.store, engine="rustytree")
+groups["/VCP-12/sweep_0"]
+sub = xr.open_groups(session.store, engine="rustytree", group="/VCP-12")
+sorted(sub)  # ['.', 'sweep_0', 'sweep_1', ...]
+```
+
+An xarray limitation, with every engine (`engine="zarr"` included):
+`xr.open_groups(chunks=...)` gives same-named variables of different groups
+the same dask name, so computing them together (`dask.compute(a, b)`, or one
+graph holding both) returns the first one's values for both. Open without
+`chunks` and chunk each Dataset afterwards, which names each group's arrays
+apart, or use `xr.open_datatree(chunks=...)`. `ds.chunk()` with no
+argument puts each variable in one dask block. To give each data variable
+its own stored chunks, the dask chunks `open_groups(chunks={})` gives it,
+chunk it by its `encoding["preferred_chunks"]` (a variable without them
+gets one block; a 0-d variable stays as it is, as with `chunks={}`):
+
+```python
+def chunk_as_stored(ds):
+    return ds.assign({name: var.chunk(var.encoding.get("preferred_chunks", {}))
+                      for name, var in ds.data_vars.items()})
+
+groups = {path: chunk_as_stored(ds) for path, ds in
+          xr.open_groups(session.store, engine="rustytree").items()}
+```
+
+This chunks data variables only. Dimension coordinates are not chunked
+(`chunks={}` does not chunk them either); other coordinates stay lazy, not
+dask arrays, where `chunks={}` would chunk them too.
 
 ## Lazy reads
 
@@ -463,11 +511,13 @@ reference date `datetime64` cannot hold), deciding the dtype itself needs
 cftime, so the lazy open fails at open with the default open's exception.
 
 The keyword works on
-`xr.open_datatree` (including a literal `group=` subtree open) and on
-`xr.open_dataset`. The default (`lazy_indexes=False`) is unchanged.
+`xr.open_datatree` (including a literal `group=` subtree open), on
+`xr.open_groups` and on `xr.open_dataset`. The default
+(`lazy_indexes=False`) is unchanged.
 
 **Pass `create_default_indexes=False` with it.** `create_default_indexes`
-is an xarray keyword of `xr.open_datatree` and `xr.open_dataset` (default
+is an xarray keyword of `xr.open_datatree`, `xr.open_groups` and
+`xr.open_dataset` (default
 `True`). After the backend returns, xarray goes over every group and gives
 each 1-D dimension coordinate that has no index yet a default
 `PandasIndex`. With `lazy_indexes=True` the backend has already given

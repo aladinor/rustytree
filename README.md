@@ -74,10 +74,13 @@ ds = xr.open_dataset(session.store, engine="rustytree",
 # with the VCP container groups auto-included as ancestors.
 sweeps_0 = xr.open_datatree(session.store, engine="rustytree",
                             group_filter="/*/sweep_0")
+
+# Or one Dataset per group, for groups that do not align into a tree.
+groups = xr.open_groups(session.store, engine="rustytree")
 ```
 
 `engine="rustytree"` is a drop-in replacement for `engine="zarr"` —
-same `xr.open_datatree` / `xr.open_dataset` entry points, same
+same `xr.open_datatree` / `xr.open_groups` / `xr.open_dataset` entry points, same
 `storage_options` / `decode_*` kwargs. One default differs: CF time
 variables have their dtype inferred from metadata
 (`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="metadata")`) instead

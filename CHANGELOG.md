@@ -27,6 +27,26 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   finding only when 2 of 3 verifiers judge it real.
   `tools/review/models.json` sets the models. `docs/contributing.md` says
   how to run it. No code or test changes.
+- `xr.open_groups(engine="rustytree")`: the backend implements
+  `open_groups_as_dict`, which `xr.open_groups` calls ([#172], #143). xarray's
+  stub ran instead: `NotImplementedError`, also with `drop_variables=` or
+  `chunks=`, and `TypeError` with `group=`, a decoder keyword or another
+  backend keyword. It
+  returns one Dataset per group, each decoded on its own as `open_datatree`
+  decodes it (decode plans and `lazy_indexes` included), with nothing
+  inherited, aligned or merged, so a store whose groups do not align into a
+  DataTree opens. Keys and Datasets match `engine="zarr"`: absolute paths,
+  or, with `group=` (`"/"` too), paths relative to it, `"."` for the group
+  itself; `group=` is normalised as for `open_datatree` ([#170]). It takes
+  the keywords of `open_datatree` except `include_ancestor_coords`;
+  `group_filter` keeps the groups `open_datatree` keeps, by absolute path,
+  and a missing `group=` raises `KeyError` (`engine="zarr"` raises
+  `GroupNotFoundError`). `open_datatree` is
+  unchanged: it now shares the walk and the per-group decode with
+  `open_groups_as_dict` (`_walk_groups`, `_group_datasets`). Documented in
+  `docs/usage.md` with an xarray limitation of every engine:
+  `xr.open_groups(chunks=...)` gives same-named variables of different
+  groups one dask name.
 
 ### Changed
 
@@ -2018,4 +2038,5 @@ below.
 [#168]: https://github.com/aladinor/rustytree/pull/168
 [#169]: https://github.com/aladinor/rustytree/pull/169
 [#170]: https://github.com/aladinor/rustytree/pull/170
+[#172]: https://github.com/aladinor/rustytree/pull/172
 [#171]: https://github.com/aladinor/rustytree/pull/171

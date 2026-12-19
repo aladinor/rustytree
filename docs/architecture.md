@@ -267,14 +267,17 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
 
 ```text
 Python: xr.open_datatree(filename_or_obj, engine="rustytree", ...)
+        (or xr.open_groups(...): the same path up to step 7)
    │
    ▼  (xarray plugin loader → entry point)
 RustytreeBackendEntrypoint.open_datatree           [python/rustytree/backend.py]
+  (.open_groups_as_dict; both walk with _walk_groups, steps 1 to 6)
    │  • Globs come only through `group_filter=`; `group=` is literal
    │  • Normalise `group=` with zarr-python's `normalize_path` rule
    │    (backslash is a separator, empty segments dropped, `ValueError`
    │    on a `.`/`..` segment), joined onto `/` first for open_datatree
-   │    only (docs/usage.md, `group=` and `group_filter=`)
+   │    and open_groups, not open_dataset (docs/usage.md, `group=` and
+   │    `group_filter=`)
    │  • Translate Session/IcechunkStore inputs to bytes via
    │    PySession.as_bytes() — cross-extension handoff
    │
@@ -313,13 +316,17 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
 5. If glob → _filter_by_glob(tree, pattern) — PurePosixPath.match
    plus auto-include ancestors
 6. If literal `group=` not in tree → KeyError
-7. For each (path, node):
+7. _group_datasets: for each (path, node):
      • _RustyDataStore(node, plans) — AbstractDataStore shim
      • one group: StoreBackendEntrypoint.open_dataset(store, ...)
         → decode_cf_variables, data/coord split, set_close, encoding
      • more than one group: the same steps in `_node_to_dataset`, the
         decode replayed or recorded (see *Decode plans*)
-8. _datatree_from_groups(groups)                     → xr.DataTree
+8. open_groups_as_dict returns the groups          → dict[str, Dataset]
+     (keys relative to a given `group=`, "." for the group itself).
+   open_datatree re-roots a literal `group=`, merges (by default) its ancestors'
+   coordinates, then
+   _datatree_from_groups(groups)                     → xr.DataTree
      (one node per group, attached to its parent through the
      `children` setter; as `datatree_from_dict_with_io_cleanup`,
      without its second copy of every node; on any error it rebuilds
@@ -340,8 +347,8 @@ options alone (the variable names, and each variable's dtype, dimension
 names, attributes and codec setup), except where xarray infers a CF time
 dtype from the stored values. The walk gives every variable a signature
 string holding those (`var_signature` in `src/walk.rs`, built off the GIL;
-the shape and chunk shape are left out). An `open_datatree` of more than one
-group makes one `OpenPlans` (`python/rustytree/_decode_plan.py`) and drops
+the shape and chunk shape are left out). An `open_datatree` or `open_groups`
+of more than one group makes one `OpenPlans` (`python/rustytree/_decode_plan.py`) and drops
 it with the open:
 
 - `_RustyDataStore.get_variables` makes each variable's setup (its dtypes,
@@ -496,7 +503,8 @@ the pull request (#149) reports the measurements.
 
 ## Lazy indexes
 
-`lazy_indexes=True` (on `open_datatree` and `open_dataset`) changes two
+`lazy_indexes=True` (on `open_datatree`, `open_groups_as_dict` and
+`open_dataset`) changes two
 steps of the open path above. The Rust call gets `eager_coords=False`, so
 step 3 skips the numeric 1-D self-named coordinates and they stay lazy
 behind their handles. Step 7 then builds each Dataset with its indexes in

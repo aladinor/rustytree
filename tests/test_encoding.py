@@ -25,6 +25,8 @@ import xarray as xr
 import zarr
 from zarr.codecs import BloscCodec, BytesCodec, GzipCodec, TransposeCodec, ZstdCodec
 
+from conftest import same_value
+
 from rustytree import backend
 from rustytree._rustytree import open_datatree as rust_open
 
@@ -171,15 +173,6 @@ def _source(kind: str, store: Path, repo: Path) -> Any:
     return icechunk.Repository.open(storage).readonly_session("main").store
 
 
-def _same(a: Any, b: Any) -> bool:
-    """Equal values of equal types; NaN equals NaN."""
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, (float, np.floating)) and np.isnan(a):
-        return bool(np.isnan(b))
-    return bool(a == b)
-
-
 def _own_variables(tree: xr.DataTree) -> dict[str, xr.Variable]:
     """Every variable of every node, not inherited, keyed by its path."""
     return {
@@ -207,7 +200,7 @@ def test_encoding_equals_engine_zarr(
                 differences.append(
                     f"{path}: {key} only in {'zarr' if key in reference else 'rustytree'}"
                 )
-            elif not _same(var.encoding[key], reference[key]):
+            elif not same_value(var.encoding[key], reference[key]):
                 differences.append(f"{path}: {key} {var.encoding[key]!r} != {reference[key]!r}")
     assert differences == []
     for path, var in got.items():
@@ -454,7 +447,7 @@ def test_dataset_with_codec_objects_pickles(matrix_store: Path) -> None:
     revived = pickle.loads(pickle.dumps(ds))
     for name, var in ds.variables.items():
         for key in CODEC_KEYS:
-            assert _same(revived[name].encoding[key], var.encoding[key]), (name, key)
+            assert same_value(revived[name].encoding[key], var.encoding[key]), (name, key)
     assert revived["blosc"].encoding["compressors"] == (
         BloscCodec(cname="lz4", clevel=7, shuffle="bitshuffle", typesize=2),
     )

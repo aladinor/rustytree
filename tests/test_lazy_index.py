@@ -247,7 +247,9 @@ def test_eager_coords_is_passed_only_for_lazy_indexes(
 ) -> None:
     _open_default(multilevel_zarr_store)
     xr.open_dataset(str(multilevel_zarr_store), engine="rustytree")
-    assert rust_open_kwargs and all("eager_coords" not in kw for kw in rust_open_kwargs)
+    xr.open_groups(str(multilevel_zarr_store), engine="rustytree")
+    assert len(rust_open_kwargs) == 3
+    assert all("eager_coords" not in kw for kw in rust_open_kwargs)
 
     rust_open_kwargs.clear()
     _open_lazy(multilevel_zarr_store)
@@ -255,8 +257,12 @@ def test_eager_coords_is_passed_only_for_lazy_indexes(
     xr.open_datatree(
         str(multilevel_zarr_store), engine="rustytree", group="volume_a", lazy_indexes=True
     )
-    # Subtree open: one walk plus one ancestor open of "/".
-    assert len(rust_open_kwargs) == 4
+    xr.open_groups(
+        str(multilevel_zarr_store), engine="rustytree", group="volume_a", lazy_indexes=True
+    )
+    # Subtree open: one walk plus one ancestor open of "/"; `open_groups`
+    # merges no ancestor, so one walk.
+    assert len(rust_open_kwargs) == 5
     assert all(kw["eager_coords"] is False for kw in rust_open_kwargs)
 
 
