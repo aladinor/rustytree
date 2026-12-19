@@ -13,6 +13,40 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- A read of part of a sharded array now reads the shard index and only the
+  inner chunks it touches, as zarr-python 3.4 does ([#161], #160). It used to
+  read every shard the selection touched whole: one 0.26 MB slot of a
+  16.8 MB shard read 16.8 MB (78 ms on a local store, against 2.0 ms now),
+  and one slot of a 288-slot shard of an icechunk store on S3 took 27 s and
+  494 MB over a home connection, against 0.4 to 0.9 s and 0.6 MB now
+  (zarr-python: 0.4 s, 1.2 MB). A shard whose inner chunks the selection all
+  touches is still read whole with one request. Of any other shard the read
+  fetches the index, then the byte ranges of the inner chunks holding a
+  selected position (stepped selections included), nearby ranges joined
+  into one request with zarr-python's limits (gaps up to 1 MiB, requests up
+  to 16 MiB, 10 at once per shard); the requests are the ones zarr-python
+  sends, key and range alike, on the new tests. Within one read each
+  shard's index is read once. On icechunk, whose session reads one
+  snapshot, a dataset also keeps the indexes it has read (up to 1 MiB per
+  array), so reading a time series one slot at a time reads each index once
+  (zarr-python reads it for every read; another slot of the same S3 shard
+  then takes 0.13 to 0.2 s). One icechunk case is not covered: a virtual
+  shard (held in an object outside the repository) whose reference pins
+  neither its ETag nor its modification time is read as whatever that
+  object holds now, so once the object is rewritten a dataset opened before
+  reads it with the old index, wrongly; reopen the dataset after such a
+  rewrite. A pinned reference is safe: icechunk then refuses the read of a
+  changed object with an error instead of returning its new bytes. On a
+  plain local or `s3://` store, which can be rewritten while the dataset is
+  open, every read reads the indexes again, as zarr-python does, so a
+  rewritten shard reads as it is now: one more small request per read. On
+  those stores a read of one byte range is now one ranged `GET` (it was a
+  `HEAD` and a `GET`). Unwritten inner chunks and shards still read as the
+  fill value; values are unchanged, outside the virtual-shard case above,
+  and compared byte for byte with `engine="zarr"` on local Zarr v3 stores
+  and icechunk.
+  Arrays that are not sharded, and a sharded array whose codecs add
+  anything to `sharding_indexed`, read as before.
 - rustytree now requires `xarray>=2026.12.0` ([#151]); the floor was
   `2026.9.0`. Nothing else changes in this entry: it prepares the use of
   `CFDatetimeCoder(infer_dtype=...)`, which xarray added in 2026.12.0
@@ -1839,3 +1873,4 @@ below.
 [#151]: https://github.com/aladinor/rustytree/pull/151
 [#156]: https://github.com/aladinor/rustytree/pull/156
 [#158]: https://github.com/aladinor/rustytree/pull/158
+[#161]: https://github.com/aladinor/rustytree/pull/161

@@ -64,8 +64,14 @@ branch / credentials / cache via the icechunk Python API.
 | `icechunk.IcechunkStore` (i.e. `session.store`) | `PySession.as_bytes()` → session cache (equal bytes reuse a live session; `Session::from_bytes` on a miss or when bypassed) → `AsyncIcechunkStore` |
 | `icechunk.Session` directly | same path; `session._session.as_bytes()` |
 | Local path to an icechunk repo (auto-detected) | `Repository::open` → `readonly_session` → `AsyncIcechunkStore` |
-| Local path to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` over `LocalFileSystem`, wrapped in `LiteralNames` |
-| `s3://` URL to a plain Zarr v3 store | `zarrs_object_store::AsyncObjectStore` over `AmazonS3`, wrapped in `LiteralKeys` and, under a prefix, `object_store::prefix::PrefixStore` |
+| Local path to a plain Zarr v3 store | `RangedReads` over `LocalFileSystem` wrapped in `LiteralNames` (`zarrs_object_store::AsyncObjectStore` for every read but one of a single byte range) |
+| `s3://` URL to a plain Zarr v3 store | `RangedReads` over `AmazonS3` wrapped in `LiteralKeys` and, under a prefix, `object_store::prefix::PrefixStore` (as above) |
+
+The three icechunk rows read one snapshot and the two plain rows a store
+another process can rewrite: that is the store's `StoreContents`
+(`src/store.rs`), decided where it is built (`WalkSource::contents`) and
+carried to every array handle, and it decides how long a handle keeps the
+shard indexes it reads (see *Sharded arrays* below).
 
 Detection cues:
 - **Python object**: `isinstance(obj, icechunk.{Session,IcechunkStore})` → bytes-roundtrip path.
@@ -208,7 +214,9 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   60 to 89 MB); on the decode runtime they stay on a fixed set of
   threads. At most `READ_CONCURRENCY` (**32**, a constant) chunks of one
   read are in flight at once, fewer for a codec chain that zarrs decodes in
-  parallel within a chunk (sharding), and at most one decode per logical
+  parallel within a chunk (sharding; a shard read by inner chunk has up to
+  10 byte-range requests in flight, see *Sharded arrays*), and at most one
+  decode per logical
   CPU (`available_parallelism()`, which follows cgroup CPU quotas), and
   never more than 16, of one read is running or queued at once (`Decoder`,
   a per-read semaphore, so one read's decodes never queue far ahead of
@@ -819,14 +827,15 @@ calls (to populate `VarMeta`); the handle keeps the resulting
 - `read_subset(ranges, steps=None)` where `ranges = list[tuple[int, int]]`
   (one `(start, stop)` per dim, exclusive stop) and `steps`, when given, is
   one positive step per dim. Runs
-  `runtime.block_on(read_stepped_selection::<T>(&array, &ranges, &steps))`
+  `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &ranges, &steps))`
   with the GIL released via `Python::detach`; with every step 1 (or no
   `steps`) that is `read_selection`. Returns a 1-D NumPy array of the
   matching primitive type, holding the selected elements only.
 
   `read_selection` (`src/array.rs`, also used by the walk's eager
   pre-fetch) reads every chunk the selection touches whole, with one
-  request each, and no other chunk. zarrs reads a whole chunk through a
+  request each, and no other chunk (of a sharded array, see *Sharded
+  arrays* below). zarrs reads a whole chunk through a
   path that returns the array's `fill_value` for a chunk that was never
   written; a read of part of a chunk does not have that fallback, and on
   icechunk it raises `ChunkNotFound` (#66). When the touched chunks lie
@@ -864,10 +873,11 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   An empty selection (`start == stop` on any axis) is answered without
   fetching a chunk.
 
-  `read_stepped_selection` (#118) selects `range(start, stop, step)` along
-  each axis. It finds, axis by axis, the chunks along that axis that hold a
-  selected position, and fetches every combination of them, each whole with
-  one request, concurrently with the same limits as `read_selection`; a
+  `read_stepped_selection_with` (#118) selects `range(start, stop, step)`
+  along each axis. It finds, axis by axis, the chunks along that axis that
+  hold a selected position, and fetches every combination of them, each
+  whole with one request (of a sharded array, see *Sharded arrays* below),
+  concurrently with the same limits as `read_selection`; a
   chunk that lies wholly in the gaps between selected positions is never
   requested. Each fetched chunk's selected elements are copied into an
   output the size of the selection that starts out holding the fill value:
@@ -878,6 +888,81 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   chunks along a stepped axis are longer than the step, every chunk of the
   covering range holds a selected position and the same chunks are fetched
   as for the covering range.
+
+  *Sharded arrays* (#160). An array whose only codec is `sharding_indexed`
+  is read shard by shard, as zarr-python 3.4 reads it (`src/shards.rs`). A
+  shard whose inner chunks the selection all touches (it need not cover
+  them whole) is read whole with one request, as any other chunk. Of any
+  other shard the read fetches the shard index (a suffix range of the
+  index's size, or a range from the start when `index_location` is
+  `start`) and then only the inner chunks holding a selected position,
+  stepped selections included: their byte ranges, sorted by offset, are
+  joined into one request while the gap between two is at most 1 MiB and
+  the joined request at most 16 MiB (zarr-python's
+  `sharding_coalesce_max_gap_bytes` and `sharding_coalesce_max_bytes`), and
+  up to 10 such requests of a shard run at once. Each inner chunk is
+  decoded on the decode runtime with the inner codec chain, and only its
+  selected elements come back. An inner chunk the index marks as never
+  written, a shard with no index (never written) and a shard that is gone
+  by the time its inner chunks are read all read as the fill value. Before
+  #160 a read of one 0.26 MB inner chunk of a 16.8 MB shard read the whole
+  shard (measured on a 12-CPU laptop: 16.8 MB and 78 ms, against 0.26 MB
+  and 2.0 ms after, and 0.27 MB and 1.4 ms for `engine="zarr"`).
+
+  Within one read each shard's index is read once (a read asks for each
+  shard once). Whether it is kept after the read depends on the store
+  (`StoreContents`, decided where the store is built; see the store table
+  above):
+
+  - On icechunk (a repository path, a session, or a handle revived from a
+    pickle of one) a `ZarrsArrayHandle` keeps the indexes it reads for its
+    life, so a time series read one slot at a time through one handle reads
+    each index once (zarr-python reads it on every read). rustytree's
+    session reads one snapshot: it opens its own (a read-only session at
+    the branch tip for a path, `Session::from_bytes` of the session's bytes
+    otherwise) and never writes through it, and icechunk writes every chunk
+    to a new object, never over an old one, so a commit made since leaves
+    what the handle reads, indexes included, as it was. A session's bytes,
+    taken when the dataset is opened, carry its uncommitted writes as they
+    were then; writes made on the live session after that do not reach the
+    handle. The exception is a virtual shard (an object outside the
+    repository) whose reference pins neither its `ETag` nor its
+    modification time: it can be rewritten like a plain store, and a kept
+    index then reads it wrong (reopen the dataset after such a rewrite; a
+    pinned reference makes icechunk fail the read of a changed object
+    instead). The indexes are kept up to 1 MiB per handle, each counted
+    with 256 bytes for keeping it, the least recently used dropped first
+    (the one just read is always kept). They are not pickled: a handle
+    revived on a worker starts with none.
+  - On a plain store (local or `s3://`), which another process can rewrite
+    while the dataset is open, each read reads the indexes it needs again,
+    as zarr-python does, and drops them after. Kept across reads, an index
+    read before a rewrite would read the inner chunks at their old offsets:
+    another inner chunk's values, with no error (the review of #161
+    reproduced it). This costs one ranged request per shard per read, of
+    16 bytes per inner chunk plus a checksum: for one slot of the 64-slot
+    shard of the issue's case, read 64 times through one handle, 1028
+    bytes and 0.05 to 0.3 ms more per read on a 12-CPU laptop (1.7 to
+    2.0 ms against 1.66 to 1.68 ms); on object storage, one more round
+    trip per read.
+
+  `read_selection` on its own (the walk's eager pre-fetch) keeps the
+  indexes for the one read.
+
+  zarrs's own partial shard read (`AsyncShardingPartialDecoder`) was not
+  used: it fetches each inner chunk with its own request, decodes them on
+  the polling thread, and keeps nothing between reads unless its unbounded
+  per-shard cache is held.
+
+  On a plain `object_store` store (local or `s3://`), `zarrs_object_store`
+  asks for an object's size (a `HEAD` request) before every read of part
+  of it, so a partial shard read was four requests where zarr-python sends
+  two. `RangedReads` (`src/store.rs`) sends a read of one byte range as one
+  ranged `GET` instead (an offset and length, an offset, or a suffix, as
+  zarr-python sends them), with a missing object read as absent; every
+  other read goes through `zarrs_object_store`. On icechunk each byte range
+  is one ranged read of the chunk's object (icechunk translates it into the
+  object's own offsets).
 
 Python-side, `RustyBackendArray(BackendArray)` adapts xarray's
 indexing protocol to the handle:

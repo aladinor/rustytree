@@ -8,14 +8,16 @@
 //! so xarray can call back through `read_subset` whenever it needs data.
 //!
 //! `read_subset` runs
-//! `runtime.block_on(read_stepped_selection::<T>(&array, &ranges, &steps))`
+//! `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &ranges, &steps))`
 //! with the GIL released (`Python::detach`) so concurrent loads from a
 //! Python thread pool overlap on the network rather than serialising
 //! through the GIL.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::num::NonZeroU64;
+use std::sync::{Arc, OnceLock};
 
+use futures::{StreamExt, TryStreamExt};
 use numpy::PyArray1;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyIndexError, PyNotImplementedError, PyValueError};
@@ -25,18 +27,20 @@ use tokio::runtime::Handle;
 use zarrs::array::concurrency::concurrency_chunks_and_codec;
 use zarrs::array::iterators::ContiguousLinearisedIndices;
 use zarrs::array::{
-    Array, ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArrayCodecTraits,
-    ArrayError, ArrayMetadata, ArrayMetadataV3, ArraySubset, ArrayToBytesCodecTraits,
-    ChunkShapeTraits, CodecError, CodecOptions, DataType, FromArrayBytes, IndexerError,
-    copy_fill_value_into, data_type,
+    Array, ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArrayBytesRaw,
+    ArrayCodecTraits, ArrayError, ArrayMetadata, ArrayMetadataV3, ArraySubset,
+    ArrayToBytesCodecTraits, ChunkShapeTraits, CodecChain, CodecError, CodecOptions, DataType,
+    FromArrayBytes, IndexerError, copy_fill_value_into, data_type,
 };
 use zarrs::metadata::v3::MetadataV3;
 use zarrs::plugin::ExtensionName;
 use zarrs_storage::AsyncReadableListableStorageTraits;
+use zarrs_storage::byte_range::ByteRange;
 
 use crate::chunk_tasks::{Decoder, OutputBytes, READ_CONCURRENCY, run_chunk_tasks};
 use crate::dtype_dispatch::for_each_supported_dtype;
-use crate::store::ReopenSpec;
+use crate::shards::{AxisSelection, RANGE_CONCURRENCY, Shards, coalesce, row_major};
+use crate::store::{ReopenSpec, StoreContents};
 
 /// A handle to an already-opened `zarrs::Array` that can read array
 /// subsets back to `NumPy`.
@@ -56,6 +60,16 @@ pub(crate) struct ZarrsArrayHandle {
     /// array's own path (`array.path()`) supplies the other half of the pickle
     /// state, so we don't store it separately.
     spec: Option<Arc<ReopenSpec>>,
+    /// Whether the store can change while this handle reads it, decided
+    /// where the store was built: on a [`StoreContents::Snapshot`] store the
+    /// handle keeps the shard indexes it reads for its life; on any other,
+    /// each read reads them again.
+    contents: StoreContents,
+    /// For a sharded array, what a read of part of a shard needs, with the
+    /// shard indexes this handle keeps (#160); `None` for an array whose
+    /// chunks are read whole. Built on the first read. Not pickled: a
+    /// handle revived on a worker starts with no indexes.
+    shards: OnceLock<Option<Arc<Shards>>>,
 }
 
 impl ZarrsArrayHandle {
@@ -63,12 +77,30 @@ impl ZarrsArrayHandle {
         array: Arc<Array<dyn AsyncReadableListableStorageTraits>>,
         runtime: Handle,
         spec: Option<Arc<ReopenSpec>>,
+        contents: StoreContents,
     ) -> Self {
         Self {
             array,
             runtime,
             spec,
+            contents,
+            shards: OnceLock::new(),
         }
+    }
+
+    /// The [`Shards`] one read uses: the handle's own, which keep the shard
+    /// indexes for the next read, on a store that cannot change while the
+    /// handle is open; otherwise a copy with no index, so the read reads each
+    /// index it needs once and drops it after, as zarr-python does.
+    pub(crate) fn shards_for_read(&self) -> Option<Arc<Shards>> {
+        let shards = self
+            .shards
+            .get_or_init(|| Shards::new(&self.array).map(Arc::new))
+            .as_ref()?;
+        Some(match self.contents {
+            StoreContents::Snapshot => Arc::clone(shards),
+            StoreContents::Mutable => Arc::new(shards.for_read()),
+        })
     }
 
     /// Read a string-like dtype (`string` / `fixed_length_utf32`) as a 1-D numpy
@@ -90,11 +122,15 @@ impl ZarrsArrayHandle {
             return Ok(None);
         }
         let array = self.array.clone();
+        let shards = self.shards_for_read();
+        let shards = shards.as_ref();
         let runtime = self.runtime.clone();
         let strings = py.detach(|| -> PyResult<Vec<String>> {
             if is_string {
                 runtime
-                    .block_on(read_stepped_selection::<String>(&array, ranges, steps))
+                    .block_on(read_stepped_selection_with::<String>(
+                        &array, shards, ranges, steps,
+                    ))
                     .map_err(|err| read_failed(&err))
             } else {
                 // zarrs decodes `fixed_length_utf32` into one `Vec<char>`
@@ -105,7 +141,9 @@ impl ZarrsArrayHandle {
                 // `engine="zarr"` only for malformed Unicode; valid content
                 // round-trips exactly (see `test_utf32_lone_surrogate_dropped`).
                 let rows: Vec<Vec<char>> = runtime
-                    .block_on(read_stepped_selection::<Vec<char>>(&array, ranges, steps))
+                    .block_on(read_stepped_selection_with::<Vec<char>>(
+                        &array, shards, ranges, steps,
+                    ))
                     .map_err(|err| read_failed(&err))?;
                 Ok(rows
                     .into_iter()
@@ -130,13 +168,15 @@ fn read_failed(err: &ArrayError) -> PyErr {
 /// the store; a 0-D array (no ranges) reads its one element.
 ///
 /// Every chunk the selection touches is read whole, with one request, and no
-/// other chunk is read. zarrs reads a whole chunk through a path that treats
-/// a chunk that was never written as `fill_value`; a read of part of a chunk
-/// goes through `AsyncStoragePartialDecoder`, which does not, and on icechunk
-/// it raises `ChunkNotFound` where `engine="zarr"` returns the fill value
-/// (issue #66). A chunk on a ragged edge (the last chunk along a dimension
-/// that is not a multiple of its chunk length) extends past the array, so a
-/// selection reaching that edge can never cover it whole.
+/// other chunk is read, except the shard of a sharded array that the
+/// selection touches only part of (see below). zarrs reads a whole chunk
+/// through a path that treats a chunk that was never written as
+/// `fill_value`; a read of part of a chunk goes through
+/// `AsyncStoragePartialDecoder`, which does not, and on icechunk it raised
+/// `ChunkNotFound` where `engine="zarr"` returns the fill value (issue #66).
+/// A chunk on a ragged edge (the last chunk along a dimension that is not a
+/// multiple of its chunk length) extends past the array, so a selection
+/// reaching that edge can never cover it whole.
 ///
 /// There are two ways in:
 ///
@@ -165,8 +205,18 @@ fn read_failed(err: &ArrayError) -> PyErr {
 /// decoded per [`Decoder`] slot (on the by-chunk path the decoded chunk stays
 /// on its decode thread; only the selected elements come back). A selection
 /// much smaller than a chunk still fetches and decodes the whole chunk; for
-/// an uncompressed or sharded chunk that is more bytes than a partial read
-/// would fetch.
+/// an uncompressed chunk that is more bytes than a partial read would fetch.
+///
+/// A sharded array (whose only codec is `sharding_indexed`) is read on the
+/// by-chunk path shard by shard, as zarr-python 3.4 reads it (#160). A shard
+/// with every inner chunk touched is read whole, as above. Of any other
+/// shard the read fetches the index (once per read here; an array handle on
+/// icechunk keeps the indexes it has read for its later reads, see
+/// [`ZarrsArrayHandle::shards_for_read`]) and then only the byte ranges of
+/// the inner chunks it touches, nearby ranges joined into one request
+/// ([`coalesce`]); each inner chunk is decoded on the decode runtime and only
+/// its selected elements come back. An inner chunk or a shard that was never written
+/// reads as the fill value. See [`crate::shards`].
 pub(crate) async fn read_selection<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     ranges: &[(u64, u64)],
@@ -175,7 +225,8 @@ where
     E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
-    read_selection_output(array, ranges)
+    let shards = Shards::new(array).map(Arc::new);
+    read_selection_output(array, shards.as_ref(), ranges)
         .await?
         .into_elements(array.data_type())
 }
@@ -185,6 +236,7 @@ where
 /// `read_subset` can hand them to `NumPy` without converting them.
 async fn read_selection_output<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: Option<&Arc<Shards>>,
     ranges: &[(u64, u64)],
 ) -> Result<ReadOutput<E>, ArrayError>
 where
@@ -213,7 +265,7 @@ where
         ));
     }
     Ok(ReadOutput::Elements(
-        read_selection_by_chunk(array, &request, &chunks).await?,
+        read_selection_by_chunk(array, shards, &request, &chunks).await?,
     ))
 }
 
@@ -327,20 +379,38 @@ fn chunk_concurrency(
     first: &[u64],
     num_chunks: usize,
 ) -> Result<(usize, CodecOptions), ArrayError> {
-    let options = CodecOptions::default();
     let target = if num_chunks > 1 {
         READ_CONCURRENCY
     } else {
-        options.concurrent_target()
+        CodecOptions::default().concurrent_target()
     };
-    let chunk_shape = array.chunk_shape(first)?;
-    let codec_concurrency = array
-        .codecs()
-        .recommended_concurrency(&chunk_shape, array.data_type())
+    split_concurrency(
+        array,
+        &array.codecs(),
+        &array.chunk_shape(first)?,
+        target,
+        num_chunks,
+    )
+}
+
+/// zarrs's split (`concurrency_chunks_and_codec`) of `target` between
+/// `count` chunks of `shape`, decoded with `codecs`, and the codecs'
+/// concurrency within one chunk: how many chunks to have in flight at once,
+/// and the codec options to decode each with.
+fn split_concurrency(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    codecs: &CodecChain,
+    shape: &[NonZeroU64],
+    target: usize,
+    count: usize,
+) -> Result<(usize, CodecOptions), ArrayError> {
+    let options = CodecOptions::default();
+    let codec_concurrency = codecs
+        .recommended_concurrency(shape, array.data_type())
         .map_err(ArrayError::CodecError)?;
     Ok(concurrency_chunks_and_codec(
         target,
-        num_chunks,
+        count,
         &options,
         &codec_concurrency,
     ))
@@ -381,19 +451,38 @@ fn decode_chunk<E>(
 where
     Vec<E>: FromArrayBytes,
 {
-    let chunk_shape = array.chunk_shape(indices)?;
-    let bytes = array
-        .codecs()
+    decode_elements(
+        array,
+        &array.codecs(),
+        &array.chunk_shape(indices)?,
+        Cow::Owned(encoded.into()),
+        options,
+    )
+}
+
+/// Decode `encoded`, `shape` elements of `array`'s dtype encoded with
+/// `codecs`, as a `Vec`: a chunk of `array`, or an inner chunk of a shard.
+fn decode_elements<E>(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    codecs: &CodecChain,
+    shape: &[NonZeroU64],
+    encoded: ArrayBytesRaw<'_>,
+    options: &CodecOptions,
+) -> Result<Vec<E>, ArrayError>
+where
+    Vec<E>: FromArrayBytes,
+{
+    let bytes = codecs
         .decode(
-            Cow::Owned(encoded.into()),
-            &chunk_shape,
+            encoded,
+            shape,
             array.data_type(),
             array.fill_value(),
             options,
         )
         .map_err(ArrayError::CodecError)?;
-    bytes.validate(chunk_shape.num_elements_u64(), array.data_type())?;
-    let shape: Vec<u64> = chunk_shape.iter().map(|n| n.get()).collect();
+    bytes.validate(shape.num_elements_u64(), array.data_type())?;
+    let shape: Vec<u64> = shape.iter().map(|n| n.get()).collect();
     Vec::<E>::from_array_bytes(bytes.into_owned(), &shape, array.data_type())
 }
 
@@ -402,6 +491,7 @@ where
 /// size of `request`. See [`read_selection`].
 async fn read_selection_by_chunk<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: Option<&Arc<Shards>>,
     request: &ArraySubset,
     chunks: &ArraySubset,
 ) -> Result<Vec<E>, ArrayError>
@@ -410,12 +500,23 @@ where
     Vec<E>: FromArrayBytes,
 {
     let mut out = vec![fill_element::<E>(array)?; request.num_elements_usize()];
+    let axes = request
+        .start()
+        .iter()
+        .zip(request.end_exc())
+        .map(|(&start, stop)| AxisSelection {
+            start,
+            stop,
+            step: 1,
+        })
+        .collect();
     let selection = CutSelection {
-        array: Arc::clone(array),
         request: request.clone(),
+        axes,
     };
     fetch_chunks_into(
         array,
+        shards,
         chunks.start(),
         chunks.num_elements_usize(),
         chunks.indices().into_iter(),
@@ -434,8 +535,10 @@ where
 /// `ranges` must be validated as for [`read_selection`], and every step must
 /// be at least 1. With every step 1 this is [`read_selection`]. Otherwise
 /// only the chunks that hold a selected position are fetched, each whole and
-/// with one request, and the selected elements of each are copied into an
-/// output the size of the selection that starts out holding the fill value;
+/// with one request (of a sharded array, the inner chunks that hold one, as
+/// [`read_selection`] reads them), and the selected elements of each are
+/// copied into an output the size of the selection that starts out holding
+/// the fill value;
 /// the chunks that lie wholly between selected positions are never
 /// requested. A chunk that was never written is skipped, as in
 /// [`read_selection`]. Peak memory is the selection plus what is in flight,
@@ -446,6 +549,27 @@ where
 /// the chunk grid must be separable along the axes (the start and extent of
 /// a chunk along an axis depend only on its index along that axis), which
 /// holds for every chunk grid zarrs reads.
+///
+/// `shards` is [`Shards::new`] of `array` (`None` for an array that is not
+/// sharded), with the indexes the read may use and add to: an array handle
+/// passes [`ZarrsArrayHandle::shards_for_read`].
+pub(crate) async fn read_stepped_selection_with<E>(
+    array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: Option<&Arc<Shards>>,
+    ranges: &[(u64, u64)],
+    steps: &[u64],
+) -> Result<Vec<E>, ArrayError>
+where
+    E: Clone + Send + Sync + 'static,
+    Vec<E>: FromArrayBytes,
+{
+    read_stepped_selection_output(array, shards, ranges, steps)
+        .await?
+        .into_elements(array.data_type())
+}
+
+/// [`read_stepped_selection_with`] with shard indexes kept for this read only.
+#[cfg(test)]
 pub(crate) async fn read_stepped_selection<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     ranges: &[(u64, u64)],
@@ -455,15 +579,15 @@ where
     E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
-    read_stepped_selection_output(array, ranges, steps)
-        .await?
-        .into_elements(array.data_type())
+    let shards = Shards::new(array).map(Arc::new);
+    read_stepped_selection_with(array, shards.as_ref(), ranges, steps).await
 }
 
-/// [`read_stepped_selection`], returning bytes where
+/// [`read_stepped_selection_with`], returning bytes where
 /// [`read_selection_output`] does.
 async fn read_stepped_selection_output<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: Option<&Arc<Shards>>,
     ranges: &[(u64, u64)],
     steps: &[u64],
 ) -> Result<ReadOutput<E>, ArrayError>
@@ -487,7 +611,7 @@ where
         .unzip();
     let (ranges, steps) = (ranges.as_slice(), steps.as_slice());
     if steps.iter().all(|&step| step == 1) {
-        return read_selection_output(array, ranges).await;
+        return read_selection_output(array, shards, ranges).await;
     }
     let out_shape: Vec<u64> = ranges
         .iter()
@@ -497,46 +621,33 @@ where
     if out_shape.contains(&0) {
         return Ok(ReadOutput::Elements(Vec::new()));
     }
-    // Per axis, the chunks along it that hold a selected position. The
-    // chunks fetched are every combination of one from each axis.
-    let runs = ranges
+    let axes: Vec<AxisSelection> = ranges
         .iter()
         .zip(steps)
+        .map(|(&(start, stop), &step)| AxisSelection { start, stop, step })
+        .collect();
+    // Per axis, the chunks along it that hold a selected position. The
+    // chunks fetched are every combination of one from each axis.
+    let runs = axes
+        .iter()
         .enumerate()
-        .map(|(axis, (&range, &step))| axis_runs(array, axis, range, step))
+        .map(|(axis, selection)| axis_chunks(array, axis, selection))
         .collect::<Result<Vec<_>, _>>()?;
-    let first: Vec<u64> = runs.iter().map(|axis| axis[0].chunk).collect();
+    let first: Vec<u64> = runs.iter().map(|axis| axis[0]).collect();
     let num_chunks = runs.iter().map(Vec::len).product();
-    let runs = Arc::new(runs);
-    // The `flat`-th combination's chunk indices, in row-major order.
-    let chunk_runs = Arc::clone(&runs);
-    let chunks = (0..num_chunks).map(move |flat| {
-        let mut rest = flat;
-        let mut indices: Vec<u64> = chunk_runs
-            .iter()
-            .rev()
-            .map(|axis| {
-                let chunk = axis[rest % axis.len()].chunk;
-                rest /= axis.len();
-                chunk
-            })
-            .collect();
-        indices.reverse();
-        indices
-    });
+    let chunks = row_major(runs);
 
     let fill = fill_element::<E>(array)?;
     let out_subset = ArraySubset::new_with_shape(out_shape);
     let mut out = vec![fill.clone(); out_subset.num_elements_usize()];
     let selection = SteppedSelection {
-        array: Arc::clone(array),
-        runs,
-        steps: steps.to_vec(),
+        axes,
         out_shape: out_subset.shape().to_vec(),
         fill,
     };
     fetch_chunks_into(
         array,
+        shards,
         &first,
         num_chunks,
         chunks,
@@ -548,35 +659,20 @@ where
     Ok(ReadOutput::Elements(out))
 }
 
-/// The selected positions of one axis that fall in one chunk along it.
-struct AxisRun {
-    /// The chunk's index along the axis.
-    chunk: u64,
-    /// The first selected position, relative to the chunk's start.
-    first: u64,
-    /// Its index in the output along the axis.
-    out_start: u64,
-    /// How many selected positions the chunk holds.
-    count: u64,
-}
-
-/// The selected positions `start, start + step, ...` below `end` along
-/// `axis`, grouped by the chunk that holds them, in order. Only chunks that
-/// hold a selected position appear. One chunk-grid lookup per run.
-fn axis_runs(
+/// The chunks along `axis` that hold a position `selection` selects, by
+/// their index along the axis, in order. One chunk-grid lookup per chunk.
+fn axis_chunks(
     array: &Array<dyn AsyncReadableListableStorageTraits>,
     axis: usize,
-    (start, end): (u64, u64),
-    step: u64,
-) -> Result<Vec<AxisRun>, ArrayError> {
+    selection: &AxisSelection,
+) -> Result<Vec<u64>, ArrayError> {
     let dims = array.dimensionality();
-    let mut runs = Vec::new();
-    let mut position = start;
-    let mut out_start = 0;
-    while position < end {
-        // The chunk holding `position`, with index 0 along every other axis.
+    let mut chunks = Vec::new();
+    let mut position = selection.first_from(selection.start);
+    while let Some(p) = position {
+        // The chunk holding `p`, with index 0 along every other axis.
         let mut probe = vec![0..1; dims];
-        probe[axis] = position..position + 1;
+        probe[axis] = p..p + 1;
         let probe = ArraySubset::new_with_ranges(&probe);
         let chunk = array
             .chunks_in_array_subset(&probe)?
@@ -584,21 +680,12 @@ fn axis_runs(
             .start()[axis];
         let mut indices = vec![0; dims];
         indices[axis] = chunk;
-        let extent = array.chunk_subset(&indices)?;
-        let (chunk_start, chunk_end) = (extent.start()[axis], extent.end_exc()[axis]);
-        let count = (chunk_end.min(end) - position).div_ceil(step);
-        runs.push(AxisRun {
-            chunk,
-            first: position - chunk_start,
-            out_start,
-            count,
-        });
-        out_start += count;
-        // Saturating: a step past `u64::MAX - position` (only reachable by a
-        // direct `read_subset` call) ends the walk instead of wrapping.
-        position = position.saturating_add(count.saturating_mul(step));
+        chunks.push(chunk);
+        // The first selected position past this chunk; none once the
+        // positions run out (a step too long for `u64` ends the walk too).
+        position = selection.first_from(array.chunk_subset(&indices)?.end_exc()[axis]);
     }
-    Ok(runs)
+    Ok(chunks)
 }
 
 /// The selected elements of one chunk along one axis: `count` elements at
@@ -695,70 +782,86 @@ struct Part<E> {
     elements: Vec<E>,
 }
 
-/// What a by-chunk read takes from each decoded chunk.
+/// What a by-chunk read takes from each decoded chunk. A chunk here is any
+/// box of the array decoded whole: a chunk of the array, or an inner chunk
+/// of a shard. `subset` is that box (past the array edge for a ragged
+/// chunk), and `chunk` its elements, row-major.
 trait ChunkSelection<E>: Send + Sync + 'static {
+    /// The selected positions, axis by axis.
+    fn axes(&self) -> &[AxisSelection];
+
     /// The chunk's [`Part`], gathered into a new buffer. Runs on a decode
     /// thread, so the whole decoded chunk never leaves it.
-    fn part(&self, indices: &[u64], chunk: &[E]) -> Result<Part<E>, ArrayError>;
+    fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError>;
 
     /// Copy the chunk's selected elements straight into `out`, the whole
     /// output, row-major. Runs on the calling thread when the read touches
     /// one chunk, which saves the copy through a [`Part`].
-    fn copy_into(&self, indices: &[u64], chunk: &[E], out: &mut [E]) -> Result<(), ArrayError>;
+    fn copy_into(&self, subset: &ArraySubset, chunk: &[E], out: &mut [E])
+    -> Result<(), ArrayError>;
 }
 
 /// A selection that cuts through chunks or reaches a ragged edge: each
 /// chunk's overlap with `request`. The output is `request`.
 struct CutSelection {
-    array: Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     request: ArraySubset,
+    /// `request`, axis by axis, with a step of 1.
+    axes: Vec<AxisSelection>,
 }
 
 impl<E: Clone> ChunkSelection<E> for CutSelection {
-    fn part(&self, indices: &[u64], chunk: &[E]) -> Result<Part<E>, ArrayError> {
-        let chunk_subset = self.array.chunk_subset(indices)?;
-        let place = chunk_subset.overlap(&self.request)?;
-        let elements = gather_overlap(&chunk_subset, chunk, &place)?;
+    fn axes(&self) -> &[AxisSelection] {
+        &self.axes
+    }
+
+    fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError> {
+        let place = subset.overlap(&self.request)?;
+        let elements = gather_overlap(subset, chunk, &place)?;
         Ok(Part { place, elements })
     }
 
-    fn copy_into(&self, indices: &[u64], chunk: &[E], out: &mut [E]) -> Result<(), ArrayError> {
-        copy_overlap(
-            &self.array.chunk_subset(indices)?,
-            chunk,
-            &self.request,
-            out,
-        )
+    fn copy_into(
+        &self,
+        subset: &ArraySubset,
+        chunk: &[E],
+        out: &mut [E],
+    ) -> Result<(), ArrayError> {
+        copy_overlap(subset, chunk, &self.request, out)
     }
 }
 
-/// A stepped selection: the positions of `runs` (per axis, the chunks
-/// holding a selected position) in each chunk. The output has `out_shape`.
+/// A stepped selection: the positions of `axes` in each chunk. The output
+/// has `out_shape`, one element per selected position.
 struct SteppedSelection<E> {
-    array: Arc<Array<dyn AsyncReadableListableStorageTraits>>,
-    runs: Arc<Vec<Vec<AxisRun>>>,
-    steps: Vec<u64>,
+    axes: Vec<AxisSelection>,
     out_shape: Vec<u64>,
     /// The fill value, which a part's buffer starts out holding.
     fill: E,
 }
 
 impl<E> SteppedSelection<E> {
-    /// The selected elements of the chunk at `indices`, per axis, with their
-    /// place in the output. The chunk indices of an axis's runs are distinct
-    /// and ascending, so each index finds its run by bisection.
-    fn picks(&self, indices: &[u64]) -> Vec<Pick> {
-        indices
+    /// The selected elements of the chunk at `subset`, per axis, with their
+    /// place in the output.
+    fn picks(&self, subset: &ArraySubset) -> Vec<Pick> {
+        self.axes
             .iter()
-            .zip(self.runs.iter())
-            .zip(&self.steps)
-            .map(|((&index, axis), &step)| {
-                let run = &axis[axis.partition_point(|run| run.chunk < index)];
-                Pick {
-                    first: run.first,
-                    out_start: run.out_start,
-                    count: run.count,
-                    step,
+            .zip(subset.start())
+            .zip(subset.end_exc())
+            .map(|((axis, &start), end)| {
+                let end = end.min(axis.stop);
+                match axis.first_from(start).filter(|&p| p < end) {
+                    Some(p) => Pick {
+                        first: p - start,
+                        out_start: (p - axis.start) / axis.step,
+                        count: (end - p).div_ceil(axis.step),
+                        step: axis.step,
+                    },
+                    None => Pick {
+                        first: 0,
+                        out_start: 0,
+                        count: 0,
+                        step: axis.step,
+                    },
                 }
             })
             .collect()
@@ -766,29 +869,36 @@ impl<E> SteppedSelection<E> {
 }
 
 impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E> {
-    fn part(&self, indices: &[u64], chunk: &[E]) -> Result<Part<E>, ArrayError> {
+    fn axes(&self) -> &[AxisSelection] {
+        &self.axes
+    }
+
+    fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError> {
         // The chunk's selected elements form one box of the output: along
         // each axis, `count` positions from `out_start`. Gather them into a
         // buffer of that box's shape.
-        let mut picks = self.picks(indices);
+        let mut picks = self.picks(subset);
         let start: Vec<u64> = picks.iter().map(|pick| pick.out_start).collect();
         let shape: Vec<u64> = picks.iter().map(|pick| pick.count).collect();
         for pick in &mut picks {
             pick.out_start = 0;
         }
-        let extent = self.array.chunk_subset(indices)?;
         let place = ArraySubset::new_with_start_shape(start, shape)?;
         let mut elements = vec![self.fill.clone(); place.num_elements_usize()];
-        copy_stepped(chunk, extent.shape(), &picks, &mut elements, place.shape());
+        copy_stepped(chunk, subset.shape(), &picks, &mut elements, place.shape());
         Ok(Part { place, elements })
     }
 
-    fn copy_into(&self, indices: &[u64], chunk: &[E], out: &mut [E]) -> Result<(), ArrayError> {
-        let extent = self.array.chunk_subset(indices)?;
+    fn copy_into(
+        &self,
+        subset: &ArraySubset,
+        chunk: &[E],
+        out: &mut [E],
+    ) -> Result<(), ArrayError> {
         copy_stepped(
             chunk,
-            extent.shape(),
-            &self.picks(indices),
+            subset.shape(),
+            &self.picks(subset),
             out,
             &self.out_shape,
         );
@@ -799,7 +909,8 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E>
 /// Fetch `chunks` (`num_chunks` of them, the first at `first`) whole, and
 /// copy what `selection` takes from each into `out` (the output, row-major
 /// over `out_subset`). A chunk that was never written is not decoded or
-/// materialised, and `selection` never sees it.
+/// materialised, and `selection` never sees it. A shard that `selection`
+/// touches only part of is read by inner chunk ([`read_inner_chunks`]).
 ///
 /// Several chunks are fetched in runtime tasks, with the limits of
 /// [`chunk_concurrency`], and each is decoded and reduced to its [`Part`] on
@@ -807,9 +918,16 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E>
 /// inside its decode slot, on one decode thread, and at most as many exist at
 /// once as the [`Decoder`] allows; what comes back to the calling future is
 /// the part, no larger than the chunk's share of the output. One chunk is read
-/// on the calling thread and copied straight into `out`, as before #97.
+/// on the calling thread and copied straight into `out`, as before #97,
+/// unless it is a shard read by inner chunk, whose inner chunks are decoded on
+/// the decode runtime.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the read's array, shards, chunks, selection and output, passed through"
+)]
 async fn fetch_chunks_into<E, C, S>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: Option<&Arc<Shards>>,
     first: &[u64],
     num_chunks: usize,
     chunks: impl Iterator<Item = C>,
@@ -824,53 +942,195 @@ where
     S: ChunkSelection<E>,
 {
     let (chunk_limit, options) = chunk_concurrency(array, first, num_chunks)?;
+    let selection = Arc::new(selection);
     if num_chunks > 1 {
+        // The inner chunks of a shard read by inner chunk are decoded one per
+        // decode slot, however few shards are in flight.
+        let decoder = Decoder::for_tasks(if shards.is_some() {
+            READ_CONCURRENCY
+        } else {
+            chunk_limit
+        });
         let options = Arc::new(options);
-        let selection = Arc::new(selection);
-        let decoder = Decoder::for_tasks(chunk_limit);
+        let shards = shards.cloned();
         return run_chunk_tasks(
             chunks,
             chunk_limit,
             |indices| {
                 let array = Arc::clone(array);
+                let shards = shards.clone();
                 let options = Arc::clone(&options);
                 let selection = Arc::clone(&selection);
                 let decoder = decoder.clone();
                 async move {
+                    let indices = indices.as_ref();
+                    if let Some(shards) = &shards
+                        && let Some(inner) =
+                            shards.inner_chunks(&array.chunk_subset(indices)?, selection.axes())?
+                    {
+                        return read_inner_chunks(
+                            &array, shards, indices, inner, &selection, &decoder,
+                        )
+                        .await;
+                    }
                     let Some(encoded) = array
-                        .async_retrieve_encoded_chunk(indices.as_ref())
+                        .async_retrieve_encoded_chunk(indices)
                         .await
                         .map_err(ArrayError::StorageError)?
                     else {
-                        return Ok(None);
+                        return Ok(Vec::new());
                     };
+                    let indices = indices.to_vec();
                     decoder
                         .decode(move || {
-                            let chunk =
-                                decode_chunk::<E>(&array, indices.as_ref(), encoded, &options)?;
-                            selection.part(indices.as_ref(), &chunk).map(Some)
+                            let chunk = decode_chunk::<E>(&array, &indices, encoded, &options)?;
+                            let part = selection.part(&array.chunk_subset(&indices)?, &chunk)?;
+                            Ok(vec![part])
                         })
                         .await
                 }
             },
-            |part: Option<Part<E>>| {
-                part.map_or(Ok(()), |part| {
-                    copy_overlap(&part.place, &part.elements, out_subset, out)
-                })
+            |parts: Vec<Part<E>>| {
+                parts
+                    .iter()
+                    .try_for_each(|part| copy_overlap(&part.place, &part.elements, out_subset, out))
             },
         )
         .await;
     }
 
     for indices in chunks {
-        if let Some(chunk) = array
-            .async_retrieve_chunk_if_exists_opt::<Vec<E>>(indices.as_ref(), &options)
+        let indices = indices.as_ref();
+        if let Some(shards) = shards
+            && let Some(inner) =
+                shards.inner_chunks(&array.chunk_subset(indices)?, selection.axes())?
+        {
+            let decoder = Decoder::for_tasks(READ_CONCURRENCY);
+            let parts =
+                read_inner_chunks(array, shards, indices, inner, &selection, &decoder).await?;
+            for part in parts {
+                copy_overlap(&part.place, &part.elements, out_subset, out)?;
+            }
+        } else if let Some(chunk) = array
+            .async_retrieve_chunk_if_exists_opt::<Vec<E>>(indices, &options)
             .await?
         {
-            selection.copy_into(indices.as_ref(), &chunk, out)?;
+            selection.copy_into(&array.chunk_subset(indices)?, &chunk, out)?;
         }
     }
     Ok(())
+}
+
+/// Read the inner chunks `inner` (by their indices within the shard) of the
+/// shard at `shard_indices`, and return what `selection` takes from each.
+///
+/// The shard's index comes from `shards` ([`Shards::index`], one request the
+/// first time). An inner chunk the index lists as never written, or every
+/// inner chunk of a shard that was never written, is not fetched and keeps
+/// the fill value. The byte ranges of the others are grouped into requests
+/// with [`coalesce`], up to [`RANGE_CONCURRENCY`] of them in flight at once,
+/// and each inner chunk is decoded on the decode runtime, where only its
+/// selected elements are gathered. A request that finds the shard gone (it
+/// was deleted after its index was read) makes the whole shard read as the
+/// fill value, as zarr-python does.
+async fn read_inner_chunks<E, S>(
+    array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: &Arc<Shards>,
+    shard_indices: &[u64],
+    inner: Vec<Vec<u64>>,
+    selection: &Arc<S>,
+    decoder: &Decoder,
+) -> Result<Vec<Part<E>>, ArrayError>
+where
+    E: Clone + Send + 'static,
+    Vec<E>: FromArrayBytes,
+    S: ChunkSelection<E>,
+{
+    let Some(index) = shards.index(array, shard_indices).await? else {
+        return Ok(Vec::new());
+    };
+    let origin = array.chunk_origin(shard_indices)?;
+    let inner_shape: Vec<u64> = shards.inner_shape().iter().map(|n| n.get()).collect();
+    let mut ranges = Vec::with_capacity(inner.len());
+    for indices in inner {
+        if let Some((offset, length)) = index.range(&indices)? {
+            let start = origin
+                .iter()
+                .zip(&indices)
+                .zip(&inner_shape)
+                .map(|((&o, &j), &len)| o + j * len)
+                .collect();
+            let subset = ArraySubset::new_with_start_shape(start, inner_shape.clone())?;
+            ranges.push((subset, offset, length));
+        }
+    }
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Every inner chunk read is decoded at once, as zarrs splits its
+    // concurrency target between the chunks of an array.
+    let (_, options) = split_concurrency(
+        array,
+        shards.inner_codecs(),
+        shards.inner_shape(),
+        CodecOptions::default().concurrent_target(),
+        ranges.len(),
+    )?;
+    let options = Arc::new(options);
+    let storage = crate::shards::storage(array).await?;
+    let key = array.chunk_key(shard_indices);
+    // `None` once a group finds the shard gone: then all of it reads as the
+    // fill value, as zarr-python reads a shard that is not there.
+    let parts: Option<Vec<Part<E>>> = futures::stream::iter(coalesce(ranges))
+        .map(|group| {
+            let (storage, key, options) = (&storage, &key, &options);
+            async move {
+                let length = group.end - group.start;
+                let Some(bytes) = storage
+                    .get_partial(key, ByteRange::FromStart(group.start, Some(length)))
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if bytes.len() as u64 != length {
+                    return Err(ArrayError::Other(format!(
+                        "rustytree: asked {key} for {length} bytes at {}, got {}",
+                        group.start,
+                        bytes.len()
+                    )));
+                }
+                let chunk_reads = group.members.into_iter().map(|(subset, offset, length)| {
+                    let at =
+                        usize::try_from(offset - group.start).expect("inside a fetched buffer");
+                    let encoded = bytes
+                        .slice(at..at + usize::try_from(length).expect("inside a fetched buffer"));
+                    let array = Arc::clone(array);
+                    let shards = Arc::clone(shards);
+                    let options = Arc::clone(options);
+                    let selection = Arc::clone(selection);
+                    decoder.decode(move || {
+                        let chunk = decode_elements::<E>(
+                            &array,
+                            shards.inner_codecs(),
+                            shards.inner_shape(),
+                            Cow::Borrowed(&encoded),
+                            &options,
+                        )?;
+                        selection.part(&subset, &chunk)
+                    })
+                });
+                futures::future::try_join_all(chunk_reads).await.map(Some)
+            }
+        })
+        .buffer_unordered(RANGE_CONCURRENCY)
+        .try_fold(Some(Vec::new()), |parts, group| async move {
+            Ok(parts.zip(group).map(|(mut parts, group)| {
+                parts.extend(group);
+                parts
+            }))
+        })
+        .await?;
+    Ok(parts.unwrap_or_default())
 }
 
 /// The elements of `chunk` (row-major over `chunk_subset`) that lie in
@@ -1002,6 +1262,14 @@ impl ZarrsArrayHandle {
         zarrs_dtype_to_numpy_str(self.array.data_type())
     }
 
+    /// Whether this handle keeps the shard indexes it reads for its life
+    /// (its store cannot change while it is open: an icechunk session) or
+    /// reads them again on every read (#160). For tests and debugging.
+    #[getter(_keeps_shard_indexes)]
+    pub(crate) fn keeps_shard_indexes(&self) -> bool {
+        self.contents == StoreContents::Snapshot
+    }
+
     /// The `NumPy` dtype the read materialises, which `RustyBackendArray` casts
     /// the returned buffer to. Equal to [`Self::dtype`] for every dtype (vlen
     /// `string` is declared and read as numpy-2 `StringDType`, as with
@@ -1077,7 +1345,7 @@ impl ZarrsArrayHandle {
     /// `steps`, when given, holds one positive step per dimension: along
     /// dimension `i` the read selects `range(start_i, stop_i, steps[i])`, and
     /// fetches only the chunks that hold a selected position (see
-    /// [`read_stepped_selection`]). Omitted, or all 1, it reads the slab
+    /// [`read_stepped_selection_with`]). Omitted, or all 1, it reads the slab
     /// exactly as without it. A negative step is the caller's to express as
     /// a positive one plus a reversal.
     ///
@@ -1147,6 +1415,8 @@ impl ZarrsArrayHandle {
         }
 
         let array = self.array.clone();
+        let shards = self.shards_for_read();
+        let shards = shards.as_ref();
         let runtime = self.runtime.clone();
 
         // Dispatch on dtype via the shared macro: each branch decodes
@@ -1161,7 +1431,7 @@ impl ZarrsArrayHandle {
             // would, from a single code path.
             let output = py.detach(|| -> PyResult<ReadOutput<T>> {
                 runtime
-                    .block_on(read_stepped_selection_output::<T>(&array, &ranges, &steps))
+                    .block_on(read_stepped_selection_output::<T>(&array, shards, &ranges, &steps))
                     .map_err(|err| read_failed(&err))
             })?;
             match output {
@@ -1232,25 +1502,37 @@ pub(crate) fn reopen_array_handle(py: Python<'_>, state: &[u8]) -> PyResult<Zarr
         ))
     })?;
 
-    let runtime = crate::runtime::handle();
     // Release the GIL while rebuilding the store + reading `<path>/zarr.json`
     // over the network, matching `read_subset`.
-    let array = py.detach(|| -> crate::error::Result<_> {
-        runtime.block_on(async {
-            let store = crate::store::build_store_from_spec(&spec)?.into_store();
-            let array = Array::async_open(store, &path).await.map_err(|err| {
+    Ok(py.detach(|| reopen_handle(spec, &path))?)
+}
+
+/// Reopen the array at `path` of the store `spec` describes, as a handle:
+/// [`reopen_array_handle`] without Python. The handle keeps shard indexes as
+/// a handle opened on that store does: the store's kind is decided where it
+/// is built ([`crate::store::WalkSource::contents`]).
+pub(crate) fn reopen_handle(
+    spec: ReopenSpec,
+    path: &str,
+) -> crate::error::Result<ZarrsArrayHandle> {
+    let runtime = crate::runtime::handle();
+    let (array, contents) = runtime.block_on(async {
+        let source = crate::store::build_store_from_spec(&spec)?;
+        let contents = source.contents();
+        let array = Array::async_open(source.into_store(), path)
+            .await
+            .map_err(|err| {
                 crate::error::RustytreeError::Other(format!(
                     "rustytree: failed to reopen array {path:?} on worker: {err}"
                 ))
             })?;
-            Ok(Arc::new(array))
-        })
+        Ok::<_, crate::error::RustytreeError>((Arc::new(array), contents))
     })?;
-
     Ok(ZarrsArrayHandle::new(
         array,
         runtime.handle().clone(),
         Some(Arc::new(spec)),
+        contents,
     ))
 }
 

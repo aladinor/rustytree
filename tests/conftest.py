@@ -8,10 +8,18 @@ shared between them.
 
 from __future__ import annotations
 
+import email.utils
+import hashlib
 import os
+import re
+import threading
+import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
+from xml.sax.saxutils import escape
 
 import icechunk
 import numpy as np
@@ -148,6 +156,179 @@ def track_raw_indexing_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
 
     monkeypatch.setattr(RustyBackendArray, "_raw_indexing_method", tracking)
     return touched
+
+
+# ---- S3 stand-in --------------------------------------------------------
+#
+# No real S3 in the suite: `S3Stub` serves objects from memory on 127.0.0.1,
+# rustytree's real S3 client talks to it, and it records what was asked.
+
+#: The one bucket `S3Stub` serves.
+S3_BUCKET = "bucket"
+
+
+class S3Read(NamedTuple):
+    """One object request `S3Stub` served: the method, the key, and the
+    `Range` header (`None` for the whole object)."""
+
+    method: str
+    key: str
+    range: str | None
+
+
+class S3Stub(ThreadingHTTPServer):
+    """The part of the S3 API rustytree uses: `GET` and `HEAD` of an object,
+    whole or a byte range (`bytes=a-b`, `bytes=a-`, `bytes=-n`), and
+    `ListObjectsV2`, path-style, unsigned.
+
+    Like S3, it decodes the request path once and looks the object up by
+    the result, so a key that was encoded twice on the way is not found.
+    ``requests`` holds the raw request lines; ``reads``, each object request
+    with its range; ``errors``, each request it could not serve (the `s3`
+    fixture fails the test on any). An error is answered with a 400 rather
+    than raised in the server thread, which would drop the connection and
+    leave the client retrying.
+    """
+
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _S3Handler)
+        self.objects: dict[str, bytes] = {}
+        self.requests: list[str] = []
+        self.reads: list[S3Read] = []
+        self.errors: list[str] = []
+
+    def put_tree(self, directory: Path, prefix: str) -> None:
+        """Upload every file under `directory` with its relative path as the
+        key, below `prefix` (as `aws s3 cp --recursive` would)."""
+        for file in sorted(directory.rglob("*")):
+            if file.is_file():
+                key = file.relative_to(directory).as_posix()
+                self.objects[f"{prefix}/{key}" if prefix else key] = file.read_bytes()
+
+
+#: A `Range` header of one byte range: `bytes=a-b`, `bytes=a-` or `bytes=-n`.
+_RANGE = re.compile(r"bytes=(\d*)-(\d*)")
+
+
+class _S3Handler(BaseHTTPRequestHandler):
+    server: S3Stub
+    protocol_version = "HTTP/1.1"
+    # Headers and body go out in two writes; without this, each response
+    # waits for the client's delayed ACK (about 40 ms on Linux).
+    disable_nagle_algorithm = True
+    last_modified = email.utils.formatdate(0, usegmt=True)
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        pass
+
+    def do_GET(self) -> None:
+        self._serve(body=True)
+
+    def do_HEAD(self) -> None:
+        self._serve(body=False)
+
+    def _serve(self, body: bool) -> None:
+        self.server.requests.append(self.requestline)
+        raw_path, _, raw_query = self.path.partition("?")
+        bucket, _, key = urllib.parse.unquote(raw_path).lstrip("/").partition("/")
+        if bucket != S3_BUCKET:
+            return self._reply(404, b"<Error><Code>NoSuchBucket</Code></Error>", body)
+        if not key:
+            return self._list(urllib.parse.parse_qs(raw_query), body)
+        requested = self.headers.get("Range")
+        self.server.reads.append(S3Read(self.command, key, requested))
+        data = self.server.objects.get(key)
+        if data is None:
+            return self._reply(404, b"<Error><Code>NoSuchKey</Code></Error>", body)
+        headers = {
+            "ETag": f'"{hashlib.md5(data).hexdigest()}"',
+            "Last-Modified": self.last_modified,
+        }
+        if requested is None:
+            return self._reply(200, data, body, headers)
+        match = _RANGE.fullmatch(requested)
+        if match is None or match.groups() == ("", ""):
+            self.server.errors.append(f"{self.command} {key}: Range {requested}")
+            return self._reply(400, b"<Error><Code>InvalidArgument</Code></Error>", body)
+        first, last = match.groups()
+        if first and last and int(last) < int(first):
+            # Not a valid range: S3 ignores it, as RFC 9110 asks.
+            return self._reply(200, data, body, headers)
+        if first:
+            start, stop = int(first), min(int(last) + 1 if last else len(data), len(data))
+        else:
+            start, stop = max(len(data) - int(last), 0), len(data)
+        if start >= stop:
+            headers["Content-Range"] = f"bytes */{len(data)}"
+            return self._reply(416, b"<Error><Code>InvalidRange</Code></Error>", body, headers)
+        headers["Content-Range"] = f"bytes {start}-{stop - 1}/{len(data)}"
+        self._reply(206, data[start:stop], body, headers)
+
+    def _list(self, query: dict[str, list[str]], body: bool) -> None:
+        prefix = query.get("prefix", [""])[0]
+        delimiter = query.get("delimiter", [""])[0]
+        contents, prefixes = [], set()
+        for key in sorted(self.server.objects):
+            if not key.startswith(prefix):
+                continue
+            rest = key[len(prefix) :]
+            if delimiter and delimiter in rest:
+                prefixes.add(prefix + rest.split(delimiter, 1)[0] + delimiter)
+                continue
+            contents.append(
+                f"<Contents><Key>{escape(key)}</Key>"
+                f"<Size>{len(self.server.objects[key])}</Size>"
+                "<LastModified>1970-01-01T00:00:00.000Z</LastModified>"
+                "</Contents>"
+            )
+        common = "".join(
+            f"<CommonPrefixes><Prefix>{escape(p)}</Prefix></CommonPrefixes>"
+            for p in sorted(prefixes)
+        )
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>'
+            f"<Name>{S3_BUCKET}</Name><IsTruncated>false</IsTruncated>"
+            f"{''.join(contents)}{common}</ListBucketResult>"
+        )
+        self._reply(200, xml.encode(), body, {"Content-Type": "application/xml"})
+
+    def _reply(
+        self, status: int, data: bytes, body: bool, headers: dict[str, str] | None = None
+    ) -> None:
+        self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if body:
+            self.wfile.write(data)
+
+
+@pytest.fixture
+def s3(monkeypatch: pytest.MonkeyPatch) -> Iterator[S3Stub]:
+    """A running `S3Stub`. `AWS_*` and proxy variables are cleared so the
+    developer's environment can neither sign nor redirect the requests."""
+    for name in list(os.environ):
+        if name.upper().startswith("AWS_") or name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    server = S3Stub()
+    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert not server.errors, server.errors
+
+
+def s3_options(server: S3Stub) -> dict[str, object]:
+    """The `storage_options` that point rustytree at `server`."""
+    host, port = server.server_address[:2]
+    return {"endpoint": f"http://{host}:{port}", "allow_http": True, "anon": True}
 
 
 def _write_tiny_layout(root: zarr.Group) -> None:

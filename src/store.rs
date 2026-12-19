@@ -3,10 +3,15 @@
 //! Local-filesystem inputs auto-detect between icechunk repositories
 //! (`<root>/repo` file + `<root>/snapshots/` dir → routed through
 //! `icechunk_store::open_local_icechunk`) and vanilla Zarr v3 directories
-//! (routed through `zarrs_object_store::AsyncObjectStore` +
-//! `LocalFileSystem`).
+//! (routed through [`RangedReads`] over `LocalFileSystem`, which reads one
+//! byte range with one ranged `GET` and everything else through
+//! `zarrs_object_store::AsyncObjectStore`).
 //!
-//! `s3://` URLs go through `AmazonS3Builder` for **vanilla Zarr v3 only**.
+//! `s3://` URLs go through `AmazonS3Builder` for **vanilla Zarr v3 only**,
+//! with the same [`RangedReads`] wrapper.
+//!
+//! Each source is a [`WalkSource`], whose [`StoreContents`] says whether it
+//! can change while it is read: icechunk cannot, a plain store can.
 //! icechunk-on-S3 used to live here as URL dispatch; Phase 7 dropped that
 //! path — users construct the icechunk Session via `icechunk-python` and
 //! pass `session.store` to `xr.open_datatree`. Other remote schemes
@@ -21,11 +26,16 @@ use futures::stream::{self, BoxStream, StreamExt};
 use serde::{Deserialize, Serialize};
 use zarrs_object_store::AsyncObjectStore;
 use zarrs_object_store::object_store::{
-    self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, aws::AmazonS3Builder,
+    self, CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, aws::AmazonS3Builder,
     local::LocalFileSystem, path::Path as ObjPath, prefix::PrefixStore,
 };
-use zarrs_storage::{AsyncReadableListableStorage, Bytes};
+use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator};
+use zarrs_storage::{
+    AsyncListableStorageTraits, AsyncMaybeBytesIterator, AsyncReadableListableStorage,
+    AsyncReadableStorageTraits, Bytes, MaybeBytes, StorageError, StoreKey, StoreKeys,
+    StoreKeysPrefixes, StorePrefix,
+};
 
 use crate::error::{Result, RustytreeError};
 use crate::icechunk_store::{
@@ -96,7 +106,44 @@ pub(crate) enum WalkSource {
     Vanilla(AsyncReadableListableStorage),
 }
 
+/// Whether the values a store holds can change while an array handle reads
+/// them: what decides how long a handle keeps the shard indexes it reads
+/// (#160).
+///
+/// A handle that reads part of a shard reads the shard's index first, to
+/// find its inner chunks. Kept across reads, an index is only right while
+/// the shard is not rewritten; read with it after a rewrite, another inner
+/// chunk's bytes, or the wrong number of bytes, come back. So a handle keeps
+/// indexes for its life only on a [`StoreContents::Snapshot`] store, and
+/// reads them again on every read of any other, as zarr-python does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreContents {
+    /// An icechunk session, which reads one snapshot. rustytree opens its
+    /// own session (a read-only one at the branch tip for a repository path;
+    /// for session bytes, `Session::from_bytes` of them, or the cached
+    /// session for equal bytes) and never writes through it, and icechunk
+    /// writes each chunk to a new object and never rewrites one, so a commit
+    /// made since leaves what the handle reads as it was. (A virtual chunk is
+    /// read from an object outside the repository, which can change; then
+    /// icechunk refuses it if its reference pins the object's `ETag` or
+    /// modification time, as with any other read. A virtual shard whose
+    /// reference pins neither is as mutable as a plain store, and a kept
+    /// index reads it wrong once it is rewritten.)
+    Snapshot,
+    /// Any other store: a plain local directory or `s3://` prefix, which
+    /// another process can rewrite at any time.
+    Mutable,
+}
+
 impl WalkSource {
+    /// Whether what this source holds can change while it is read.
+    pub(crate) fn contents(&self) -> StoreContents {
+        match self {
+            WalkSource::Icechunk(_) => StoreContents::Snapshot,
+            WalkSource::Vanilla(_) => StoreContents::Mutable,
+        }
+    }
+
     /// The zarrs store backing this source. Used when reopening a single array
     /// by path (the pickle-revive path) where the session's metadata walker is
     /// not needed — only lazy chunk reads.
@@ -133,7 +180,7 @@ fn build_vanilla_local(path: &Path) -> Result<AsyncReadableListableStorage> {
             path.display()
         )))
     })?;
-    Ok(Arc::new(AsyncObjectStore::new(LiteralNames {
+    Ok(Arc::new(RangedReads::new(LiteralNames {
         fs: local,
         root: path.to_path_buf(),
     })))
@@ -416,7 +463,148 @@ fn remote_store(
         Some(prefix) => Arc::new(PrefixStore::new(inner, prefix)),
         None => inner,
     };
-    Arc::new(AsyncObjectStore::new(LiteralKeys(inner)))
+    Arc::new(RangedReads::new(LiteralKeys(inner)))
+}
+
+/// A Zarr store over an `object_store` store that reads one byte range of a
+/// value with one ranged `GET` (#160).
+///
+/// `zarrs_object_store` asks for a value's size (a `HEAD` request) before
+/// every read of part of it, to turn its byte ranges into offsets, so each
+/// such read was two requests. The reads of part of a shard (its index, its
+/// inner chunks) are one byte range each, which `object_store` can request
+/// directly: an offset and length, an offset to the end, or the last bytes
+/// (a suffix range), as zarr-python requests them. A value that is not there
+/// reads as `None`, as through `zarrs_object_store`. Everything else, reads
+/// of several ranges at once included, goes through `zarrs_object_store`,
+/// which already skips the `HEAD` for a read of a whole value; a single
+/// range could be read the same way there, which would make this adapter
+/// unnecessary.
+struct RangedReads<T: ObjectStore> {
+    store: Arc<T>,
+    zarr: AsyncObjectStore<Arc<T>>,
+}
+
+impl<T: ObjectStore> RangedReads<T> {
+    fn new(store: T) -> Self {
+        let store = Arc::new(store);
+        Self {
+            zarr: AsyncObjectStore::new(Arc::clone(&store)),
+            store,
+        }
+    }
+
+    /// One range of the value at `key`, with one request. As through
+    /// `zarrs_object_store`, the bytes must be all the range asks for: a
+    /// range from an offset with a length that runs past the end of the
+    /// value is an error, not cut short.
+    async fn get_range(
+        &self,
+        key: &StoreKey,
+        range: ByteRange,
+    ) -> std::result::Result<MaybeBytes, StorageError> {
+        let (range, wanted) = match range {
+            ByteRange::FromStart(offset, None) => (GetRange::Offset(offset), None),
+            ByteRange::FromStart(offset, Some(length)) => {
+                let end = offset.checked_add(length).ok_or_else(|| {
+                    StorageError::Other(format!(
+                        "the byte range {offset}+{length} of {key} overflows"
+                    ))
+                })?;
+                (GetRange::Bounded(offset..end), Some(offset..end))
+            }
+            ByteRange::Suffix(length) => (GetRange::Suffix(length), None),
+        };
+        let options = GetOptions {
+            range: Some(range),
+            ..GetOptions::default()
+        };
+        // `Path::from`, as `zarrs_object_store` makes a key into a path.
+        let path = ObjPath::from(key.as_str());
+        let fetched = match self.store.get_opts(&path, options).await {
+            Ok(result) => {
+                let got = result.range.clone();
+                result.bytes().await.map(|bytes| (got, bytes))
+            }
+            Err(err) => Err(err),
+        };
+        let (got, bytes) = match fetched {
+            Ok(fetched) => fetched,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(StorageError::Other(err.to_string())),
+        };
+        let expected = got.end.saturating_sub(got.start);
+        if wanted.as_ref().is_some_and(|wanted| *wanted != got) || bytes.len() as u64 != expected {
+            return Err(StorageError::Other(format!(
+                "Unexpected length of bytes returned for {key}: asked for {wanted:?}, got {} bytes \
+                 of {got:?}",
+                bytes.len()
+            )));
+        }
+        Ok(Some(bytes))
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: ObjectStore> AsyncReadableStorageTraits for RangedReads<T> {
+    async fn get(&self, key: &StoreKey) -> std::result::Result<MaybeBytes, StorageError> {
+        self.zarr.get(key).await
+    }
+
+    async fn get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        mut byte_ranges: ByteRangeIterator<'a>,
+    ) -> std::result::Result<AsyncMaybeBytesIterator<'a>, StorageError> {
+        let Some(first) = byte_ranges.next() else {
+            return self.zarr.get_partial_many(key, byte_ranges).await;
+        };
+        let second = byte_ranges.next();
+        // `object_store` refuses an empty range; `zarrs_object_store` reads it.
+        let empty = matches!(
+            first,
+            ByteRange::FromStart(_, Some(0)) | ByteRange::Suffix(0)
+        );
+        if second.is_none() && !empty {
+            let bytes = self.get_range(key, first).await?;
+            return Ok(bytes.map(|bytes| stream::iter([Ok(bytes)]).boxed()));
+        }
+        let ranges = std::iter::once(first).chain(second).chain(byte_ranges);
+        self.zarr.get_partial_many(key, Box::new(ranges)).await
+    }
+
+    async fn size_key(&self, key: &StoreKey) -> std::result::Result<Option<u64>, StorageError> {
+        self.zarr.size_key(key).await
+    }
+
+    fn supports_get_partial(&self) -> bool {
+        self.zarr.supports_get_partial()
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: ObjectStore> AsyncListableStorageTraits for RangedReads<T> {
+    async fn list(&self) -> std::result::Result<StoreKeys, StorageError> {
+        self.zarr.list().await
+    }
+
+    async fn list_prefix(
+        &self,
+        prefix: &StorePrefix,
+    ) -> std::result::Result<StoreKeys, StorageError> {
+        self.zarr.list_prefix(prefix).await
+    }
+
+    async fn list_dir(
+        &self,
+        prefix: &StorePrefix,
+    ) -> std::result::Result<StoreKeysPrefixes, StorageError> {
+        self.zarr.list_dir(prefix).await
+    }
+
+    async fn size_prefix(&self, prefix: &StorePrefix) -> std::result::Result<u64, StorageError> {
+        self.zarr.size_prefix(prefix).await
+    }
 }
 
 /// A read-only remote store that addresses each Zarr key as the object of the
@@ -608,6 +796,36 @@ mod tests {
             rmp_serde::from_slice(&encoded).expect("deserialize pickle state");
         assert_eq!(bytes, vec![1, 2, 3, 4, 250, 128, 0]);
         assert_eq!(path, "/volume_a/sweep_0/dbz");
+    }
+
+    /// Every way a store is built gets the kind that decides how long its
+    /// handles keep shard indexes (#160): icechunk, from a repository path
+    /// or from session bytes (an open, and a handle revived from a pickle),
+    /// cannot change while it is read; a plain directory or `s3://` prefix
+    /// can.
+    #[test]
+    fn store_contents_follow_how_the_store_was_built() {
+        let (repo, bytes) = crate::icechunk_store::session_bytes_for_new_repo("store-contents");
+        let spec = ReopenSpec::IcechunkSession { bytes };
+        let source = build_store_from_spec(&spec).expect("session bytes");
+        assert_eq!(source.contents(), StoreContents::Snapshot);
+        let runtime = crate::runtime::handle();
+        let source = runtime
+            .block_on(build_local_store(&repo, None))
+            .expect("repository path");
+        assert!(matches!(source, WalkSource::Icechunk(_)));
+        assert_eq!(source.contents(), StoreContents::Snapshot);
+
+        let plain = crate::icechunk_store::unique_temp_dir("store-contents-plain");
+        std::fs::create_dir_all(&plain).expect("create directory");
+        let source = runtime
+            .block_on(build_local_store(&plain, None))
+            .expect("plain directory");
+        assert_eq!(source.contents(), StoreContents::Mutable);
+        let s3 = build_vanilla_s3("bucket", "prefix", &HashMap::new()).expect("s3 store");
+        assert_eq!(WalkSource::Vanilla(s3).contents(), StoreContents::Mutable);
+        std::fs::remove_dir_all(&plain).expect("cleanup");
+        std::fs::remove_dir_all(&repo).expect("cleanup");
     }
 
     #[test]
@@ -908,5 +1126,79 @@ mod tests {
         );
         let other = name_s3_not_found(RustytreeError::Other("boom".into()), "b", "p", "/");
         assert!(matches!(other, RustytreeError::Other(m) if m == "boom"));
+    }
+
+    /// `RangedReads` reads each kind of byte range, alone, as the bytes
+    /// `zarrs_object_store` returns for it, and a missing value as `None`;
+    /// several ranges at once go through `zarrs_object_store`.
+    #[test]
+    fn ranged_reads_match_zarrs_object_store() {
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+
+        crate::runtime::handle().block_on(async {
+            let memory = Arc::new(InMemory::new());
+            let value: Vec<u8> = (0..=255).collect();
+            memory
+                .put(&ObjPath::from("a/c/0"), value.clone().into())
+                .await
+                .expect("put");
+            let ranged = RangedReads::new(Arc::clone(&memory));
+            let reference = AsyncObjectStore::new(memory);
+            let key = StoreKey::new("a/c/0").expect("valid key");
+            let missing = StoreKey::new("a/c/1").expect("valid key");
+            for range in [
+                ByteRange::FromStart(0, Some(10)),
+                ByteRange::FromStart(100, Some(56)),
+                ByteRange::FromStart(250, None),
+                ByteRange::Suffix(12),
+            ] {
+                let got = ranged.get_partial(&key, range).await.expect("read");
+                let want = reference.get_partial(&key, range).await.expect("read");
+                assert_eq!(got, want, "{range:?}");
+                assert_eq!(
+                    got.expect("present").as_ref(),
+                    &value[range.to_range_usize(256)],
+                    "{range:?}"
+                );
+                assert_eq!(
+                    ranged.get_partial(&missing, range).await.expect("read"),
+                    None,
+                    "{range:?}"
+                );
+            }
+            // Past the end, and empty: as `zarrs_object_store` answers them.
+            for range in [
+                ByteRange::FromStart(250, Some(10)),
+                ByteRange::FromStart(256, Some(1)),
+                ByteRange::FromStart(10, Some(0)),
+                ByteRange::FromStart(256, None),
+            ] {
+                let got = ranged.get_partial(&key, range).await;
+                let want = reference.get_partial(&key, range).await;
+                match (&got, &want) {
+                    (Ok(got), Ok(want)) => assert_eq!(got, want, "{range:?}"),
+                    (Err(_), Err(_)) => {}
+                    _ => panic!("{range:?}: {got:?} where zarrs_object_store gives {want:?}"),
+                }
+            }
+            // Where `zarrs_object_store` overflows (a panic in a debug build).
+            assert!(
+                ranged
+                    .get_partial(&key, ByteRange::FromStart(u64::MAX, Some(2)))
+                    .await
+                    .is_err()
+            );
+            let both = [ByteRange::FromStart(1, Some(2)), ByteRange::Suffix(3)];
+            let mut many = ranged
+                .get_partial_many(&key, Box::new(both.into_iter()))
+                .await
+                .expect("read")
+                .expect("present");
+            for range in both {
+                let bytes = many.next().await.expect("one per range").expect("read");
+                assert_eq!(bytes.as_ref(), &value[range.to_range_usize(256)]);
+            }
+        });
     }
 }
