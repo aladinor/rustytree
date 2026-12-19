@@ -1028,8 +1028,9 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   written, a shard with no index (never written) and a shard that is gone
   by the time its inner chunks are read all read as the fill value. Before
   #160 a read of one 0.26 MB inner chunk of a 16.8 MB shard read the whole
-  shard (measured on a 12-CPU laptop: 16.8 MB and 78 ms, against 0.26 MB
-  and 2.0 ms after, and 0.27 MB and 1.4 ms for `engine="zarr"`).
+  shard (measured on a 12-CPU laptop with release builds, local store,
+  medians of 15 fresh opens: 16.8 MB and 11 to 12 ms, against 0.26 MB and
+  0.5 ms after, and 0.27 MB and 1.5 ms for `engine="zarr"`).
 
   Within one read each shard's index is read once (a read asks for each
   shard once). Whether it is kept after the read depends on the store
@@ -1093,9 +1094,10 @@ calls (to populate `VarMeta`); the handle keeps the resulting
     reproduced it). This costs one ranged request per shard per read, of
     16 bytes per inner chunk plus a checksum: for one slot of the 64-slot
     shard of the issue's case, read 64 times through one handle, 1028
-    bytes and 0.05 to 0.3 ms more per read on a 12-CPU laptop (1.7 to
-    2.0 ms against 1.66 to 1.68 ms); on object storage, one more round
-    trip per read.
+    bytes and at most 0.06 ms more per read on a 12-CPU laptop (release
+    builds, per-read medians of 12 opens, 3 rounds: 0.37 to 0.42 ms
+    against 0.36 to 0.37 ms for a build patched to keep the index);
+    on object storage, one more round trip per read.
 
   `read_selection` on its own (the walk's eager pre-fetch) keeps the
   indexes for the one read.

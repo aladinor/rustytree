@@ -23,6 +23,22 @@ CI runs the same chain on every push to `main` and every pull request
 ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) against Python
 3.12 and 3.14.
 
+## Measurements
+
+Timing and throughput figures added or changed in `docs/`, `README.md`,
+`CHANGELOG.md` entries and PR bodies from #184 on come from release builds
+(`maturin develop --release`, or an installed wheel), and say so. Earlier
+figures that name no build are pre-existing: report them, do not block on
+them; they are listed in #188. The `maturin develop` of the gates above
+is a dev build, whose unoptimised Rust code can be several times slower: a
+read of one slot of a 16.8 MB local shard before #161 took 78 ms in a dev
+build and 11 to 12 ms in a release build (#180). Time nothing right after
+the gates without rebuilding with `--release` first. A figure that could
+only be taken on a dev build says so next to it. Byte counts and request
+counts do not depend on the build. State the machine, the store (local disk
+or object storage) and how the figure was taken (median or minimum of how
+many runs, fresh process or not).
+
 ## Branching and PR workflow
 
 - One feature per branch. Names: `feat/<topic>`, `fix/<topic>`,
