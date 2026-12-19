@@ -30,6 +30,33 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- Bump the pinned `icechunk` from 2.4.1 to 2.5.0 and `zarrs_icechunk` from
+  0.7 to 0.8 (which requires `icechunk ~2.5.0`; 0.7 requires `~2.4.0`)
+  ([#155]). An `icechunk` session passed to rustytree must now come from the
+  Python package `icechunk>=2.5.0,<2.6`: the Python pin in the `dev` extra
+  moves there so the Python and Rust icechunk keep sharing a minor. Users on
+  icechunk-python 2.4 must upgrade to 2.5. Both crates come from crates.io.
+  `typetag` stays at `=0.2.22` (icechunk 2.5.0 still requires `^0.2.22`)
+  and the MSRV stays at 1.95. No Rust source changed. Between 2.4.1 and
+  2.5.0 icechunk's `Session` serde types and icechunk-python's
+  `PythonCredentialsFetcher` (`icechunk-python/src/config.rs`) are
+  unchanged, so the credential-fetcher shim is unchanged; the AWS SDK crates
+  are unchanged too. So are icechunk's virtual chunk references and their
+  `ETag` / modification-time checks (`virtual_chunks.rs` and
+  `icechunk-format`'s `manifest.rs` are identical in both releases), which
+  the shard-index caching of [#161] relies on. Lock movement beyond the
+  icechunk crates: `aws-smithy-types-convert` 0.61.1 → 0.62.0, `rlimit`
+  0.11.0 → 0.12.0, and `gloo-timers` 0.4.1 (wasm-only) added. Version
+  references are updated in the README support table, `docs/usage.md`,
+  `docs/architecture.md` and the AWS SDK notes in `src/logging.rs` and
+  `tests/test_logging.py`.
+  Verified: `cargo test --locked --no-default-features` (153/153) and the
+  full `pytest` suite (2498 passed, 13 skipped) against a `maturin develop`
+  build linked to icechunk-python 2.5.0 on Python 3.12, including the
+  `dask.distributed` test, `tests/test_partial_shards.py` and the
+  network-gated anonymous-S3 smoke (`RUSTYTREE_S3_SMOKE=1`). Session bytes
+  written by icechunk-python 2.4.1 for a local repo still open under
+  icechunk 2.5.0, but that is not supported: keep both sides on 2.5.
 - A read of part of a sharded array now reads the shard index and only the
   inner chunks it touches, as zarr-python 3.4 does ([#161], #160). It used to
   read every shard the selection touched whole: one 0.26 MB slot of a
@@ -1888,6 +1915,7 @@ below.
 [#149]: https://github.com/aladinor/rustytree/pull/149
 [#150]: https://github.com/aladinor/rustytree/pull/150
 [#151]: https://github.com/aladinor/rustytree/pull/151
+[#155]: https://github.com/aladinor/rustytree/pull/155
 [#156]: https://github.com/aladinor/rustytree/pull/156
 [#158]: https://github.com/aladinor/rustytree/pull/158
 [#161]: https://github.com/aladinor/rustytree/pull/161

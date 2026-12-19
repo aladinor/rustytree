@@ -754,7 +754,7 @@ Two requirements for a remote cluster:
   a local store, where such reads used to work; fork after an open remains
   unsupported.
 - **Workers need `rustytree` and a matching `icechunk` installed** — the same
-  icechunk minor as the client (currently 2.4; the session-bytes format is
+  icechunk minor as the client (currently 2.5; the session-bytes format is
   version-coupled). On Coiled, put both in the cluster's software environment.
 
 ### Credentials — don't ship secrets to workers
