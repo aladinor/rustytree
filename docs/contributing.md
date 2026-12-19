@@ -49,6 +49,56 @@ For any PR touching Rust source or build configuration:
 
 A missing audit comment is a request-changes item on substantive Rust PRs.
 
+## Review process
+
+PRs are reviewed with the multi-agent process in [`REVIEW.md`](../REVIEW.md):
+what a failure looks like in this repo, what is always flagged, which paths a
+person must approve, and how rounds, merge gates and follow-ups work. It runs
+in a Claude Code session with the Workflow tool, on the script
+[`tools/review/pr-review.workflow.js`](../tools/review/pr-review.workflow.js).
+The Workflow tool loads a script only from the session's working directory,
+so start the session in a checkout that holds the script (any checkout of
+`main`), and run `git fetch origin` there first: reviewers read the PR with
+`git show origin/<branch>:<path>`, and `guide` must be readable from there.
+Pass `scriptPath` as the script's absolute path in that checkout, and args
+like these (the args are documented at the top of the script):
+
+```json
+{
+  "guide": "/home/me/rustytree/REVIEW.md",
+  "models": {
+    "finder": "opus",
+    "finder_overrides": {"read": "fable", "security": "fable"},
+    "verifier": "fable"
+  },
+  "prs": [{
+    "number": 123,
+    "branch": "fix/stepped-reads",
+    "intent": "fix: read stepped slices of sharded arrays as engine=\"zarr\" does",
+    "files": ["CHANGELOG.md", "src/shards.rs", "tests/test_stepped_reads.py"],
+    "unsafeFiles": [],
+    "issue": "<the body of the issue the PR closes>",
+    "round": 1
+  }]
+}
+```
+
+- `models`: the object in
+  [`tools/review/models.json`](../tools/review/models.json), as is.
+- `files`: `gh pr diff N --name-only`; with `unsafeFiles` it sets the tier.
+- `unsafeFiles`: `git grep -l -w unsafe origin/<branch> -- '*.rs'` (the
+  workflow keeps the files in `files`, and accepts git grep's
+  `origin/<branch>:` prefix). Without it, a changed Rust file that holds
+  `unsafe` cannot raise the tier, and the workflow logs that.
+- `issue` (optional): `gh issue view N --json body --jq .body`.
+- Round 2 and later review only the fix commits: `round: 2` (or more);
+  `files` and `unsafeFiles` for those commits only
+  (`git diff --name-only <last reviewed sha> origin/<branch>`); and
+  `prFiles`, the PR's whole list (`gh pr diff N --name-only`), which the
+  verifiers judge scope against.
+
+The workflow returns a report per PR and posts nothing to GitHub.
+
 ## CHANGELOG
 
 Every PR appends an entry under `[Unreleased]` in

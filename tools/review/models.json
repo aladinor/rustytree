@@ -1,0 +1,5 @@
+{
+  "finder": "opus",
+  "finder_overrides": {"read": "fable", "security": "fable"},
+  "verifier": "fable"
+}
