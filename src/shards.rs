@@ -1036,6 +1036,7 @@ mod reads {
     };
     use crate::icechunk_store::IcechunkBundle;
     use crate::store::{LAST_MODIFIED_MARGIN, StoreContents, WalkSource};
+    use crate::test_support::unique_temp_dir;
 
     /// One request a read made: the key, and its byte ranges (`None` for a
     /// whole-value `get`).
@@ -1582,13 +1583,6 @@ mod reads {
         });
     }
 
-    /// A new directory under the system's temporary one, its name unique
-    /// to this process and call, so test runs at the same time do not share
-    /// it.
-    fn temp_dir(name: &str) -> PathBuf {
-        crate::icechunk_store::unique_temp_dir(&format!("partial-shards-{name}"))
-    }
-
     /// A handle on `array`, as an open makes it on a store of `contents`.
     fn handle(array: &Shared, contents: StoreContents) -> ZarrsArrayHandle {
         ZarrsArrayHandle::new(
@@ -1796,7 +1790,7 @@ mod reads {
     /// pickled from did.
     #[test]
     fn a_handle_revived_from_session_bytes_keeps_indexes() {
-        let tmp = temp_dir("revived");
+        let tmp = unique_temp_dir("partial-shards-revived");
         let bytes = crate::runtime::handle().block_on(async {
             let storage = new_local_filesystem_storage(&tmp)
                 .await
@@ -1811,7 +1805,6 @@ mod reads {
         let spec = crate::store::ReopenSpec::IcechunkSession { bytes };
         let revived = crate::array::reopen_handle(spec, "/a").expect("reopen");
         assert!(revived.keeps_shard_indexes());
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// On icechunk a handle reads one snapshot and keeps each shard index it
@@ -1827,7 +1820,7 @@ mod reads {
     }
 
     fn an_icechunk_handle_keeps_its_snapshot_and_its_indexes_with(inline: bool) {
-        let tmp = temp_dir("snapshot");
+        let tmp = unique_temp_dir("partial-shards-snapshot");
         let runtime = crate::runtime::handle();
         let repo = runtime.block_on(async {
             let storage = new_local_filesystem_storage(&tmp)
@@ -1897,14 +1890,13 @@ mod reads {
             .flat_map(|r| (0..2).map(move |c| rewritten(r, c)))
             .collect();
         assert_eq!(values, now);
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// On icechunk, a ranged read of an unwritten shard or inner chunk reads
     /// as the fill value (the case that raised `ChunkNotFound` in #66).
     #[test]
     fn icechunk_partial_shard_reads_unwritten_parts_as_fill_value() {
-        let tmp = temp_dir("icechunk");
+        let tmp = unique_temp_dir("partial-shards-icechunk");
         crate::runtime::handle().block_on(async {
             let storage = new_local_filesystem_storage(&tmp)
                 .await
@@ -1937,7 +1929,6 @@ mod reads {
                 assert_eq!(actual, expected(&ranges, &steps), "{ranges:?} by {steps:?}");
             }
         });
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     // ---- Virtual shards (#166) -------------------------------------------
@@ -2210,7 +2201,7 @@ mod reads {
     #[test]
     fn a_virtual_shard_that_can_change_reads_its_index_on_every_read() {
         for pin in [Pin::Nothing, Pin::RecentLastModified] {
-            let tmp = temp_dir("virtual-changing");
+            let tmp = unique_temp_dir("partial-shards-virtual-changing");
             let runtime = crate::runtime::handle();
             let (repo, file) = runtime.block_on(virtual_repo(&tmp, pin));
             let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/v"));
@@ -2262,7 +2253,6 @@ mod reads {
                 1,
                 "{pin:?}: {requests:?}"
             );
-            std::fs::remove_dir_all(&tmp).expect("cleanup");
         }
     }
 
@@ -2276,7 +2266,7 @@ mod reads {
     #[test]
     fn a_pinned_virtual_shard_keeps_its_index_and_fails_once_rewritten() {
         for pin in [Pin::ETag, Pin::LastModified] {
-            let tmp = temp_dir("virtual-pinned");
+            let tmp = unique_temp_dir("partial-shards-virtual-pinned");
             let runtime = crate::runtime::handle();
             let (repo, file) = runtime.block_on(virtual_repo(&tmp, pin));
             let (store, array, contents) = runtime.block_on(icechunk_open_at(&repo, "/v"));
@@ -2315,7 +2305,6 @@ mod reads {
             let fresh = handle(&array, contents);
             let (values, _) = read_row(&store, &array, &fresh, 0);
             assert!(values.is_err(), "{pin:?}");
-            std::fs::remove_dir_all(&tmp).expect("cleanup");
         }
     }
 
@@ -2325,7 +2314,7 @@ mod reads {
     /// reads as it is now.
     #[test]
     fn a_revived_handle_reads_an_unpinned_virtual_shard_as_it_is_now() {
-        let tmp = temp_dir("virtual-revived");
+        let tmp = unique_temp_dir("partial-shards-virtual-revived");
         let runtime = crate::runtime::handle();
         let (repo, file) = runtime.block_on(virtual_repo(&tmp, Pin::Nothing));
         let bytes =
@@ -2350,7 +2339,6 @@ mod reads {
             let start = usize::try_from(4 * row).expect("small");
             assert_eq!(read(row), now[start..start + 4], "row {row}");
         }
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// When the lookup cannot say whether a shard can change (here it asks a
@@ -2359,7 +2347,7 @@ mod reads {
     #[test]
     fn a_shard_whose_kind_is_uncertain_is_read_like_a_plain_one() {
         let (store, array) = recorded("end", RAW);
-        let (repo, bytes) = crate::icechunk_store::session_bytes_for_new_repo("uncertain");
+        let (_repo, bytes) = crate::test_support::session_bytes_for_new_repo("uncertain");
         let other =
             crate::store::build_store_from_spec(&crate::store::ReopenSpec::IcechunkSession {
                 bytes,
@@ -2373,6 +2361,5 @@ mod reads {
             assert_eq!(values, expected(&[(4, 6), (0, 2)], &[1, 1]));
             assert_eq!(requests, sorted(vec![index(0, "end"), range(0, s, e)]));
         }
-        std::fs::remove_dir_all(&repo).expect("cleanup");
     }
 }

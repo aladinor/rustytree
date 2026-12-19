@@ -606,6 +606,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   in the tree and `group_filter=` still matches it (with consolidated
   metadata it is not in the tree, and a full open raises `KeyError` when a
   nested `a/b` also exists, as before). `group_filter=` is unchanged.
+- Two `cargo test` runs at the same time on one machine (two worktrees, or
+  agents building side by side) no longer fail at random ([#173], issue #167).
+  Eight Rust unit tests created their store under a fixed path in the system
+  temp dir (`std::env::temp_dir()`), so one run deleted or recreated the
+  other's directory mid-test. Every test now gets its directory from
+  `unique_temp_dir` (now in `src/test_support.rs`, with the
+  `session_bytes_for_new_repo` fixture), named after the process id and a
+  per-process count, whose guard removes the directory when dropped, also when
+  the test panics. `clippy.toml` disallows `std::env::temp_dir` outside that
+  helper. Test-only.
 - A `lazy_indexes=True` tree open no longer drops a group's own variable
   named like an ancestor's dimension coordinate ([#171], issue #152). When a
   group held a variable `time` on other dimensions than `("time",)` (a data
@@ -2038,5 +2048,6 @@ below.
 [#168]: https://github.com/aladinor/rustytree/pull/168
 [#169]: https://github.com/aladinor/rustytree/pull/169
 [#170]: https://github.com/aladinor/rustytree/pull/170
+[#173]: https://github.com/aladinor/rustytree/pull/173
 [#172]: https://github.com/aladinor/rustytree/pull/172
 [#171]: https://github.com/aladinor/rustytree/pull/171

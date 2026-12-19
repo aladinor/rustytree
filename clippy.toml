@@ -1,0 +1,6 @@
+# Clippy configuration, read by every `cargo clippy` run in this crate (CI
+# runs it with `--all-targets`, so test code is linted too).
+
+disallowed-methods = [
+    { path = "std::env::temp_dir", reason = "use crate::test_support::unique_temp_dir: a fixed path under the temp dir collides when two test runs overlap (#167)" },
+]

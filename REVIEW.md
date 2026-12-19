@@ -55,7 +55,7 @@ rustytree is a read-only xarray DataTree backend (`engine="rustytree"`): a Rust/
 - A test is removed, weakened or merged into another without the PR body naming the test that still pins the same behaviour.
 - A test passes vacuously: it compares rustytree with itself, skips where it should fail, or asserts on a store kind or dtype it never builds.
 - A test is not safe under pytest-xdist (`-n logical` in CI): a process-wide counter, thread count or env-driven init measured in the worker instead of a child process, a fixed path, a shared port.
-- A Rust test writes to a fixed temp path, which collides when two `cargo test` runs overlap: use `unique_temp_dir` (`src/icechunk_store.rs`); #167 tracks the ones left.
+- A Rust test writes to a fixed temp path, which collides when two `cargo test` runs overlap: use `unique_temp_dir` (`src/test_support.rs`), whose guard removes the directory when dropped. `clippy.toml` disallows `std::env::temp_dir` everywhere else.
 
 **Docs**: *they lie.*
 - A file:line, measurement or behavioural claim in `docs/`, `README.md`, a docstring or `CHANGELOG.md` does not match the code.

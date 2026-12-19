@@ -1882,7 +1882,6 @@ mod tests {
     /// chunk grid is 3x3 and ragged along both axes (the last chunk row
     /// holds one array row, the last chunk column one array column).
     mod unwritten_chunks {
-        use std::path::PathBuf;
         use std::sync::Arc;
 
         use icechunk::Repository;
@@ -1897,6 +1896,7 @@ mod tests {
         };
 
         use super::super::{read_selection, read_stepped_selection};
+        use crate::test_support::unique_temp_dir;
 
         const SHAPE: [usize; 2] = [7, 5];
         const CHUNK: [usize; 2] = [3, 2];
@@ -2009,18 +2009,12 @@ mod tests {
             Arc::new(Array::async_open(store, "/dbz").await.expect("open array"))
         }
 
-        fn temp_dir(name: &str) -> PathBuf {
-            let tmp = std::env::temp_dir().join(format!("rustytree-unwritten-chunks-{name}"));
-            let _ = std::fs::remove_dir_all(&tmp);
-            tmp
-        }
-
         /// The issue: icechunk reports a missing chunk read in part as
         /// `ChunkNotFound`, so every selection touching an unwritten ragged
         /// edge chunk raised. Each must read the fill value instead.
         #[test]
         fn icechunk_reads_unwritten_chunks_as_fill_value() {
-            let tmp = temp_dir("icechunk");
+            let tmp = unique_temp_dir("unwritten-chunks-icechunk");
             crate::runtime::handle().block_on(async {
                 let storage = new_local_filesystem_storage(&tmp)
                     .await
@@ -2043,7 +2037,6 @@ mod tests {
                     assert_same(&actual, &expected(selection), &format!("{selection:?}"));
                 }
             });
-            std::fs::remove_dir_all(&tmp).expect("cleanup");
         }
 
         /// The read is made by chunk index, so it must fetch exactly the
@@ -2188,7 +2181,7 @@ mod tests {
         /// is the case that raised in #66.
         #[test]
         fn icechunk_stepped_reads_unwritten_chunks_as_fill_value() {
-            let tmp = temp_dir("icechunk-stepped");
+            let tmp = unique_temp_dir("unwritten-chunks-icechunk-stepped");
             crate::runtime::handle().block_on(async {
                 let storage = new_local_filesystem_storage(&tmp)
                     .await
@@ -2212,7 +2205,6 @@ mod tests {
                     assert_same(&actual, &expected_stepped(selection, steps), &what);
                 }
             });
-            std::fs::remove_dir_all(&tmp).expect("cleanup");
         }
 
         /// A 0-D array has no ranges and one element; unwritten, it reads as

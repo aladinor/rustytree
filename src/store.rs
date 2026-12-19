@@ -931,7 +931,7 @@ mod tests {
     /// prefix can.
     #[test]
     fn store_contents_follow_how_the_store_was_built() {
-        let (repo, bytes) = crate::icechunk_store::session_bytes_for_new_repo("store-contents");
+        let (repo, bytes) = crate::test_support::session_bytes_for_new_repo("store-contents");
         let spec = ReopenSpec::IcechunkSession { bytes };
         let source = build_store_from_spec(&spec).expect("session bytes");
         assert!(reads_its_own_snapshot(&source));
@@ -941,7 +941,7 @@ mod tests {
             .expect("repository path");
         assert!(reads_its_own_snapshot(&source));
 
-        let plain = crate::icechunk_store::unique_temp_dir("store-contents-plain");
+        let plain = crate::test_support::unique_temp_dir("store-contents-plain");
         std::fs::create_dir_all(&plain).expect("create directory");
         let source = runtime
             .block_on(build_local_store(&plain, None))
@@ -952,8 +952,6 @@ mod tests {
             WalkSource::Vanilla(s3).contents(),
             StoreContents::Mutable
         ));
-        std::fs::remove_dir_all(&plain).expect("cleanup");
-        std::fs::remove_dir_all(&repo).expect("cleanup");
     }
 
     /// A chunk key maps to the array and coordinates icechunk's own store
@@ -1010,7 +1008,7 @@ mod tests {
         .expect("before 2106");
         // As a handle that lives on reads the index again: past the margin.
         let later = now + LAST_MODIFIED_MARGIN + Duration::from_secs(2);
-        let tmp = crate::icechunk_store::unique_temp_dir("chunk-is-fixed");
+        let tmp = crate::test_support::unique_temp_dir("chunk-is-fixed");
         crate::runtime::handle().block_on(async {
             let storage = icechunk::new_local_filesystem_storage(&tmp)
                 .await
@@ -1099,7 +1097,6 @@ mod tests {
                 assert_eq!(fixed, expected, "{key}");
             }
         });
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// A last-modified pin of second `T` is fixed for an index read started
@@ -1171,7 +1168,7 @@ mod tests {
         // cache honours `RUSTYTREE_NO_SESSION_CACHE`; this test never sets it
         // (the bypass is covered in `icechunk_store`), but follows it if the
         // environment running the tests does.
-        let (tmp, bytes) = crate::icechunk_store::session_bytes_for_new_repo("store-spec");
+        let (_repo, bytes) = crate::test_support::session_bytes_for_new_repo("store-spec");
         let spec = ReopenSpec::IcechunkSession { bytes };
         let session = |spec: &ReopenSpec| match build_store_from_spec(spec) {
             Ok(WalkSource::Icechunk(bundle)) => bundle.session,
@@ -1182,7 +1179,6 @@ mod tests {
         let second = session(&spec);
         let cache_enabled = crate::icechunk_store::session_cache_enabled();
         assert_eq!(Arc::ptr_eq(&first, &second), cache_enabled);
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]
@@ -1203,8 +1199,7 @@ mod tests {
         let names = [
             "é", "日本", "a[b", "x#1", "p%q", "%41", "%C3%A9", "k{l}", "a b",
         ];
-        let tmp = std::env::temp_dir().join("rustytree-literal-names-test");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::test_support::unique_temp_dir("literal-names");
         for name in names {
             std::fs::create_dir_all(tmp.join(name)).expect("create dir");
             std::fs::write(tmp.join(name).join("zarr.json"), name).expect("write file");
@@ -1226,7 +1221,6 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(listed, expected);
         });
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// Issue #123: a key `LocalFileSystem` cannot address (a control
@@ -1238,8 +1232,7 @@ mod tests {
             AsyncListableStorageTraits, AsyncReadableStorageTraits, StoreKey, StorePrefix,
         };
 
-        let tmp = std::env::temp_dir().join("rustytree-control-char-test");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::test_support::unique_temp_dir("control-char");
         std::fs::create_dir_all(tmp.join("a\tb")).expect("create dir");
         std::fs::write(tmp.join("a\tb").join("zarr.json"), "{}").expect("write file");
         let store = build_vanilla_local(&tmp).expect("open store");
@@ -1272,7 +1265,6 @@ mod tests {
                 "{err}"
             );
         });
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]

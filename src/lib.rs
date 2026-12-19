@@ -33,6 +33,8 @@ mod py_credentials;
 mod runtime;
 mod shards;
 mod store;
+#[cfg(test)]
+mod test_support;
 mod url;
 mod walk;
 
