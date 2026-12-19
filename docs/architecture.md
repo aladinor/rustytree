@@ -169,7 +169,8 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
 
 - Two process-global `tokio::runtime::Runtime`s, each created via
   `OnceLock` and never torn down: the main runtime (`runtime.rs`,
-  multi-thread, default workers) runs the discovery walk and the I/O of
+  multi-thread, default workers, at most `BLOCKING_THREADS` = **64**
+  blocking threads, see below) runs the discovery walk and the I/O of
   lazy chunk reads; the decode runtime (`chunk_tasks.rs`, one worker per
   logical CPU, at most 16) runs only CPU work, chunk decodes and the
   icechunk walk's array builds, and is built on the first read of more
@@ -190,11 +191,45 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   workers): `object_store`'s `LocalFileSystem` runs every file read on
   tokio's blocking pool, which a remote store's reads do not use. The
   vanilla walk of a local plain Zarr store reads its metadata files the
-  same way, and is not bounded by this change.
-- A `tokio::sync::Semaphore` caps in-flight `Group::async_open` /
-  `Array::async_open` requests during the walk, and how many eager
-  pre-fetches of self-named coordinates run at once. Default permits =
-  **32**. Exposed as `max_concurrency=` kwarg on `xr.open_datatree`.
+  same way; #146 caps that pool (next item).
+- The main runtime's blocking pool keeps at most `BLOCKING_THREADS`
+  (**64**, a constant in `runtime.rs`) threads (#146); tokio's default is
+  512. `object_store`'s `LocalFileSystem` runs every file operation of a
+  local store (plain Zarr or Icechunk) as a `spawn_blocking` job on it, a
+  `get` as two (open, then read). The vanilla walk reads the `zarr.json`
+  of every discovered group and array at once, so before #146 a local open
+  started a thread for most of those reads. Jobs beyond the cap wait in
+  tokio's queue, which they share with icechunk's own `spawn_blocking`
+  jobs (asset decodes) and hyper's DNS lookups. zarr-python runs all local
+  file I/O on one executor of `min(32, CPUs + 4)` threads
+  (`zarr.core.sync`, `threading.max_workers`). The cap is at least
+  `READ_CONCURRENCY` (a compile-time assertion), so the up to 32 chunk
+  fetches of one read of an unsharded array never wait for a thread when
+  nothing else runs. A read of a sharded array by inner chunk keeps at
+  most 40 ranged requests in flight (4 shards of `RANGE_CONCURRENCY` = 10,
+  from zarrs's split of the 32 between shards and inner chunks, checked by
+  a test in `runtime.rs`), also under the cap.
+  Measured on a 12-CPU laptop (release builds, medians of 8 fresh
+  processes, main and the cap alternated): the first open of a local
+  200-group plain store (`benchmarks/synthetic_tree.py`) peaked at 112
+  threads instead of 253 (226 to 360 over 16 runs), of a 61-group one at
+  112 instead of 122 (103 to 221); open and walk times did not change
+  beyond run-to-run noise (0.84 to 0.87 s and about 0.2 s of walk at 200
+  groups), nor did caps of 32 or 128. A 64-chunk read of 84 MB from a local
+  Zarr v3, sharded or Icechunk array read at the same speed (3.9 to 4.6
+  GB/s, one thread or eight at once). Peak threads with eight reads at
+  once: Zarr v3 132 instead of 300, Icechunk 132 instead of 249, sharded
+  114.5 instead of 107; with one read, Icechunk 124 instead of 237, Zarr v3
+  106.5 against 104 and sharded 67 on both.
+- A `tokio::sync::Semaphore` (`max_concurrency=` kwarg of
+  `xr.open_datatree`, default permits = **32**) caps the vanilla walk's
+  group discovery (in-flight `Group::async_open` and child listings) and
+  how many eager pre-fetches of self-named coordinates run at once. It
+  does not gate the per-group metadata phase (`open_single`: every
+  group's `zarr.json` listing and `Array::async_open`, all at once), lazy
+  reads after the open, or the chunks of one read. On a local store the
+  blocking-pool cap above bounds the threads of that phase; a remote
+  store's requests of that phase are async and not bounded.
 - The whole walk is one `runtime.block_on(...)` from the PyO3 boundary;
   the GIL is held only for the final dict marshalling.
 - A lazy read (`read_subset`) is one `runtime.block_on(...)` on the calling
@@ -240,9 +275,9 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   host).
 - A read of one chunk, and a whole-chunk read of a variable-length dtype
   (vlen `string`), run on the calling thread as before. `max_concurrency`
-  bounds the open (its metadata requests, and how many eager coordinate
-  pre-fetches run at once); it does not bound lazy reads after the open,
-  nor the chunks within one read, and there is no setting for the read
+  bounds group discovery and how many eager coordinate pre-fetches run at
+  once; it does not bound the per-group metadata phase of the open, lazy
+  reads after the open, nor the chunks within one read, and there is no setting for the read
   limit. Before #97 every chunk of a read was decoded on the calling
   thread, which capped one read at one core whatever `max_concurrency` was.
 

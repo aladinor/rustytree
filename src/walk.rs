@@ -149,9 +149,10 @@ pub(crate) async fn open_single(
     }
 
     // Opening each array's metadata is independent of the others — fan out
-    // with `try_join_all`. Bounded by `array_paths.len()`, so no semaphore
-    // needed at this level (the recursive walk gates the total in-flight
-    // work via its own semaphore).
+    // with `try_join_all`, all of the group's arrays at once. Not gated by
+    // the walk semaphore (`max_concurrency`); on a local store each file
+    // operation is a blocking job, and the main runtime's blocking pool caps
+    // those at `runtime::BLOCKING_THREADS` threads (#146).
     let vars = try_join_all(
         array_paths
             .into_iter()
@@ -175,10 +176,11 @@ pub(crate) async fn open_single(
 ///      `Group::async_open` calls are gated by `max_concurrency`.
 ///   2. Fan out [`open_single`] across every discovered path via
 ///      `try_join_all`. Each per-group call internally fans out array
-///      opens, so the total parallelism is approximately
-///      `min(num_groups * max_arrays_per_group, OS network limit)`,
-///      with `max_concurrency` capping the per-call concurrency at the
-///      group level.
+///      opens, so every group's and array's metadata is requested at once.
+///      `max_concurrency` does not gate this phase. On a local store each
+///      file operation runs on the main runtime's blocking pool, which
+///      keeps at most `runtime::BLOCKING_THREADS` threads (#146); a remote
+///      store's requests are async and not bounded here.
 ///
 /// `max_concurrency` defaults to **32** when `None` — empirically a good
 /// balance for object-storage backends that pipeline ~16 in-flight
@@ -293,7 +295,7 @@ async fn walk_via_zarrs(
 
     // All groups' metadata in parallel. Each `open_single` itself fans
     // out per-array work via `try_join_all`, so this gives true two-level
-    // concurrency.
+    // concurrency. Not gated by `semaphore` (see `walk_recursive`).
     try_join_all(paths.iter().map(|p| open_single(store, p))).await
 }
 
@@ -898,9 +900,9 @@ async fn eager_phase(
         return Ok(());
     }
 
-    // Each task acquires a permit so total in-flight reads (across
-    // discover_paths, open_single, and Phase C) stay bounded by
-    // `max_concurrency`. The permit is held for the full read.
+    // Each task acquires a permit so at most `max_concurrency` pre-fetches
+    // run at once (the same semaphore gates `discover_paths`; `open_single`
+    // is not gated). The permit is held for the full read.
     let results = try_join_all(work.into_iter().map(|(ni, vi, array)| {
         let sem = Arc::clone(semaphore);
         async move {
