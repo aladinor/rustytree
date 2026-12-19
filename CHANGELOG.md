@@ -556,7 +556,7 @@ in full in its entry below:
   `docs/architecture.md` are now release-build figures; they were taken on
   dev builds, which made the old read of one slot (the whole shard) look
   about 7 times slower than in a release wheel (78 ms instead of 11 to
-  12 ms) ([#NNN], #180).
+  12 ms) ([#184], #180).
   `docs/contributing.md` (*Measurements*) and `REVIEW.md` now ask for
   timing claims from release builds, labelled as such.
 - Lockfile-only bumps from the Dependabot `cargo-minor` group ([#147],
@@ -2173,3 +2173,4 @@ below.
 [#173]: https://github.com/aladinor/rustytree/pull/173
 [#174]: https://github.com/aladinor/rustytree/pull/174
 [#175]: https://github.com/aladinor/rustytree/pull/175
+[#184]: https://github.com/aladinor/rustytree/pull/184
