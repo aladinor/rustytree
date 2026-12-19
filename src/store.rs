@@ -11,7 +11,8 @@
 //! with the same [`RangedReads`] wrapper.
 //!
 //! Each source is a [`WalkSource`], whose [`StoreContents`] says whether it
-//! can change while it is read: icechunk cannot, a plain store can.
+//! can change while it is read: icechunk cannot (outside its virtual chunks
+//! whose references pin nothing), a plain store can.
 //! icechunk-on-S3 used to live here as URL dispatch; Phase 7 dropped that
 //! path — users construct the icechunk Session via `icechunk-python` and
 //! pass `session.store` to `xr.open_datatree`. Other remote schemes
@@ -23,7 +24,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use futures::stream::{self, BoxStream, StreamExt};
+use icechunk::format::manifest::{ChunkPayload, VirtualChunkRef};
+use icechunk::format::{ChunkIndices, Path as IcechunkPath};
+use icechunk::session::Session;
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 use zarrs_object_store::AsyncObjectStore;
 use zarrs_object_store::object_store::{
     self, CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -114,32 +119,95 @@ pub(crate) enum WalkSource {
 /// find its inner chunks. Kept across reads, an index is only right while
 /// the shard is not rewritten; read with it after a rewrite, another inner
 /// chunk's bytes, or the wrong number of bytes, come back. So a handle keeps
-/// indexes for its life only on a [`StoreContents::Snapshot`] store, and
-/// reads them again on every read of any other, as zarr-python does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// indexes past a read only on a [`StoreContents::Snapshot`] store, and only
+/// of the shards [`Snapshot::chunk_is_fixed`] says cannot change; it reads
+/// every other index again on every read, as zarr-python does.
+#[derive(Clone)]
 pub(crate) enum StoreContents {
     /// An icechunk session, which reads one snapshot. rustytree opens its
     /// own session (a read-only one at the branch tip for a repository path;
     /// for session bytes, `Session::from_bytes` of them, or the cached
     /// session for equal bytes) and never writes through it, and icechunk
     /// writes each chunk to a new object and never rewrites one, so a commit
-    /// made since leaves what the handle reads as it was. (A virtual chunk is
-    /// read from an object outside the repository, which can change; then
-    /// icechunk refuses it if its reference pins the object's `ETag` or
-    /// modification time, as with any other read. A virtual shard whose
-    /// reference pins neither is as mutable as a plain store, and a kept
-    /// index reads it wrong once it is rewritten.)
-    Snapshot,
+    /// made since leaves what the handle reads as it was. The exception is a
+    /// virtual chunk, read from an object outside the repository, which can
+    /// change: [`Snapshot::chunk_is_fixed`] tells the chunks that cannot.
+    Snapshot(Snapshot),
     /// Any other store: a plain local directory or `s3://` prefix, which
     /// another process can rewrite at any time.
     Mutable,
+}
+
+/// The icechunk session a [`StoreContents::Snapshot`] store reads through:
+/// the one its zarrs store wraps, so a lookup here sees the chunk references
+/// the reads use, the session's uncommitted ones included.
+#[derive(Clone)]
+pub(crate) struct Snapshot(Arc<RwLock<Session>>);
+
+impl Snapshot {
+    /// Whether the chunk stored under `key` reads the same bytes for as long
+    /// as the session is open, so an index read from it can be kept (#166).
+    ///
+    /// A native chunk is an object icechunk wrote and never rewrites, and an
+    /// inline chunk is held in the manifest: both are fixed. A virtual chunk
+    /// is part of an object outside the repository, which can be rewritten
+    /// at any time. If its reference pins the object's `ETag` or
+    /// modification time, icechunk refuses to read the object once it has
+    /// changed, with an error, so what it does read is what was referenced:
+    /// fixed too. If it pins neither, icechunk reads whatever the object
+    /// holds now, so it is not.
+    ///
+    /// Anything uncertain answers `false`, so the caller reads the index
+    /// again on the next read: a key icechunk would not read as a chunk
+    /// key, a failed lookup, no reference, or a kind of reference this
+    /// version of icechunk does not have.
+    pub(crate) async fn chunk_is_fixed(&self, key: &StoreKey) -> bool {
+        let Some((path, coords)) = icechunk_chunk(key.as_str()) else {
+            return false;
+        };
+        let payload = self.0.read().await.get_chunk_ref(&path, &coords).await;
+        matches!(
+            payload,
+            Ok(Some(
+                ChunkPayload::Ref(_)
+                    | ChunkPayload::Inline(_)
+                    | ChunkPayload::Virtual(VirtualChunkRef {
+                        checksum: Some(_),
+                        ..
+                    })
+            ))
+        )
+    }
+}
+
+/// The array path and chunk coordinates icechunk reads for the store key
+/// `key`, as `icechunk::Store` parses a chunk key (its private `Key::parse`
+/// in icechunk 2.5.0, `src/store.rs`): the text before the last `c` is the
+/// array, the `/`-separated numbers after it the coordinates. `None` for a
+/// key it would not read as a chunk key with coordinates (a metadata key,
+/// Zarr v2 keys, `.` separators), which no shard read here sends.
+fn icechunk_chunk(key: &str) -> Option<(IcechunkPath, ChunkIndices)> {
+    if key == "zarr.json" || key.ends_with("/zarr.json") {
+        return None;
+    }
+    let (array, coords) = key.rsplit_once('c')?;
+    let array = array.strip_suffix('/').unwrap_or(array);
+    let coords = coords
+        .strip_prefix('/')?
+        .split('/')
+        .map(|n| n.parse::<u32>().ok())
+        .collect::<Option<Vec<u32>>>()?;
+    let path = IcechunkPath::new(&format!("/{array}")).ok()?;
+    Some((path, ChunkIndices(coords)))
 }
 
 impl WalkSource {
     /// Whether what this source holds can change while it is read.
     pub(crate) fn contents(&self) -> StoreContents {
         match self {
-            WalkSource::Icechunk(_) => StoreContents::Snapshot,
+            WalkSource::Icechunk(bundle) => {
+                StoreContents::Snapshot(Snapshot(Arc::clone(&bundle.session)))
+            }
             WalkSource::Vanilla(_) => StoreContents::Mutable,
         }
     }
@@ -798,34 +866,175 @@ mod tests {
         assert_eq!(path, "/volume_a/sweep_0/dbz");
     }
 
+    /// Whether `source` is a snapshot whose lookups go to the very session
+    /// its zarrs store reads through.
+    fn reads_its_own_snapshot(source: &WalkSource) -> bool {
+        match (source, source.contents()) {
+            (WalkSource::Icechunk(bundle), StoreContents::Snapshot(Snapshot(session))) => {
+                Arc::ptr_eq(&bundle.session, &session)
+            }
+            _ => false,
+        }
+    }
+
     /// Every way a store is built gets the kind that decides how long its
     /// handles keep shard indexes (#160): icechunk, from a repository path
     /// or from session bytes (an open, and a handle revived from a pickle),
-    /// cannot change while it is read; a plain directory or `s3://` prefix
-    /// can.
+    /// cannot change while it is read, outside its virtual chunks, which
+    /// its own session tells apart (#166); a plain directory or `s3://`
+    /// prefix can.
     #[test]
     fn store_contents_follow_how_the_store_was_built() {
         let (repo, bytes) = crate::icechunk_store::session_bytes_for_new_repo("store-contents");
         let spec = ReopenSpec::IcechunkSession { bytes };
         let source = build_store_from_spec(&spec).expect("session bytes");
-        assert_eq!(source.contents(), StoreContents::Snapshot);
+        assert!(reads_its_own_snapshot(&source));
         let runtime = crate::runtime::handle();
         let source = runtime
             .block_on(build_local_store(&repo, None))
             .expect("repository path");
-        assert!(matches!(source, WalkSource::Icechunk(_)));
-        assert_eq!(source.contents(), StoreContents::Snapshot);
+        assert!(reads_its_own_snapshot(&source));
 
         let plain = crate::icechunk_store::unique_temp_dir("store-contents-plain");
         std::fs::create_dir_all(&plain).expect("create directory");
         let source = runtime
             .block_on(build_local_store(&plain, None))
             .expect("plain directory");
-        assert_eq!(source.contents(), StoreContents::Mutable);
+        assert!(matches!(source.contents(), StoreContents::Mutable));
         let s3 = build_vanilla_s3("bucket", "prefix", &HashMap::new()).expect("s3 store");
-        assert_eq!(WalkSource::Vanilla(s3).contents(), StoreContents::Mutable);
+        assert!(matches!(
+            WalkSource::Vanilla(s3).contents(),
+            StoreContents::Mutable
+        ));
         std::fs::remove_dir_all(&plain).expect("cleanup");
         std::fs::remove_dir_all(&repo).expect("cleanup");
+    }
+
+    /// A chunk key maps to the array and coordinates icechunk's own store
+    /// reads for it; any key it would not read as a chunk with coordinates
+    /// maps to nothing, which a lookup treats as a chunk that can change.
+    #[test]
+    fn chunk_keys_map_as_icechunk_parses_them() {
+        let chunk =
+            |key: &str| icechunk_chunk(key).map(|(path, coords)| (path.to_string(), coords.0));
+        assert_eq!(chunk("a/c/1/0"), Some(("/a".to_owned(), vec![1, 0])));
+        assert_eq!(
+            chunk("VCP-212/sweep_0/DBZH/c/0/0/0"),
+            Some(("/VCP-212/sweep_0/DBZH".to_owned(), vec![0, 0, 0]))
+        );
+        // A `c` in the array's name: the last `c` is the separator.
+        assert_eq!(chunk("c/cc/c/3"), Some(("/c/cc".to_owned(), vec![3])));
+        assert_eq!(chunk("c/7"), Some(("/".to_owned(), vec![7])));
+        for key in [
+            "a/zarr.json",
+            "zarr.json",
+            "a/c",
+            "c",
+            "a/c.0.0",
+            "a/0.0",
+            "a/c/0/x",
+            "a/c/4294967296",
+            "a/.zarray",
+        ] {
+            assert_eq!(chunk(key), None, "{key}");
+        }
+    }
+
+    /// Which chunks a snapshot keeps an index for, by the reference the
+    /// session holds for them (here in its change set, uncommitted): a
+    /// native object, an inline chunk and a virtual chunk whose reference
+    /// pins its object are fixed; an unpinned virtual chunk, a chunk with no
+    /// reference, a failed lookup (a group has no chunks) and a key icechunk
+    /// does not read as a chunk are not.
+    #[test]
+    fn a_snapshot_keeps_only_chunks_that_cannot_change() {
+        use icechunk::format::ChunkId;
+        use icechunk::format::manifest::{
+            Checksum, ChunkRef, SecondsSinceEpoch, VirtualChunkLocation,
+        };
+        use zarrs_storage::AsyncWritableStorageTraits;
+
+        let tmp = crate::icechunk_store::unique_temp_dir("chunk-is-fixed");
+        crate::runtime::handle().block_on(async {
+            let storage = icechunk::new_local_filesystem_storage(&tmp)
+                .await
+                .expect("create local storage");
+            let repo = icechunk::Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            let store = zarrs_icechunk::AsyncIcechunkStore::new(
+                repo.writable_session("main")
+                    .await
+                    .expect("writable session"),
+            );
+            for (key, metadata) in [
+                ("zarr.json", r#"{"zarr_format": 3, "node_type": "group"}"#),
+                (
+                    "a/zarr.json",
+                    r#"{"zarr_format": 3, "node_type": "array", "shape": [8],
+                        "data_type": "uint8",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+                        "chunk_key_encoding": {"name": "default"},
+                        "fill_value": 0,
+                        "codecs": [{"name": "bytes"}]}"#,
+                ),
+            ] {
+                store
+                    .set(&StoreKey::new(key).expect("key"), metadata.into())
+                    .await
+                    .expect("store metadata");
+            }
+            let virtual_ref = |checksum| {
+                ChunkPayload::Virtual(VirtualChunkRef {
+                    location: VirtualChunkLocation::from_url("s3://bucket/object")
+                        .expect("location"),
+                    offset: 0,
+                    length: 1,
+                    checksum,
+                })
+            };
+            let payloads = [
+                ChunkPayload::Ref(ChunkRef {
+                    id: ChunkId::random(),
+                    offset: 0,
+                    length: 1,
+                }),
+                ChunkPayload::Inline(vec![1].into()),
+                virtual_ref(Some(Checksum::LastModified(SecondsSinceEpoch(1)))),
+                virtual_ref(Some(Checksum::ETag(icechunk::storage::ETag("e".into())))),
+                virtual_ref(None),
+            ];
+            let session = store.session();
+            for (i, payload) in (0_u32..).zip(payloads) {
+                session
+                    .write()
+                    .await
+                    .set_chunk_ref(
+                        IcechunkPath::new("/a").expect("path"),
+                        ChunkIndices(vec![i]),
+                        Some(payload),
+                    )
+                    .await
+                    .expect("set the reference");
+            }
+            let snapshot = Snapshot(session);
+            for (key, expected) in [
+                ("a/c/0", true),
+                ("a/c/1", true),
+                ("a/c/2", true),
+                ("a/c/3", true),
+                ("a/c/4", false),
+                ("a/c/5", false),
+                ("a/c/9", false),
+                ("c/0", false),
+                ("a/zarr.json", false),
+            ] {
+                let key = StoreKey::new(key).expect("key");
+                assert_eq!(snapshot.chunk_is_fixed(&key).await, expected, "{key}");
+            }
+        });
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     #[test]

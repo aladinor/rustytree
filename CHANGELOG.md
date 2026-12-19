@@ -441,6 +441,26 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- A dataset opened on icechunk no longer keeps the shard index of a virtual
+  shard whose reference pins neither the object's ETag nor its modification
+  time ([#168], #166). Such a shard is part of an object outside the
+  repository, which another writer can rewrite while the dataset is open;
+  after [#161] the dataset read it with the index it kept from its first
+  read, so the inner chunks that moved read as another inner chunk's
+  values or as the fill value, with no error. Its index is now read on
+  every read, as on a plain store (one more small request per read of that
+  shard), and the dataset reads the shard as it is now, as a fresh
+  `engine="zarr"` open does; a handle revived from a pickle decides the
+  same way. Every other icechunk shard keeps its index as before: native
+  and inline shards, and virtual shards whose reference pins the object
+  (icechunk then refuses any read of the changed object with an error, as
+  before). The check looks the shard's reference up in the session the
+  dataset reads through, the reference a writable session holds uncommitted
+  included, once per index read; it sends no request (on the S3 store of
+  [#161] the requests of a read of one slot, the next slot of the same shard
+  and a slot of another shard are the same as before, one by one). A lookup
+  that fails keeps nothing. Plain stores, arrays that are not sharded, whole
+  shard reads and the pickle state are unchanged.
 - Opens running at the same time in several threads no longer leave
   xarray's `xarray.coding.times._decode_cf_datetime_dtype` replaced for the
   rest of the process ([#150]). Earlier releases swapped it for their own
@@ -1925,3 +1945,4 @@ below.
 [#158]: https://github.com/aladinor/rustytree/pull/158
 [#161]: https://github.com/aladinor/rustytree/pull/161
 [#165]: https://github.com/aladinor/rustytree/pull/165
+[#168]: https://github.com/aladinor/rustytree/pull/168

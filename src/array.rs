@@ -62,8 +62,10 @@ pub(crate) struct ZarrsArrayHandle {
     spec: Option<Arc<ReopenSpec>>,
     /// Whether the store can change while this handle reads it, decided
     /// where the store was built: on a [`StoreContents::Snapshot`] store the
-    /// handle keeps the shard indexes it reads for its life; on any other,
-    /// each read reads them again.
+    /// handle keeps the shard indexes it reads for its life, except those
+    /// of shards that can still change (an icechunk virtual shard whose
+    /// reference pins neither `ETag` nor modification time, #166); on any
+    /// other, each read reads them again.
     contents: StoreContents,
     /// For a sharded array, what a read of part of a shard needs, with the
     /// shard indexes this handle keeps (#160); `None` for an array whose
@@ -88,17 +90,30 @@ impl ZarrsArrayHandle {
         }
     }
 
+    /// The array this handle reads.
+    #[cfg(test)]
+    pub(crate) fn array(&self) -> &Arc<Array<dyn AsyncReadableListableStorageTraits>> {
+        &self.array
+    }
+
     /// The [`Shards`] one read uses: the handle's own, which keep the shard
-    /// indexes for the next read, on a store that cannot change while the
-    /// handle is open; otherwise a copy with no index, so the read reads each
-    /// index it needs once and drops it after, as zarr-python does.
+    /// indexes for the next read (of the shards that cannot change), on a
+    /// store that cannot change while the handle is open; otherwise a copy
+    /// with no index, so the read reads each index it needs once and drops it
+    /// after, as zarr-python does.
     pub(crate) fn shards_for_read(&self) -> Option<Arc<Shards>> {
         let shards = self
             .shards
-            .get_or_init(|| Shards::new(&self.array).map(Arc::new))
+            .get_or_init(|| {
+                let shards = Shards::new(&self.array)?;
+                Some(Arc::new(match &self.contents {
+                    StoreContents::Snapshot(snapshot) => shards.keeping(snapshot.clone()),
+                    StoreContents::Mutable => shards,
+                }))
+            })
             .as_ref()?;
         Some(match self.contents {
-            StoreContents::Snapshot => Arc::clone(shards),
+            StoreContents::Snapshot(_) => Arc::clone(shards),
             StoreContents::Mutable => Arc::new(shards.for_read()),
         })
     }
@@ -1263,11 +1278,12 @@ impl ZarrsArrayHandle {
     }
 
     /// Whether this handle keeps the shard indexes it reads for its life
-    /// (its store cannot change while it is open: an icechunk session) or
-    /// reads them again on every read (#160). For tests and debugging.
+    /// (its store cannot change while it is open: an icechunk session; even
+    /// then not those of shards that can, #166) or reads them again on every
+    /// read (#160). For tests and debugging.
     #[getter(_keeps_shard_indexes)]
     pub(crate) fn keeps_shard_indexes(&self) -> bool {
-        self.contents == StoreContents::Snapshot
+        matches!(self.contents, StoreContents::Snapshot(_))
     }
 
     /// The `NumPy` dtype the read materialises, which `RustyBackendArray` casts
