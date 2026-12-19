@@ -257,8 +257,8 @@ HEADER_VALUE = "Bearer HEADERMARKER7f3a"
 READ_HEADER_VALUE = "Bearer READHEADERMARKER7f3a"
 # An ECS/EKS container authorization token, read from a file that ends in a
 # newline, which makes it an invalid header value. aws-config 1.8.16 logged
-# the token itself in that WARN line; the aws-config that Icechunk 2.4 and 2.5
-# link (1.13) logs only its length.
+# the token itself in that WARN line; aws-config 1.13, which the pinned
+# icechunk links, logs only its length.
 CONTAINER_TOKEN = "CONTAINERTOKENMARKER7f3a"
 # The parent's throwaway key in the `from_env` fixture; the Icechunk Python
 # package in the test process may still be preloading with it while a child
@@ -637,9 +637,9 @@ def test_naming_a_crate_prints_its_events(s3_session_bytes: Path) -> None:
     # A crate outside the allowlist is logged only when the value names it,
     # and then its events are printed as they are: `aws_sigv4` at TRACE
     # prints the canonical request. The session token is in that request,
-    # which shows the stand-in really exercises signing with it; the
-    # aws-sigv4 that Icechunk 2.4 and 2.5 link (1.6) prints its length in place of
-    # the value, where 1.4 printed the value.
+    # which shows the stand-in really exercises signing with it;
+    # aws-sigv4 1.6, which the pinned icechunk links, prints its length in
+    # place of the value, where 1.4 printed the value.
     stderr = _open_s3(s3_session_bytes, _child_env(RUSTYTREE_LOG="aws_sigv4=trace"))
     redacted = f"x-amz-security-token:** redacted (length={len(SESSION_TOKEN)}) **"
     assert redacted in stderr, stderr
@@ -654,10 +654,11 @@ def test_naming_a_crate_prints_its_events(s3_session_bytes: Path) -> None:
 # the event is still printed, which is what tells us the fixtures still
 # drive the secret to that crate after a dependency change.
 #
-# With the AWS SDK crates that Icechunk 2.4 and 2.5 link, the session token and
-# the container token are printed as a length only (`aws_sigv4` and
-# `aws_config` redact them), so for those two the control checks the
-# redacted event and the leak tests guard against the value coming back.
+# With aws-sigv4 1.6 and aws-config 1.13, the AWS SDK crates the pinned
+# icechunk links, the session token and the container token are printed
+# as a length only (`aws_sigv4` and `aws_config` redact them), so for
+# those two the control checks the redacted event and the leak tests
+# guard against the value coming back.
 # Custom header values are still printed as they are.
 # `test_naming_a_crate_prints_its_events` is the control for the session
 # token.

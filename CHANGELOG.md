@@ -37,19 +37,24 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   moves there so the Python and Rust icechunk keep sharing a minor. Users on
   icechunk-python 2.4 must upgrade to 2.5. Both crates come from crates.io.
   `typetag` stays at `=0.2.22` (icechunk 2.5.0 still requires `^0.2.22`)
-  and the MSRV stays at 1.95. No Rust source changed. Between 2.4.1 and
-  2.5.0 icechunk's `Session` serde types and icechunk-python's
-  `PythonCredentialsFetcher` (`icechunk-python/src/config.rs`) are
-  unchanged, so the credential-fetcher shim is unchanged; the AWS SDK crates
-  are unchanged too. So are icechunk's virtual chunk references and their
-  `ETag` / modification-time checks (`virtual_chunks.rs` and
-  `icechunk-format`'s `manifest.rs` are identical in both releases), which
-  the shard-index caching of [#161] relies on. Lock movement beyond the
+  and the MSRV stays at 1.95. No Rust logic changed (`src/logging.rs`
+  gets a comment-only edit). Between 2.4.1 and 2.5.0 icechunk's `Session`
+  serde types and icechunk-python's `PythonCredentialsFetcher`
+  (`icechunk-python/src/config.rs`) are unchanged, so the credential-fetcher
+  shim is unchanged. `aws-config` (1.13.4), `aws-sigv4` (1.6.6) and
+  `aws-sdk-s3` (1.163.0) are unchanged too; of the AWS crates only
+  `aws-smithy-types-convert` moves. Icechunk's virtual chunk references and
+  their `ETag` / modification-time checks, which the shard-index caching of
+  [#161] relies on, are unchanged as well (`virtual_chunks.rs` and
+  `icechunk-format`'s `manifest.rs` are identical in both releases). Lock
+  movement beyond the
   icechunk crates: `aws-smithy-types-convert` 0.61.1 → 0.62.0, `rlimit`
-  0.11.0 → 0.12.0, and `gloo-timers` 0.4.1 (wasm-only) added. Version
-  references are updated in the README support table, `docs/usage.md`,
-  `docs/architecture.md` and the AWS SDK notes in `src/logging.rs` and
-  `tests/test_logging.py`.
+  0.11.0 → 0.12.0, and `gloo-timers` 0.4.1 added (a wasm-only dependency
+  of `icechunk` 2.5.0; `backon` keeps 0.3.0). Version references are
+  updated in the README support table, `docs/usage.md` and
+  `docs/architecture.md`; the AWS SDK notes in `src/logging.rs` and
+  `tests/test_logging.py` now name the SDK versions instead of the icechunk
+  minors.
   Verified: `cargo test --locked --no-default-features` (153/153) and the
   full `pytest` suite (2498 passed, 13 skipped) against a `maturin develop`
   build linked to icechunk-python 2.5.0 on Python 3.12, including the
