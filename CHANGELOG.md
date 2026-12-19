@@ -54,7 +54,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   before.
 - A literal `group=` open (`include_ancestor_coords=True`, the default) no
   longer merges onto its root an ancestor variable that does not fit beside
-  the root's own variables ([#NN], #181, #182): one on a dimension of
+  the root's own variables ([#189], #181, #182): one on a dimension of
   another length there, on a dimension named like a variable that is not on
   that dimension alone, or named like a dimension there that it is not on
   alone. Where the root has its own `t` on other dimensions, the ancestors'
@@ -76,11 +76,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   dimension of an ancestor's variable (the root's `t` beside the
   ancestor's data variable or non-index coordinate on `t`) no longer fails
   with `ValueError: dimension 't' already exists as a scalar variable`
-  ([#NN], #181); one whose root has a dimension of another length than an
+  ([#189], #181); one whose root has a dimension of another length than an
   ancestor's variable on it no longer fails with `AlignmentError`. Such
   ancestor variables are left out of the merged root (see Changed).
 - The merged root of a literal `group=` open keeps its group's closer
-  ([#NN], #182); it had none, while every other node has one.
+  ([#189], #182); it had none, while every other node has one.
 
 ## [0.7.0] - 2026-12-19
 
@@ -2264,4 +2264,4 @@ below.
 [#175]: https://github.com/aladinor/rustytree/pull/175
 [#184]: https://github.com/aladinor/rustytree/pull/184
 [#185]: https://github.com/aladinor/rustytree/pull/185
-[#NN]: https://github.com/aladinor/rustytree/pull/NN
+[#189]: https://github.com/aladinor/rustytree/pull/189
