@@ -186,11 +186,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `rustytree-tokio`. On local disk, file reads still run on the blocking pool
   (`object_store`'s `LocalFileSystem`): the eager pre-fetch starts some, and
   the walk of a plain Zarr store started hundreds on a large tree until
-  [#NNN] capped the pool; a remote store's reads do not use the pool.
+  [#174] capped the pool; a remote store's reads do not use the pool.
   `max_concurrency` is unchanged.
 - The main runtime keeps at most 64 blocking threads (`BLOCKING_THREADS` in
   `src/runtime.rs`; tokio's default is 512), so an open or a read of a local
-  store no longer starts a thread per file read ([#NNN], #146).
+  store no longer starts a thread per file read ([#174], #146).
   `object_store`'s `LocalFileSystem` runs every file operation on that pool,
   and the walk of a plain Zarr store reads the `zarr.json` of every group
   and array at once: the first open of a local 200-group plain store peaked
@@ -2017,4 +2017,4 @@ below.
 [#168]: https://github.com/aladinor/rustytree/pull/168
 [#169]: https://github.com/aladinor/rustytree/pull/169
 [#170]: https://github.com/aladinor/rustytree/pull/170
-[#NNN]: https://github.com/aladinor/rustytree/pull/NNN
+[#174]: https://github.com/aladinor/rustytree/pull/174
