@@ -35,10 +35,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   inherited, aligned or merged, so a store whose groups do not align into a
   DataTree opens. Keys and Datasets match `engine="zarr"`: absolute paths,
   or, with `group=` (`"/"` too), paths relative to it, `"."` for the group
-  itself. It takes the keywords of `open_datatree` except
-  `include_ancestor_coords`; `group_filter` keeps the groups `open_datatree`
-  keeps, by absolute path, and a missing `group=` raises `KeyError`
-  (`engine="zarr"` raises `GroupNotFoundError`). `open_datatree` is
+  itself; `group=` is normalised as for `open_datatree` ([#170]). It takes
+  the keywords of `open_datatree` except `include_ancestor_coords`;
+  `group_filter` keeps the groups `open_datatree` keeps, by absolute path,
+  and a missing `group=` raises `KeyError` (`engine="zarr"` raises
+  `GroupNotFoundError`). `open_datatree` is
   unchanged: it now shares the walk and the per-group decode with
   `open_groups_as_dict` (`_walk_groups`, `_group_datasets`). Documented in
   `docs/usage.md` with an xarray limitation of every engine:
