@@ -1,9 +1,9 @@
 name: Release
 
 # Tag-driven: pushing a `vX.Y.Z` tag builds wheels + sdist and attaches
-# them to a GitHub Release with auto-generated notes. PyPI publishing
-# is gated behind a manual flip below — switch on once trusted
-# publishing is configured for the project on PyPI.
+# them to a GitHub Release with auto-generated notes. Every `vX.Y.Z`
+# tag also publishes to PyPI through trusted publishing (the
+# `pypi-publish` job below).
 #
 # `workflow_dispatch` lets us dry-run the matrix without cutting a
 # real release (e.g. on a release-prep branch) — the artifacts are
@@ -17,7 +17,7 @@ on:
 
 permissions:
   contents: write   # gh release create
-  id-token: write   # PyPI trusted publishing (when enabled)
+  id-token: write   # PyPI trusted publishing
 
 env:
   CARGO_TERM_COLOR: always
