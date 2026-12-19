@@ -97,6 +97,17 @@ dt = xr.open_datatree(session.store, engine="rustytree",
                       group_filter="*/sweep_[01]")  # sweep_0 and sweep_1
 ```
 
+A literal `group=` is normalised as `engine="zarr"` normalises it
+(zarr-python's `normalize_path`): a backslash is a separator, so
+`group="a\\b"` opens `/a/b`; leading, trailing and repeated slashes are
+dropped; a `.` or `..` segment raises `ValueError`. `xr.open_datatree`
+first joins the group onto `/` as xarray does, which drops a `.`
+segment, so `open_datatree(group="a/./b")` opens `/a/b` where
+`open_dataset(group="a/./b")` raises, as with `engine="zarr"`. A node
+whose name holds a backslash therefore cannot be selected with
+`group=`; it is still in the tree, and `group_filter=` matches it
+(`group_filter="/a\\b"`).
+
 `xr.open_dataset` accepts only a literal `group=` — a single Dataset is
 the wrong return shape for a multi-match glob. Passing `group_filter=`
 to `open_dataset` raises `NotImplementedError` pointing at

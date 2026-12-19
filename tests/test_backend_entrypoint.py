@@ -792,8 +792,8 @@ def test_open_datatree_literal_group_collapses_double_slash(
     """A literal `group="/volume_a//sweep_0"` should resolve the same
     as `/volume_a/sweep_0`. The `//` collapse fix in Rust's
     `GlobPredicate::parse` covered globs only; without the matching
-    Python-side `PurePosixPath` canonicalisation, the user-supplied
-    path stays as `/volume_a//sweep_0` while Rust marshals nodes
+    Python-side canonicalisation (`_normalize_literal_group`), the
+    user-supplied path stays as `/volume_a//sweep_0` while Rust marshals nodes
     with the canonical form, missing the lookup → `KeyError`. End-
     to-end smoke caught this; this regression test pins the fix.
     """
@@ -811,7 +811,7 @@ def test_open_datatree_literal_group_strips_trailing_slash(
     multilevel_zarr_store: Path,
 ) -> None:
     """`group="/volume_a/"` (trailing slash) should resolve the same
-    as `/volume_a`. PurePosixPath strips trailing slashes."""
+    as `/volume_a`. `_normalize_literal_group` strips trailing slashes."""
     dt = xr.open_datatree(str(multilevel_zarr_store), engine="rustytree", group="/volume_a/")
     paths = sorted(n.path for n in dt.subtree)
     assert paths == ["/", "/sweep_0", "/sweep_1"], paths
