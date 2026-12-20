@@ -128,8 +128,8 @@ those of `engine="zarr"`'s `group=` open, each a coordinate or a data
 variable as there. Each name is taken from the nearest group that holds it,
 the new root first, then the closest ancestor, with its status there. An
 ancestor variable is left out when it cannot sit beside the variables kept
-so far (the root's own, then closer ancestors') without an error or without
-a variable becoming a coordinate on some opens only:
+so far (the root's own, then closer ancestors') without an error, a
+`UserWarning`, or a variable becoming a coordinate on some opens only:
 
 - one of its dimensions has another length there;
 - it is named like a dimension there that it is not on alone, and it is a

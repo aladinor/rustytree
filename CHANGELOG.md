@@ -56,13 +56,15 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   merges the ancestors' variables onto its root as before, except in these
   cases, where 0.7.0 also raised xarray's `UserWarning` "unable to
   unambiguously determine if these variables should be coordinates or not",
-  which is no longer raised ([#189], #182):
+  which is no longer raised ([#189], [#195], #182):
   - A data variable named like a dimension it is not on, beside a variable
-    on that dimension, came out a coordinate on lazy opens and on default
-    opens with `create_default_indexes=True`, and a data variable on default
-    opens with `create_default_indexes=False`. The ancestor variable that
-    caused it is now left out, and the variable keeps its status on every
-    open. For example, with `t` on `k` a data variable of the group and
+    on that dimension, was ambiguous to xarray's merge (the `UserWarning`);
+    when the merged root also had an indexed coordinate, it came out a
+    coordinate on lazy opens and on default opens with
+    `create_default_indexes=True`, and a data variable on default opens with
+    `create_default_indexes=False`. The ancestor variable that caused it is
+    now left out, and the variable is a data variable on every open. For
+    example, with `t` on `k` a data variable of the group and
     `on_t` on `t` a data variable of its parent, `on_t` is left out and `t`
     is a data variable, as with `engine="zarr"`; with `t` on `x` a data
     variable of the group, `q` on `t` in its parent and another `q` in the
@@ -80,7 +82,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
-- A literal `group=` open no longer fails where 0.7.0 raised ([#189], #181):
+- A literal `group=` open no longer fails where 0.7.0 raised ([#189], [#195], #181):
   with `ValueError: dimension 't' already exists as a scalar variable` when
   a scalar `t` (of the group or of a closer ancestor) meets an ancestor's
   variable on `t`, or an ancestor's scalar `t` meets a variable on `t`; and
@@ -2274,3 +2276,4 @@ below.
 [#184]: https://github.com/aladinor/rustytree/pull/184
 [#185]: https://github.com/aladinor/rustytree/pull/185
 [#189]: https://github.com/aladinor/rustytree/pull/189
+[#195]: https://github.com/aladinor/rustytree/pull/195
