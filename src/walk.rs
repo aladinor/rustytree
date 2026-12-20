@@ -401,11 +401,15 @@ async fn walk_icechunk_session_snapshot(
             }
             IceNodeData::Array { .. } => {
                 let array_path = ice_path_to_string(&snap.path);
-                // `list_nodes(root)` also returns the node at `root`: an
-                // array there fails a recursive walk (`RuntimeError`), and
-                // the `recursive=false` walk of `open_dataset` drops it
-                // (`KeyError` in Python), as before #178 (#191).
-                if recursive && array_path == root_normalized {
+                // `list_nodes(root)` also returns the node at `root`. When
+                // `group=` names an array, a recursive walk fails with
+                // `RuntimeError` saying so, whether the array is committed
+                // or not; the `recursive=false` walk of `open_dataset`
+                // drops it (`KeyError` in Python) (#191). A store whose
+                // root node is an array is left to the checks below, as
+                // before #178: its parent is `/` itself, which every walk
+                // keeps, and the attach loop raises.
+                if recursive && root_normalized != "/" && array_path == root_normalized {
                     return Err(RustytreeError::Other(group_is_array_message(
                         &root_normalized,
                     )));
@@ -1469,10 +1473,10 @@ mod tests {
             .collect())
     }
 
-    /// A `group=` naming an array: the recursive walk raises what it raised
-    /// before #178 (`Other`, a `RuntimeError`), saying what the node is;
-    /// the `recursive=false` walk of `open_dataset` returns no group, which
-    /// Python turns into `KeyError`, as before.
+    /// A `group=` naming an array, committed or not: the recursive walk
+    /// raises `Other` (a `RuntimeError`) saying what the node is; the
+    /// `recursive=false` walk of `open_dataset` returns no group, which
+    /// Python turns into `KeyError` (#191).
     async fn assert_array_root_errors(session: &Arc<RwLock<Session>>, array: &str) {
         let err = walk_session(session, array, true)
             .await
@@ -1593,6 +1597,40 @@ mod tests {
                         .expect("walk"),
                     expected,
                     "root={root} recursive={recursive}"
+                );
+            }
+        });
+    }
+
+    /// A repository whose root node is an array is not a named `group=`:
+    /// every walk of `/` fails as before #178, in the attach loop.
+    #[test]
+    fn icechunk_walk_of_a_root_array_fails_as_before() {
+        let dir = unique_temp_dir("walk-root-array");
+        crate::runtime::handle().block_on(async {
+            let storage = new_local_filesystem_storage(&dir)
+                .await
+                .expect("create local storage");
+            let repo = Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            let store = AsyncIcechunkStore::new(
+                repo.writable_session("main")
+                    .await
+                    .expect("writable session"),
+            );
+            put_icechunk_nodes(&store, &[], &["/"]).await;
+            let session = store.session();
+            for recursive in [true, false] {
+                let err = walk_session(&session, "/", recursive)
+                    .await
+                    .expect_err("an array at the root");
+                assert!(matches!(err, RustytreeError::Other(_)), "{err}");
+                assert_eq!(
+                    err.to_string(),
+                    "icechunk: arrays under / have no parent group",
+                    "recursive={recursive}"
                 );
             }
         });
