@@ -107,6 +107,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   inner chunks: 64.0-67.7 MiB to 36.9-40.6 MiB on the plain store, 68.8-73.2
   to 41.7-45.8 on a local icechunk repository. A partial read that covers
   a whole shard is unchanged.
+- The version is written in one place, `Cargo.toml` ([#198], #187).
+  `pyproject.toml` declares `dynamic = ["version"]`, so maturin copies the
+  crate's version into the wheel and sdist metadata, and
+  `rustytree.__version__` is now read from the installed package's metadata
+  (`importlib.metadata.version("rustytree-xarray")`) instead of a literal.
+  Imported from a source tree that is not installed, it is `"0+unknown"`
+  rather than an error. The values of installed builds are unchanged. For
+  the release process, a bump is `Cargo.toml` and its `Cargo.lock` entry
+  (`cargo update --workspace --offline`); `pyproject.toml`, `__init__.py`
+  and the test no longer hold the version, and
+  `tests/test_phase1_scaffold.py` now checks the installed metadata against
+  `Cargo.toml`, so a CI build whose metadata disagrees with the crate fails
+  the test. The release wheels and sdist are checked by the dry run that
+  `docs/release-process.md` describes, not by a test.
 
 ### Fixed
 
@@ -2346,3 +2360,4 @@ below.
 [#190]: https://github.com/aladinor/rustytree/pull/190
 [#192]: https://github.com/aladinor/rustytree/pull/192
 [#195]: https://github.com/aladinor/rustytree/pull/195
+[#198]: https://github.com/aladinor/rustytree/pull/198
