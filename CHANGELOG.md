@@ -204,20 +204,23 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   alternated: on local disk 10.2 to 8.3 ms (41 nodes) and 68.0 to 58.0 ms
   (291 nodes); on the S3 stand-in with 5 ms added to each request 186 to
   108 ms and 367 to 275 ms.
-- A read that touches every inner chunk of a shard and at least one other
-  shard (a whole shard plus a slot of the next, every inner chunk of two
-  shards cut by a stepped or listed selection or by points) no longer has
-  zarrs decode that shard whole when its inner chunks hold at least 4 KiB
-  decoded each ([#208], #193). The shard is still fetched whole with one
+- A read of several shards that is not exactly a set of whole shards (a
+  whole shard plus a slot of the next, every inner chunk of two shards cut
+  by a stepped or listed selection or by points) no longer has zarrs decode
+  a shard whose every inner chunk it touches whole when its inner chunks
+  hold at least 4 KiB decoded each ([#208], #193); a read of exactly whole
+  shards is unchanged. The shard is still fetched whole with one
   request, as zarr-python fetches it; its index is now read from those
   bytes and its inner chunks are decoded on the decode runtime, in at most
   64 tasks a shard, as the inner chunks of a partial read are. zarrs decoded
   the shard into one buffer, converted it into a second and gathered the
   selection into a third, each the size of the shard. A shard of smaller
   inner chunks is still decoded whole by zarrs, which is faster for many
-  small inner chunks, but its index is now checked first: an index entry
-  whose end wraps `u64` raises `ValueError` where zarrs panicked (a read of
-  one shard still panics, #210). A chunk that lies wholly inside a by-chunk
+  small inner chunks, but in such a read its index is now checked first,
+  and dropped before zarrs decodes the shard: an index entry whose end wraps
+  `u64` raises `ValueError` where zarrs panicked. The reads zarrs still
+  decodes unchecked still panic on such an index: a read of exactly one
+  shard, and a read of exactly two or more whole shards (#210). A chunk that lies wholly inside a by-chunk
   read is no longer gathered into a copy before it is written to the
   output. Values and requests are unchanged. Measured on release builds
   (`maturin develop --release` of this change and of the commit before it,
@@ -235,15 +238,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   132-134 MiB. Over shards of 64 to 16,384 inner chunks of 4 KiB to 1 MiB
   (shards up to 64 MiB of `float32`, a shard plus one element), reads took
   as long as before or up to 2.1 times less; with inner chunks of 256 B or
-  less, decoded whole as before, as long as before. What did not improve,
+  less, decoded whole as before, as long as before. Seven shards of 131,072
+  one-byte inner chunks plus one element (`int8`, index checked, then
+  decoded whole by zarrs) grew peak RSS by 31.5-36.7 MiB against 31.6-32.7
+  (zstd: 39.6-40.1 against 36.0-36.6), the index being decoded once more in
+  each decode task. What did not improve,
   or got heavier: a read of a whole shard plus a slot peaks about as
   before or slightly higher, as one shard's parts are all collected before
   they are copied out and the fetched shard stays until its last inner
   chunk is decoded (512 KiB inner chunks 74.3-74.6 against 73.0-73.8 MiB;
   256 KiB zstd 72.0 against 69.9-70.1 MiB; uncompressed 70.9-71.9 against
-  66.5-66.8 MiB; a 64 MiB uncompressed shard of 1 MiB inner chunks 153 against
-  129 MiB, of 512 KiB ones 75-76 against 67 MiB; other 64 MiB shards 1 to
-  6 MiB more); a read of exactly one shard is still decoded whole by zarrs
+  66.5-66.8 MiB; a 64 MiB uncompressed shard of 1 MiB inner chunks 153
+  against 129 MiB; a 32 MiB uncompressed shard of 512 KiB inner chunks
+  75.4-76.2 against 67.0-67.1 MiB; 64 MiB shards of 16,384 inner chunks of
+  4 KiB 136.8-138.1 against 131.1-131.8 MiB; other 64 MiB shards 1 to 3 MiB
+  more); a read of exactly one shard is still decoded whole by zarrs
   on the calling thread (#210); unsharded reads that cut a chunk stay slower
   than zarr-python (a 32 MiB uncompressed chunk plus one slot: 43.4-44.0 ms
   against 21.6-22.0 ms, from 54.9-57.2 ms). An uncompressed chunk of more
