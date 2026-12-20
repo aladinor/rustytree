@@ -1347,6 +1347,27 @@ _NEAREST_LAYOUTS: dict[str, tuple[list[tuple[str, xr.Dataset]], str, dict[str, s
         "a/c",
         {"p": "a/c", "k": "a"},
     ),
+    # An ancestor's scalar `k` beside the root's `v` on `k` is left out, and
+    # `/`'s `d` is kept (on 0.7.0 the open raised `ValueError`).
+    "scalar-named-like-a-dimension": (
+        [
+            ("/", xr.Dataset({"k": 7, "d": ("t", [1.0, 2.0, 3.0])})),
+            ("c", xr.Dataset({"v": ("k", [1.0, 2.0])})),
+        ],
+        "c",
+        {"v": "c", "d": "/"},
+    ),
+    # An ancestor's data variable `t` on `x` beside the root's `v` on `t` is
+    # left out, and `/`'s indexed `x` is kept (on 0.7.0 it was merged in, with
+    # a warning, and the indexed `x` made `t` a coordinate on some opens).
+    "data-variable-named-like-a-dimension": (
+        [
+            ("/", xr.Dataset({"t": ("x", [5.0, 6.0])}, coords={"x": [0, 1]})),
+            ("c", xr.Dataset({"v": ("t", [1.0, 2.0, 3.0])})),
+        ],
+        "c",
+        {"v": "c", "x": "/"},
+    ),
 }
 
 
