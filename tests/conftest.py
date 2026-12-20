@@ -11,7 +11,10 @@ from __future__ import annotations
 import email.utils
 import hashlib
 import os
+import pickle
 import re
+import subprocess
+import sys
 import threading
 import urllib.parse
 from collections import Counter
@@ -108,6 +111,35 @@ def write_icechunk(path: Path, write: Callable[[Any], object]) -> Any:
     return repo.readonly_session("main").store
 
 
+def write_store(kind: str, path: Path, write: Callable[[zarr.Group], object]) -> tuple[str, Any]:
+    """Write a store of ``kind`` under ``path``: ``write`` gets its root group.
+
+    ``kind`` is ``"vanilla"`` (a local Zarr v3 store, ``path/store.zarr``) or
+    ``"icechunk"`` (a local repository, ``path/repo``). Returns what rustytree
+    opens (the store's path) and what ``engine="zarr"`` opens (the same path,
+    or the store of a read-only session).
+    """
+    if kind == "vanilla":
+        store = str(path / "store.zarr")
+        write(zarr.create_group(store=store, zarr_format=3))
+        return store, store
+    assert kind == "icechunk", kind
+    repo = path / "repo"
+    session_store = write_icechunk(repo, lambda s: write(zarr.create_group(store=s, zarr_format=3)))
+    return str(repo), session_store
+
+
+def assert_same_array(actual: np.ndarray, expected: np.ndarray, what: str) -> None:
+    """Equal shape, dtype and bytes, so NaN payloads and signed zeros count
+    too; for `object` and `StringDType` arrays, equal values."""
+    assert actual.shape == expected.shape, what
+    assert actual.dtype == expected.dtype, what
+    if expected.dtype.kind in "OT":
+        assert actual.tolist() == expected.tolist(), what
+    else:
+        assert actual.tobytes() == expected.tobytes(), what
+
+
 def vars_by_name(tree: dict, group: str = "/") -> dict[str, dict]:
     """Index one walked group's vars by name.
 
@@ -174,6 +206,89 @@ def measurement_env() -> dict[str, str]:
         The environment to pass as ``subprocess.run(..., env=...)``.
     """
     return {k: v for k, v in os.environ.items() if not k.startswith(_MEASUREMENT_ENV_DROP)}
+
+
+# ---- Peak memory of one read --------------------------------------------
+#
+# Measured in a fresh interpreter, so nothing an earlier test allocated counts.
+# Writing 5 to /proc/self/clear_refs resets the kernel's peak-RSS mark (VmHWM)
+# to the current RSS, so the peak after the read, less the RSS before it, is
+# what the read itself added at its highest. Linux only.
+
+#: Skips a test that measures peak memory where there is no `clear_refs`.
+needs_proc_clear_refs = pytest.mark.skipif(
+    not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc"
+)
+
+#: Decode threads of zarrs's rayon pool in the measuring child. Unpinned, the
+#: pool has one per logical CPU, and each adds its allocator arena and the
+#: chunk it decodes to the peak (about 0.3 MiB per thread on a shard read,
+#: #192), so a bound would depend on the host. rustytree's own decode runtime
+#: follows the CPU count up to 16 (`MAX_DECODERS` in `src/chunk_tasks.rs`).
+_PEAK_READ_THREADS = "4"
+
+#: Reads the source, variable, `isel` selection and `open_dataset` keywords
+#: pickled on stdin; prints the peak-RSS growth over the read and the
+#: result's size, in MiB.
+_PEAK_READ_SCRIPT = """
+import pickle
+import sys
+import xarray as xr
+
+def status_kb(field):
+    with open("/proc/self/status") as f:
+        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
+
+source, name, isel, open_kwargs = pickle.load(sys.stdin.buffer)
+ds = xr.open_dataset(source, engine="rustytree", cache=False, **open_kwargs)
+var = ds[name].isel(isel or {})
+with open("/proc/self/clear_refs", "w") as f:
+    f.write("5")
+before = status_kb("VmRSS")
+values = var.values
+print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
+"""
+
+
+def peak_read_growth(
+    source: str, name: str, isel: dict[str, Any] | None = None, **open_kwargs: Any
+) -> tuple[float, float]:
+    """The peak-RSS growth of reading ``name`` from ``source`` with
+    ``engine="rustytree"``, in a fresh interpreter.
+
+    The child gets `measurement_env()`, so allocator settings left in this
+    process (``dask.distributed`` sets ``MALLOC_TRIM_THRESHOLD_`` when it
+    starts a cluster) cannot hide growth, and 4 rayon decode threads. The selection
+    goes to it pickled, so it may hold slices, lists, NumPy arrays and
+    `DataArray` indexers.
+
+    Parameters
+    ----------
+    source
+        The store path rustytree opens.
+    name
+        The variable to read.
+    isel
+        Applied with `DataArray.isel` before the read; ``None`` reads it all.
+    **open_kwargs
+        Passed to `xr.open_dataset` (``cache=False`` is always set).
+
+    Returns
+    -------
+    tuple[float, float]
+        The growth of peak RSS over the read and the size of its result, in
+        MiB.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", _PEAK_READ_SCRIPT],
+        input=pickle.dumps((source, name, isel, open_kwargs)),
+        capture_output=True,
+        env={**measurement_env(), "RAYON_NUM_THREADS": _PEAK_READ_THREADS},
+    )
+    # The child's traceback, which `check=True` would leave out of the report.
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    growth_mb, result_mb = map(float, result.stdout.split())
+    return growth_mb, result_mb
 
 
 #: Left to pytest by `restored_environ`: pytest sets it at the start of each

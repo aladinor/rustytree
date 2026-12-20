@@ -16,8 +16,6 @@ the same arrays (whose behaviour must not change).
 from __future__ import annotations
 
 import itertools
-import subprocess
-import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -27,7 +25,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import measurement_env, vars_by_name
+from conftest import needs_proc_clear_refs, peak_read_growth, vars_by_name, write_store
 
 from rustytree._rustytree import open_datatree
 
@@ -170,26 +168,11 @@ class Store:
         return xr.open_dataset(self.zarr_store, engine="zarr", consolidated=False).load()
 
 
-def _icechunk_repo(path: Path, write: Any) -> icechunk.Repository:
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
-    write(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("partial")
-    return repo
-
-
 def _build(kind: str, tmp_path: Path, write: Any) -> Store:
-    if kind == "vanilla":
-        path = tmp_path / "store.zarr"
-        write(zarr.create_group(store=str(path), zarr_format=3))
-        return Store(str(path), str(path))
-    path = tmp_path / "repo"
-    repo = _icechunk_repo(path, write)
-    readonly = repo.readonly_session("main").store
-    if kind == "icechunk-path":
-        return Store(str(path), readonly)
-    assert kind == "icechunk-session"
-    return Store(readonly, readonly)
+    source, zarr_store = write_store(
+        "vanilla" if kind == "vanilla" else "icechunk", tmp_path, write
+    )
+    return Store(zarr_store if kind == "icechunk-session" else source, zarr_store)
 
 
 KINDS = ["icechunk-path", "icechunk-session", "vanilla"]
@@ -306,35 +289,13 @@ def test_empty_selections_match_zarr(store: Store) -> None:
             assert actual.dtype == expected.dtype, (name, key)
 
 
-# Peak memory of one read, measured in a fresh interpreter. Writing 5 to
-# /proc/self/clear_refs resets the kernel's peak-RSS mark (VmHWM) to the
-# current RSS, so the peak after the read, less the RSS before it, is what the
-# read itself added at its highest. Prints that growth and the result size, in
-# MB. Linux only.
-_PEAK_SCRIPT = """
-import sys
-import xarray as xr
-
-def status_kb(field):
-    with open("/proc/self/status") as f:
-        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
-
-ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False)
-var = ds[sys.argv[2]]
-with open("/proc/self/clear_refs", "w") as f:
-    f.write("5")
-before = status_kb("VmRSS")
-values = var.values
-print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
-"""
-
 #: Peak-memory growth allowed for a read whose result is at most about 1 MB.
 #: Measured locally on a 12-CPU laptop: about 3 MB before #97, which decoded
 #: one chunk at a time, and 11 to 17 MB for `wide_chunks` since #97, which
 #: decodes one chunk per logical CPU at once (at most 16: about 19 MB at the
 #: cap, extrapolated); reading the chunks' whole padded extent, as the first
 #: version of the #66 fix did, grew 183 MB for `wide_chunks` and 488 MB for
-#: `huge_chunk`.
+#: `huge_chunk`. Pinning rayon's threads (#196) changed none of these.
 _PEAK_LIMIT_MB = 32
 
 
@@ -361,21 +322,14 @@ def _write_memory_layout(root: zarr.Group) -> None:
     )
 
 
-@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@needs_proc_clear_refs
 @pytest.mark.parametrize("kind", ["icechunk-path", "vanilla"])
 @pytest.mark.parametrize("name", ["wide_chunks", "huge_chunk"])
 def test_read_memory_follows_the_selection(tmp_path: Path, kind: str, name: str) -> None:
     """Peak memory is the selection plus the chunks in flight, not the padded
     extent of every touched chunk, and an unwritten chunk is not materialised."""
     store = _build(kind, tmp_path, _write_memory_layout)
-    result = subprocess.run(
-        [sys.executable, "-c", _PEAK_SCRIPT, store.source, name],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=measurement_env(),
-    )
-    growth_mb, result_mb = map(float, result.stdout.split())
+    growth_mb, result_mb = peak_read_growth(store.source, name)
     assert result_mb < 1.0
     assert growth_mb < _PEAK_LIMIT_MB, (
         f"reading {result_mb:.2f} MB of {name} grew peak RSS by {growth_mb:.0f} MB"
@@ -399,8 +353,7 @@ def test_self_named_coord_with_unwritten_chunks_opens(
 def test_self_named_coord_is_prefetched(tmp_path: Path) -> None:
     """The open's eager pre-fetch of the coordinate reads the unwritten chunks
     as fill values too, rather than giving up and leaving it lazy."""
-    path = tmp_path / "repo"
-    _icechunk_repo(path, _write_coord_layout)
-    x = vars_by_name(open_datatree(str(path)))["x"]
+    source, _ = write_store("icechunk", tmp_path, _write_coord_layout)
+    x = vars_by_name(open_datatree(source))["x"]
     assert "data" in x, "the self-named coordinate should have been pre-fetched"
     np.testing.assert_array_equal(x["data"], np.r_[np.arange(4.0), np.full(6, np.nan)])
