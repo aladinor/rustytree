@@ -339,8 +339,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
 - What one read holds besides its output: the encoded bytes of the chunks
   in flight (up to 32), and per decode slot one chunk being decoded with
   its intermediate buffers. On the cut and stepped paths a decoded chunk
-  never leaves its decode thread: the elements the read selects are
-  gathered there, and only they go back to be copied into the output.
+  that the selection takes only part of never leaves its decode thread:
+  the elements the read selects are gathered there, and only they go back
+  to be copied into the output; a decoded chunk that lies wholly inside a
+  cut goes back as it is, being all selected (#193).
   Measured on a 12-CPU laptop: reading 48 MiB as 192 whole chunks grew peak
   RSS by about 60 MiB (`main`: 98 MiB, which holds the decoded bytes and a
   converted copy at once); reading 0.9 MB cut from 200 chunks of 480 KB, by
@@ -357,11 +359,16 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   73 MiB before (release builds, 12-CPU laptop, a fresh process per read,
   three runs each; `tests/test_one_chunk_reads.py`). A shard's inner
   chunks decode on zarrs's rayon pool, one thread per logical CPU, and
-  each thread adds a little to that peak (about 0.3 MiB here). A read of
-  several shards never holds a decoded shard (#193): a shard whose inner
-  chunks it all touches is decoded inner chunk by inner chunk, and a chunk
-  that lies wholly inside a by-chunk read is copied into the output from
-  its decoded buffer, not gathered into a new one first. The parts of one
+  each thread adds a little to that peak (about 0.3 MiB here). A
+  by-chunk read of several shards of an array whose only codec is
+  `sharding_indexed` does not hold a decoded shard when the shard's inner
+  chunks hold at least 4 KiB decoded each (#193, #208): a shard whose
+  inner chunks it all touches is then decoded inner chunk by inner chunk.
+  A shard of smaller inner chunks is still decoded whole, as is a shard
+  read alone, a shard of an array with a codec around `sharding_indexed`,
+  and each shard of a whole-chunk read of a variable-length (`string`)
+  dtype. A chunk that lies wholly inside a by-chunk read is copied into the
+  output from its decoded buffer, not gathered into a new one first. The parts of one
   shard still come back together, so such a read can hold, besides its
   output, about one shard's worth of selected elements: a 32 MiB shard plus
   one slot of the next peaks about as before (70 to 73 MiB of growth),
@@ -1137,13 +1144,21 @@ dropping it.
   them whole) is read whole with one request, as any other chunk. When the
   read touches other shards too (a whole shard plus a slot of the next, or
   every inner chunk of two shards cut by a stepped or listed selection or by
-  points), the shard's index is taken from the fetched bytes and each inner
-  chunk is decoded on the decode runtime, as the inner chunks of a partial
-  read are (`read_whole_shard`, #193); zarrs is not asked to decode the
-  shard whole, which made a buffer the size of the shard, converted it into
-  a second and gathered the selected elements into a third. When it is the
-  read's only shard, zarrs decodes it whole on the calling thread, as
-  before. Of any
+  points), the shard's index is taken from the fetched bytes and, when an
+  inner chunk holds at least 4 KiB decoded (counted in the read's element
+  type, a `String` as its own 24 bytes), each inner chunk is decoded on the
+  decode runtime, as the inner chunks of a partial read are, in at most 64
+  tasks a shard, a batch of inner chunks one after the other in each
+  (`read_whole_shard`, #193, #208); zarrs is not asked to decode the shard
+  whole, which made a buffer the size of the shard, converted it into a
+  second and gathered the selected elements into a third. A shard of
+  smaller inner chunks is decoded whole by zarrs on the decode runtime, as
+  before, once its index is checked to hold only byte ranges inside the
+  shard: many small inner chunks decode faster that way than as tasks
+  (a sweep of inner chunks of 32 B to 1 MiB, 64 to 16,384 a shard: by inner
+  chunk, batched, was as fast or faster from 4 KiB up, and up to 3 times
+  slower at 256 B and below). When it is the read's only shard, zarrs
+  decodes it whole on the calling thread, as before. Of any
   other shard the read fetches the shard index (a suffix range of the
   index's size, or a range from the start when `index_location` is
   `start`) and then only the inner chunks holding a selected position,

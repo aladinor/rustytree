@@ -34,10 +34,14 @@ import zarr
 from conftest import measurement_env, write_icechunk
 from zarr.codecs import BytesCodec
 
-#: (9, 6) in shards of 4 x 6 holding inner chunks of 1 x 3: shards of rows
-#: 0:4, 4:8 and the ragged 8:12 (one row in the array), eight inner chunks
-#: each (four rows of two).
-SHAPE, INNER, SHARD = (9, 6), (1, 3), (4, 6)
+#: Two layouts of shards of rows 0:4, 4:8 and the ragged 8:12 (one row in
+#: the array). "small": (9, 6) in shards of 4 x 6 holding inner chunks of
+#: 1 x 3, eight inner chunks a shard (four rows of two), too small to be
+#: decoded one by one, so zarrs decodes such a shard whole. "wide": (9, 4096)
+#: in shards of 4 x 4096 holding inner chunks of 1 x 4096, four a shard, of
+#: at least 4 KiB decoded whatever the dtype, so a shard is decoded inner
+#: chunk by inner chunk (#193, #208).
+LAYOUTS = {"small": ((9, 6), (1, 3), (4, 6)), "wide": ((9, 4096), (1, 4096), (4, 4096))}
 
 NUMERIC = [
     "int8",
@@ -94,20 +98,21 @@ def _values(name: str, dtype: str, shape: tuple[int, ...]) -> np.ndarray:
     return values.astype(dtype)
 
 
-def _write_layout(root: zarr.Group) -> None:
+def _write_layout(root: zarr.Group, layout: str) -> None:
+    shape, inner, shard = LAYOUTS[layout]
     for name, (dtype, extra, gaps) in ARRAYS.items():
         fill = _fill(dtype)
         arr = root.create_array(
             name,
-            shape=SHAPE,
-            chunks=INNER,
-            shards=SHARD,
+            shape=shape,
+            chunks=inner,
+            shards=shard,
             dtype=dtype,
             fill_value=fill,
             dimension_names=(f"{name}_r", f"{name}_c"),
             **extra,
         )
-        values = _values(name, dtype, SHAPE)
+        values = _values(name, dtype, shape)
         if gaps:
             values[1, 0:3] = fill
             values[4:8] = fill
@@ -126,21 +131,50 @@ def _write_layout(root: zarr.Group) -> None:
     # Not sharded: chunks of 2 x 3, the last row of chunks ragged.
     plain = root.create_array(
         "unsharded",
-        shape=SHAPE,
+        shape=shape,
         chunks=(2, 3),
         dtype="float32",
         fill_value=np.nan,
         dimension_names=("u_r", "u_c"),
     )
-    plain[...] = _values("unsharded", "float32", SHAPE)
+    plain[...] = _values("unsharded", "float32", shape)
     scalar = root.create_array("scalar", shape=(), dtype="float64", fill_value=np.nan)
     scalar[...] = 2.5
+    if layout == "small":
+        # 10,001 inner chunks of one element in shards of 1,000, the last
+        # ragged: a whole-array read is not a set of whole shards, so every
+        # full shard is read as a whole shard by inner chunks this small.
+        _write_tiny(root, "tiny_t")
+        return
+    # Inner chunks of 2 x 1024 that cross the array's edge: shard (1, 0)
+    # (rows 4:8, columns 0:4096) holds rows 4:7 only, so its inner chunks of
+    # rows 6:8 reach past the array; the inner chunk of columns 4096:5120 of
+    # shard (1, 1) reaches past column 5000.
+    for name, dtype in (("edge", "float32"), ("edge_strings", "string")):
+        edge = root.create_array(
+            name,
+            shape=(7, 5000),
+            chunks=(2, 1024),
+            shards=(4, 4096),
+            dtype=dtype,
+            fill_value=_fill(dtype),
+            dimension_names=(f"{name}_r", f"{name}_c"),
+        )
+        edge[...] = _values(name, dtype, (7, 5000))
 
 
-@pytest.fixture(scope="module", params=["vanilla", "icechunk"])
+@pytest.fixture(
+    scope="module",
+    params=[(kind, layout) for kind in ("vanilla", "icechunk") for layout in LAYOUTS],
+    ids="-".join,
+)
 def stores(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
-    """What rustytree opens and what ``engine="zarr"`` opens."""
-    return _build(request.param, tmp_path_factory.mktemp(request.param), _write_layout)
+    """What rustytree opens and what ``engine="zarr"`` opens, and the layout."""
+    kind, layout = request.param
+    source, store = _build(
+        kind, tmp_path_factory.mktemp(kind), lambda root: _write_layout(root, layout)
+    )
+    return source, store, layout
 
 
 def _build(kind: str, base: Path, layout: Callable[[zarr.Group], None]) -> tuple[str, Any]:
@@ -202,7 +236,7 @@ def _open(source: Any, engine: str) -> xr.Dataset:
 @pytest.mark.parametrize("name", [*ARRAYS, "unsharded"])
 def test_reads_through_whole_shards_match_zarr_engine(stores: tuple, name: str) -> None:
     """Every selection returns the bytes ``engine="zarr"`` returns."""
-    source, zarr_store = stores
+    source, zarr_store, _ = stores
     actual, reference = _open(source, "rustytree")[name], _open(zarr_store, "zarr")[name]
     for label, (rows, columns) in SELECTIONS.items():
         sel = dict(zip(reference.dims, (rows, columns), strict=True))
@@ -212,7 +246,7 @@ def test_reads_through_whole_shards_match_zarr_engine(stores: tuple, name: str) 
 def test_a_shard_larger_than_the_array_and_a_0d_array(stores: tuple) -> None:
     """A shard larger than the array is never whole: every read of it, and
     a read of a 0-D array, returns what ``engine="zarr"`` returns."""
-    source, zarr_store = stores
+    source, zarr_store, _ = stores
     actual, reference = _open(source, "rustytree"), _open(zarr_store, "zarr")
     for sel in [{}, {"big_r": slice(0, 2)}, {"big_c": slice(1, 5)}, {"big_c": [0, 4]}]:
         _same(
@@ -221,6 +255,34 @@ def test_a_shard_larger_than_the_array_and_a_0d_array(stores: tuple) -> None:
             f"big_shard[{sel}]",
         )
     _same(actual["scalar"].values, reference["scalar"].values, "scalar")
+
+
+def test_tiny_inner_chunks_and_edge_crossing_inner_chunks(stores: tuple) -> None:
+    """Shards of one-element inner chunks, read whole with a ragged last
+    shard, in part and by points ("small"); and a shard read whole whose
+    inner chunks cross the array's edge, numbers and strings ("wide"): the
+    bytes ``engine="zarr"`` returns."""
+    source, zarr_store, layout = stores
+    actual, reference = _open(source, "rustytree"), _open(zarr_store, "zarr")
+    if layout == "small":
+        cases = [
+            ("tiny", {}),
+            ("tiny", {"tiny_t": slice(0, 1001)}),
+            ("tiny", {"tiny_t": slice(999, 10_001, 3)}),
+            ("tiny", {"tiny_t": [0, 5, 999, 1000, 10_000]}),
+        ]
+    else:
+        cases = [
+            (name, sel)
+            for name in ("edge", "edge_strings")
+            for sel in (
+                {f"{name}_r": slice(4, 7)},
+                {f"{name}_r": slice(4, None), f"{name}_c": slice(0, 4097)},
+                {},
+            )
+        ]
+    for name, sel in cases:
+        _same(actual[name].isel(sel).values, reference[name].isel(sel).values, f"{name}[{sel}]")
 
 
 #: Peak RSS of one read in a fresh interpreter: growth over the read, and the
@@ -234,7 +296,9 @@ def status_kb(field):
         return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
 
 ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False, mask_and_scale=False)
-var = ds["big"].isel(y=slice(0, None, 16))
+var = ds[sys.argv[2]]
+if sys.argv[3] == "every_16th_row":
+    var = var.isel(y=slice(0, None, 16))
 with open("/proc/self/clear_refs", "w") as f:
     f.write("5")
 before = status_kb("VmRSS")
@@ -279,7 +343,7 @@ def test_a_read_through_whole_shards_never_holds_a_decoded_shard(tmp_path: Path,
     """
     source, _ = _build(kind, tmp_path, _write_large_layout)
     result = subprocess.run(
-        [sys.executable, "-c", _PEAK_SCRIPT, source],
+        [sys.executable, "-c", _PEAK_SCRIPT, source, "big", "every_16th_row"],
         capture_output=True,
         text=True,
         check=True,
@@ -291,3 +355,83 @@ def test_a_read_through_whole_shards_never_holds_a_decoded_shard(tmp_path: Path,
         f"reading {result_mb:.0f} MiB through two whole 32 MiB shards grew peak RSS by "
         f"{growth_mb:.0f} MiB"
     )
+
+
+def _write_tiny(root: zarr.Group, dim: str = "t") -> None:
+    """10,001 `int64` in inner chunks of one element and shards of 1,000,
+    the last ragged."""
+    tiny = root.create_array(
+        "tiny",
+        shape=(10_001,),
+        chunks=(1,),
+        shards=(1000,),
+        dtype="int64",
+        fill_value=-1,
+        dimension_names=(dim,),
+    )
+    tiny[...] = _values("tiny", "int64", (10_001,))
+
+
+@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@pytest.mark.parametrize("kind", ["vanilla", "icechunk"])
+def test_shards_of_tiny_inner_chunks_are_decoded_whole(tmp_path: Path, kind: str) -> None:
+    """A whole read of 10,001 `int64` (78 KiB) in one-element inner chunks:
+    the last shard is ragged, so each full shard is read as a whole shard
+    of 1,000 inner chunks. Such a shard is decoded whole by zarrs, as before
+    #193: decoded one by one, each inner chunk a task and a part of its own,
+    the read grew peak RSS by 11 to 12 MiB and took about 12 ms instead of
+    2 (#208). Measured with `RAYON_NUM_THREADS=4` on a 12-CPU laptop: about
+    1 to 3 MiB here. The bound is twice the worst of those runs.
+    """
+    source, _ = _build(kind, tmp_path, _write_tiny)
+    result = subprocess.run(
+        [sys.executable, "-c", _PEAK_SCRIPT, source, "tiny", "all"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**measurement_env(), "RAYON_NUM_THREADS": "4"},
+    )
+    growth_mb, result_mb = map(float, result.stdout.split())
+    assert result_mb == pytest.approx(10_001 * 8 / 2**20)
+    assert growth_mb < 6, (
+        f"reading {result_mb:.2f} MiB of one-element inner chunks grew peak RSS by "
+        f"{growth_mb:.1f} MiB"
+    )
+
+
+@pytest.mark.parametrize("inner", [(2, 2), (2, 1024)])
+def test_a_shard_index_past_u64_fails_a_read_of_several_shards(
+    tmp_path: Path, inner: tuple
+) -> None:
+    """A shard whose index gives an inner chunk an offset whose sum with its
+    length wraps `u64` fails a read of several shards with a ValueError,
+    for small inner chunks (decoded whole by zarrs, which would panic on it,
+    so the index is checked first) and large ones (#208)."""
+    import struct
+
+    from zarr.codecs import ShardingCodec
+
+    path = tmp_path / "corrupt.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    arr = root.create_array(
+        "v",
+        shape=(16, inner[1] * 2),
+        chunks=(8, inner[1] * 2),
+        serializer=ShardingCodec(
+            chunk_shape=inner, codecs=[BytesCodec()], index_codecs=[BytesCodec()]
+        ),
+        compressors=None,
+        dtype="int32",
+        fill_value=-1,
+        dimension_names=("r", "c"),
+    )
+    arr[...] = np.arange(16 * inner[1] * 2, dtype="int32").reshape(16, -1)
+    shard = path / "v" / "c" / "0" / "0"
+    data = bytearray(shard.read_bytes())
+    # The first index entry (at the end: 4 x 2 inner chunks of two u64).
+    at = len(data) - 8 * 16
+    data[at : at + 8] = struct.pack("<Q", 2**64 - 2)
+    shard.write_bytes(bytes(data))
+    ds = _open(str(path), "rustytree")
+    with pytest.raises(ValueError, match="out-of-bounds bytes|invalid byte range"):
+        ds["v"].isel(r=slice(0, 9)).values

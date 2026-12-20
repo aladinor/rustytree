@@ -548,6 +548,27 @@ impl ShardIndex {
         Ok(Some((offset, length)))
     }
 
+    /// Check that every inner chunk the index lists as written lies inside a
+    /// shard of `shard_len` bytes, with zarrs's error for one that does not.
+    pub(crate) fn check_within(&self, shard_len: usize) -> Result<(), ArrayError> {
+        let (entries, _) = self.entries.as_chunks::<2>();
+        let inside = entries.iter().all(|&[offset, length]| {
+            (offset == u64::MAX && length == u64::MAX)
+                || offset
+                    .checked_add(length)
+                    .and_then(|end| usize::try_from(end).ok())
+                    .is_some_and(|end| end <= shard_len)
+        });
+        if inside {
+            Ok(())
+        } else {
+            Err(ArrayError::CodecError(CodecError::Other(
+                "The shard index references out-of-bounds bytes. The chunk may be corrupted."
+                    .to_owned(),
+            )))
+        }
+    }
+
     /// Every inner chunk of the shard, by its indices within the shard, in
     /// row-major order.
     pub(crate) fn inner_chunks(&self) -> impl Iterator<Item = Vec<u64>> + use<> {
@@ -807,6 +828,24 @@ mod tests {
         IndexCache, RangeGroup, SLOT_OVERHEAD_BYTES, ShardIndex, Slot, axis_hits, coalesce,
         row_major, with_cells,
     };
+
+    /// `ShardIndex::check_within` (#208): every written inner chunk inside
+    /// the shard passes, an unwritten one is skipped, and one past the end
+    /// or whose end wraps `u64` fails.
+    #[test]
+    fn a_shard_index_is_checked_against_the_shard() {
+        let index = |entries: Vec<u64>| ShardIndex {
+            chunks_per_shard: vec![(entries.len() / 2) as u64],
+            entries,
+        };
+        assert!(
+            index(vec![0, 16, u64::MAX, u64::MAX, 16, 16])
+                .check_within(32)
+                .is_ok()
+        );
+        assert!(index(vec![0, 16, 20, 16]).check_within(32).is_err());
+        assert!(index(vec![u64::MAX - 1, 16]).check_within(32).is_err());
+    }
 
     fn axis(start: u64, end: u64, by: u64) -> AxisSelection {
         AxisSelection::Stepped {
@@ -1803,25 +1842,135 @@ mod reads {
                     "index_location": "end"}}}}]}}"#
         ))
         .expect("valid array metadata");
-        let (store, array) = recorded_with(metadata);
-        let key = StoreKey::new("a/c/0/0").expect("valid key");
+        // The first index entry, inner chunk (0, 0), gets as its offset the
+        // shard's end, then an offset whose sum with the length wraps `u64`.
+        let past_the_end: fn(usize) -> u64 = |len| u64::try_from(len).expect("small");
+        let wrapping: fn(usize) -> u64 = |_| u64::MAX - 1;
+        for (offset, error) in [
+            (past_the_end, "references out-of-bounds bytes"),
+            (wrapping, "invalid byte range"),
+        ] {
+            let (store, array) = recorded_with(metadata.clone());
+            let key = StoreKey::new("a/c/0/0").expect("valid key");
+            crate::runtime::handle().block_on(async {
+                let shard = store.inner.get(&key).await.expect("get").expect("written");
+                let mut shard = shard.to_vec();
+                let at = shard.len() - 8 * 16;
+                let offset = offset(shard.len());
+                shard[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+                store.inner.set(&key, shard.into()).await.expect("set");
+            });
+            let err = crate::runtime::handle()
+                .block_on(read_selection::<i32>(&array, &[(0, 10), (0, 4)]))
+                .expect_err("an inner chunk outside the shard");
+            assert!(err.to_string().contains(error), "{err}");
+        }
+    }
+
+    /// The array of `metadata` written with the value `width * r + c` at
+    /// row `r`, column `c`, each shard by `shard_shape`.
+    fn numbered(
+        metadata: &str,
+        shape: [u64; 2],
+        shard_shape: [u64; 2],
+    ) -> (Arc<Recording>, Shared) {
+        let metadata: ArrayMetadata = serde_json::from_str(metadata).expect("valid array metadata");
+        let value = |r: u64, c: u64| {
+            if r < shape[0] && c < shape[1] {
+                i32::try_from(shape[1] * r + c).expect("small")
+            } else {
+                FILL
+            }
+        };
         crate::runtime::handle().block_on(async {
-            let shard = store.inner.get(&key).await.expect("get").expect("written");
-            let mut shard = shard.to_vec();
-            // The first index entry, inner chunk (0, 0): its offset, at the
-            // shard's end.
-            let at = shard.len() - 8 * 16;
-            let end = u64::try_from(shard.len()).expect("small");
-            shard[at..at + 8].copy_from_slice(&end.to_le_bytes());
-            store.inner.set(&key, shard.into()).await.expect("set");
-        });
-        let err = crate::runtime::handle()
-            .block_on(read_selection::<i32>(&array, &[(0, 10), (0, 4)]))
-            .expect_err("an inner chunk past the shard's end");
-        assert!(
-            err.to_string().contains("references out-of-bounds bytes"),
-            "{err}"
+            let memory = Arc::new(AsyncMemoryStore::new());
+            let writer =
+                Array::new_with_metadata(memory.clone(), "/a", metadata).expect("create array");
+            writer
+                .async_store_metadata()
+                .await
+                .expect("store array metadata");
+            for i in 0..shape[0].div_ceil(shard_shape[0]) {
+                for j in 0..shape[1].div_ceil(shard_shape[1]) {
+                    let rows = i * shard_shape[0]..(i + 1) * shard_shape[0];
+                    let values: Vec<i32> = rows
+                        .flat_map(|r| {
+                            (j * shard_shape[1]..(j + 1) * shard_shape[1]).map(move |c| value(r, c))
+                        })
+                        .collect();
+                    writer
+                        .async_store_chunk(&[i, j], values)
+                        .await
+                        .expect("store shard");
+                }
+            }
+            let store = Arc::new(Recording {
+                inner: memory,
+                requests: Mutex::new(Vec::new()),
+                short: AtomicBool::new(false),
+            });
+            let readable: Arc<dyn AsyncReadableListableStorageTraits> = store.clone();
+            let array = Array::async_open(readable, "/a").await.expect("open");
+            (store, Arc::new(array))
+        })
+    }
+
+    /// A shard read whole whose inner chunks cross the array's edge (#208):
+    /// in (7, 5), shards of 4 x 4 and inner chunks of 2 x 2, rows 4:7 touch
+    /// every inner chunk of shard (1, 0), whose inner chunks of rows 6:8
+    /// reach past row 7; their parts are the rows inside the array.
+    #[test]
+    fn a_whole_shard_with_inner_chunks_across_the_edge_reads_right() {
+        let (_, array) = numbered(
+            &format!(
+                r#"{{"zarr_format": 3, "node_type": "array", "shape": [7, 5],
+                    "data_type": "int32",
+                    "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [4, 4]}}}},
+                    "chunk_key_encoding": {{"name": "default"}},
+                    "fill_value": {FILL},
+                    "codecs": [{{"name": "sharding_indexed", "configuration": {{
+                        "chunk_shape": [2, 2], "codecs": {RAW},
+                        "index_codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
+                        "index_location": "end"}}}}]}}"#
+            ),
+            [7, 5],
+            [4, 4],
         );
+        let values = crate::runtime::handle()
+            .block_on(read_selection::<i32>(&array, &[(4, 7), (0, 5)]))
+            .expect("read");
+        let expected: Vec<i32> = (4..7)
+            .flat_map(|r| (0..5).map(move |c| 5 * r + c))
+            .collect();
+        assert_eq!(values, expected);
+    }
+
+    /// A shard of 200 inner chunks read whole is decoded in batches of four
+    /// inner chunks (#208), and every value comes out right.
+    #[test]
+    fn a_whole_shard_of_many_inner_chunks_is_decoded_in_batches() {
+        let (_, array) = numbered(
+            &format!(
+                r#"{{"zarr_format": 3, "node_type": "array", "shape": [2, 400],
+                    "data_type": "int32",
+                    "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [1, 400]}}}},
+                    "chunk_key_encoding": {{"name": "default"}},
+                    "fill_value": {FILL},
+                    "codecs": [{{"name": "sharding_indexed", "configuration": {{
+                        "chunk_shape": [1, 2], "codecs": {ZSTD},
+                        "index_codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
+                        "index_location": "end"}}}}]}}"#
+            ),
+            [2, 400],
+            [1, 400],
+        );
+        let values = crate::runtime::handle()
+            .block_on(read_selection::<i32>(&array, &[(0, 2), (0, 399)]))
+            .expect("read");
+        let expected: Vec<i32> = (0..2)
+            .flat_map(|r| (0..399).map(move |c| 400 * r + c))
+            .collect();
+        assert_eq!(values, expected);
     }
 
     /// Read the points at `rows[j], columns[j]` (#176), check each value,
