@@ -265,14 +265,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   decode on rustytree's own runtime, which still follows the CPU count, up
   to 16 threads), so it guards hosts with many cores and later changes. The
   child script, the `clear_refs` reset and the subprocess call around it are
-  one helper, `peak_read_growth` in `tests/conftest.py`, instead of a copy
-  in each of five modules; the vanilla and icechunk store builder
-  (`write_store`) and the byte-for-byte comparison (`assert_same_array`) are
-  shared too. No bound changed and no assertion was dropped. The read of a
-  dense boolean mask in `test_stepped_reads.py` keeps its own child, which
-  builds the mask itself: its 16 MiB bound was measured after that build
-  freed a 16 MB array, which raises glibc's dynamic mmap threshold, and the
-  same read measured from a clean child grows 19 to 23 MiB. Test-only.
+  one helper in `tests/conftest.py` (`peak_read_growth`, over
+  `peak_child_growth`) instead of a copy in each of five modules; the
+  vanilla and icechunk store builder (`write_store`) and the byte-for-byte
+  comparison (`assert_same_array`) are shared too. No bound changed and no
+  assertion was dropped. The old child of `test_stepped_reads.py` built a
+  dense boolean mask from a 16 MB float64 array and freed it before every
+  one of its reads, which raises glibc's dynamic mmap threshold; its
+  stepped and list reads now measure from a clean child (3 to 6 MiB, as
+  before), while the mask read keeps that prelude: its 16 MiB bound was
+  measured in that state, and from a clean child the same read grows 19 to
+  23 MiB (#206). Test-only.
 
 ## [0.7.0] - 2026-12-19
 

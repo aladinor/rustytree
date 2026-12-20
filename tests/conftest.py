@@ -261,21 +261,14 @@ needs_proc_clear_refs = pytest.mark.skipif(
 #: follows the CPU count up to 16 (`MAX_DECODERS` in `src/chunk_tasks.rs`).
 _PEAK_READ_THREADS = "4"
 
-#: Reads the source, variable, `isel` selection and `open_dataset` keywords
-#: pickled on stdin; prints the peak-RSS growth over the read and the
-#: result's size, in MiB.
-_PEAK_READ_SCRIPT = """
-import pickle
-import sys
-import xarray as xr
-
+#: The measuring part of a peak-memory child, run after its prelude has made
+#: `var`, the lazy selection to read: prints the peak-RSS growth over the
+#: read and the result's size, in MiB.
+_PEAK_CHILD_TAIL = """
 def status_kb(field):
     with open("/proc/self/status") as f:
         return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
 
-source, name, isel, open_kwargs = pickle.load(sys.stdin.buffer)
-ds = xr.open_dataset(source, engine="rustytree", cache=False, **open_kwargs)
-var = ds[name].isel(isel or {})
 with open("/proc/self/clear_refs", "w") as f:
     f.write("5")
 before = status_kb("VmRSS")
@@ -284,17 +277,50 @@ print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
 """
 
 
+def peak_child_growth(prelude: str, stdin: bytes = b"") -> tuple[float, float]:
+    """Run ``prelude`` in a fresh interpreter, then measure the read of the
+    `var` it made: the growth of peak RSS over the read and the size of its
+    result, in MiB.
+
+    The child gets `measurement_env()`, so allocator settings left in this
+    process (``dask.distributed`` sets ``MALLOC_TRIM_THRESHOLD_`` when it
+    starts a cluster) cannot hide growth, and 4 rayon decode threads; it
+    reads ``stdin`` from its standard input. Most tests want
+    `peak_read_growth`, which writes the prelude.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", prelude + _PEAK_CHILD_TAIL],
+        input=stdin,
+        capture_output=True,
+        env={**measurement_env(), "RAYON_NUM_THREADS": _PEAK_READ_THREADS},
+    )
+    # The child's traceback, which `check=True` would leave out of the report.
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    growth_mb, result_mb = map(float, result.stdout.split())
+    return growth_mb, result_mb
+
+
+#: Opens the source with the `open_dataset` keywords and selects the
+#: variable with `isel`, all pickled on stdin.
+_PEAK_READ_PRELUDE = """
+import pickle
+import sys
+import xarray as xr
+
+source, name, isel, open_kwargs = pickle.load(sys.stdin.buffer)
+ds = xr.open_dataset(source, engine="rustytree", cache=False, **open_kwargs)
+var = ds[name].isel(isel or {})
+"""
+
+
 def peak_read_growth(
     source: str, name: str, isel: dict[str, Any] | None = None, **open_kwargs: Any
 ) -> tuple[float, float]:
     """The peak-RSS growth of reading ``name`` from ``source`` with
-    ``engine="rustytree"``, in a fresh interpreter.
+    ``engine="rustytree"``, in a fresh interpreter (`peak_child_growth`).
 
-    The child gets `measurement_env()`, so allocator settings left in this
-    process (``dask.distributed`` sets ``MALLOC_TRIM_THRESHOLD_`` when it
-    starts a cluster) cannot hide growth, and 4 rayon decode threads. The
-    selection goes to it pickled, so it may hold slices, lists, NumPy
-    arrays and `DataArray` indexers.
+    The selection goes to the child pickled, so it may hold slices, lists,
+    NumPy arrays and `DataArray` indexers.
 
     Parameters
     ----------
@@ -313,16 +339,7 @@ def peak_read_growth(
         The growth of peak RSS over the read and the size of its result, in
         MiB.
     """
-    result = subprocess.run(
-        [sys.executable, "-c", _PEAK_READ_SCRIPT],
-        input=pickle.dumps((source, name, isel, open_kwargs)),
-        capture_output=True,
-        env={**measurement_env(), "RAYON_NUM_THREADS": _PEAK_READ_THREADS},
-    )
-    # The child's traceback, which `check=True` would leave out of the report.
-    assert result.returncode == 0, result.stderr.decode(errors="replace")
-    growth_mb, result_mb = map(float, result.stdout.split())
-    return growth_mb, result_mb
+    return peak_child_growth(_PEAK_READ_PRELUDE, pickle.dumps((source, name, isel, open_kwargs)))
 
 
 @pytest.fixture

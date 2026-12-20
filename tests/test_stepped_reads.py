@@ -16,8 +16,6 @@ the same data, on a local Zarr v3 store and a local icechunk repository.
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -26,8 +24,8 @@ import pytest
 import xarray as xr
 import zarr
 from conftest import (
-    measurement_env,
     needs_proc_clear_refs,
+    peak_child_growth,
     peak_read_growth,
     vars_by_name,
     write_store,
@@ -504,29 +502,21 @@ _SCAN_READS: dict[str, dict[str, Any]] = {
     "list": {"t": [*range(0, 950, 50), 999]},
 }
 
-# The mask read keeps its own child (#196), which builds the mask, a dense
-# boolean mask of about half of `flat`, itself. Building it frees a 16 MB
-# float64 array, which raises glibc's dynamic mmap threshold, and its bound
-# below was measured after that: 5 to 6 MiB. Built in the parent and sent to
-# `peak_read_growth`, the same read grows 19 to 23 MiB on a 12-CPU laptop,
-# over the bound. Writing 5 to /proc/self/clear_refs resets the peak-RSS mark
-# (VmHWM); the child prints the growth and the result size, in MiB.
-_MASK_PEAK_SCRIPT = """
+# The mask read keeps its own prelude (#196, #206): its child builds the
+# mask, a dense boolean mask of about half of `flat`, itself, from a 16 MB
+# float64 array that is freed before the read. That raises glibc's dynamic
+# mmap threshold, so the read's temporaries come from the heap and are
+# reused, and its bound below was measured in that state: 5 to 6 MiB. With
+# the mask built in the parent and sent to `peak_read_growth`, the same read
+# grows 19 to 23 MiB on a 12-CPU laptop, over the bound (#206). The source
+# path comes on stdin.
+_MASK_PRELUDE = """
 import sys
 import numpy as np
 import xarray as xr
 
-def status_kb(field):
-    with open("/proc/self/status") as f:
-        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
-
-ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False)
+ds = xr.open_dataset(sys.stdin.read(), engine="rustytree", cache=False)
 var = ds["flat"].isel(n=np.random.default_rng(0).random(2_000_000) < 0.5)
-with open("/proc/self/clear_refs", "w") as f:
-    f.write("5")
-before = status_kb("VmRSS")
-values = var.values
-print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
 """
 
 #: Peak-memory growth allowed for the reads below. The stepped read and the
@@ -536,7 +526,11 @@ print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
 #: Measured on release builds: the stepped read 4 to 6 MiB; the list 4 to
 #: 6 MiB, and about 65 MiB read as its covering range, as before #162; the
 #: mask 5 to 6 MiB (as before #162), and 74 to 93 MiB when its positions
-#: went to Rust as a Python list (#185, review round 1).
+#: went to Rust as a Python list (#185, review round 1). Each of those was
+#: measured in a child that had built and freed the mask's 16 MB float64
+#: array before the reset, the stepped and list reads included; since #196
+#: those two measure from a clean child (3 to 6 MiB), and only the mask keeps
+#: that prelude (#206).
 _PEAK_LIMIT_MB = 16
 
 
@@ -572,14 +566,7 @@ def test_stepped_read_memory_follows_the_selection(
     positions cost a few bytes each, not a Python object each."""
     source, _ = write_store(kind, tmp_path, _write_scans)
     if selection == "mask":
-        result = subprocess.run(
-            [sys.executable, "-c", _MASK_PEAK_SCRIPT, source],
-            capture_output=True,
-            text=True,
-            check=True,
-            env=measurement_env(),
-        )
-        growth_mb, result_mb = map(float, result.stdout.split())
+        growth_mb, result_mb = peak_child_growth(_MASK_PRELUDE, source.encode())
         selected = int((np.random.default_rng(0).random(2_000_000) < 0.5).sum())
         assert result_mb == pytest.approx(selected / 2**20)
     else:
