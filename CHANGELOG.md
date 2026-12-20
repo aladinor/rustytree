@@ -206,7 +206,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   108 ms and 367 to 275 ms.
 - **A plain Zarr v3 store with consolidated metadata opens from that
   metadata alone, as with `engine="zarr"`, and a map older than the store
-  now opens as it was written** ([#199]). An open reads the root's
+  now opens as it was written** ([#207], #199). An open reads the root's
   `zarr.json` and builds every group and array below the group it opens
   from the consolidated metadata there, with no listing and no other
   metadata read; before, it read every node's own `zarr.json` and listed
@@ -2495,6 +2495,6 @@ below.
 [#192]: https://github.com/aladinor/rustytree/pull/192
 [#195]: https://github.com/aladinor/rustytree/pull/195
 [#198]: https://github.com/aladinor/rustytree/pull/198
-[#199]: https://github.com/aladinor/rustytree/issues/199
 [#201]: https://github.com/aladinor/rustytree/pull/201
 [#202]: https://github.com/aladinor/rustytree/pull/202
+[#207]: https://github.com/aladinor/rustytree/pull/207
