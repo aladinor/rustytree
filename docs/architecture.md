@@ -1002,7 +1002,7 @@ dropping it.
   keys are left out (`docs/usage.md`, *Encoding*);
   `test_ordinary_codecs_are_described` fails if that happens for an
   ordinary codec setup.
-- `read_subset(ranges, steps=None, *, positions=None)` where `ranges =
+- `read_subset(ranges, steps=None, *, positions=None, points=None)` where `ranges =
   list[tuple[int, int]]` (one `(start, stop)` per dim, exclusive stop),
   `steps`, when given, is one positive step per dim, and `positions`, when
   given, is one entry per dim: `None`, or a contiguous 1-D `uint64` NumPy
@@ -1013,10 +1013,37 @@ dropping it.
   (`src/shards.rs`): `Stepped { start, stop, step }`, or `Positions` for a
   dim with positions. Runs
   `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &axes))`
+  (with `points`, `read_points_output`, below)
   with the GIL released via `Python::detach`; with every dim a step-1 range
   that is `read_selection`. Returns a 1-D NumPy array of the matching
   primitive type, holding the selected elements only: every combination of
   one selected position per dim (an outer, or orthogonal, selection).
+
+  `points` (keyword-only, #176), when given, is one entry per dim: `None`,
+  or a contiguous 1-D `uint64` NumPy array, all of one length `n`, in any
+  order and with repeats; point `i` is the element at `points[d][i]` along
+  each dim `d` with an array, and those dims are read pointwise (NumPy's
+  `vindex`). Each is borrowed and copied once into an `Arc<[u64]>` (a
+  `Points`). A wrong number of entries or a position past the dim raises
+  `IndexError`; an array that is not 1-D `uint64` raises `TypeError`; a
+  non-contiguous array, arrays of unequal lengths, or a dim
+  with both `positions` and `points` raise `ValueError`, before any chunk
+  is read. The other dims keep their range, step or positions. The result
+  is `n` rows, in the order of the points, each the outer selection of the
+  other dims. `read_points_output` reads it: a `PointSelection` sorts the
+  points by the chunk that holds them (a sort of the triples `(chunk key,
+  inner-chunk key, index)`, which the index makes all distinct, so their
+  order is fixed and the points of a chunk keep the caller's order; a
+  chunk's points are then found by binary search), fetches every combination of a chunk holding a point and the
+  chunks the other dims select, concurrently with the same limits as
+  `read_selection`, and copies each point's row into its place in the
+  output (`Part::rows`). Of a sharded array, a shard is read whole when
+  its points and the other dims touch every inner chunk, and otherwise its
+  index and only the inner chunks holding a point
+  (`Shards::inner_chunks_with_cells`), joined as for any other partial
+  read. A chunk or inner chunk with no point is never requested, as in
+  zarr-python's `CoordinateIndexer` and its sharding codec's partial
+  decode.
 
   `read_selection` (`src/array.rs`, also used by the walk's eager
   pre-fetch) reads every chunk the selection touches whole, with one
@@ -1201,10 +1228,11 @@ indexing protocol to the handle:
 - Advertises `IndexingSupport.OUTER` (#162): per axis a slice, a scalar
   int, or a 1-D integer array of positions, the axes combined as outer
   (orthogonal) indexing. xarray turns a boolean mask into its positions
-  before the backend, and decomposes a vectorized (pointwise) key into the
-  outer selection of the distinct positions it names along each axis, read
-  here, and a pointwise pick from it in memory (`explicit_indexing_adapter`;
-  zarr-python reads only the chunks holding a point, #176). With
+  before the backend. A vectorized (pointwise) key does not go through
+  `explicit_indexing_adapter`, which would read the outer selection of the
+  distinct positions along each axis and pick the points from it in
+  memory: `__getitem__` hands a `VectorizedIndexer` to
+  `_vectorized_indexing_method` (#176), below. With
   `IndexingSupport.BASIC`, before #162, xarray read a list such as
   `isel(t=[0, 63])` as the slice `0:64` and picked the positions in memory:
   every chunk between the positions was fetched and the covering range
@@ -1249,6 +1277,29 @@ indexing protocol to the handle:
   after the read. A slice that selects one position is read as a plain
   one-element range, and an empty stepped selection becomes a `(0, 0)`
   range, which reads no chunk.
+- `_vectorized_indexing_method` (#176) reads a `VectorizedIndexer` as
+  NumPy's `vindex` defines it. xarray hands one over for `isel`/`sel` with
+  `DataArray` indexers that share a dimension, indexers of two or more
+  dimensions, and selections of a selection. Its arrays already have the
+  broadcast shape of the result (`_arrayize_vectorized_indexer` turns the
+  slices of a lazy selection into arrays too), so the backend cannot avoid
+  the key's own size. Each entry is turned into an array (a slice into its
+  `arange`, on a dimension after the broadcast ones, as NumPy places it),
+  and the method finds the result dimensions each array varies along (it
+  compares the array with its first slice along each dimension). Arrays
+  that vary along a common dimension, joined transitively, select points:
+  their axes are passed as `points=`, one row per combination of the
+  dimensions they vary along. The positions are checked and normalised as
+  for a list: `IndexError` as in NumPy, negatives counted from the end, and
+  any integer dtype and byte order, read-only or strided, copied to a
+  contiguous `uint64` array. Every other array varies along dimensions of
+  its own: it is read as a list of positions along its axis, as an outer
+  key is, and its order and repeats are restored with `np.take`. A
+  dimension no array varies along is a broadcast copy, made only when one
+  exists. The result is then reshaped and transposed into the broadcast
+  order. A key with no point axes passes no points: it is the outer read
+  xarray would have made, without the pick. A broadcast shape with a 0
+  reads nothing.
 
 The `RustytreeBackendEntrypoint` builds a `_RustyDataStore` shim
 around each `NodeData` and delegates to xarray's

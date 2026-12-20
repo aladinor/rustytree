@@ -270,9 +270,11 @@ def test_sel_by_a_list_of_labels_matches_zarr_engine(stores: tuple, open_kwargs:
 @pytest.mark.parametrize("open_kwargs", OPENS.values(), ids=OPENS.keys())
 def test_pointwise_isel_matches_zarr_engine(stores: tuple, open_kwargs: dict) -> None:
     """A pointwise (vectorized) `isel`, by indexers that share a dimension,
-    selects what `engine="zarr"` selects: xarray reads the outer selection
-    of the positions it names along each axis and picks the points from it
-    (#176 tracks reading only the chunks that hold a point)."""
+    selects what `engine="zarr"` selects. The default and `lazy_indexes`
+    opens read it as points, only the chunks that hold one (#176;
+    `test_pointwise_reads.py`); on the `chunks={}` open dask reads each
+    block with a basic key and picks the points, so that open checks values
+    only."""
     if "chunks" in open_kwargs:
         pytest.importorskip("dask")
     source, zarr_store = stores

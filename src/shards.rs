@@ -264,6 +264,26 @@ impl Shards {
         shard: &ArraySubset,
         axes: &[AxisSelection],
     ) -> Result<Option<Vec<Vec<u64>>>, ArrayError> {
+        self.inner_chunks_with_cells(shard, axes, &[], &[Vec::new()])
+    }
+
+    /// [`Shards::inner_chunks`] of a pointwise selection (#176). Along the
+    /// axes `point_axes` (ascending), the inner chunks that hold a point are
+    /// not combined axis by axis: they are `cells`, each the indices within
+    /// the shard, along `point_axes`, of an inner chunk that holds a point
+    /// (distinct, so none is read twice). Along every other axis they are
+    /// the ones `axes` selects, whose entries at `point_axes` are not used.
+    /// The inner chunks are every combination of one cell and one inner
+    /// chunk along each other axis, cells outermost, or `None` when that is
+    /// every inner chunk of the shard, as zarr-python's `_is_total_shard`
+    /// counts them.
+    pub(crate) fn inner_chunks_with_cells(
+        &self,
+        shard: &ArraySubset,
+        axes: &[AxisSelection],
+        point_axes: &[usize],
+        cells: &[Vec<u64>],
+    ) -> Result<Option<Vec<Vec<u64>>>, ArrayError> {
         let shard_shape: Vec<NonZeroU64> = shard
             .shape()
             .iter()
@@ -278,18 +298,25 @@ impl Shards {
             .zip(shard.start())
             .zip(&self.layout.inner_shape)
             .zip(&per_shard)
-            .map(|(((axis, &origin), inner), count)| {
+            .enumerate()
+            .filter(|(i, _)| !point_axes.contains(i))
+            .map(|(_, (((axis, &origin), inner), count))| {
                 axis_hits(axis, origin, inner.get(), count.get())
             })
             .collect();
-        if hits
+        // The cells and the hits along each other axis are distinct inner
+        // chunks of the shard, so they cover it when they are as many.
+        let touched = hits
             .iter()
-            .zip(&per_shard)
-            .all(|(hit, count)| hit.len() as u64 == count.get())
-        {
+            .map(|hit| hit.len() as u64)
+            .fold(cells.len() as u64, u64::saturating_mul);
+        let in_shard = per_shard
+            .iter()
+            .fold(1, |product: u64, n| product.saturating_mul(n.get()));
+        if touched == in_shard {
             return Ok(None);
         }
-        Ok(Some(row_major(hits).collect()))
+        Ok(Some(with_cells(point_axes, cells, hits)))
     }
 
     /// The index of the shard at `shard_indices`, read from the store on the
@@ -419,6 +446,42 @@ pub(crate) fn row_major(axes: Vec<Vec<u64>>) -> impl Iterator<Item = Vec<u64>> {
         combination.reverse();
         combination
     })
+}
+
+/// Every combination of one of `cells` (values along the axes `point_axes`,
+/// ascending) and one value along each other axis from `others` (one list
+/// per other axis, in axis order), as indices over all the axes: cells
+/// outermost, then [`row_major`] over `others`. With no point axes and one
+/// empty cell this is [`row_major`] of `others`.
+pub(crate) fn with_cells(
+    point_axes: &[usize],
+    cells: &[Vec<u64>],
+    others: Vec<Vec<u64>>,
+) -> Vec<Vec<u64>> {
+    debug_assert!(point_axes.is_sorted(), "point axes ascending");
+    if point_axes.is_empty() && cells.len() == 1 {
+        return row_major(others).collect();
+    }
+    let dims = point_axes.len() + others.len();
+    let combinations: Vec<Vec<u64>> = row_major(others).collect();
+    let mut all = Vec::with_capacity(cells.len() * combinations.len());
+    for cell in cells {
+        for other in &combinations {
+            let (mut c, mut o) = (0, 0);
+            let mut indices = Vec::with_capacity(dims);
+            for axis in 0..dims {
+                if point_axes.get(c) == Some(&axis) {
+                    indices.push(cell[c]);
+                    c += 1;
+                } else {
+                    indices.push(other[o]);
+                    o += 1;
+                }
+            }
+            all.push(indices);
+        }
+    }
+    all
 }
 
 /// The decoded index of one shard: per inner chunk, row-major over the
@@ -705,7 +768,7 @@ mod tests {
     use super::{
         AxisSelection, COALESCE_MAX_BYTES, COALESCE_MAX_GAP_BYTES, Found, INDEX_CACHE_BYTES,
         IndexCache, RangeGroup, SLOT_OVERHEAD_BYTES, ShardIndex, Slot, axis_hits, coalesce,
-        row_major,
+        row_major, with_cells,
     };
 
     fn axis(start: u64, end: u64, by: u64) -> AxisSelection {
@@ -872,6 +935,41 @@ mod tests {
         );
         assert_eq!(row_major(vec![]).collect::<Vec<_>>(), [Vec::<u64>::new()]);
         assert_eq!(row_major(vec![vec![1], vec![]]).count(), 0);
+    }
+
+    /// `with_cells` puts each cell's values at the point axes and the other
+    /// axes' values between and after them, cells outermost, the other axes
+    /// row-major; with no point axes it is `row_major`.
+    #[test]
+    fn with_cells_interleaves_the_point_axes() {
+        let all = with_cells(
+            &[0, 2],
+            &[vec![1, 7], vec![4, 0]],
+            vec![vec![5, 6], vec![8, 9]],
+        );
+        assert_eq!(
+            all,
+            [
+                [1, 5, 7, 8],
+                [1, 5, 7, 9],
+                [1, 6, 7, 8],
+                [1, 6, 7, 9],
+                [4, 5, 0, 8],
+                [4, 5, 0, 9],
+                [4, 6, 0, 8],
+                [4, 6, 0, 9],
+            ]
+            .map(Vec::from)
+        );
+        assert_eq!(
+            with_cells(&[1], &[vec![3]], vec![vec![0], vec![2, 4]]),
+            [[0, 3, 2], [0, 3, 4]].map(Vec::from)
+        );
+        assert_eq!(
+            with_cells(&[], &[vec![]], vec![vec![1, 2], vec![5]]),
+            [[1, 5], [2, 5]].map(Vec::from)
+        );
+        assert_eq!(with_cells(&[0], &[], vec![vec![1]]), Vec::<Vec<u64>>::new());
     }
 
     #[test]
@@ -1125,7 +1223,8 @@ mod reads {
 
     use super::{AxisSelection, Shards};
     use crate::array::{
-        ZarrsArrayHandle, read_axes, read_selection, read_stepped_selection_with, stepped_axes,
+        Points, ZarrsArrayHandle, read_axes, read_points_output, read_selection,
+        read_stepped_selection_with, stepped_axes,
     };
     use crate::icechunk_store::IcechunkBundle;
     use crate::store::{LAST_MODIFIED_MARGIN, StoreContents, WalkSource};
@@ -1576,6 +1675,159 @@ mod reads {
                 read_listed(&store, &array, &[3, 17], &[0]),
                 sorted(vec![index(0, location), index(2, location)]),
                 "{location}"
+            );
+        }
+    }
+
+    /// Read the points at `rows[j], columns[j]` (#176), check each value,
+    /// and return the requests in a stable order.
+    fn read_points(
+        store: &Recording,
+        array: &Shared,
+        rows: &[u64],
+        columns: &[u64],
+    ) -> Vec<Request> {
+        store.take();
+        let points = Points {
+            axes: vec![0, 1],
+            coords: vec![rows.into(), columns.into()],
+        };
+        let axes = [AxisSelection::range(0, 28), AxisSelection::range(0, 4)];
+        let actual = crate::runtime::handle().block_on(async {
+            let shards = Shards::new(array.as_ref()).map(Arc::new);
+            read_points_output::<i32>(array, shards.as_ref(), &axes, &points)
+                .await
+                .and_then(|output| output.into_elements(array.data_type()))
+        });
+        let expected: Vec<i32> = rows
+            .iter()
+            .zip(columns)
+            .map(|(&r, &c)| value(r, c))
+            .collect();
+        assert_eq!(actual.expect("read"), expected, "{rows:?} {columns:?}");
+        sorted(store.take())
+    }
+
+    /// Points (#176) read, of each shard that holds one, the index and only
+    /// the inner chunks that hold a point, as zarr-python's `vindex` reads
+    /// them, where the outer selection of their rows and columns would read
+    /// every combination; a shard with a point in every inner chunk is read
+    /// whole.
+    #[test]
+    fn points_read_only_the_inner_chunks_holding_one() {
+        for location in ["end", "start"] {
+            let (store, array) = recorded(location, RAW);
+            // In shard 0, inner chunks (0, 0) (twice) and (2, 1), not (0, 1)
+            // or (2, 0); in the ragged shard 3, (13, 0). Out of order, with a
+            // repeat.
+            let (s0, e0) = span(&array, &[[0, 0], [2, 1]]);
+            let (s3, e3) = span(&array, &[[13, 0]]);
+            assert_eq!(
+                read_points(&store, &array, &[5, 26, 0, 0, 5], &[3, 1, 0, 1, 3]),
+                sorted(vec![
+                    index(0, location),
+                    range(0, s0, e0),
+                    index(3, location),
+                    range(3, s3, e3),
+                ]),
+                "{location}"
+            );
+            // A point in every inner chunk of shard 1: the shard whole, with
+            // no index.
+            assert_eq!(
+                read_points(
+                    &store,
+                    &array,
+                    &[8, 9, 10, 11, 12, 13, 14, 15],
+                    &[0, 3, 1, 2, 0, 3, 1, 2]
+                ),
+                vec![Request {
+                    key: "a/c/1/0".to_owned(),
+                    ranges: None,
+                }],
+                "{location}"
+            );
+            // The unwritten inner chunk (1, 0) and the unwritten shard 2:
+            // the indexes alone, and the fill value.
+            assert_eq!(
+                read_points(&store, &array, &[3, 17], &[0, 2]),
+                sorted(vec![index(0, location), index(2, location)]),
+                "{location}"
+            );
+            // No point: no request.
+            assert_eq!(read_points(&store, &array, &[], &[]), vec![]);
+        }
+    }
+
+    /// Points along the rows of shards one inner chunk tall (2 x 4 shards of
+    /// 2 x 2 inner chunks): a shard and an inner chunk then have the same
+    /// extent along the point axis, and a shard's points are still told
+    /// apart from an inner chunk's by the columns read. The left columns of
+    /// a shard: its index and one inner chunk; all its columns: the shard
+    /// whole.
+    #[test]
+    fn points_in_shards_one_inner_chunk_tall() {
+        let metadata: ArrayMetadata = serde_json::from_str(
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 4],
+                "data_type": "int32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4]}},
+                "chunk_key_encoding": {"name": "default"},
+                "fill_value": -1,
+                "codecs": [{"name": "sharding_indexed", "configuration": {
+                    "chunk_shape": [2, 2],
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_location": "end"}}]}"#,
+        )
+        .expect("valid array metadata");
+        let memory = Arc::new(AsyncMemoryStore::new());
+        let store = Arc::new(Recording {
+            inner: memory.clone(),
+            requests: Mutex::new(Vec::new()),
+            short: AtomicBool::new(false),
+        });
+        let array = crate::runtime::handle().block_on(async {
+            let writable: Arc<dyn AsyncReadableWritableListableStorageTraits> = memory;
+            let array = Array::new_with_metadata(writable, "/a", metadata).expect("create array");
+            array.async_store_metadata().await.expect("store metadata");
+            array
+                .async_store_array_subset(&array.subset_all(), (0..32).collect::<Vec<i32>>())
+                .await
+                .expect("store values");
+            let readable: Arc<dyn AsyncReadableListableStorageTraits> = store.clone();
+            Arc::new(Array::async_open(readable, "/a").await.expect("open"))
+        });
+        let points = Points {
+            axes: vec![0],
+            coords: vec![[5, 4, 5].into()],
+        };
+        for (columns, requests) in [((0, 2), 2), ((0, 4), 1), ((2, 3), 2)] {
+            store.take();
+            let axes = [
+                AxisSelection::range(0, 8),
+                AxisSelection::range(columns.0, columns.1),
+            ];
+            let actual = crate::runtime::handle().block_on(async {
+                let shards = Shards::new(array.as_ref()).map(Arc::new);
+                read_points_output::<i32>(&array, shards.as_ref(), &axes, &points)
+                    .await
+                    .and_then(|output| output.into_elements(array.data_type()))
+            });
+            let expected: Vec<i32> = [5_u64, 4, 5]
+                .iter()
+                .flat_map(|&r| (columns.0..columns.1).map(move |c| 4 * r + c))
+                .map(|v| i32::try_from(v).expect("small"))
+                .collect();
+            assert_eq!(actual.expect("read"), expected, "{columns:?}");
+            let taken = store.take();
+            assert_eq!(taken.len(), requests, "{columns:?}: {taken:?}");
+            assert!(
+                taken.iter().all(|request| request.key == "a/c/2/0"),
+                "{taken:?}"
+            );
+            assert_eq!(
+                taken.iter().all(|request| request.ranges.is_none()),
+                requests == 1
             );
         }
     }
