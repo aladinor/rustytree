@@ -58,11 +58,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   unambiguously determine if these variables should be coordinates or not",
   which is no longer raised ([#189], #182):
   - A data variable named like a dimension it is not on, beside a variable
-    on that dimension, came out a coordinate on lazy opens and on default
-    opens with `create_default_indexes=True`, and a data variable on default
-    opens with `create_default_indexes=False`. The ancestor variable that
-    caused it is now left out, and the variable keeps its status on every
-    open. For example, with `t` on `k` a data variable of the group and
+    on that dimension, was ambiguous to xarray's merge (the `UserWarning`);
+    when the merged root also had an indexed coordinate, it came out a
+    coordinate on lazy opens and on default opens with
+    `create_default_indexes=True`, and a data variable on default opens with
+    `create_default_indexes=False`. The ancestor variable that caused it is
+    now left out, and the variable is a data variable on every open. For
+    example, with `t` on `k` a data variable of the group and
     `on_t` on `t` a data variable of its parent, `on_t` is left out and `t`
     is a data variable, as with `engine="zarr"`; with `t` on `x` a data
     variable of the group, `q` on `t` in its parent and another `q` in the

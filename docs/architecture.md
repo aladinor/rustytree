@@ -613,10 +613,12 @@ not fit beside the variables kept so far (`_fits`): a dimension of another
 length there; a name that is a dimension there it is not on alone, for a
 scalar or a data variable; a dimension named like a variable there that is
 not on it alone and is a scalar or a data variable. xarray rejects a scalar
-`t` beside a variable on `t` (#181), and turns a data variable `t` on other
-dimensions beside one into a coordinate when it next rebuilds the Dataset
-(`assign_coords`, the default-index pass), which a default open with
-`create_default_indexes=False` does not do (#182); a non-index coordinate
+`t` beside a variable on `t` (#181). It finds a data variable `t` on other
+dimensions beside one ambiguous (a `UserWarning`) and makes it a coordinate
+when it next rebuilds the Dataset, which an open does only when the merged
+root has an indexed coordinate: `assign_coords` on a lazy open, the
+default-index pass on a default open with `create_default_indexes=True`,
+and nothing on one with `create_default_indexes=False` (#182); a non-index coordinate
 `t` stays a coordinate either way and is merged in. Leaving those variables
 out keeps each of the root's own variables as `engine="zarr"` has it. Since
 no name is then in two of the merged Datasets, xarray's merge overrides
