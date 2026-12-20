@@ -121,6 +121,28 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `Cargo.toml`, so a CI build whose metadata disagrees with the crate fails
   the test. The release wheels and sdist are checked by the dry run that
   `docs/release-process.md` describes, not by a test.
+- A tree open of a plain Zarr v3 store reads each node's `zarr.json` once
+  and lists each group once ([#201], #177). The walk listed every group
+  twice (to find the groups, then to open each) and opened every node
+  again: without consolidated metadata each array's `zarr.json` was read
+  three times and each group's four (the root's twice), against twice and
+  three times for zarr-python. It now builds each child group and array
+  from the metadata its parent's listing read, checked as zarrs's own open
+  checks it, so errors are unchanged (153 broken-store opens gave the same
+  error or tree before and after). A node named by consolidated metadata
+  is still read from its own `zarr.json`, once. On the S3 stand-in of the
+  test suite, an open of 10 groups of 3 arrays sends 52 requests instead of
+  154 (zarr-python reads 92 `zarr.json`), one of 291 nodes 371 instead of
+  1,109; with consolidated metadata 51 instead of 132 and 370 instead of
+  1,091 (zarr-python reads 1, #199). `open_dataset(group=)` reads each array
+  once instead of twice. A `group=` tree open still reads the group's own
+  `zarr.json` twice when it adds its ancestors' variables (#200). Measured
+  on release builds (`maturin build --release` of the commit before,
+  `maturin develop --release` of this change) on a 12-thread Intel i7-9750H laptop, the median of 9
+  fresh processes of the second open in each, before and after
+  alternated: on local disk 10.2 to 8.3 ms (41 nodes) and 68.0 to 58.0 ms
+  (291 nodes); on the S3 stand-in with 5 ms added to each request 186 to
+  108 ms and 367 to 275 ms.
 
 ### Fixed
 
@@ -2361,3 +2383,4 @@ below.
 [#192]: https://github.com/aladinor/rustytree/pull/192
 [#195]: https://github.com/aladinor/rustytree/pull/195
 [#198]: https://github.com/aladinor/rustytree/pull/198
+[#201]: https://github.com/aladinor/rustytree/pull/201

@@ -120,9 +120,9 @@ holds the two pieces the walk uses instead:
   with `__`, it returns `NodeRooted`, a read-only store rooted at the node
   (each key `k` reads `prefix + k` of the store; listings drop the prefix;
   every method of the store traits is forwarded, the ones with a default
-  included), and the path `/`. Both group opens of the vanilla walk, its
-  array opens, the icechunk walk's array builds and the reopen of a pickled
-  handle go through it. The array handle keeps the node's own path, which
+  included), and the path `/`. The vanilla walk's group opens and builds,
+  its array opens and builds, the icechunk walk's array builds and the
+  reopen of a pickled handle go through it. The array handle keeps the node's own path, which
   it pickles (the state is still `(ReopenSpec, path)`) and names in errors,
   and roots its icechunk snapshot at the node, so the shard-index check of
   #166 looks up the chunk the read names under the node's path.
@@ -132,18 +132,41 @@ holds the two pieces the walk uses instead:
   `use_consolidated_metadata` policy uses it, otherwise one `list_dir` and,
   one child after the other, the child's metadata read as zarrs reads it
   (`zarr.json`, then `.zarray` / `.zgroup` with `.zattrs`); a prefix with no
-  metadata is skipped, and a `__` name is kept. An open of a store without
-  such names sends the requests it sent before
-  (`test_an_open_sends_the_requests_it_sent` in
-  `tests/test_s3_plain_store.py`); one with them sends, name for name, the
+  metadata is skipped, and a `__` name is kept. It says where the metadata
+  came from (`ChildSource`: read from the store, or the group's
+  consolidated metadata), which the walk needs (next item). An open of a
+  store without such names sends the requests of
+  `test_an_open_sends_the_requests_it_sent` in
+  `tests/test_s3_plain_store.py`; one with them sends, name for name, the
   requests of the same tree with ordinary names. The icechunk walk lists from
   the snapshot and does not use it.
+- The vanilla walk (`walk_via_zarrs`) reads each node's `zarr.json` once
+  per open (#177). It opens the root group (`Group::async_open`), then
+  lists every group it visits once (`discover_groups`, under the
+  `max_concurrency` semaphore) and keeps the metadata the listing read: a
+  child group is built from it (`Group::new_with_metadata`), and so is
+  each array once every group is listed (`Array::new_with_metadata`, in
+  `ListedGroup::into_node`). Both are first checked as zarrs's own open
+  checks what it read (the node path, then any additional field marked
+  `must_understand`; zarrs's check is private), so a node fails with the
+  error its open gave. A child named by its parent's consolidated
+  metadata is still opened, reading its own `zarr.json` once, as before:
+  consolidated metadata can be older than the node's own, and zarr-python
+  writes a nested group's entry with an empty consolidated map of its own,
+  so a group built from that entry would have no children. Before #177 the
+  walk listed every group twice (to find the groups, then to open each)
+  and opened every node again: on a store without consolidated metadata,
+  each array's `zarr.json` was read three times and each group's four (the
+  root's twice); zarr-python 3.4 reads each array's twice and each group's
+  three times (the root's twice). With consolidated metadata zarr-python reads only the
+  root's `zarr.json`; rustytree still reads every node's once and lists
+  every group below the root whose own `zarr.json` has no consolidated
+  metadata (xarray writes it on the root only).
 
   A `__` directory is read as one with any other name, where zarrs skipped
   it unread (a child of the root) or failed on it (deeper down). One with no
   metadata costs the three metadata reads (`zarr.json`, `.zarray`, `.zgroup`)
-  each time its parent is listed (twice in a default tree open without
-  consolidated metadata), and is skipped. One holding Zarr v2 metadata or a
+  each time its parent is listed (once per open), and is skipped. One holding Zarr v2 metadata or a
   bad `zarr.json` fails as under an ordinary name
   (`test_zarr_v2_metadata_under_a_reserved_name_is_refused_as_under_any`):
   a `.zgroup` fails a tree open (the Zarr v2 `NotImplementedError`) but not
@@ -245,8 +268,11 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   (**64**, a constant in `runtime.rs`) threads (#146); tokio's default is
   512. `object_store`'s `LocalFileSystem` runs every file operation of a
   local store (plain Zarr or Icechunk) as a `spawn_blocking` job on it, a
-  `get` as two (open, then read). The vanilla walk reads the `zarr.json`
-  of every discovered group and array at once, so before #146 a local open
+  `get` as two (open, then read). The vanilla walk's listings read each
+  child's `zarr.json`, as many listings at once as the walk semaphore
+  allows (below), and then, all at once, the `zarr.json` of each array
+  consolidated metadata names. Before #146 and #177 the walk read the
+  `zarr.json` of every discovered group and array at once, so a local open
   started a thread for most of those reads. Jobs beyond the cap wait in
   tokio's queue, which they share with icechunk's own `spawn_blocking`
   jobs (asset decodes) and hyper's DNS lookups. zarr-python runs all local
@@ -272,13 +298,14 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   106.5 against 104 and sharded 67 on both.
 - A `tokio::sync::Semaphore` (`max_concurrency=` kwarg of
   `xr.open_datatree`, default permits = **32**) caps the vanilla walk's
-  group discovery (in-flight `Group::async_open` and child listings) and
-  how many eager pre-fetches of self-named coordinates run at once. It
-  does not gate the per-group metadata phase (`open_single`: every
-  group's `zarr.json` listing and `Array::async_open`, all at once), lazy
-  reads after the open, or the chunks of one read. On a local store the
-  blocking-pool cap above bounds the threads of that phase; a remote
-  store's requests of that phase are async and not bounded.
+  group discovery (in-flight group opens and child listings) and how many
+  eager pre-fetches of self-named coordinates run at once. It does not
+  gate the build of each group's arrays once every group is listed (no
+  request for an array the listing read; an `Array::async_open` of each
+  array consolidated metadata named, all at once), lazy reads after the
+  open, or the chunks of one read. On a local store the blocking-pool cap
+  above bounds the threads of that phase; a remote store's requests of
+  that phase are async and not bounded.
 - The whole walk is one `runtime.block_on(...)` from the PyO3 boundary;
   the GIL is held only for the final dict marshalling.
 - A lazy read (`read_subset`) is one `runtime.block_on(...)` on the calling
@@ -390,10 +417,11 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
      • Icechunk: snapshot walk via Session::list_nodes (fetches the
        snapshot on a new session; in memory on a cached one)
        (one parse per group from `user_data`)
-     • Vanilla: discover_paths (recursive Box::pin + try_join_all),
-       gated on a 32-permit semaphore
+     • Vanilla: discover_groups (recursive Box::pin + try_join_all),
+       gated on a 32-permit semaphore, then each group's arrays built
+       from the metadata the listing read (each zarr.json read once)
      • Glob predicate prunes subtrees that can't match (vanilla:
-       skips Group::async_open; icechunk: skips
+       skips their listings; icechunk: skips
        Array::new_with_metadata)
      • recursive=False short-circuits to a single NodeData
 3. eager_phase: parallel try_join_all over 1-D self-named coords
@@ -935,7 +963,7 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
   group as a flat Dataset.
 - **Glob pre-discovery prune** ([#25]): glob `group=` patterns
   compile to a conservative prefix predicate; subtrees that can't
-  match are skipped before `Group::async_open` (vanilla) or
+  match are skipped before they are listed (vanilla) or built with
   `Array::new_with_metadata` (icechunk). On KLOT glob, ~1.8× over
   the post-walk-only filter.
 
@@ -943,9 +971,12 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
 
 Every var dict produced by `_rustytree.open_datatree(...)` carries a
 `handle` field — a `ZarrsArrayHandle` PyO3 class wrapping the opened
-`zarrs::Array`. The walk was already paying for the `Array::async_open`
-calls (to populate `VarMeta`); the handle keeps the resulting
-`Arc<Array>` alive instead of dropping it.
+`zarrs::Array`. The walk already holds a built `zarrs::Array` per
+variable to populate `VarMeta` (`Array::new_with_metadata` from the
+metadata its group's listing read, or `Array::async_open` for an array
+consolidated metadata names; `Array::new_with_metadata` from the snapshot
+for icechunk); the handle keeps that `Arc<Array>` alive instead of
+dropping it.
 
 `ZarrsArrayHandle` exposes:
 

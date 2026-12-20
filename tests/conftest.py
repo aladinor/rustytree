@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import urllib.parse
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -402,6 +403,23 @@ def s3_options(server: S3Stub) -> dict[str, object]:
     """The `storage_options` that point rustytree at `server`."""
     host, port = server.server_address[:2]
     return {"endpoint": f"http://{host}:{port}", "allow_http": True, "anon": True}
+
+
+def sent_requests(server: S3Stub, prefix: str) -> Counter[str]:
+    """The requests `server` recorded for the store at `prefix`: `get <key>`
+    and `list <prefix>`, keys and prefixes relative to the store, with how
+    many times each was sent. Every request must be a `GET`."""
+    sent: Counter[str] = Counter()
+    for line in server.requests:
+        method, target, _ = line.split()
+        assert method == "GET", line
+        path, _, query = target.partition("?")
+        if query:
+            listed = urllib.parse.parse_qs(query)["prefix"][0]
+            sent[f"list {listed.removeprefix(prefix + '/')}"] += 1
+        else:
+            sent[f"get {urllib.parse.unquote(path).removeprefix(f'/{S3_BUCKET}/{prefix}/')}"] += 1
+    return sent
 
 
 def _write_tiny_layout(root: zarr.Group) -> None:

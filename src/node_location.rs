@@ -197,6 +197,25 @@ fn child_path(parent: &str, name: &str) -> String {
     }
 }
 
+/// The children of a group, as [`child_nodes`] finds them.
+#[derive(Debug)]
+pub(crate) struct Children {
+    /// Each child's path and metadata.
+    pub(crate) nodes: Vec<(String, NodeMetadata)>,
+    /// Where `nodes` took each child's metadata from.
+    pub(crate) source: ChildSource,
+}
+
+/// Where [`child_nodes`] took the children's metadata from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildSource {
+    /// Each child's own metadata, read from the store by the listing.
+    Store,
+    /// The group's consolidated metadata, which reads nothing and can be
+    /// older than a child's own metadata.
+    Consolidated,
+}
+
 /// The children of the group at `path` of `store`, each with its path and
 /// metadata, as zarrs's `Group::async_children(false)` returns them, with
 /// the same requests: the direct children in the group's consolidated
@@ -211,7 +230,7 @@ pub(crate) async fn child_nodes<TStorage: ?Sized>(
     store: &AsyncReadableListableStorage,
     path: &str,
     group: &Group<TStorage>,
-) -> Result<Vec<(String, NodeMetadata)>, NodeCreateError> {
+) -> Result<Children, NodeCreateError> {
     // zarrs's `resolve_consolidated_policy`.
     let policy = global_config().use_consolidated_metadata();
     let consolidated = match policy {
@@ -220,13 +239,19 @@ pub(crate) async fn child_nodes<TStorage: ?Sized>(
             group.consolidated_metadata()
         }
     };
-    match (consolidated, policy) {
-        (Some(consolidated), _) => consolidated_children(path, consolidated),
-        (None, UseConsolidatedMetadata::Must) => Err(NodeCreateError::MissingMetadata(format!(
-            "Consolidated metadata required but missing on group {path}"
-        ))),
-        (None, _) => listed_children(store, path).await,
-    }
+    let (nodes, source) = match (consolidated, policy) {
+        (Some(consolidated), _) => (
+            consolidated_children(path, consolidated)?,
+            ChildSource::Consolidated,
+        ),
+        (None, UseConsolidatedMetadata::Must) => {
+            return Err(NodeCreateError::MissingMetadata(format!(
+                "Consolidated metadata required but missing on group {path}"
+            )));
+        }
+        (None, _) => (listed_children(store, path).await?, ChildSource::Store),
+    };
+    Ok(Children { nodes, source })
 }
 
 /// The direct children of the group at `path` in its consolidated metadata,
@@ -363,121 +388,20 @@ async fn parsed<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use futures::TryStreamExt;
     use zarrs::array::ArrayMetadata;
     use zarrs::group::{Group, GroupMetadata};
     use zarrs::node::{NodeCreateError, NodeMetadata};
-    use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator};
-    use zarrs_storage::store::AsyncMemoryStore;
+    use zarrs_storage::byte_range::ByteRange;
     use zarrs_storage::{
-        AsyncListableStorageTraits, AsyncMaybeBytesIterator, AsyncReadableListableStorage,
-        AsyncReadableStorageTraits, AsyncWritableStorageTraits, MaybeBytes, StorageError, StoreKey,
-        StoreKeys, StoreKeysPrefixes, StorePrefix,
+        AsyncListableStorageTraits, AsyncReadableListableStorage, AsyncReadableStorageTraits,
+        StoreKey, StoreKeys, StorePrefix,
     };
 
-    use super::{NodeRooted, child_nodes, locate, reserved_name_prefix};
-
-    /// A memory store that records every call made of it, with its key or
-    /// prefix, in order.
-    struct Recording {
-        inner: AsyncMemoryStore,
-        calls: Mutex<Vec<String>>,
-    }
-
-    impl Recording {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                inner: AsyncMemoryStore::new(),
-                calls: Mutex::new(Vec::new()),
-            })
-        }
-
-        fn record(&self, call: &str, at: &str) {
-            self.calls
-                .lock()
-                .expect("not poisoned")
-                .push(format!("{call} {at}"));
-        }
-
-        fn take(&self) -> Vec<String> {
-            std::mem::take(&mut *self.calls.lock().expect("not poisoned"))
-        }
-
-        async fn put(&self, key: &str, value: &str) {
-            self.inner
-                .set(
-                    &StoreKey::new(key).expect("key"),
-                    value.as_bytes().to_vec().into(),
-                )
-                .await
-                .expect("store");
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl AsyncReadableStorageTraits for Recording {
-        async fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
-            self.record("get", key.as_str());
-            self.inner.get(key).await
-        }
-
-        async fn get_partial_many<'a>(
-            &'a self,
-            key: &StoreKey,
-            byte_ranges: ByteRangeIterator<'a>,
-        ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
-            self.record("get_partial_many", key.as_str());
-            self.inner.get_partial_many(key, byte_ranges).await
-        }
-
-        async fn get_partial<'a>(
-            &'a self,
-            key: &StoreKey,
-            byte_range: ByteRange,
-        ) -> Result<MaybeBytes, StorageError> {
-            self.record("get_partial", key.as_str());
-            self.inner.get_partial(key, byte_range).await
-        }
-
-        async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
-            self.record("size_key", key.as_str());
-            self.inner.size_key(key).await
-        }
-
-        fn supports_get_partial(&self) -> bool {
-            self.inner.supports_get_partial()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl AsyncListableStorageTraits for Recording {
-        async fn list(&self) -> Result<StoreKeys, StorageError> {
-            self.record("list", "");
-            self.inner.list().await
-        }
-
-        async fn list_prefix(&self, prefix: &StorePrefix) -> Result<StoreKeys, StorageError> {
-            self.record("list_prefix", prefix.as_str());
-            self.inner.list_prefix(prefix).await
-        }
-
-        async fn list_dir(&self, prefix: &StorePrefix) -> Result<StoreKeysPrefixes, StorageError> {
-            self.record("list_dir", prefix.as_str());
-            self.inner.list_dir(prefix).await
-        }
-
-        async fn size_prefix(&self, prefix: &StorePrefix) -> Result<u64, StorageError> {
-            self.record("size_prefix", prefix.as_str());
-            self.inner.size_prefix(prefix).await
-        }
-
-        async fn size(&self) -> Result<u64, StorageError> {
-            self.record("size", "");
-            self.inner.size().await
-        }
-    }
+    use super::{ChildSource, Children, NodeRooted, child_nodes, locate, reserved_name_prefix};
+    use crate::test_support::Recording;
 
     const GROUP: &str = r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#;
 
@@ -634,7 +558,7 @@ mod tests {
         recording: &Arc<Recording>,
         path: &str,
     ) -> (
-        (Vec<(String, NodeMetadata)>, Vec<String>),
+        (Children, Vec<String>),
         (Vec<(String, NodeMetadata)>, Vec<String>),
     ) {
         let store: AsyncReadableListableStorage = recording.clone();
@@ -675,11 +599,12 @@ mod tests {
             for path in ["/", "/g", "/g/h"] {
                 let ((native, native_calls), (zarrs, zarrs_calls)) =
                     both_listings(&listed, path).await;
-                assert_eq!(native, zarrs, "{path}");
+                assert_eq!(native.nodes, zarrs, "{path}");
+                assert_eq!(native.source, ChildSource::Store, "{path}");
                 assert_eq!(native_calls, zarrs_calls, "{path}");
             }
             let ((native, calls), _) = both_listings(&listed, "/g").await;
-            assert_eq!(paths(&native), ["/g/a", "/g/h", "/g/v2a", "/g/v2g"]);
+            assert_eq!(paths(&native.nodes), ["/g/a", "/g/h", "/g/v2a", "/g/v2g"]);
             assert!(calls.contains(&"get g/junk/.zgroup".to_string()), "{calls:?}");
 
             let consolidated = Recording::new();
@@ -695,8 +620,9 @@ mod tests {
                 .await;
             let ((native, native_calls), (zarrs, zarrs_calls)) =
                 both_listings(&consolidated, "/").await;
-            assert_eq!(native, zarrs);
-            assert_eq!(paths(&native), ["/b", "/g"]);
+            assert_eq!(native.nodes, zarrs);
+            assert_eq!(native.source, ChildSource::Consolidated);
+            assert_eq!(paths(&native.nodes), ["/b", "/g"]);
             assert_eq!((native_calls.len(), zarrs_calls.len()), (0, 0));
 
             // A subgroup with consolidated metadata of its own.
@@ -712,8 +638,9 @@ mod tests {
                 .await;
             let ((native, native_calls), (zarrs, zarrs_calls)) =
                 both_listings(&consolidated, "/g").await;
-            assert_eq!(native, zarrs);
-            assert_eq!(paths(&native), ["/g/a", "/g/h"]);
+            assert_eq!(native.nodes, zarrs);
+            assert_eq!(native.source, ChildSource::Consolidated);
+            assert_eq!(paths(&native.nodes), ["/g/a", "/g/h"]);
             assert_eq!((native_calls.len(), zarrs_calls.len()), (0, 0));
         });
     }
@@ -773,13 +700,13 @@ mod tests {
                 let (group_store, at) = locate(&store, path);
                 let group = Group::async_open(group_store, at).await.expect("open");
                 let children = child_nodes(&store, path, &group).await.expect("children");
-                assert_eq!(paths(&children), expected, "{path}");
+                assert_eq!(paths(&children.nodes), expected, "{path}");
             }
             // `/__x` and `/c/__x` are different nodes, each with its own metadata.
             let group = Group::async_open(store.clone(), "/c").await.expect("open");
             let children = child_nodes(&store, "/c", &group).await.expect("children");
-            let NodeMetadata::Array(ArrayMetadata::V3(nested)) = &children[0].1 else {
-                panic!("an array: {:?}", children[0]);
+            let NodeMetadata::Array(ArrayMetadata::V3(nested)) = &children.nodes[0].1 else {
+                panic!("an array: {:?}", children.nodes[0]);
             };
             assert_eq!(nested.attributes["name"], "/c/__x");
             // What zarrs does with them.
@@ -805,7 +732,7 @@ mod tests {
             let store: AsyncReadableListableStorage = consolidated.clone();
             let root = Group::async_open(store.clone(), "/").await.expect("open");
             let children = child_nodes(&store, "/", &root).await.expect("children");
-            assert_eq!(paths(&children), ["/__g", "/__x", "/c"]);
+            assert_eq!(paths(&children.nodes), ["/__g", "/__x", "/c"]);
             assert!(root.async_children(false).await.is_err());
         });
     }
@@ -822,13 +749,13 @@ mod tests {
             let store: AsyncReadableListableStorage = recording.clone();
             let root = Group::async_open(store.clone(), "/").await.expect("open");
             let children = child_nodes(&store, "/", &root).await.expect("children");
-            assert_eq!(paths(&children), ["/__a", "/__g"]);
+            assert_eq!(paths(&children.nodes), ["/__a", "/__g"]);
             assert!(matches!(
-                children[0].1,
+                children.nodes[0].1,
                 NodeMetadata::Array(ArrayMetadata::V2(_))
             ));
             assert!(matches!(
-                children[1].1,
+                children.nodes[1].1,
                 NodeMetadata::Group(GroupMetadata::V2(_))
             ));
 
