@@ -1510,7 +1510,7 @@ trait ChunkSelection<E>: Send + Sync + 'static {
     /// [`ChunkSelection::part`] of a decoded chunk that is no longer needed
     /// once its part is made: a selection may make the chunk itself its part,
     /// with no copy, when it takes all of it in order.
-    fn into_part(&self, subset: &ArraySubset, chunk: Vec<E>) -> Result<Part<E>, ArrayError> {
+    fn owned_part(&self, subset: &ArraySubset, chunk: Vec<E>) -> Result<Part<E>, ArrayError> {
         self.part(subset, &chunk)
     }
 
@@ -1549,8 +1549,8 @@ impl<E: Clone> ChunkSelection<E> for CutSelection {
     }
 
     /// A chunk that lies wholly inside the request is its own part (#193).
-    fn into_part(&self, subset: &ArraySubset, chunk: Vec<E>) -> Result<Part<E>, ArrayError> {
-        if subset.overlap(&self.request)? == *subset {
+    fn owned_part(&self, subset: &ArraySubset, chunk: Vec<E>) -> Result<Part<E>, ArrayError> {
+        if subset.inbounds(&self.request) {
             return Ok(Part {
                 place: subset.clone(),
                 rows: None,
@@ -1707,7 +1707,7 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E>
 /// once as the [`Decoder`] allows; what comes back to the calling future is
 /// the part, no larger than the chunk's share of the output (the decoded
 /// chunk itself when the selection takes all of it,
-/// [`ChunkSelection::into_part`]). A shard is never decoded whole there: one
+/// [`ChunkSelection::owned_part`]). A shard is never decoded whole there: one
 /// that `selection` touches all of is fetched whole and decoded inner chunk
 /// by inner chunk ([`read_whole_shard`]). One chunk is read on the calling
 /// thread and copied straight into `out`, as before #97, unless it is a
@@ -1784,7 +1784,7 @@ where
                         .decode(move || {
                             let chunk = decode_chunk::<E>(&array, &indices, encoded, &options)?;
                             let part =
-                                selection.into_part(&array.chunk_subset(&indices)?, chunk)?;
+                                selection.owned_part(&array.chunk_subset(&indices)?, chunk)?;
                             Ok(vec![part])
                         })
                         .await
@@ -1879,8 +1879,7 @@ where
                 let members = group
                     .members
                     .into_iter()
-                    .map(|(subset, offset, length)| (subset, offset - group.start, length))
-                    .collect();
+                    .map(|(subset, offset, length)| (subset, offset - group.start, length));
                 decode_inner_chunks(array, shards, &bytes, members, selection, decoder, options)
                     .await
                     .map(Some)
@@ -1929,6 +1928,9 @@ where
     };
     let index = shards.index_in(array, shard_indices, &bytes)?;
     let ranges = written_inner_chunks(array, shards, shard_indices, &index, index.inner_chunks())?;
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
     let options = inner_chunk_options(array, shards, ranges.len())?;
     decode_inner_chunks(array, shards, &bytes, ranges, selection, decoder, &options).await
 }
@@ -1987,7 +1989,7 @@ async fn decode_inner_chunks<E, S>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: &Arc<Shards>,
     bytes: &Bytes,
-    members: Vec<(ArraySubset, u64, u64)>,
+    members: impl IntoIterator<Item = (ArraySubset, u64, u64)>,
     selection: &Arc<S>,
     decoder: &Decoder,
     options: &Arc<CodecOptions>,
@@ -1997,13 +1999,13 @@ where
     Vec<E>: FromArrayBytes,
     S: ChunkSelection<E>,
 {
-    let mut chunk_reads = Vec::with_capacity(members.len());
+    let mut chunk_reads = Vec::new();
     for (subset, offset, length) in members {
-        let encoded = offset
-            .checked_add(length)
-            .filter(|&end| end <= bytes.len() as u64)
-            .and_then(|end| Some(usize::try_from(offset).ok()?..usize::try_from(end).ok()?))
-            .map(|range| bytes.slice(range))
+        let encoded = usize::try_from(offset)
+            .ok()
+            .zip(usize::try_from(length).ok())
+            .and_then(|(start, length)| bytes.get(start..start.checked_add(length)?))
+            .map(|encoded| bytes.slice_ref(encoded))
             .ok_or_else(|| {
                 ArrayError::CodecError(CodecError::Other(
                     "The shard index references out-of-bounds bytes. The chunk may be corrupted."
@@ -2022,7 +2024,7 @@ where
                 Cow::Borrowed(&encoded),
                 &options,
             )?;
-            selection.into_part(&subset, chunk)
+            selection.owned_part(&subset, chunk)
         }));
     }
     futures::future::try_join_all(chunk_reads).await
@@ -2614,19 +2616,19 @@ fn named_objects(metadata: &[MetadataV3]) -> serde_json::Result<serde_json::Valu
 mod tests {
     use super::{zarrs_dtype_read_numpy_str, zarrs_dtype_to_numpy_str};
     use crate::dtype_dispatch::for_each_supported_dtype;
-    use zarrs::array::{DataType, data_type};
+    use zarrs::array::{ArraySubset, DataType, data_type};
+
+    /// A subset from `(start, stop)` per axis.
+    fn subset(ranges: &[(u64, u64)]) -> ArraySubset {
+        let ranges: Vec<_> = ranges.iter().map(|&(start, stop)| start..stop).collect();
+        ArraySubset::new_with_ranges(&ranges)
+    }
 
     /// `copy_overlap`: the run-wise copy of a chunk's overlap with the
     /// selection (it replaced `slice_nd`, #69).
     mod copy_overlap {
         use super::super::copy_overlap;
-        use zarrs::array::ArraySubset;
-
-        /// A subset from `(start, stop)` per axis.
-        fn subset(ranges: &[(u64, u64)]) -> ArraySubset {
-            let ranges: Vec<_> = ranges.iter().map(|&(start, stop)| start..stop).collect();
-            ArraySubset::new_with_ranges(&ranges)
-        }
+        use super::subset;
 
         fn copied(chunk: &[(u64, u64)], request: &[(u64, u64)]) -> Vec<i32> {
             let chunk = subset(chunk);
@@ -2713,17 +2715,13 @@ mod tests {
         }
     }
 
-    /// `CutSelection::into_part` (#193): a decoded chunk that lies wholly
+    /// `CutSelection::owned_part` (#193): a decoded chunk that lies wholly
     /// inside the request becomes its part as it is; any other chunk gives
     /// its overlap with the request, gathered into a new buffer.
     mod cut_parts {
         use super::super::{AxisSelection, ChunkSelection, CutSelection};
+        use super::subset;
         use zarrs::array::ArraySubset;
-
-        fn subset(ranges: &[(u64, u64)]) -> ArraySubset {
-            let ranges: Vec<_> = ranges.iter().map(|&(start, stop)| start..stop).collect();
-            ArraySubset::new_with_ranges(&ranges)
-        }
 
         /// The request rows 0..4 and columns 0..6.
         fn selection() -> CutSelection {
@@ -2737,7 +2735,7 @@ mod tests {
         fn copied(chunk_subset: &ArraySubset, chunk: Vec<i32>) -> (Vec<i32>, bool, ArraySubset) {
             let at = chunk.as_ptr();
             let selection = selection();
-            let part = selection.into_part(chunk_subset, chunk).expect("part");
+            let part = selection.owned_part(chunk_subset, chunk).expect("part");
             let kept = std::ptr::eq(part.elements.as_ptr(), at);
             let mut out = vec![-1; 24];
             part.copy_to(&selection.request, &mut out).expect("copy");

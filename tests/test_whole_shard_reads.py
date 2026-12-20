@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -139,14 +140,19 @@ def _write_layout(root: zarr.Group) -> None:
 @pytest.fixture(scope="module", params=["vanilla", "icechunk"])
 def stores(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
     """What rustytree opens and what ``engine="zarr"`` opens."""
-    base = tmp_path_factory.mktemp(request.param)
-    if request.param == "vanilla":
-        path = base / "store.zarr"
-        _write_layout(zarr.create_group(store=str(path), zarr_format=3))
-        return str(path), str(path)
+    return _build(request.param, tmp_path_factory.mktemp(request.param), _write_layout)
+
+
+def _build(kind: str, base: Path, layout: Callable[[zarr.Group], None]) -> tuple[str, Any]:
+    """Write ``layout`` into a ``kind`` store under ``base``; return what
+    rustytree opens and what ``engine="zarr"`` opens."""
+    if kind == "vanilla":
+        path = str(base / "store.zarr")
+        layout(zarr.create_group(store=path, zarr_format=3))
+        return path, path
     path = base / "repo"
     store = write_icechunk(
-        path, lambda store: _write_layout(zarr.create_group(store=store, zarr_format=3))
+        path, lambda store: layout(zarr.create_group(store=store, zarr_format=3))
     )
     return str(path), store
 
@@ -271,15 +277,7 @@ def test_a_read_through_whole_shards_never_holds_a_decoded_shard(tmp_path: Path,
     The child gets `measurement_env()`, without allocator settings, so one
     left in this process cannot hide growth.
     """
-    if kind == "vanilla":
-        source = str(tmp_path / "store.zarr")
-        _write_large_layout(zarr.create_group(store=source, zarr_format=3))
-    else:
-        source = str(tmp_path / "repo")
-        write_icechunk(
-            Path(source),
-            lambda store: _write_large_layout(zarr.create_group(store=store, zarr_format=3)),
-        )
+    source, _ = _build(kind, tmp_path, _write_large_layout)
     result = subprocess.run(
         [sys.executable, "-c", _PEAK_SCRIPT, source],
         capture_output=True,
