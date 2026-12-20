@@ -90,9 +90,6 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   left out of the merged root.
 - The merged root of a literal `group=` open keeps its group's closer
   ([#189], #182); it had none, while every other node has one.
-
-### Fixed
-
 - An open of a `group=` on a writable icechunk session with uncommitted
   changes outside that group ([#190], #178). icechunk's
   `Session::list_nodes(group)` returns the committed nodes under the group
@@ -2305,5 +2302,5 @@ below.
 [#175]: https://github.com/aladinor/rustytree/pull/175
 [#184]: https://github.com/aladinor/rustytree/pull/184
 [#185]: https://github.com/aladinor/rustytree/pull/185
-[#190]: https://github.com/aladinor/rustytree/pull/190
 [#189]: https://github.com/aladinor/rustytree/pull/189
+[#190]: https://github.com/aladinor/rustytree/pull/190
