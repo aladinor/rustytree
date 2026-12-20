@@ -78,6 +78,15 @@ use crate::url::StoreSpec;
 /// operations (default 32). Per-array fan-out within each group is
 /// independent of this cap.
 ///
+/// `consolidated` (default `true`) is xarray's `consolidated` for a plain
+/// Zarr v3 store, `None` and `True` alike: by default the walk takes every
+/// node below a start group with consolidated metadata (its own, or the
+/// root's, which it reads first for a `group` below the root) from that
+/// metadata, as zarr-python does, even where it is older than a node's own
+/// `zarr.json`. With `false` the start group's consolidated metadata is
+/// not used and the root's is not read, as xarray's `consolidated=False`.
+/// Ignored for icechunk inputs.
+///
 /// `recursive` (default `true`) controls whether the walk descends past
 /// `group`. With `recursive=false` the result contains exactly one
 /// node — the requested group itself, with its arrays. The Python
@@ -118,7 +127,7 @@ use crate::url::StoreSpec;
 /// }
 /// ```
 #[pyfunction]
-#[pyo3(signature = (source, *, group = None, branch = None, storage_options = None, max_concurrency = None, recursive = None, glob = None, eager_coords = None, drop_variables = None))]
+#[pyo3(signature = (source, *, group = None, branch = None, storage_options = None, max_concurrency = None, recursive = None, consolidated = None, glob = None, eager_coords = None, drop_variables = None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "PyO3 kwargs surface; bundling would change the user-facing signature."
@@ -131,6 +140,7 @@ fn open_datatree<'py>(
     storage_options: Option<&Bound<'_, PyDict>>,
     max_concurrency: Option<usize>,
     recursive: Option<bool>,
+    consolidated: Option<bool>,
     glob: Option<&str>,
     eager_coords: Option<bool>,
     drop_variables: Option<Vec<String>>,
@@ -138,6 +148,7 @@ fn open_datatree<'py>(
     let group_path = group.unwrap_or("/").to_string();
     let max_concurrency_val = max_concurrency;
     let recursive_val = recursive.unwrap_or(true);
+    let consolidated_val = consolidated.unwrap_or(true);
     let eager_coords_val = eager_coords.unwrap_or(true);
     let drop_variables: BTreeSet<String> = drop_variables.unwrap_or_default().into_iter().collect();
     let glob_predicate = glob.map(crate::glob::GlobPredicate::parse);
@@ -166,6 +177,7 @@ fn open_datatree<'py>(
                     &group_path,
                     max_concurrency_val,
                     recursive_val,
+                    consolidated_val,
                     glob_predicate.as_ref(),
                     eager_coords_val,
                     &drop_variables,
@@ -209,6 +221,7 @@ fn open_datatree<'py>(
                 &group_path,
                 max_concurrency_val,
                 recursive_val,
+                consolidated_val,
                 glob_predicate.as_ref(),
                 eager_coords_val,
                 &drop_variables,

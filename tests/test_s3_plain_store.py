@@ -130,10 +130,15 @@ def test_names_are_literal_keys(
     expected_one = xr.open_dataset(path, engine="zarr", group=group)
     xr.testing.assert_identical(one.load(), expected_one.load())
 
-    # Each name goes on the wire encoded once, as S3 decodes it.
+    # Each name goes on the wire encoded once, as S3 decodes it: in the key
+    # of the variable's chunk, and, without consolidated metadata (with
+    # it the group comes from the root's zarr.json, #199), of the group's
+    # own zarr.json.
     wire = urllib.parse.quote(name, safe="")
     root = f"/{BUCKET}/{prefix}/" if prefix else f"/{BUCKET}/"
-    assert f"GET {root}{wire}/zarr.json HTTP/1.1" in s3.requests, s3.requests
+    assert f"GET {root}vars/{wire}/c/0 HTTP/1.1" in s3.requests, s3.requests
+    group_read = f"GET {root}{wire}/zarr.json HTTP/1.1"
+    assert (group_read in s3.requests) is not consolidated, s3.requests
 
 
 def test_bucket_root_store_requests_name_keys_directly(s3: S3Stub, tmp_path: Path) -> None:
@@ -153,16 +158,23 @@ def test_bucket_root_store_requests_name_keys_directly(s3: S3Stub, tmp_path: Pat
 def test_control_character_name_is_a_clear_error(
     s3: S3Stub, tmp_path: Path, consolidated: bool
 ) -> None:
-    """S3 can hold a key with a tab, `object_store` cannot address one: the
-    open must fail naming it, never drop the group or call it missing."""
+    """S3 can hold a key with a tab, `object_store` cannot address one:
+    reading it must fail naming it, never drop the group or call it
+    missing. With consolidated metadata the open reads no node of its own
+    (#199), so it opens the tree and the read of the group's chunks fails."""
     path = tmp_path / "store.zarr"
     tree = {"/": _dataset(), "/ok": _dataset(), "/a\tb": _dataset()}
     xr.DataTree.from_dict(tree).to_zarr(path, zarr_format=3, consolidated=consolidated)
     s3.put_tree(path, "store.zarr")
-    with pytest.raises(RuntimeError, match="a\tb"):
-        xr.open_datatree(
-            f"s3://{BUCKET}/store.zarr", engine="rustytree", storage_options=s3_options(s3)
-        )
+    url = f"s3://{BUCKET}/store.zarr"
+    if not consolidated:
+        with pytest.raises(RuntimeError, match="a\tb"):
+            xr.open_datatree(url, engine="rustytree", storage_options=s3_options(s3))
+        return
+    actual = xr.open_datatree(url, engine="rustytree", storage_options=s3_options(s3))
+    assert sorted(actual.groups) == sorted(xr.open_datatree(path, engine="zarr").groups)
+    with pytest.raises(ValueError, match="a\tb"):
+        actual.load()
 
 
 def test_missing_store_names_the_key(s3: S3Stub, tmp_path: Path) -> None:
@@ -202,25 +214,22 @@ def _small(var: str = "t") -> xr.Dataset:
 #: `open_dataset(group="/g")`. Before #177 (measured on 4a1a9f6) the walk
 #: listed every group twice and read each node's `zarr.json` again to open
 #: it: unconsolidated, each array's three times and each group's four (the
-#: root's twice). Now each `zarr.json` is read once, and each group is
-#: listed once. The open must cost no more.
+#: root's twice). Since #177 each `zarr.json` is read once, and each group
+#: is listed once. Since #199 an open of a store whose root holds
+#: consolidated metadata reads the root's `zarr.json` and nothing else, and
+#: an open of a group below the root reads the root's `zarr.json` first,
+#: as zarr-python does. The open must cost no more.
 OPEN_REQUESTS = {
-    "tree consolidated": {
-        "get zarr.json": 1, "get t/zarr.json": 1, "get x/zarr.json": 1, "get x/c/0": 1,
-        "get g/zarr.json": 1, "get g/t/zarr.json": 1, "list g/": 1,
-        "get g/in/zarr.json": 1, "get g/in/t/zarr.json": 1, "list g/in/": 1,
-        "get h/zarr.json": 1, "get h/t/zarr.json": 1, "list h/": 1,
-    },
+    "tree consolidated": {"get zarr.json": 1, "get x/c/0": 1},
     "tree unconsolidated": {
         "get zarr.json": 1, "get t/zarr.json": 1, "get x/zarr.json": 1, "get x/c/0": 1,
         "list ": 1, "get g/zarr.json": 1, "get g/t/zarr.json": 1, "list g/": 1,
         "get g/in/zarr.json": 1, "get g/in/t/zarr.json": 1, "list g/in/": 1,
         "get h/zarr.json": 1, "get h/t/zarr.json": 1, "list h/": 1,
     },
-    "group consolidated": {
-        "get g/zarr.json": 1, "get g/t/zarr.json": 1, "get g/in/zarr.json": 1, "list g/": 1,
-    },
+    "group consolidated": {"get zarr.json": 1},
     "group unconsolidated": {
+        "get zarr.json": 1,
         "get g/zarr.json": 1, "get g/t/zarr.json": 1, "get g/in/zarr.json": 1, "list g/": 1,
     },
 }  # fmt: skip
@@ -229,8 +238,9 @@ OPEN_REQUESTS = {
 @pytest.mark.parametrize("consolidated", [True, False], ids=["consolidated", "unconsolidated"])
 def test_an_open_sends_the_requests_it_sent(s3: S3Stub, tmp_path: Path, consolidated: bool) -> None:
     """The walk lists a group's children itself since #153, with the
-    requests zarrs's listing sent, and reads each node's metadata once since
-    #177: an open of a store with no `__` name sends these requests."""
+    requests zarrs's listing sent, reads each node's metadata once since
+    #177, and nothing but the root's below consolidated metadata since #199:
+    an open of a store with no `__` name sends these requests."""
     tree = {"/": _small(), "/g": _small(), "/g/in": _small(), "/h": _small()}
     path = tmp_path / "store.zarr"
     xr.DataTree.from_dict(tree).to_zarr(path, zarr_format=3, consolidated=consolidated)

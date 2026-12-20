@@ -122,15 +122,28 @@ def test_existing_control_character_name_is_a_clear_error(
     tmp_path: Path, kind: str, consolidated: bool
 ) -> None:
     """`object_store`'s local store cannot address a name holding an ASCII
-    control character. When such a node exists, the open must fail and name
-    it; it must neither report the node as missing (`KeyError`) nor return a
-    smaller tree."""
+    control character. When such a node exists, reading it must fail and
+    name it; the open must neither report the node as missing (`KeyError`)
+    nor return a smaller tree. With consolidated metadata the open reads no
+    node of its own (#199): it opens the tree `engine="zarr"` opens, and
+    the read of the node's chunks fails."""
     tree, group = _layout(kind, "a\tb")
     path = _write_plain(tmp_path / "store.zarr", tree, consolidated)
-    assert sorted(xr.open_datatree(path, engine="zarr").groups) == sorted(
-        xr.DataTree.from_dict(tree).groups
-    )
+    expected = xr.open_datatree(path, engine="zarr")
+    assert sorted(expected.groups) == sorted(xr.DataTree.from_dict(tree).groups)
 
+    if consolidated:
+        actual = xr.open_datatree(str(path), engine="rustytree")
+        assert sorted(actual.groups) == sorted(expected.groups)
+        with pytest.raises(ValueError, match="a\tb"):
+            actual.load()
+        one = xr.open_dataset(str(path), engine="rustytree", group=group)
+        assert sorted(one.variables) == sorted(
+            xr.open_dataset(path, engine="zarr", group=group).variables
+        )
+        with pytest.raises(ValueError, match="a\tb"):
+            one.load()
+        return
     with pytest.raises(RuntimeError, match="a\tb"):
         xr.open_datatree(str(path), engine="rustytree")
     with pytest.raises(RuntimeError, match="a\tb"):

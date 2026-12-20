@@ -148,6 +148,46 @@ the wrong return shape for a multi-match glob. Passing `group_filter=`
 to `open_dataset` raises `NotImplementedError` pointing at
 `open_datatree`.
 
+## Consolidated metadata
+
+A plain Zarr v3 store can hold consolidated metadata: the root's
+`zarr.json` (`DataTree.to_zarr(consolidated=True)`, xarray's default, or
+`zarr.consolidate_metadata`) carries the metadata of every node below it.
+rustytree uses it as `engine="zarr"` does (#199):
+
+- An open of the root reads the root's `zarr.json` and nothing else but
+  the chunks it pre-fetches: every group and array comes from that
+  metadata, with no listing. An open of a group below the root
+  (`group=`) reads the root's `zarr.json` first and takes the group and
+  everything below it from there; a group the metadata does not hold
+  raises `KeyError`.
+- A store whose root has none (consolidated on a subgroup only) is read
+  node by node, as before, except that a group with consolidated metadata
+  of its own takes its arrays from it, and an open of that group
+  (`group=`) takes its whole subtree from it. One request more than before
+  #199: an open of a group below the root of such a store reads the
+  root's `zarr.json` first, as zarr-python does.
+- **Consolidated metadata older than the store is trusted**, as by
+  `engine="zarr"`: a node added after the store was consolidated is not
+  in the tree, a removed one still is (its chunks read as the fill value),
+  and shapes, dimensions and attributes are those of the consolidated
+  metadata. Before #199 rustytree read every node's own `zarr.json`, so
+  shapes and attributes were the store's (though nodes were still named
+  by the consolidated metadata).
+- `consolidated=False` opts out, as with `engine="zarr"`: the root's
+  consolidated metadata is not read, and the opened group's own is not
+  used; the store is listed and every node read from it. A group below
+  it keeps the consolidated metadata of its own `zarr.json`, as with
+  `engine="zarr"` (xarray writes consolidated metadata on the root only).
+  `consolidated=True` still raises `NotImplementedError` (see
+  [Errors](#errors)). icechunk stores ignore `consolidated`.
+
+```python
+# After writing to a consolidated store in place (a new group, new
+# attributes), read what the store holds, not the consolidated metadata.
+tree = xr.open_datatree("store.zarr", engine="rustytree", consolidated=False)
+```
+
 ## `open_groups`
 
 `xr.open_groups` returns a `dict` of one Dataset per group, for stores
@@ -995,7 +1035,7 @@ a remote cluster.
 
 | Condition | Error |
 |---|---|
-| `group=` literal path not present in the store | `KeyError` |
+| `group=` literal path not present in the store (or, on a store whose root has consolidated metadata, not in that metadata) | `KeyError` |
 | `s3://bucket/prefix` with no Zarr group at `prefix` (or at `group=` below it) | `KeyError` naming the missing object, `s3://bucket/prefix/zarr.json` |
 | `s3://` URL whose prefix an object key path cannot hold (`a//b`, a `.` or `..` segment, an ASCII control character) | `ValueError` |
 | `group=` with a `.` or `..` segment in `open_dataset`, or a `..` segment in `open_datatree` (as with `engine="zarr"`) | `ValueError` |

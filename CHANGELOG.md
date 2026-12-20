@@ -204,6 +204,57 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   alternated: on local disk 10.2 to 8.3 ms (41 nodes) and 68.0 to 58.0 ms
   (291 nodes); on the S3 stand-in with 5 ms added to each request 186 to
   108 ms and 367 to 275 ms.
+- **A plain Zarr v3 store with consolidated metadata opens from that
+  metadata alone, as with `engine="zarr"`, and a map older than the store
+  now opens as it was written** ([#199]). An open reads the root's
+  `zarr.json` and builds every group and array below the group it opens
+  from the consolidated metadata there, with no listing and no other
+  metadata read; before, it read every node's own `zarr.json` and listed
+  every group below the root. On the S3 stand-in of the test suite, a tree
+  open of a store of 10 groups of 3 arrays (41 nodes) sends 1 request
+  instead of 51 (zarr-python reads 1 `zarr.json`), one of 79 groups and
+  238 arrays 2 instead of 396 (its root's `zarr.json` and the one
+  coordinate chunk it pre-fetches). Measured on release builds (`maturin
+  build --release` of the commit before, `maturin develop --release` of
+  this change) on a 12-thread Intel i7-9750H laptop, the median of 9 fresh
+  processes of the second open in each, before and after alternated: on
+  local disk 8.3 to 7.2 ms (41 nodes) and 64.0 to 56.7 ms (317 nodes); on
+  the S3 stand-in with 5 ms added to each request 54.3 to 21.4 ms and 221.2
+  to 74.9 ms. Stores without consolidated metadata open as before (the same
+  requests for an open of the root, 8.4 / 8.3 ms and 109.0 / 109.1 ms).
+  Behaviour changes, each as `engine="zarr"` behaves:
+  - **Consolidated metadata older than the store is trusted.** A group or
+    array added after consolidation is not in the tree, and a `group=`
+    that names such a group raises `KeyError`; a removed one is still in
+    the tree, its values the fill value; attributes, shapes and dimension
+    names are those of the metadata. Before, the tree held the store's
+    nodes named by the metadata, with their own attributes and shapes.
+    `consolidated=False` reads the store as before (the same requests);
+    the old mix of the two is not available.
+  - An open of a group below the root (`group=`) reads the root's
+    `zarr.json` first: one request more than before on a store without
+    consolidated metadata at the root (`consolidated=False` leaves it out).
+  - A store whose root has none but a group has (consolidated with
+    `zarr.consolidate_metadata(path=...)`) takes that group's arrays from
+    it, and the groups below it are those it names, each read from the
+    store; an open of that group takes its whole subtree from it.
+  - A node whose name holds an ASCII control character, which the local
+    and S3 stores cannot address, now opens from consolidated metadata as
+    with `engine="zarr"`, and reading its values raises `ValueError`
+    naming the key; before, the open raised `RuntimeError`.
+  - A node taken from consolidated metadata is refused as before when its
+    open would refuse it (Zarr v2 metadata, a field marked
+    `must_understand`, an unknown codec or data type), with the same error;
+    a node the metadata describes correctly but whose own `zarr.json` is
+    broken or missing no longer fails the open, as with `engine="zarr"`.
+    An entry of Zarr v2 array metadata in the consolidated metadata of a
+    Zarr v3 `zarr.json` raises the Zarr v2 `NotImplementedError` naming
+    the array, where it raised `RuntimeError` (`engine="zarr"` raises
+    `AttributeError`).
+  - `consolidated=False` is now passed to the walk: it reads neither the
+    root's consolidated metadata nor that of the group opened, as with
+    `engine="zarr"`. `consolidated=True` still raises
+    `NotImplementedError`.
 
 ### Fixed
 
@@ -2444,5 +2495,6 @@ below.
 [#192]: https://github.com/aladinor/rustytree/pull/192
 [#195]: https://github.com/aladinor/rustytree/pull/195
 [#198]: https://github.com/aladinor/rustytree/pull/198
+[#199]: https://github.com/aladinor/rustytree/issues/199
 [#201]: https://github.com/aladinor/rustytree/pull/201
 [#202]: https://github.com/aladinor/rustytree/pull/202

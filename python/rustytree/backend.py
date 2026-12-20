@@ -361,6 +361,7 @@ def _build_rust_kwargs(
     storage_options: dict[str, Any] | None,
     max_concurrency: int | None,
     recursive: bool | None = None,
+    consolidated: bool | None = None,
     glob: str | None = None,
     eager_coords: bool | None = None,
     drop_variables: list[Any] | None = None,
@@ -374,7 +375,11 @@ def _build_rust_kwargs(
 
     ``drop_variables`` is the list `_drop_variables_list` makes of xarray's
     ``drop_variables``: names the Rust walk never pre-fetches (xarray drops
-    them from every group, so their values would be fetched for nothing)."""
+    them from every group, so their values would be fetched for nothing).
+
+    ``consolidated`` is forwarded only as ``False`` (xarray's opt-out of
+    consolidated metadata); ``None`` is the Rust default, which uses it as
+    zarr-python does, and ``True`` was refused before (`_check_zarr_v3_only`)."""
     kwargs: dict[str, Any] = {}
     if group is not None:
         kwargs["group"] = group
@@ -386,6 +391,8 @@ def _build_rust_kwargs(
         kwargs["max_concurrency"] = max_concurrency
     if recursive is not None:
         kwargs["recursive"] = recursive
+    if consolidated is False:
+        kwargs["consolidated"] = False
     if glob is not None:
         kwargs["glob"] = glob
     if eager_coords is not None:
@@ -451,7 +458,10 @@ def _check_zarr_v3_only(zarr_format: int | None, consolidated: bool | None) -> N
         and direct the user at ``engine="zarr"`` for v2 stores.
 
     ``zarr_format=3`` / ``None`` and ``consolidated=False`` / ``None``
-    pass through silently — those are the v3 path. A store that holds
+    pass through — those are the v3 path. With ``None`` a plain Zarr v3
+    store's consolidated metadata (inline in ``zarr.json``) is used as
+    zarr-python uses it, and ``False`` opts out of it, as with
+    ``engine="zarr"`` (#199). A store that holds
     Zarr v2 metadata is detected by the Rust walk and refused with the
     same ``NotImplementedError`` wording, naming the offending path.
     """
@@ -1171,6 +1181,7 @@ def _walk_groups(
             branch=branch,
             storage_options=storage_options_arg,
             max_concurrency=max_concurrency,
+            consolidated=consolidated,
             glob=group_filter,
             eager_coords=False if lazy_indexes else None,
             drop_variables=drop_variables,
@@ -1534,6 +1545,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 storage_options=storage_options_arg,
                 max_concurrency=max_concurrency,
                 recursive=False,
+                consolidated=consolidated,
                 eager_coords=False if lazy_coords else None,
                 drop_variables=drop_variables,
             ),

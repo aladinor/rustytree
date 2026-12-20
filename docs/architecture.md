@@ -126,15 +126,14 @@ holds the two pieces the walk uses instead:
   it pickles (the state is still `(ReopenSpec, path)`) and names in errors,
   and roots its icechunk snapshot at the node, so the shard-index check of
   #166 looks up the chunk the read names under the node's path.
-- `child_nodes(store, path, group)` lists a group's children as zarrs's
+- `child_nodes(store, path, group)` finds a group's children as zarrs's
   `async_children(false)` does, with the same requests in the same order:
-  the direct children in the group's consolidated metadata when zarrs's
-  `use_consolidated_metadata` policy uses it, otherwise one `list_dir` and,
+  the group's consolidated metadata when zarrs's
+  `use_consolidated_metadata` policy uses it (`Children::Consolidated`,
+  nested, see below), otherwise `listed_child_nodes`: one `list_dir` and,
   one child after the other, the child's metadata read as zarrs reads it
   (`zarr.json`, then `.zarray` / `.zgroup` with `.zattrs`); a prefix with no
-  metadata is skipped, and a `__` name is kept. It says where the metadata
-  came from (`ChildSource`: read from the store, or the group's
-  consolidated metadata), which the walk needs (next item). An open of a
+  metadata is skipped, and a `__` name is kept (`Children::Listed`). An open of a
   store without such names sends the requests of
   `test_an_open_sends_the_requests_it_sent` in
   `tests/test_s3_plain_store.py`; one with them sends, name for name, the
@@ -149,19 +148,48 @@ holds the two pieces the walk uses instead:
   `ListedGroup::into_node`). Both are first checked as zarrs's own open
   checks what it read (the node path, then any additional field marked
   `must_understand`; zarrs's check is private), so a node fails with the
-  error its open gave. A child named by its parent's consolidated
-  metadata is still opened, reading its own `zarr.json` once, as before:
-  consolidated metadata can be older than the node's own, and zarr-python
-  writes a nested group's entry with an empty consolidated map of its own,
-  so a group built from that entry would have no children. Before #177 the
-  walk listed every group twice (to find the groups, then to open each)
-  and opened every node again: on a store without consolidated metadata,
-  each array's `zarr.json` was read three times and each group's four (the
-  root's twice); zarr-python 3.4 reads each array's twice and each group's
-  three times (the root's twice). With consolidated metadata zarr-python reads only the
-  root's `zarr.json`; rustytree still reads every node's once and lists
-  every group below the root whose own `zarr.json` has no consolidated
-  metadata (xarray writes it on the root only).
+  error its open gave. Before #177 the walk listed every group twice (to
+  find the groups, then to open each) and opened every node again: on a
+  store without consolidated metadata, each array's `zarr.json` was read
+  three times and each group's four (the root's twice); zarr-python 3.4
+  reads each array's twice and each group's three times (the root's
+  twice).
+- Consolidated metadata is trusted as zarr-python trusts it (#199). Where
+  the walk starts (`start`, `Origin`): a walk from the root opens it; a
+  walk from a group below the root (`group=`) reads the root's `zarr.json`
+  first (one request, `node_location::root_consolidated`), as xarray's
+  zarr engine opens the root (`open_consolidated`) and then the group
+  (`Group.__getitem__`). When that start group has consolidated metadata,
+  its own or the root's entry for it, every node below it is built from
+  there (`Origin::Consolidated`, `split_map`) and nothing
+  else is read or listed; a `group=` the root's map does not hold is not
+  found (`KeyError`), and one it names as an array is opened, failing as
+  before. `node_location::Consolidated` nests the map as zarr-python's
+  `ConsolidatedMetadata.from_dict` does: zarr-python writes it flat, one
+  key per descendant, a group's entry with an empty map of its own, so a
+  group's children are the keys one level below it; a nested entry no key
+  names a child of keeps its own map, a top-level entry's is always
+  replaced. Without consolidated metadata at the start, the walk lists as
+  above, and a group below it with consolidated metadata of its own takes
+  its arrays from it, and its child groups are named by it at every depth,
+  each read from the store (`Origin::Named`, which carries the part of the
+  map below the group): xarray finds the groups by walking the ones that
+  map built (`_iter_zarr_groups`) and reads each from the store
+  (`Group.__getitem__` of the group it opens). A group named so takes its
+  arrays from its own map, else from a listing whose child groups are
+  ignored. So a map older than the store opens as it was written, as with
+  `engine="zarr"`: a node added later is missing, a removed one is still
+  there (its chunks read as the fill value), and shapes and attributes are
+  the map's. `consolidated=False` (`Origin::Start { trust: false }`) does
+  not read the root's map and lists the start group, its own map dropped,
+  as xarray's `consolidated=False` does; a group below it keeps its own.
+  Every node built from consolidated metadata is checked as one built from
+  a listing (the node path, `must_understand`, Zarr v2). Before #199 the
+  walk used consolidated metadata only to list a group's children and
+  opened each child, reading every node's `zarr.json` and listing every
+  group below the root (xarray writes the map on the root only): 41 reads
+  and 10 listings for the 41-node store of #199, against zarr-python's one
+  read.
 
   A `__` directory is read as one with any other name, where zarrs skipped
   it unread (a child of the root) or failed on it (deeper down). One with no
@@ -170,7 +198,7 @@ holds the two pieces the walk uses instead:
   bad `zarr.json` fails as under an ordinary name
   (`test_zarr_v2_metadata_under_a_reserved_name_is_refused_as_under_any`):
   a `.zgroup` fails a tree open (the Zarr v2 `NotImplementedError`) but not
-  `open_dataset` of its parent, where `open_single` skips child groups; a
+  `open_dataset` of its parent, which skips child groups; a
   `.zarray` fails both; so does a `zarr.json` that does not parse or holds
   Zarr v2 metadata (`RuntimeError`). `engine="zarr"` ignores the `.zgroup`
   and `.zarray` in a v3 tree. These names are deliberately not
@@ -270,8 +298,8 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   local store (plain Zarr or Icechunk) as a `spawn_blocking` job on it, a
   `get` as two (open, then read). The vanilla walk's listings read each
   child's `zarr.json`, as many listings at once as the walk semaphore
-  allows (below), and then, all at once, the `zarr.json` of each array
-  consolidated metadata names. Before #146 and #177 the walk read the
+  allows (below); below consolidated metadata it reads nothing. Before
+  #146 and #177 the walk read the
   `zarr.json` of every discovered group and array at once, so a local open
   started a thread for most of those reads. Jobs beyond the cap wait in
   tokio's queue, which they share with icechunk's own `spawn_blocking`
@@ -301,11 +329,9 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   group discovery (in-flight group opens and child listings) and how many
   eager pre-fetches of self-named coordinates run at once. It does not
   gate the build of each group's arrays once every group is listed (no
-  request for an array the listing read; an `Array::async_open` of each
-  array consolidated metadata named, all at once), lazy reads after the
-  open, or the chunks of one read. On a local store the blocking-pool cap
-  above bounds the threads of that phase; a remote store's requests of
-  that phase are async and not bounded.
+  request: each is built from the metadata its group's listing read or
+  consolidated metadata gave), lazy reads after the open, or the chunks of
+  one read.
 - The whole walk is one `runtime.block_on(...)` from the PyO3 boundary;
   the GIL is held only for the final dict marshalling.
 - A lazy read (`read_subset`) is one `runtime.block_on(...)` on the calling
@@ -412,14 +438,17 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
                     else Session::from_bytes)
      • local path → auto-detect icechunk vs vanilla
      • s3:// URL  → vanilla S3 (icechunk-on-S3 requires a Session)
-2. walk::walk_recursive(source, root, max_concurrency, recursive, glob,
-                         eager_coords, drop_variables)
+2. walk::walk_recursive(source, root, max_concurrency, recursive,
+                         consolidated, glob, eager_coords, drop_variables)
      • Icechunk: snapshot walk via Session::list_nodes (fetches the
        snapshot on a new session; in memory on a cached one)
        (one parse per group from `user_data`)
-     • Vanilla: discover_groups (recursive Box::pin + try_join_all),
-       gated on a 32-permit semaphore, then each group's arrays built
-       from the metadata the listing read (each zarr.json read once)
+     • Vanilla: start (root's zarr.json first for a group= below the
+       root); below a start group with consolidated metadata every node
+       is built from it, nothing else read; otherwise discover_groups
+       (recursive Box::pin + try_join_all), gated on a 32-permit
+       semaphore, then each group's arrays built from the metadata the
+       listing read (each zarr.json read once)
      • Glob predicate prunes subtrees that can't match (vanilla:
        skips their listings; icechunk: skips
        Array::new_with_metadata)
@@ -973,9 +1002,8 @@ Every var dict produced by `_rustytree.open_datatree(...)` carries a
 `handle` field — a `ZarrsArrayHandle` PyO3 class wrapping the opened
 `zarrs::Array`. The walk already holds a built `zarrs::Array` per
 variable to populate `VarMeta` (`Array::new_with_metadata` from the
-metadata its group's listing read, or `Array::async_open` for an array
-consolidated metadata names; `Array::new_with_metadata` from the snapshot
-for icechunk); the handle keeps that `Arc<Array>` alive instead of
+metadata its group's listing read or consolidated metadata gave; from the
+snapshot for icechunk); the handle keeps that `Arc<Array>` alive instead of
 dropping it.
 
 `ZarrsArrayHandle` exposes:
