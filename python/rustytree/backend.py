@@ -1322,9 +1322,32 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # already implies no filter — no need to re-test it here.)
         is_literal_subtree = bool(group) and group != ROOT
         merge_ancestors = include_ancestor_coords and is_literal_subtree
-        if not merge_ancestors:
-            # No other walk follows: let the root's map go before decoding.
-            root = None
+        # Each ancestor's walk (`_merge_ancestors` below), now: they take
+        # their nodes from the root's map the subtree's walk read, which is
+        # let go before anything is decoded. `PurePosixPath.parents` is
+        # closest-first. `source` is reused so each ancestor walk skips the
+        # icechunk session re-encode in `_to_rust_source`.
+        ancestor_nodes = (
+            [
+                self._walk_unindexed(
+                    source,
+                    group=str(ancestor),
+                    group_filter=None,
+                    drop_variables=drop_variables,
+                    branch=branch,
+                    storage_options=storage_options,
+                    max_concurrency=max_concurrency,
+                    zarr_format=zarr_format,
+                    consolidated=consolidated,
+                    lazy_coords=lazy_indexes,
+                    root=root,
+                )
+                for ancestor in PurePosixPath(group).parents
+            ]
+            if merge_ancestors
+            else []
+        )
+        del root
         groups = _group_datasets(
             tree,
             mask_and_scale=mask_and_scale,
@@ -1354,29 +1377,18 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             # the ancestor's. The ancestors still skip the coordinate
             # pre-fetch (`lazy_coords`), and the merged root gets its lazy
             # indexes after the merge.
-            # `source` is reused so each ancestor open skips the
-            # icechunk session re-encode in `_to_rust_source`.
             ancestor_dses = [
-                self._open_unindexed_dataset(
-                    source,
-                    group=str(ancestor),
-                    group_filter=None,
-                    drop_variables=drop_variables,
-                    branch=branch,
-                    storage_options=storage_options,
-                    max_concurrency=max_concurrency,
+                _node_to_dataset(
+                    node,
                     mask_and_scale=mask_and_scale,
                     decode_times=decode_times,
                     concat_characters=concat_characters,
                     decode_coords=decode_coords,
+                    drop_variables=dropped,
                     use_cftime=use_cftime,
                     decode_timedelta=decode_timedelta,
-                    zarr_format=zarr_format,
-                    consolidated=consolidated,
-                    lazy_coords=lazy_indexes,
-                    root=root,
                 )
-                for ancestor in PurePosixPath(group).parents
+                for node, dropped in ancestor_nodes
             ]
             close = groups[ROOT]._close
             groups[ROOT] = _merge_ancestors(groups[ROOT], ancestor_dses)
@@ -1512,15 +1524,54 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         zarr_format: int | None,
         consolidated: bool | None,
         lazy_coords: bool,
-        root: Any = None,
     ) -> Dataset:
         """`open_dataset` without the lazy indexes.
 
         ``lazy_coords`` skips the Rust coordinate pre-fetch (``eager_coords``)
         but attaches no `LazyIndex`, so `open_datatree` can merge an
         ancestor's Dataset un-indexed, as on a default open, and attach the
-        indexes after the merge. ``root`` is the open's private
-        ``_RootRead`` (`_build_rust_kwargs`)."""
+        indexes after the merge."""
+        node, drop_variables = self._walk_unindexed(
+            filename_or_obj,
+            drop_variables=drop_variables,
+            group=group,
+            group_filter=group_filter,
+            branch=branch,
+            storage_options=storage_options,
+            max_concurrency=max_concurrency,
+            zarr_format=zarr_format,
+            consolidated=consolidated,
+            lazy_coords=lazy_coords,
+        )
+        return _node_to_dataset(
+            node,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+        )
+
+    def _walk_unindexed(
+        self,
+        filename_or_obj: Any,
+        *,
+        drop_variables: str | Iterable[str] | None,
+        group: str | None,
+        group_filter: str | None,
+        branch: str | None,
+        storage_options: dict[str, Any] | None,
+        max_concurrency: int | None,
+        zarr_format: int | None,
+        consolidated: bool | None,
+        lazy_coords: bool,
+        root: Any = None,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """The Rust walk of `_open_unindexed_dataset`: the group's node, not
+        yet decoded, and the normalised ``drop_variables``. ``root`` is the
+        open's private ``_RootRead`` (`_build_rust_kwargs`)."""
         _check_zarr_v3_only(zarr_format, consolidated)
         _validate_group_filter(group, group_filter)
         drop_variables = _drop_variables_list(drop_variables)
@@ -1570,16 +1621,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         target_path = group if (group and group != ROOT) else ROOT
         if target_path not in tree:
             raise KeyError(f"rustytree.open_dataset: group {target_path!r} not found in store")
-        return _node_to_dataset(
-            tree[target_path],
-            mask_and_scale=mask_and_scale,
-            decode_times=decode_times,
-            concat_characters=concat_characters,
-            decode_coords=decode_coords,
-            drop_variables=drop_variables,
-            use_cftime=use_cftime,
-            decode_timedelta=decode_timedelta,
-        )
+        return tree[target_path], drop_variables
 
     @classmethod
     def guess_can_open(cls, filename_or_obj: Any) -> bool:

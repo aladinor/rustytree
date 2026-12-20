@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -38,7 +39,7 @@ import pytest
 import xarray as xr
 import zarr
 from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, s3_options, sent_requests
+from conftest import S3Stub, measurement_env, s3_options, sent_requests
 from zarr.storage import LocalStore
 
 # ---- Stores -----------------------------------------------------------------
@@ -581,18 +582,17 @@ def test_a_group_below_a_root_without_a_map_opens(s3: S3Stub, tmp_path: Path, ho
     _assert_opens_as_without_map(f"s3://{BUCKET}/store.zarr", storage_options=s3_options(s3))
 
 
-@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root user")
-def test_a_group_below_a_root_it_may_not_read_opens(s3: S3Stub, tmp_path: Path) -> None:
-    """A root the credentials may not read (a key scoped to the group's
-    prefix: an HTTP 403 on S3, a file the process may not open locally) is
-    taken as a root with no map: the group opens from the store, as before
-    #199. Any other error reading the root fails the open."""
+def test_a_group_below_a_root_s3_refuses_opens(s3: S3Stub, tmp_path: Path) -> None:
+    """A root the credentials may not read on S3 (a key scoped to the
+    group's prefix: an HTTP 403) is taken as a root with no map: the group
+    opens from the store, as before #199. Any other error reading the root
+    (an HTTP 400, which object_store does not retry) fails the open;
+    `consolidated=False` does not read the root."""
     path = _write(tmp_path / "store.zarr", _tree(), True)
     s3.put_tree(path, "store.zarr")
     url = f"s3://{BUCKET}/store.zarr"
     s3.refused["store.zarr/zarr.json"] = 403
     _assert_opens_as_without_map(url, storage_options=s3_options(s3))
-    # An error object_store does not retry, which is not a refusal.
     s3.refused["store.zarr/zarr.json"] = 400
     for open_, own in BROKEN_ROOT_OPENS.values():
         with pytest.raises(RuntimeError, match="^failed to read the consolidated metadata of /: "):
@@ -606,12 +606,254 @@ def test_a_group_below_a_root_it_may_not_read_opens(s3: S3Stub, tmp_path: Path) 
             **own,
         )
         assert opened is not None
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root user")
+def test_a_group_below_a_local_root_it_may_not_read_opens(tmp_path: Path) -> None:
+    """A local root the process may not open is taken as a root with no
+    map, as a 403 on S3: the group opens from the store."""
+    path = _write(tmp_path / "store.zarr", _tree(), True)
     root = path / "zarr.json"
     root.chmod(0)
     try:
         _assert_opens_as_without_map(str(path))
     finally:
         root.chmod(0o644)
+
+
+# ---- Keys no node can have ----------------------------------------------------
+
+#: Keys of the root's map holding a name no node can have (an empty name,
+#: `.`, `..`), by the group whose opens refuse them: the group the key names a
+#: child of, its names before the first such one (#199). zarr-python 3.4.2
+#: refuses the opens of that group for a key ending in one (`g2/..`, `..`)
+#: and every open of the store for one with such a name in the middle (its
+#: `_flat_to_nested` fails: `g2/../w`), and opens a key ending in an empty
+#: name (`g2/`) as a child named "", a variable an array; rustytree refuses
+#: the opens of the group alone in every case.
+BAD_KEYS = {
+    "g2/..": "/g2",
+    "g2/.": "/g2",
+    "g2/": "/g2",
+    "g2//w": "/g2",
+    "g2/./w": "/g2",
+    "g2/../w": "/g2",
+    "g2/../g1": "/g2",
+    "..": "/",
+    ".": "/",
+    "../outside": "/",
+}
+
+#: The opens of one group, each by its opener and arguments; `tree` merges
+#: its ancestors' coordinates (an ancestor's walk leaves a bad key out).
+GROUP_OPENS: dict[str, tuple[Callable[..., Any], dict[str, Any]]] = {
+    "dataset": (xr.open_dataset, {}),
+    "groups": (xr.open_groups, {}),
+    "tree": (xr.open_datatree, {}),
+    "tree_no_ancestors": (xr.open_datatree, {"include_ancestor_coords": False}),
+}
+
+
+def _bad_key_store(tmp_path: Path, key: str, kind: str) -> Path:
+    """`_tree()` consolidated, with `key` added to the root's map: a copy of
+    `g2/v0`'s entry (an array) or of `g2`'s (a group). A store `outside`
+    beside it holds a group with an attribute no open may show."""
+    path = _write(tmp_path / "store.zarr", _tree(), True)
+    _write(tmp_path / "outside", {"/": _ds(1, "outside")}, False)
+
+    def add(metadata: dict[str, Any]) -> None:
+        flat = metadata["consolidated_metadata"]["metadata"]
+        flat[key] = json.loads(json.dumps(flat["g2/v0" if kind == "array" else "g2"]))
+
+    _edit(path / "zarr.json", add)
+    return path
+
+
+@pytest.mark.parametrize("kind", ["array", "group"])
+@pytest.mark.parametrize("key", list(BAD_KEYS))
+def test_a_key_no_node_can_have_fails_only_the_opens_of_its_group(
+    tmp_path: Path, key: str, kind: str
+) -> None:
+    """A key of the map holding a name no node can have is refused, with
+    zarrs's error, by each open that takes the children of the group it
+    names a child of, and by no other open (#199): before, it failed the
+    `group=` open of any group with that error. It never becomes a path the
+    open reads: `..` reaches no node outside the group."""
+    path = _bad_key_store(tmp_path, key, kind)
+    clean = _write(tmp_path / "clean.zarr", _tree(), True)
+    refusing = BAD_KEYS[key]
+    message = r"^failed to list (arrays|child groups) in /\S*: invalid node path invalid node name "
+    for group in ("/", "/g1", "/g1/h", "/g2"):
+        for name, (open_, own) in GROUP_OPENS.items():
+            # A tree or groups open of a group takes the children of every
+            # group below it; a dataset open, of that group's alone.
+            below = group == "/" or refusing.startswith(f"{group}/")
+            reaches = group == refusing or (name != "dataset" and below)
+            kwargs = {**own, "group": group}
+            if reaches:
+                with pytest.raises(RuntimeError, match=message):
+                    _load(open_(str(path), engine="rustytree", **kwargs))
+                continue
+            actual = _load(open_(str(path), engine="rustytree", **kwargs))
+            expected = _load(open_(str(clean), engine="rustytree", **kwargs))
+            _assert_identical(actual, expected)
+            assert "outside" not in repr(actual), (group, name)
+
+
+# ---- The root read of one open ---------------------------------------------------
+
+
+def test_a_root_read_belongs_to_one_store(s3: S3Stub, tmp_path: Path) -> None:
+    """The root read one `open_datatree` shares between its walks is bound
+    to the store of its first walk: a walk of another store (another path,
+    other options, another branch) is a `ValueError` that shows no option,
+    and the read cannot be pickled (#199)."""
+    from rustytree._rustytree import _RootRead
+    from rustytree._rustytree import open_datatree as rust_open
+
+    path = _write(tmp_path / "store.zarr", _tree(), True)
+    other = _write(tmp_path / "other.zarr", _tree(), True)
+    s3.put_tree(path, "store.zarr")
+    url = f"s3://{BUCKET}/store.zarr"
+    secret = "secret-for-the-test"
+    options = {**s3_options(s3), "access_key_id": "key-id", "secret_access_key": secret}
+    read = _RootRead()
+    rust_open(url, group="/g1", recursive=False, storage_options=options, _root=read)
+    rust_open(url, group="/", recursive=False, storage_options=options, _root=read)
+    for args, kwargs in [
+        ((str(path),), {}),
+        ((url,), {"storage_options": {**options, "secret_access_key": "another"}}),
+        ((url,), {"storage_options": options, "branch": "other"}),
+    ]:
+        with pytest.raises(ValueError, match="two different stores") as raised:
+            rust_open(*args, group="/g1", recursive=False, _root=read, **kwargs)
+        for shown in (secret, "another", BUCKET):
+            assert shown not in str(raised.value)
+    assert secret not in repr(read)
+    local = _RootRead()
+    rust_open(str(path), group="/g1", recursive=False, _root=local)
+    with pytest.raises(ValueError, match="two different stores"):
+        rust_open(str(other), group="/g1", recursive=False, _root=local)
+    with pytest.raises(TypeError, match="cannot be pickled"):
+        pickle.dumps(read)
+
+
+@pytest.mark.parametrize("include_ancestor_coords", [True, False])
+def test_the_root_read_is_let_go_before_decoding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, include_ancestor_coords: bool
+) -> None:
+    """An `open_datatree(group=...)` holds the root read its walks share
+    (`_RootRead`, with the part of the map they took) only while it walks:
+    no reference to it is left when its groups are decoded, the ancestors'
+    included (#199)."""
+    import rustytree._rustytree as native
+    from rustytree import backend
+
+    made: list[Any] = []
+    real = native._RootRead
+
+    def make() -> Any:
+        made.append(real())
+        return made[-1]
+
+    held: list[int] = []
+    group_datasets = backend._group_datasets
+    node_to_dataset = backend._node_to_dataset
+
+    def counted(function: Callable[..., Any]) -> Callable[..., Any]:
+        def run(*args: Any, **kwargs: Any) -> Any:
+            # References: `made` and getrefcount's own argument.
+            held.append(sys.getrefcount(made[0]) - 2)
+            return function(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(native, "_RootRead", make)
+    monkeypatch.setattr(backend, "_group_datasets", counted(group_datasets))
+    monkeypatch.setattr(backend, "_node_to_dataset", counted(node_to_dataset))
+    path = _write(tmp_path / "store.zarr", _tree(), True)
+    xr.open_datatree(
+        str(path),
+        engine="rustytree",
+        group="/g1/h",
+        include_ancestor_coords=include_ancestor_coords,
+    )
+    assert len(made) == 1
+    assert held and set(held) == {0}, held
+
+
+# ---- What a group= open of a large map costs -----------------------------------
+
+#: Measures in a fresh interpreter the growth of peak RSS while one open of
+#: `/g1` (named in `argv[2]`) of the store at `argv[1]` runs, in MiB.
+_GROUP_OPEN_PEAK = """
+import sys
+import xarray as xr
+
+def status_kb(field):
+    with open("/proc/self/status") as f:
+        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
+
+opens = {
+    "dataset": lambda: xr.open_dataset(sys.argv[1], engine="rustytree", group="/g1"),
+    "tree": lambda: xr.open_datatree(sys.argv[1], engine="rustytree", group="/g1"),
+}
+with open("/proc/self/clear_refs", "w") as f:
+    f.write("5")
+before = status_kb("VmRSS")
+opened = opens[sys.argv[2]]()
+print((status_kb("VmHWM") - before) / 1024)
+"""
+
+#: Peak-RSS growth allowed for an open of one group of `_large_map_store`'s
+#: 2,000 (a `zarr.json` of 9.6 MB). Measured on release builds, with two
+#: threads of each pool: 41 MiB, of which about 30 MiB is the cost of any
+#: first open in the process (an open of a map of 2 groups grows peak RSS by
+#: 29.7 MiB); 324 MiB on round 2 of #199, which built every node of the map
+#: and held it while the group decoded.
+_GROUP_OPEN_PEAK_LIMIT_MB = 64
+
+
+def _large_map_store(path: Path, groups: int, arrays: int) -> Path:
+    """A store whose root `zarr.json` alone holds a map of `groups` groups
+    of `arrays` arrays each (no other node has metadata in the store; an
+    open of a group reads no chunk)."""
+    zarr.create_array(
+        str(path.parent / "template.zarr"), shape=(4,), dtype="f8", dimension_names=["x"]
+    )
+    array = json.loads((path.parent / "template.zarr" / "zarr.json").read_text())
+    group = {"zarr_format": 3, "node_type": "group", "attributes": {}}
+    metadata: dict[str, Any] = {}
+    for g in range(groups):
+        metadata[f"g{g}"] = group
+        metadata.update({f"g{g}/v{a}": array for a in range(arrays)})
+    return _root_map_store(path, metadata)
+
+
+@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@pytest.mark.parametrize("open_name", ["dataset", "tree"])
+def test_a_group_open_of_a_large_map_builds_its_part_alone(tmp_path: Path, open_name: str) -> None:
+    """An open of one group of a store whose map names 2,000 groups of 10
+    arrays builds the nodes of that group's subtree and of its ancestors'
+    children alone, and lets the map go before decoding (#199): its peak
+    memory is that of parsing the map's JSON, not of the map's nodes. The
+    child process runs with two threads of each pool, so the measure does
+    not depend on the machine's CPUs."""
+    path = _large_map_store(tmp_path / "large.zarr", 2000, 10)
+    env = {key: value for key, value in measurement_env().items() if "THREADS" not in key}
+    env.update(RAYON_NUM_THREADS="2", TOKIO_WORKER_THREADS="2")
+    result = subprocess.run(
+        [sys.executable, "-c", _GROUP_OPEN_PEAK, str(path), open_name],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+        timeout=300,
+    )
+    growth_mb = float(result.stdout)
+    assert growth_mb < _GROUP_OPEN_PEAK_LIMIT_MB, (
+        f"an open of /g1 ({open_name}) grew peak RSS by {growth_mb:.0f} MiB"
+    )
 
 
 # ---- Maps deep and wide -------------------------------------------------------
@@ -624,18 +866,24 @@ _GROUP = {
 }
 
 
-def _map_store(path: Path, keys: Iterable[str]) -> Path:
-    """A store whose root `zarr.json` alone holds a map of a group at each
-    of `keys` (no other node has metadata in the store)."""
+def _root_map_store(path: Path, metadata: dict[str, Any]) -> Path:
+    """A store whose root `zarr.json` alone holds the map `metadata` (no
+    other node has metadata in the store)."""
     path.mkdir()
     root = dict(_GROUP)
     root["consolidated_metadata"] = {
         "kind": "inline",
         "must_understand": False,
-        "metadata": dict.fromkeys(keys, _GROUP),
+        "metadata": metadata,
     }
     (path / "zarr.json").write_text(json.dumps(root))
     return path
+
+
+def _map_store(path: Path, keys: Iterable[str]) -> Path:
+    """A store whose root `zarr.json` alone holds a map of a group at each
+    of `keys`."""
+    return _root_map_store(path, dict.fromkeys(keys, _GROUP))
 
 
 #: Opens a store in a fresh interpreter with each open named in `argv[2]`, on

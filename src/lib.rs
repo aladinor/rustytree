@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use numpy::PyArray1;
 use pyo3::Bound;
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use serde_json::Value as JsonValue;
@@ -39,7 +39,8 @@ mod test_support;
 mod url;
 mod walk;
 
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use crate::array::{ZarrsArrayHandle, strings_to_pyobject_array};
@@ -165,7 +166,7 @@ fn open_datatree<'py>(
     let eager_coords_val = eager_coords.unwrap_or(true);
     let drop_variables: BTreeSet<String> = drop_variables.unwrap_or_default().into_iter().collect();
     let glob_predicate = glob.map(crate::glob::GlobPredicate::parse);
-    let root = _root.map_or_else(Arc::default, |root| Arc::clone(&root.0));
+    let root = _root.map_or_else(Arc::default, |root| Arc::clone(&root.cell));
 
     // Branch on input type: `bytes` = icechunk session handoff;
     // `str`/`Path` = local path or vanilla Zarr v3 URL.
@@ -217,6 +218,9 @@ fn open_datatree<'py>(
         .transpose()?
         .unwrap_or_default();
     let branch = branch.map(str::to_string);
+    if let Some(read) = _root {
+        read.bind(store_identity(&spec, &options, branch.as_deref()))?;
+    }
 
     let (nodes, contents) = py.detach(move || -> Result<_> {
         runtime::handle().block_on(async {
@@ -261,9 +265,18 @@ fn open_datatree<'py>(
 /// What one `open_datatree` call of the Python entrypoint has read of the
 /// store's root group, shared by the call's walks (see `_root` of
 /// [`open_datatree`]). Private: made and passed by `rustytree.backend`.
+///
+/// It is bound to the store of the first walk handed it (`store`, see
+/// [`store_identity`]); a walk of another store is refused with
+/// `ValueError`, so that no walk takes its nodes from another store's
+/// root. It cannot be pickled (`TypeError`): it belongs to one call, never
+/// to a task graph.
 #[pyclass(module = "rustytree._rustytree", name = "_RootRead", frozen)]
 #[derive(Default)]
-struct RootRead(Arc<walk::RootCell>);
+struct RootRead {
+    cell: Arc<walk::RootCell>,
+    store: OnceLock<u64>,
+}
 
 #[pymethods]
 impl RootRead {
@@ -271,6 +284,46 @@ impl RootRead {
     fn new() -> Self {
         Self::default()
     }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "`__reduce__` is a method; it refuses every instance alike"
+    )]
+    fn __reduce__(&self) -> PyResult<()> {
+        Err(PyTypeError::new_err(
+            "rustytree's _RootRead cannot be pickled: it belongs to one open_datatree call",
+        ))
+    }
+}
+
+impl RootRead {
+    /// Bind to the store `identity` on first use; refuse another store.
+    fn bind(&self, identity: u64) -> PyResult<()> {
+        if *self.store.get_or_init(|| identity) == identity {
+            Ok(())
+        } else {
+            Err(PyValueError::new_err(ROOT_READ_MISMATCH))
+        }
+    }
+}
+
+/// [`RootRead::bind`]'s refusal: it names neither store.
+const ROOT_READ_MISMATCH: &str = "rustytree: a _RootRead was handed walks of two different \
+                                  stores; make one per open_datatree call";
+
+/// The identity of a plain store, for [`RootRead::bind`]: a hash of where it
+/// is, its options and its branch. The options can hold credentials, so
+/// only the hash is kept, never their text, and no message shows it.
+fn store_identity(
+    spec: &StoreSpec,
+    options: &HashMap<String, String>,
+    branch: Option<&str>,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    spec.hash(&mut hasher);
+    options.iter().collect::<BTreeMap<_, _>>().hash(&mut hasher);
+    branch.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Convert a Python dict of `storage_options` into an owned
@@ -472,4 +525,45 @@ fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ZarrsArrayHandle>()?;
     m.add_class::<RootRead>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use super::{ROOT_READ_MISMATCH, RootRead, StoreSpec, store_identity};
+
+    /// A `_RootRead` is bound to the store of its first walk and refuses
+    /// another (#199), with an error that shows neither store nor option:
+    /// the options can hold credentials.
+    #[test]
+    fn a_root_read_refuses_a_second_store() {
+        let s3 = |prefix: &str| StoreSpec::S3 {
+            bucket: "bucket".to_string(),
+            prefix: prefix.to_string(),
+        };
+        let secret = HashMap::from([("secret_access_key".to_string(), "hunter2".to_string())]);
+        let other = HashMap::from([("secret_access_key".to_string(), "other".to_string())]);
+        let none = HashMap::new();
+        let first = store_identity(&s3("a"), &secret, None);
+        assert_eq!(first, store_identity(&s3("a"), &secret, None));
+        for different in [
+            store_identity(&s3("b"), &secret, None),
+            store_identity(&s3("a"), &other, None),
+            store_identity(&s3("a"), &none, None),
+            store_identity(&s3("a"), &secret, Some("main")),
+            store_identity(&StoreSpec::Local(PathBuf::from("a")), &secret, None),
+        ] {
+            assert_ne!(first, different);
+        }
+        let read = RootRead::default();
+        read.bind(first).expect("first store");
+        read.bind(first).expect("the same store");
+        assert!(read.bind(store_identity(&s3("b"), &secret, None)).is_err());
+        read.bind(first).expect("still the first store");
+        for shown in ["hunter2", "bucket", &first.to_string()] {
+            assert!(!ROOT_READ_MISMATCH.contains(shown));
+        }
+    }
 }
