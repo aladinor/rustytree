@@ -107,7 +107,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   inner chunks: 64.0-67.7 MiB to 36.9-40.6 MiB on the plain store, 68.8-73.2
   to 41.7-45.8 on a local icechunk repository. A partial read that covers
   a whole shard is unchanged.
-- The version is written in one place, `Cargo.toml` ([#PRNUM], #187).
+- The version is written in one place, `Cargo.toml` ([#198], #187).
   `pyproject.toml` declares `dynamic = ["version"]`, so maturin copies the
   crate's version into the wheel and sdist metadata, and
   `rustytree.__version__` is now read from the installed package's metadata
@@ -2358,3 +2358,4 @@ below.
 [#190]: https://github.com/aladinor/rustytree/pull/190
 [#192]: https://github.com/aladinor/rustytree/pull/192
 [#195]: https://github.com/aladinor/rustytree/pull/195
+[#198]: https://github.com/aladinor/rustytree/pull/198
