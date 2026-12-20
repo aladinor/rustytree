@@ -47,11 +47,70 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   6.1-6.2 ms and 8 MB against 6-8 MB of peak memory; over half the rows of
   a 2000 x 1000 float32 array, in 3.1-3.4 ms against 3.8-4.3 ms and 12 MB
   against 19-20 MB (about 60%). A pointwise
-  (vectorized) selection now reads the outer selection of the distinct
+  (vectorized) selection read the outer selection of the distinct
   positions it names along each dimension instead of their covering range;
-  zarr-python reads only the chunks holding a point (#176). Reads by slice,
+  it now reads only the chunks holding a point (next entry). Reads by slice,
   stepped slice and integer, and dask reads, send the same requests as
   before.
+- A pointwise (vectorized) selection, such as `isel` or `.sel(...,
+  method="nearest")` with `DataArray` indexers along a shared new
+  dimension, indexers of two or more dimensions, or the positions of a 2-D
+  mask (`np.nonzero`), now reads only the chunks, and of a sharded array
+  only the inner chunks, that hold a point, as zarr-python's `vindex` does,
+  and allocates only the points ([#NN], #176). Since [#185] xarray read
+  such a key as the outer selection of the positions it names along each
+  dimension (every combination of them) and picked the points from it in
+  memory. `RustyBackendArray.__getitem__` now reads a `VectorizedIndexer`
+  itself: indexers that vary along a common dimension are passed as points
+  through the new keyword-only `points=` of `ZarrsArrayHandle.read_subset`
+  (one contiguous `uint64` NumPy array per point dimension, copied once,
+  with no Python object per point). Rust sorts the points by chunk and
+  fetches each chunk holding one once, and of a shard the index and the
+  inner chunks holding one, coalesced as before, or the shard whole when
+  every inner chunk holds one. An indexer that varies along dimensions of
+  its own is read as a list of positions along its axis, as before. Values,
+  dtypes and dimension order are unchanged (checked against
+  `engine="zarr"` and NumPy's `vindex`, with unsorted and repeated points,
+  negative and non-`int64` positions, booleans, big-endian, fixed-width and
+  variable-length strings, unwritten chunks and inner chunks); a point
+  outside the array raises `IndexError`, as before. Basic and outer keys
+  (slices, stepped slices, lists, 1-D masks) take the same path as before
+  and send the same requests; a `chunks=` open reads each dask block with a
+  basic key, as before.
+  The requests now equal zarr-python's in every case measured (on the
+  plain Zarr stores; those of icechunk were not counted).
+  Measured on release builds (`maturin develop --release` of this change,
+  and a `maturin build --release` wheel of the commit before it, each with
+  its own target directory) on a 12-thread Intel i7-9750H laptop, from
+  local-disk stores, plain Zarr and icechunk: each time the range over
+  three runs of the median of 7 warm reads in a fresh process, peak memory
+  the growth of peak RSS over the first read; requests over the S3
+  stand-in of the test suite (zarr-python's at its local store's `_get`).
+  On a 2000 x 2000 float32 array in 100 x 100 chunks, 100 random points
+  went from 400 chunk requests (9.0 MB) to 87 (2.0 MB), 7.9-8.4 ms to
+  2.2-2.4 ms and 6.7-6.9 MB to 4.8-5.0 MB of peak memory; 10,000 points on
+  the diagonal from 400 requests to 20 (0.45 MB), 8.9-9.2 ms to 1.5-4.1 ms
+  and 20.4-20.6 MB to 3.0-3.8 MB. From an icechunk repository, 100
+  diagonal points went from 32.9-35.0 ms to 2.4-2.8 ms. On a 64 x 512 x
+  512 float32 array in 32 x 256 x 256 shards of 8 x 128 x 128 chunks, 100
+  diagonal points went from 8 whole shards (31.2 MB) to 10 requests
+  (2.7 MB), 32-35 ms to 2.9-3.2 ms and 83 MB to 6-10 MB; 10,000 points on
+  two dimensions with a 256-long slice on the third read the same 4 shards
+  in 63-67 ms instead of 390-398 ms, at 127-138 MB of peak memory instead of
+  259 MB (`engine="zarr"`: 385-396 ms, 445-447 MB; much of it is xarray's
+  own key, three `int64` arrays of the result's shape). Points that touch
+  every chunk read the same chunks as before, in less time and memory:
+  10,000 random points on the 2000 x 2000 array in 8.4-8.6 ms against
+  10.8-11.1 ms, at 7.2-7.7 MB against 22-23 MB. Of a sharded array, points
+  spread over many inner chunks now make more, smaller requests than the
+  whole shards read before, as zarr-python does: 100 random points on the
+  2000 x 2000 array in 500 x 500 shards from 16 requests (9.0 MB) to 32
+  (7.0 MB), still in 2.3-2.5 ms against 7.5-8.8 ms; 100 random points on
+  the 3-D array from 8 requests (31.2 MB) to 18 (26.8 MB). 10,000 random
+  points on the unsharded 3-D array peak at 27-31 MB, down from 87-89 MB
+  but above `engine="zarr"`'s 15-18 MB. Slices, stepped slices, outer lists
+  and 1-D masks send the same requests as before, with times and peak
+  memory within the run-to-run spread.
 - A literal `group=` open (`include_ancestor_coords=True`, the default)
   merges the ancestors' variables onto its root as before, except in these
   cases, where 0.7.0 also raised xarray's `UserWarning` "unable to

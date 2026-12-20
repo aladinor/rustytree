@@ -230,9 +230,12 @@ reads the shard's index and then only the inner chunks that hold a
 selected position, nearby ones joined into one request, as zarr-python
 does; a shard with a selected position in every inner chunk is read whole,
 with one request. A pointwise selection (`isel(t=xr.Variable("p", [1, 20]),
-y=xr.Variable("p", [0, 15]))`) reads every combination of the positions it
-names along each dimension, and picks the points from that in memory;
-zarr-python reads only the chunks that hold a point (#176). On a
+y=xr.Variable("p", [0, 15]))`, `.sel(..., method="nearest")` with
+`DataArray` indexers, indexers of two or more dimensions) reads only the
+chunks, and of a sharded array only the inner chunks, that hold a point,
+as zarr-python's `vindex` does, and allocates only the points (#176). An
+indexer that shares no dimension with another one (a list on one
+dimension, a slice, a scalar) is read as above, along its own dimension. On a
 `chunks=` open, dask reads a list selection by reading each dask chunk that
 holds a selected position whole, one backend read each, and picking the
 positions from it, with either engine; the dask chunks between are not

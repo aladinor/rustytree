@@ -278,6 +278,12 @@ def zarr_requests(
         yield seen
 
 
+def _points(positions: Any, dims: Any = "p") -> xr.DataArray:
+    """An indexer along new dimension(s) `dims`: indexers that share them
+    select points (a vectorized key)."""
+    return xr.DataArray(np.asarray(positions), dims=dims)
+
+
 #: Reads whose requests are compared: one inner chunk, part of one, several
 #: adjacent and apart, across two shards, stepped, whole shards, an unwritten
 #: inner chunk and shard (`gaps`), inner chunks too far apart to join
@@ -329,6 +335,24 @@ REQUEST_CASES: list[tuple[str, dict[str, Any]]] = [
     ("strings", {"n": [0, 5, 11]}),
     ("plain", {"t": [1, 9, 20]}),
     ("plain", {"t": [1, 2, 20], "y": [0, 3, 15], "x": [0, 1, 19]}),
+    # Points (#176): indexers along one new dimension, read as points, which
+    # fetch only the chunks and inner chunks that hold one (`vindex`).
+    ("raw", {"t": _points([1, 9, 20]), "y": _points([0, 3, 15])}),
+    (
+        "tiles",
+        {"t": _points([0, 13, 5, 0]), "y": _points([0, 15, 9, 0]), "x": _points([19, 0, 10, 19])},
+    ),
+    ("tiles", {"t": _points([0, 4]), "x": _points([0, 15])}),
+    ("zstd", {"t": _points([23, 2, 14]), "x": _points([0, 19, 7]), "y": slice(2, 9)}),
+    ("gaps", {"tg": _points([3, 17, 24, 0]), "x": _points([0, 5, 19, 7])}),
+    ("far", {"tf": _points([0, 3, 3]), "yf": _points([0, 1000, 5])}),
+    ("strings", {"n": _points([[0, 5], [11, 5]], ("a", "b"))}),
+    ("plain", {"t": _points([1, 9, 20]), "y": _points([0, 9, 15]), "x": _points([0, 19, 10])}),
+    (
+        "plain",
+        {"t": _points([[1, 2], [20, 1]], ("a", "b")), "x": _points([[0, 19], [10, 0]], ("a", "b"))},
+    ),
+    ("plain", {"t": _points([5, 5]), "y": _points([3, 12])}),
 ]
 
 

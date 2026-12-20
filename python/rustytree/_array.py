@@ -52,16 +52,8 @@ def _sorted_positions(
     # sorts its keys); then the bounds from its ends, not two more passes.
     ascending = _strictly_increasing(key)
     low, high = (int(key[0]), int(key[-1])) if ascending else (int(key.min()), int(key.max()))
-    if low < -dim_size or high >= dim_size:
-        outside = (key < -dim_size) | (key >= dim_size)
-        raise IndexError(
-            f"index {key[outside][0]} is out of bounds for axis {axis} with size {dim_size}"
-        )
-    # Every position is now in `-dim_size..dim_size`, so `int64` holds it,
-    # also from `uint64`, and differences cannot wrap around.
-    key = key.astype(np.int64, copy=False)
+    key = _in_axis(key, axis, dim_size, low, high)
     if low < 0:
-        key = np.where(key < 0, key + dim_size, key)
         ascending = _strictly_increasing(key)
     order = None
     if not ascending:
@@ -73,6 +65,24 @@ def _sorted_positions(
     step = int(key[1] - key[0])
     even = int(key[-1] - key[0]) == step * (len(key) - 1) and bool((np.diff(key) == step).all())
     return key, order, step if even else None
+
+
+def _in_axis(key: np.ndarray, axis: int, dim_size: int, low: int, high: int) -> np.ndarray:
+    """The integer `key`, whose least and greatest positions are `low` and
+    `high`, as `int64` positions inside `axis` (of length `dim_size`):
+    negative ones count from the end, and one outside the axis raises
+    `IndexError`, as NumPy indexing does."""
+    if low < -dim_size or high >= dim_size:
+        outside = (key < -dim_size) | (key >= dim_size)
+        raise IndexError(
+            f"index {key[outside][0]} is out of bounds for axis {axis} with size {dim_size}"
+        )
+    # Every position is now in `-dim_size..dim_size`, so `int64` holds it,
+    # also from `uint64`, and differences cannot wrap around.
+    key = key.astype(np.int64, copy=False)
+    if low < 0:
+        key = np.where(key < 0, key + dim_size, key)
+    return key
 
 
 def _strictly_increasing(key: np.ndarray) -> bool:
@@ -87,19 +97,129 @@ def _span(low: int, high: int, step: int) -> tuple[tuple[int, int], int]:
     return (low, high + 1), step if high > low else 1
 
 
+def _axis_read(
+    selected: np.ndarray, step: int | None, dim_size: int
+) -> tuple[tuple[int, int], int, np.ndarray | None]:
+    """How `read_subset` reads the distinct ascending positions `selected`
+    along an axis of length `dim_size` (`_sorted_positions`, which gives
+    their `step` when they are evenly spaced): its range and step, and the
+    positions it passes as `positions=`, or None. One position, or evenly
+    spaced ones, are a stepped range; any other list is read as its
+    positions, which stand in for the range and step of the axis, and which
+    Rust takes as the `uint64` view of the array, with no copy and no Python
+    object per position."""
+    if len(selected) == 0:
+        return (0, 0), 1, None
+    if step is not None:
+        span, step = _span(int(selected[0]), int(selected[-1]), step)
+        return span, step, None
+    return (0, dim_size), 1, np.ascontiguousarray(selected).view(np.uint64)
+
+
+def _point_positions(key: np.ndarray, axis: int, dim_size: int) -> np.ndarray:
+    """The positions an integer-array `key` gives the points along `axis`
+    (of length `dim_size`), in its order, as the contiguous `uint64` array
+    `read_subset(points=)` takes. Negative positions count from the end, and
+    a position outside the axis raises `IndexError`, as NumPy indexing does.
+    `key` is an integer array (`_arrayized` checks it).
+    """
+    if key.size:
+        key = _in_axis(key, axis, dim_size, int(key.min()), int(key.max()))
+    return np.ascontiguousarray(key, dtype=np.int64).view(np.uint64)
+
+
+def _arrayized(key: tuple[Any, ...], shape: tuple[int, ...]) -> list[np.ndarray]:
+    """The entries of a vectorized `key` on an array of `shape` as integer
+    arrays of one number of dimensions that broadcast together, as xarray's
+    `_arrayize_vectorized_indexer` makes them: the arrays' own dimensions
+    (padded on the left to the longest), then one per slice, in order. An
+    integer is a 0-D array. Empty when `key` holds no array or integer.
+    """
+    if not any(isinstance(entry, np.ndarray | int | np.integer) for entry in key):
+        return []
+    if len(key) != len(shape):
+        raise IndexError(f"expected {len(shape)} key entries, got {len(key)}")
+    key = tuple(entry if isinstance(entry, slice) else np.asarray(entry) for entry in key)
+    for axis, entry in enumerate(key):
+        if isinstance(entry, np.ndarray) and entry.dtype.kind not in "iu":
+            raise IndexError(f"positions along axis {axis} must be integers, got {entry.dtype}")
+    ndim = max(entry.ndim for entry in key if isinstance(entry, np.ndarray))
+    slices = sum(isinstance(entry, slice) for entry in key)
+    arrays = []
+    seen = 0
+    for entry, size in zip(key, shape, strict=True):
+        if isinstance(entry, slice):
+            dims = (1,) * (ndim + seen) + (-1,) + (1,) * (slices - seen - 1)
+            arrays.append(np.arange(*entry.indices(size)).reshape(dims))
+            seen += 1
+        else:
+            arrays.append(entry.reshape((1,) * (ndim - entry.ndim) + entry.shape + (1,) * slices))
+    return arrays
+
+
+def _varying_dims(array: np.ndarray) -> list[int]:
+    """The dimensions along which `array` holds more than one value,
+    ascending. A dimension of a broadcast view (stride 0) holds one; one
+    whose first two slices differ holds more; any other is compared whole.
+    """
+    dims = []
+    for dim, size in enumerate(array.shape):
+        if size < 2 or array.strides[dim] == 0:
+            continue
+        first = array[(slice(None),) * dim + (slice(0, 1),)]
+        second = array[(slice(None),) * dim + (slice(1, 2),)]
+        if not np.array_equal(first, second) or not (array == first).all():
+            dims.append(dim)
+    return dims
+
+
+def _point_axes(varying: list[list[int]]) -> set[int]:
+    """The axes whose key arrays select points: those that share a varying
+    dimension with another axis's array, directly or through others (one
+    group of points, also when there are several such groups). Any other
+    axis selects positions of its own, whatever the others select."""
+    parent = list(range(len(varying)))
+
+    def root(axis: int) -> int:
+        while parent[axis] != axis:
+            axis = parent[axis]
+        return axis
+
+    owner: dict[int, int] = {}
+    for axis, dims in enumerate(varying):
+        for dim in dims:
+            if dim in owner:
+                parent[root(axis)] = root(owner[dim])
+            else:
+                owner[dim] = axis
+    roots = [root(axis) for axis in range(len(varying))]
+    return {axis for axis in range(len(varying)) if roots.count(roots[axis]) > 1}
+
+
+def _along(array: np.ndarray, dims: list[int], shape: tuple[int, ...]) -> np.ndarray:
+    """`array`, which holds one value along every dimension but `dims`
+    (ascending), as an array over `dims` alone, of the broadcast `shape`
+    along them (a view)."""
+    index = tuple(slice(None) if dim in dims else 0 for dim in range(array.ndim))
+    return np.broadcast_to(array[index], tuple(shape[dim] for dim in dims))
+
+
 class RustyBackendArray(BackendArray):
     """Lazy view over a Rust-side `ZarrsArrayHandle`.
 
     The handle is opened once during the walk (so shape and dtype are
     cached cheaply); this wrapper only fetches chunk bytes when xarray
-    indexes into it. We advertise ``IndexingSupport.OUTER``:
+    indexes into it. Basic and outer keys go through xarray's
+    `explicit_indexing_adapter` with ``IndexingSupport.OUTER``:
     `ZarrsArrayHandle.read_subset` reads, along each axis, a range (stepped
     or not) or a list of positions, and every combination of one selected
-    position per axis, as zarr-python's orthogonal indexing does (#162).
-    xarray hands over a boolean mask as its positions, and reads a
-    vectorized (pointwise) key as the outer selection of the positions it
-    names along each axis, then picks the points from it in memory
-    (`explicit_indexing_adapter`).
+    position per axis, as zarr-python's orthogonal indexing does (#162);
+    xarray hands over a boolean mask as its positions. A vectorized
+    (pointwise) key is read by `_vectorized_indexing_method` (#176), which
+    passes its points as `read_subset(points=)`: only the chunks holding a
+    point are read, as zarr-python's `vindex` reads them, where the
+    adapter would read the outer selection of the positions the key names
+    along each axis and pick the points from it in memory.
     """
 
     __slots__ = ("_handle", "shape", "dtype", "_read_dtype")
@@ -134,12 +254,106 @@ class RustyBackendArray(BackendArray):
         self._read_dtype = np.dtype(handle.read_dtype) if read_dtype is None else read_dtype
 
     def __getitem__(self, key: indexing.ExplicitIndexer) -> np.ndarray:
+        # A vectorized (pointwise) key is read here, point by point, as
+        # zarr-python's `vindex` reads it (#176); any other through xarray's
+        # outer indexing, as before.
+        if isinstance(key, indexing.VectorizedIndexer):
+            return self._vectorized_indexing_method(key.tuple)
         return indexing.explicit_indexing_adapter(
             key,
             self.shape,
             indexing.IndexingSupport.OUTER,
             self._raw_indexing_method,
         )
+
+    def _vectorized_indexing_method(self, key: tuple[Any, ...]) -> np.ndarray:
+        """Read a vectorized key: `np.ndarray.vindex` semantics, as xarray's
+        `VectorizedIndexer` defines them.
+
+        `key` holds one entry per dimension: an integer array (all of them
+        broadcast together; xarray hands over arrays of the result's shape)
+        or a slice (whose dimension goes after the broadcast ones). The
+        result has the broadcast shape, then the slices' lengths.
+
+        The key is split by what varies with what. An array that varies along
+        result dimensions no other array varies along selects positions of
+        its own dimension, whatever the others select: it is read as a list
+        of positions, as an outer key is. Arrays that vary together select
+        points: they are read as points (`read_subset(points=)`), which
+        fetches only the chunks holding one, as zarr-python's `vindex` does.
+        A dimension along which no array varies is a broadcast copy.
+        """
+        arrays = _arrayized(key, self.shape)
+        if not arrays:
+            return self._raw_indexing_method(key)
+        shape = np.broadcast_shapes(*(array.shape for array in arrays))
+        if 0 in shape:
+            # Nothing selected and nothing read. As in NumPy, the positions
+            # are checked unless the arrays themselves select nothing (an
+            # empty slice beside them does not spare them).
+            entries = {
+                axis: np.asarray(k) for axis, k in enumerate(key) if not isinstance(k, slice)
+            }
+            if 0 not in np.broadcast_shapes(*(entry.shape for entry in entries.values())):
+                for axis, entry in entries.items():
+                    _point_positions(entry, axis, self.shape[axis])
+            return np.empty(shape, dtype=self._read_dtype)
+        varying = [_varying_dims(array) for array in arrays]
+        point_axes = _point_axes(varying)
+        point_dims = sorted({dim for axis in point_axes for dim in varying[axis]})
+        ndim = len(self.shape)
+        ranges: list[tuple[int, int]] = [(0, size) for size in self.shape]
+        steps = [1] * ndim
+        positions: list[np.ndarray | None] = [None] * ndim
+        points: list[np.ndarray | None] = [None] * ndim
+        # Per axis that is not a point axis: its result dimensions and, when
+        # its positions were sorted or repeat, where each comes from.
+        others: list[tuple[list[int], np.ndarray | None]] = []
+        for axis, (array, dims, dim_size) in enumerate(
+            zip(arrays, varying, self.shape, strict=True)
+        ):
+            if axis in point_axes:
+                points[axis] = _point_positions(
+                    _along(array, point_dims, shape).ravel(), axis, dim_size
+                )
+                continue
+            selected, order, step = _sorted_positions(
+                _along(array, dims, shape).ravel(), axis, dim_size
+            )
+            ranges[axis], steps[axis], positions[axis] = _axis_read(selected, step, dim_size)
+            others.append((dims, order))
+        flat = self._handle.read_subset(
+            ranges, steps, positions=positions, points=points if point_axes else None
+        )
+        # The read: one row per point (in the order of `point_dims`, row-major),
+        # then the other axes, each as long as its read positions.
+        lengths = [
+            len(range(start, stop, step)) if listed is None else len(listed)
+            for axis, ((start, stop), step, listed) in enumerate(
+                zip(ranges, steps, positions, strict=True)
+            )
+            if axis not in point_axes
+        ]
+        out = flat.reshape([shape[dim] for dim in point_dims] + lengths)
+        # Each other axis back to its result dimensions, in the key's order,
+        # last first so the earlier ones keep their place.
+        first = len(point_dims)
+        for index in reversed(range(len(others))):
+            dims, order = others[index]
+            at = first + index
+            dims_shape = tuple(shape[dim] for dim in dims)
+            if order is None:
+                out = out.reshape(out.shape[:at] + dims_shape + out.shape[at + 1 :])
+            else:
+                out = np.take(out, order.reshape(dims_shape), axis=at)
+        held = point_dims + [dim for dims, _ in others for dim in dims]
+        # Result dimensions no array varies along: a broadcast copy.
+        missing = [dim for dim in range(len(shape)) if dim not in held]
+        out = out.reshape(out.shape + (1,) * len(missing))
+        out = out.transpose(np.argsort(held + missing))
+        if out.shape != shape:
+            out = np.broadcast_to(out, shape).copy()
+        return cast_to_read_dtype(out, self._read_dtype)
 
     def _raw_indexing_method(self, key: tuple[Any, ...]) -> np.ndarray:
         # `key` is a tuple, one entry per dimension, each one of:
@@ -153,7 +367,7 @@ class RustyBackendArray(BackendArray):
         #            a direct caller may still pass one)
         #   - 1-D integer ndarray  (positions along this axis, from an
         #            `OuterIndexer`: `isel(t=[0, 63])`, or the positions of a
-        #            boolean mask or of a vectorized key; xarray sorts them,
+        #            boolean mask; xarray sorts them,
         #            but they may repeat, and a direct caller may pass any
         #            order)
         # Translate every entry into an exclusive (start, stop) range and a
@@ -179,22 +393,9 @@ class RustyBackendArray(BackendArray):
                 selected, order, step = _sorted_positions(entry, axis, dim_size)
                 if order is not None:
                     reordered_axes.append((axis, order))
-                if len(selected) == 0:
-                    ranges.append((0, 0))
-                    steps.append(1)
-                elif step is not None:
-                    # One position, or evenly spaced ones: a stepped range.
-                    span, step = _span(int(selected[0]), int(selected[-1]), step)
-                    ranges.append(span)
-                    steps.append(step)
-                else:
-                    # Any other list is read as its positions, which stand
-                    # in for the range and step of the axis; Rust takes the
-                    # `uint64` view of the array as it is, with no copy and
-                    # no Python object per position.
-                    ranges.append((0, dim_size))
-                    steps.append(1)
-                    positions[axis] = np.ascontiguousarray(selected).view(np.uint64)
+                span, step, positions[axis] = _axis_read(selected, step, dim_size)
+                ranges.append(span)
+                steps.append(step)
             elif isinstance(entry, slice):
                 start, stop, step = entry.indices(dim_size)
                 if step == 1:

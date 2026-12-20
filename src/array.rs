@@ -8,7 +8,7 @@
 //! so xarray can call back through `read_subset` whenever it needs data.
 //!
 //! `read_subset` runs
-//! `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &axes))`
+//! `runtime.block_on(read_output::<T>(&array, shards, &axes, points))`
 //! with the GIL released (`Python::detach`) so concurrent loads from a
 //! Python thread pool overlap on the network rather than serialising
 //! through the GIL.
@@ -39,7 +39,7 @@ use zarrs_storage::byte_range::ByteRange;
 
 use crate::chunk_tasks::{Decoder, OutputBytes, READ_CONCURRENCY, run_chunk_tasks};
 use crate::dtype_dispatch::for_each_supported_dtype;
-use crate::shards::{AxisSelection, RANGE_CONCURRENCY, Shards, coalesce, row_major};
+use crate::shards::{AxisSelection, RANGE_CONCURRENCY, Shards, coalesce, row_major, with_cells};
 use crate::store::{ReopenSpec, StoreContents};
 
 /// A handle to an already-opened `zarrs::Array` that can read array
@@ -146,6 +146,7 @@ impl ZarrsArrayHandle {
         &self,
         py: Python<'py>,
         axes: &[AxisSelection],
+        points: Option<&Points>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let dtype = self.array.data_type();
         let is_string = dtype.is::<data_type::StringDataType>();
@@ -160,7 +161,7 @@ impl ZarrsArrayHandle {
         let strings = py.detach(|| -> PyResult<Vec<String>> {
             if is_string {
                 runtime
-                    .block_on(read_stepped_selection_with::<String>(&array, shards, axes))
+                    .block_on(read_elements::<String>(&array, shards, axes, points))
                     .map_err(|err| read_failed(&err))
             } else {
                 // zarrs decodes `fixed_length_utf32` into one `Vec<char>`
@@ -171,9 +172,7 @@ impl ZarrsArrayHandle {
                 // `engine="zarr"` only for malformed Unicode; valid content
                 // round-trips exactly (see `test_utf32_lone_surrogate_dropped`).
                 let rows: Vec<Vec<char>> = runtime
-                    .block_on(read_stepped_selection_with::<Vec<char>>(
-                        &array, shards, axes,
-                    ))
+                    .block_on(read_elements::<Vec<char>>(&array, shards, axes, points))
                     .map_err(|err| read_failed(&err))?;
                 Ok(rows
                     .into_iter()
@@ -240,6 +239,64 @@ fn selection_axes(
             Ok(AxisSelection::Positions(listed.into()))
         })
         .collect()
+}
+
+/// The points `read_subset` reads (#176), or `None` when `points` names
+/// none: along each dimension whose entry is an array, every point's
+/// position. Each array must be contiguous and inside the dimension
+/// (`shape`), all must be equally long, and a dimension cannot have both
+/// points and `positions`. The values are copied once, with no Python
+/// object per position.
+fn selection_points(
+    shape: &[u64],
+    points: Option<Vec<Option<PyReadonlyArray1<'_, u64>>>>,
+    positions: Option<&[Option<PyReadonlyArray1<'_, u64>>]>,
+) -> PyResult<Option<Points>> {
+    let Some(points) = points else {
+        return Ok(None);
+    };
+    if points.len() != shape.len() {
+        return Err(PyIndexError::new_err(format!(
+            "expected {} point arrays, got {}",
+            shape.len(),
+            points.len()
+        )));
+    }
+    let mut axes = Vec::new();
+    let mut coords: Vec<Arc<[u64]>> = Vec::new();
+    for (i, listed) in points.iter().enumerate() {
+        let Some(listed) = listed else {
+            continue;
+        };
+        if positions.is_some_and(|positions| positions.get(i).is_some_and(Option::is_some)) {
+            return Err(PyValueError::new_err(format!(
+                "dimension {i} has both positions and points"
+            )));
+        }
+        let listed = listed.as_slice().map_err(|_| {
+            PyValueError::new_err(format!("points[{i}] must be a contiguous array"))
+        })?;
+        if let Some(&last) = listed.iter().max()
+            && last >= shape[i]
+        {
+            return Err(PyIndexError::new_err(format!(
+                "points[{i}] reach {last}, past dim size {}",
+                shape[i]
+            )));
+        }
+        if let (Some(&axis), Some(first)) = (axes.first(), coords.first())
+            && first.len() != listed.len()
+        {
+            return Err(PyValueError::new_err(format!(
+                "points[{i}] holds {} points, points[{axis}] {}",
+                listed.len(),
+                first.len()
+            )));
+        }
+        axes.push(i);
+        coords.push(listed.into());
+    }
+    Ok((!axes.is_empty()).then_some(Points { axes, coords }))
 }
 
 /// Read the hyperrectangle `ranges` of `array` as a flat row-major `Vec`.
@@ -727,18 +784,7 @@ where
     E: Clone + Send + Sync + 'static,
     Vec<E>: FromArrayBytes,
 {
-    // A step at least as long as its range selects `start` alone: read it as
-    // a one-element range, so every remaining step is shorter than its range
-    // and the step arithmetic below cannot overflow (#120 review).
-    let axes: Vec<AxisSelection> = axes
-        .iter()
-        .map(|axis| match *axis {
-            AxisSelection::Stepped { start, stop, step } if step >= stop - start => {
-                AxisSelection::range(start, stop.min(start + 1))
-            }
-            AxisSelection::Stepped { .. } | AxisSelection::Positions(_) => axis.clone(),
-        })
-        .collect();
+    let axes = shortened_steps(axes);
     let ranges: Option<Vec<(u64, u64)>> = axes.iter().map(AxisSelection::as_range).collect();
     if let Some(ranges) = ranges {
         return read_selection_output(array, shards, &ranges).await;
@@ -778,6 +824,460 @@ where
     )
     .await?;
     Ok(ReadOutput::Elements(out))
+}
+
+/// `axes`, each step at least as long as its range read as the one-element
+/// range of `start`, which is all it selects, so that every remaining step is
+/// shorter than its range and the step arithmetic of a read cannot overflow
+/// (#120 review).
+fn shortened_steps(axes: &[AxisSelection]) -> Vec<AxisSelection> {
+    axes.iter()
+        .map(|axis| match *axis {
+            AxisSelection::Stepped { start, stop, step } if step >= stop - start => {
+                AxisSelection::range(start, stop.min(start + 1))
+            }
+            AxisSelection::Stepped { .. } | AxisSelection::Positions(_) => axis.clone(),
+        })
+        .collect()
+}
+
+/// A pointwise (vectorized) selection (#176): points, each a position along
+/// every axis of `axes`, in the caller's order, repeats and all.
+#[derive(Debug)]
+pub(crate) struct Points {
+    /// The point axes, ascending.
+    pub(crate) axes: Vec<usize>,
+    /// Per point axis, the position of every point along it.
+    pub(crate) coords: Vec<Arc<[u64]>>,
+}
+
+impl Points {
+    /// How many points there are.
+    fn len(&self) -> usize {
+        self.coords.first().map_or(0, |coords| coords.len())
+    }
+}
+
+/// [`read_stepped_selection_output`], or with `points`, [`read_points_output`].
+async fn read_output<E>(
+    array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: Option<&Arc<Shards>>,
+    axes: &[AxisSelection],
+    points: Option<&Points>,
+) -> Result<ReadOutput<E>, ArrayError>
+where
+    E: Clone + Send + Sync + 'static,
+    Vec<E>: FromArrayBytes,
+{
+    match points {
+        Some(points) => read_points_output(array, shards, axes, points).await,
+        None => read_stepped_selection_output(array, shards, axes).await,
+    }
+}
+
+/// [`read_output`] as elements: [`read_points_output`]'s, or
+/// [`read_stepped_selection_with`]'s.
+async fn read_elements<E>(
+    array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: Option<&Arc<Shards>>,
+    axes: &[AxisSelection],
+    points: Option<&Points>,
+) -> Result<Vec<E>, ArrayError>
+where
+    E: Clone + Send + Sync + 'static,
+    Vec<E>: FromArrayBytes,
+{
+    match points {
+        Some(points) => read_points_output(array, shards, axes, points)
+            .await?
+            .into_elements(array.data_type()),
+        None => read_stepped_selection_with(array, shards, axes).await,
+    }
+}
+
+/// Read a pointwise selection of `array` (#176) as a flat row-major `Vec`
+/// of shape `[points.len(), ...]`: one row per point, in the points' order,
+/// holding every combination of one selected position per other axis (the
+/// positions `axes` selects along each axis that is not a point axis, in
+/// axis order). The entries of `axes` at the point axes are not used.
+///
+/// Only the chunks that hold a point (and a selected position along each
+/// other axis) are fetched, each whole and once, however many points it
+/// holds; of a sharded array, only the inner chunks that do, as
+/// [`read_stepped_selection_with`] reads them: an index request per shard
+/// and the inner chunks' byte ranges coalesced, or the shard whole when
+/// every inner chunk holds a point. These are the chunks zarr-python's
+/// `vindex` reads. A chunk that was never written is skipped, so its points
+/// read as the fill value. Each point is copied from its chunk on the decode
+/// runtime, so peak memory is the output, the points (three words each
+/// besides their positions) and what is in flight.
+pub(crate) async fn read_points_output<E>(
+    array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: Option<&Arc<Shards>>,
+    axes: &[AxisSelection],
+    points: &Points,
+) -> Result<ReadOutput<E>, ArrayError>
+where
+    E: Clone + Send + Sync + 'static,
+    Vec<E>: FromArrayBytes,
+{
+    debug_assert!(points.axes.is_sorted(), "point axes ascending");
+    let axes = shortened_steps(axes);
+    let others: Vec<usize> = (0..axes.len())
+        .filter(|axis| !points.axes.contains(axis))
+        .collect();
+    let mut out_shape = vec![points.len() as u64];
+    out_shape.extend(others.iter().map(|&axis| axes[axis].len()));
+    if out_shape.contains(&0) {
+        return Ok(ReadOutput::Elements(Vec::new()));
+    }
+    let fill = fill_element::<E>(array)?;
+    let selection = PointSelection::new(
+        array,
+        shards.map(Arc::as_ref),
+        axes,
+        points,
+        out_shape,
+        fill.clone(),
+    )?;
+    // The chunks that hold a point, along the point axes, combined with the
+    // chunks along each other axis that hold a selected position.
+    let runs = others
+        .iter()
+        .map(|&axis| axis_chunks(array, axis, &selection.axes[axis]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let chunks = with_cells(&points.axes, &selection.chunk_cells(), runs);
+    let Some(first) = chunks.first().cloned() else {
+        return Ok(ReadOutput::Elements(Vec::new()));
+    };
+    let num_chunks = chunks.len();
+    let out_subset = ArraySubset::new_with_shape(selection.out_shape.clone());
+    let mut out = vec![fill; out_subset.num_elements_usize()];
+    fetch_chunks_into(
+        array,
+        shards,
+        &first,
+        num_chunks,
+        chunks.into_iter(),
+        selection,
+        &out_subset,
+        &mut out,
+    )
+    .await?;
+    Ok(ReadOutput::Elements(out))
+}
+
+/// How one axis of an array is divided into chunks: a regular grid's chunk
+/// length, or the start of every chunk along the axis (any other grid zarrs
+/// reads, such as a rectilinear one).
+enum AxisGrid {
+    Regular(u64),
+    Starts(Vec<u64>),
+}
+
+impl AxisGrid {
+    /// The grid along `axis`, of `count` chunks.
+    fn new(
+        array: &Array<dyn AsyncReadableListableStorageTraits>,
+        axis: usize,
+        count: u64,
+    ) -> Result<Self, ArrayError> {
+        let mut indices = vec![0; array.dimensionality()];
+        if matches!(array.metadata(), ArrayMetadata::V3(metadata) if metadata.chunk_grid.name() == "regular")
+        {
+            return Ok(Self::Regular(array.chunk_shape(&indices)?[axis].get()));
+        }
+        let mut starts = Vec::with_capacity(usize::try_from(count).unwrap_or_default());
+        for chunk in 0..count {
+            indices[axis] = chunk;
+            starts.push(array.chunk_origin(&indices)?[axis]);
+        }
+        Ok(Self::Starts(starts))
+    }
+
+    /// The index along the axis of the chunk holding `position`.
+    fn chunk(&self, position: u64) -> u64 {
+        match self {
+            Self::Regular(len) => position / len,
+            Self::Starts(starts) => starts
+                .partition_point(|&start| start <= position)
+                .saturating_sub(1) as u64,
+        }
+    }
+}
+
+/// A pointwise selection as a by-chunk read takes it from each chunk (see
+/// [`read_points_output`]). The points are sorted by the chunk that holds
+/// them and, of a sharded array, by the inner chunk, so that the points of a
+/// chunk or an inner chunk are found by a binary search.
+struct PointSelection<E> {
+    /// Per axis, the selected positions; those of the point axes unused.
+    axes: Vec<AxisSelection>,
+    point_axes: Vec<usize>,
+    coords: Vec<Arc<[u64]>>,
+    /// Per point axis: its chunk grid, and how many chunks it has.
+    grids: Vec<AxisGrid>,
+    chunk_counts: Vec<u64>,
+    /// Of a sharded array, per point axis, the inner chunk length and how
+    /// many inner chunks the axis has.
+    inner: Option<(Vec<u64>, Vec<u64>)>,
+    /// Every point as `(chunk, inner chunk, point)`: the row-major numbers,
+    /// over the point axes, of the chunk and the inner chunk (0 for an array
+    /// that is not sharded) that hold it, and its place in the caller's
+    /// order. Sorted.
+    sorted: Vec<(u64, u64, usize)>,
+    /// `[points, len of each other axis...]`.
+    out_shape: Vec<u64>,
+    fill: E,
+}
+
+impl<E> PointSelection<E> {
+    fn new(
+        array: &Array<dyn AsyncReadableListableStorageTraits>,
+        shards: Option<&Shards>,
+        axes: Vec<AxisSelection>,
+        points: &Points,
+        out_shape: Vec<u64>,
+        fill: E,
+    ) -> Result<Self, ArrayError> {
+        let grid_shape = array.chunk_grid_shape();
+        let chunk_counts: Vec<u64> = points.axes.iter().map(|&axis| grid_shape[axis]).collect();
+        let grids = points
+            .axes
+            .iter()
+            .zip(&chunk_counts)
+            .map(|(&axis, &count)| AxisGrid::new(array, axis, count))
+            .collect::<Result<_, _>>()?;
+        let inner = shards.map(|shards| {
+            points
+                .axes
+                .iter()
+                .map(|&axis| {
+                    let len = shards.inner_shape()[axis].get();
+                    (len, array.shape()[axis].div_ceil(len))
+                })
+                .unzip()
+        });
+        let mut selection = Self {
+            axes,
+            point_axes: points.axes.clone(),
+            coords: points.coords.clone(),
+            grids,
+            chunk_counts,
+            inner,
+            sorted: Vec::new(),
+            out_shape,
+            fill,
+        };
+        let sorted = (0..points.len())
+            .map(|point| {
+                let (chunk, inner) = selection.keys(|i| selection.coords[i][point])?;
+                Ok((chunk, inner, point))
+            })
+            .collect::<Result<Vec<_>, ArrayError>>()?;
+        selection.sorted = sorted;
+        selection.sorted.sort_unstable();
+        Ok(selection)
+    }
+
+    /// The numbers of the chunk and of the inner chunk that hold the
+    /// element at `position(i)` along the `i`-th point axis.
+    fn keys(&self, position: impl Fn(usize) -> u64) -> Result<(u64, u64), ArrayError> {
+        let overflow = || ArrayError::Other("rustytree: too many chunks to number".to_owned());
+        let mut chunk: u64 = 0;
+        let mut inner: u64 = 0;
+        for (i, grid) in self.grids.iter().enumerate() {
+            let p = position(i);
+            chunk = chunk
+                .checked_mul(self.chunk_counts[i])
+                .and_then(|k| k.checked_add(grid.chunk(p)))
+                .ok_or_else(overflow)?;
+            if let Some((lens, counts)) = &self.inner {
+                inner = inner
+                    .checked_mul(counts[i])
+                    .and_then(|k| k.checked_add(p / lens[i]))
+                    .ok_or_else(overflow)?;
+            }
+        }
+        Ok((chunk, inner))
+    }
+
+    /// The points in the box `subset`: a chunk, or an inner chunk of a
+    /// shard, of the array. A box the size of an inner chunk along every
+    /// point axis holds the points of one inner chunk there (also when it
+    /// is a whole shard of that size: then all its points share it); any
+    /// other holds the points of its chunk.
+    fn points_in(&self, subset: &ArraySubset) -> Result<&[(u64, u64, usize)], ArrayError> {
+        let start = subset.start();
+        let (chunk, inner) = self.keys(|i| start[self.point_axes[i]])?;
+        let one_inner = self.inner.as_ref().is_some_and(|(lens, _)| {
+            self.point_axes
+                .iter()
+                .zip(lens)
+                .all(|(&axis, &len)| subset.shape()[axis] == len)
+        });
+        let (low, high) = if one_inner {
+            (
+                self.sorted
+                    .partition_point(|&(c, i, _)| (c, i) < (chunk, inner)),
+                self.sorted
+                    .partition_point(|&(c, i, _)| (c, i) <= (chunk, inner)),
+            )
+        } else {
+            (
+                self.sorted.partition_point(|&(c, _, _)| c < chunk),
+                self.sorted.partition_point(|&(c, _, _)| c <= chunk),
+            )
+        };
+        Ok(&self.sorted[low..high])
+    }
+
+    /// The chunks that hold a point, each once, by their indices along the
+    /// point axes, in order.
+    fn chunk_cells(&self) -> Vec<Vec<u64>> {
+        let mut cells = Vec::new();
+        let mut last = None;
+        for &(chunk, _, point) in &self.sorted {
+            if last != Some(chunk) {
+                last = Some(chunk);
+                cells.push(
+                    self.grids
+                        .iter()
+                        .zip(&self.coords)
+                        .map(|(grid, coords)| grid.chunk(coords[point]))
+                        .collect(),
+                );
+            }
+        }
+        cells
+    }
+}
+
+impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for PointSelection<E> {
+    fn inner_chunks(
+        &self,
+        shards: &Shards,
+        shard: &ArraySubset,
+    ) -> Result<Option<Vec<Vec<u64>>>, ArrayError> {
+        let Some((lens, _)) = &self.inner else {
+            return Err(ArrayError::Other(
+                "rustytree: a pointwise read of a shard without its inner chunk shape".to_owned(),
+            ));
+        };
+        // The inner chunks holding a point, each once: the points of the
+        // shard are sorted by inner chunk.
+        let mut cells = Vec::new();
+        let mut last = None;
+        for &(_, inner, point) in self.points_in(shard)? {
+            if last != Some(inner) {
+                last = Some(inner);
+                cells.push(
+                    self.point_axes
+                        .iter()
+                        .zip(lens)
+                        .zip(&self.coords)
+                        .map(|((&axis, &len), coords)| {
+                            coords[point] / len - shard.start()[axis] / len
+                        })
+                        .collect(),
+                );
+            }
+        }
+        shards.inner_chunks_with_cells(shard, &self.axes, &self.point_axes, &cells)
+    }
+
+    fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError> {
+        let points = self.points_in(subset)?;
+        let (start, end) = (subset.start(), subset.end_exc());
+        let strides = row_major_strides(subset.shape());
+        // Along each axis, what the chunk gives every one of its points: one
+        // position along a point axis (the point's own, added below), the
+        // selected positions along any other.
+        let mut picks: Vec<Pick<'_>> = Vec::with_capacity(self.axes.len());
+        let mut place_start = Vec::new();
+        let mut place_shape = Vec::new();
+        for (axis, selection) in self.axes.iter().enumerate() {
+            if self.point_axes.contains(&axis) {
+                picks.push(Pick {
+                    out_start: 0,
+                    count: 1,
+                    source: Source::Stepped { first: 0, step: 1 },
+                });
+            } else {
+                let mut pick = pick(selection, start[axis], end[axis]);
+                place_start.push(pick.out_start);
+                place_shape.push(pick.count);
+                pick.out_start = 0;
+                picks.push(pick);
+            }
+        }
+        let place = ArraySubset::new_with_start_shape(place_start, place_shape)?;
+        let size = place.num_elements_usize();
+        // Where a point's own element lies in the chunk, as an offset.
+        let offset = |point: usize| -> usize {
+            self.point_axes
+                .iter()
+                .zip(&self.coords)
+                .map(|(&axis, coords)| {
+                    usize::try_from(coords[point] - start[axis]).expect("inside the chunk")
+                        * strides[axis]
+                })
+                .sum()
+        };
+        let rows: Vec<usize> = points.iter().map(|&(_, _, point)| point).collect();
+        debug_assert!(
+            rows.iter().all(|&point| self
+                .point_axes
+                .iter()
+                .zip(&self.coords)
+                .all(|(&axis, coords)| (start[axis]..end[axis]).contains(&coords[point]))),
+            "every point of a chunk lies in it"
+        );
+        let elements = if size == 1 {
+            // One element per point (no other axis, or one position along
+            // each): gathered straight.
+            let fixed: usize = picks
+                .iter()
+                .zip(&strides)
+                .map(|(pick, stride)| pick.offset(0) * stride)
+                .sum();
+            rows.iter()
+                .map(|&point| chunk[fixed + offset(point)].clone())
+                .collect()
+        } else {
+            let shape: Vec<u64> = picks.iter().map(|pick| pick.count).collect();
+            let mut elements = vec![self.fill.clone(); rows.len() * size];
+            for (out, &point) in elements.chunks_exact_mut(size.max(1)).zip(&rows) {
+                copy_stepped(&chunk[offset(point)..], subset.shape(), &picks, out, &shape);
+            }
+            elements
+        };
+        Ok(Part {
+            place,
+            rows: Some(rows),
+            elements,
+        })
+    }
+
+    fn copy_into(
+        &self,
+        subset: &ArraySubset,
+        chunk: &[E],
+        out: &mut [E],
+    ) -> Result<(), ArrayError> {
+        self.part(subset, chunk)?
+            .copy_to(&ArraySubset::new_with_shape(self.out_shape.clone()), out)
+    }
+}
+
+/// The row-major strides, in elements, of a buffer of `shape`.
+fn row_major_strides(shape: &[u64]) -> Vec<usize> {
+    let mut strides = vec![1; shape.len()];
+    for axis in (0..shape.len().saturating_sub(1)).rev() {
+        strides[axis] = strides[axis + 1]
+            * usize::try_from(shape[axis + 1]).expect("indexes an allocated buffer");
+    }
+    strides
 }
 
 /// The chunks along `axis` that hold a position `selection` selects, by
@@ -864,14 +1364,7 @@ fn copy_stepped<E: Clone>(
     out_shape: &[u64],
 ) {
     let as_usize = |n: u64| usize::try_from(n).expect("indexes an allocated buffer");
-    let strides = |shape: &[u64]| -> Vec<usize> {
-        let mut strides = vec![1; shape.len()];
-        for axis in (0..shape.len().saturating_sub(1)).rev() {
-            strides[axis] = strides[axis + 1] * as_usize(shape[axis + 1]);
-        }
-        strides
-    };
-    let (src_strides, dst_strides) = (strides(chunk_shape), strides(out_shape));
+    let (src_strides, dst_strides) = (row_major_strides(chunk_shape), row_major_strides(out_shape));
 
     // Absorb trailing unit-step axes into one run; stop after the first one
     // that is not whole in both buffers.
@@ -941,7 +1434,53 @@ fn copy_stepped<E: Clone>(
 /// output (in the output's own index space) that they fill.
 struct Part<E> {
     place: ArraySubset,
+    /// For a pointwise selection ([`PointSelection`]), whose output is one
+    /// row per point: the rows (the points' places in the caller's order)
+    /// whose elements this part holds, each filling `place` of its row (the
+    /// output without its first axis), one after another. `None`: `place`
+    /// is a box of the whole output.
+    rows: Option<Vec<usize>>,
     elements: Vec<E>,
+}
+
+impl<E: Clone> Part<E> {
+    /// Copy the part into `out`, the whole output (row-major over
+    /// `out_subset`).
+    fn copy_to(&self, out_subset: &ArraySubset, out: &mut [E]) -> Result<(), ArrayError> {
+        let Some(rows) = &self.rows else {
+            return copy_overlap(&self.place, &self.elements, out_subset, out);
+        };
+        let row_shape = &out_subset.shape()[1..];
+        if row_shape.is_empty() {
+            // One element per point.
+            for (element, &row) in self.elements.iter().zip(rows) {
+                out[row].clone_from(element);
+            }
+            return Ok(());
+        }
+        let size = self.place.num_elements_usize();
+        if size == 0 {
+            return Ok(());
+        }
+        let row_len: usize = row_shape
+            .iter()
+            .map(|&n| usize::try_from(n).expect("indexes an allocated buffer"))
+            .product();
+        // Where `place`'s runs start in a row: the same in every row.
+        let runs = self
+            .place
+            .contiguous_linearised_indices(row_shape)
+            .map_err(|err| indexer_error(&err))?;
+        let run = runs.contiguous_elements_usize();
+        let starts: Vec<usize> = run_starts(&runs, run).collect();
+        for (elements, &row) in self.elements.chunks_exact(size).zip(rows) {
+            let row = &mut out[row * row_len..(row + 1) * row_len];
+            for (source, &start) in elements.chunks_exact(run).zip(&starts) {
+                row[start..start + run].clone_from_slice(source);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What a by-chunk read takes from each decoded chunk. A chunk here is any
@@ -949,8 +1488,14 @@ struct Part<E> {
 /// of a shard. `subset` is that box (past the array edge for a ragged
 /// chunk), and `chunk` its elements, row-major.
 trait ChunkSelection<E>: Send + Sync + 'static {
-    /// The selected positions, axis by axis.
-    fn axes(&self) -> &[AxisSelection];
+    /// The inner chunks of the shard at `shard` (its box in the array) that
+    /// hold a selected element, or `None` when that is every one of them
+    /// ([`Shards::inner_chunks`]).
+    fn inner_chunks(
+        &self,
+        shards: &Shards,
+        shard: &ArraySubset,
+    ) -> Result<Option<Vec<Vec<u64>>>, ArrayError>;
 
     /// The chunk's [`Part`], gathered into a new buffer. Runs on a decode
     /// thread, so the whole decoded chunk never leaves it.
@@ -972,14 +1517,22 @@ struct CutSelection {
 }
 
 impl<E: Clone> ChunkSelection<E> for CutSelection {
-    fn axes(&self) -> &[AxisSelection] {
-        &self.axes
+    fn inner_chunks(
+        &self,
+        shards: &Shards,
+        shard: &ArraySubset,
+    ) -> Result<Option<Vec<Vec<u64>>>, ArrayError> {
+        shards.inner_chunks(shard, &self.axes)
     }
 
     fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError> {
         let place = subset.overlap(&self.request)?;
         let elements = gather_overlap(subset, chunk, &place)?;
-        Ok(Part { place, elements })
+        Ok(Part {
+            place,
+            rows: None,
+            elements,
+        })
     }
 
     fn copy_into(
@@ -1071,8 +1624,12 @@ fn pick(axis: &AxisSelection, start: u64, end: u64) -> Pick<'_> {
 }
 
 impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E> {
-    fn axes(&self) -> &[AxisSelection] {
-        &self.axes
+    fn inner_chunks(
+        &self,
+        shards: &Shards,
+        shard: &ArraySubset,
+    ) -> Result<Option<Vec<Vec<u64>>>, ArrayError> {
+        shards.inner_chunks(shard, &self.axes)
     }
 
     fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError> {
@@ -1088,7 +1645,11 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E>
         let place = ArraySubset::new_with_start_shape(start, shape)?;
         let mut elements = vec![self.fill.clone(); place.num_elements_usize()];
         copy_stepped(chunk, subset.shape(), &picks, &mut elements, place.shape());
-        Ok(Part { place, elements })
+        Ok(Part {
+            place,
+            rows: None,
+            elements,
+        })
     }
 
     fn copy_into(
@@ -1168,7 +1729,7 @@ where
                     let indices = indices.as_ref();
                     if let Some(shards) = &shards
                         && let Some(inner) =
-                            shards.inner_chunks(&array.chunk_subset(indices)?, selection.axes())?
+                            selection.inner_chunks(shards, &array.chunk_subset(indices)?)?
                     {
                         return read_inner_chunks(
                             &array, shards, indices, inner, &selection, &decoder,
@@ -1195,7 +1756,7 @@ where
             |parts: Vec<Part<E>>| {
                 parts
                     .iter()
-                    .try_for_each(|part| copy_overlap(&part.place, &part.elements, out_subset, out))
+                    .try_for_each(|part| part.copy_to(out_subset, out))
             },
         )
         .await;
@@ -1204,14 +1765,13 @@ where
     for indices in chunks {
         let indices = indices.as_ref();
         if let Some(shards) = shards
-            && let Some(inner) =
-                shards.inner_chunks(&array.chunk_subset(indices)?, selection.axes())?
+            && let Some(inner) = selection.inner_chunks(shards, &array.chunk_subset(indices)?)?
         {
             let decoder = Decoder::for_tasks(READ_CONCURRENCY);
             let parts =
                 read_inner_chunks(array, shards, indices, inner, &selection, &decoder).await?;
             for part in parts {
-                copy_overlap(&part.place, &part.elements, out_subset, out)?;
+                part.copy_to(out_subset, out)?;
             }
         } else if let Some(chunk) = array
             .async_retrieve_chunk_if_exists_opt::<Vec<E>>(indices, &options)
@@ -1565,10 +2125,21 @@ impl ZarrsArrayHandle {
     /// `TypeError`; `RustyBackendArray` always passes the native `uint64`
     /// view.
     ///
+    /// `points`, keyword-only, when given, holds one entry per dimension:
+    /// `None`, or a contiguous 1-D `uint64` `NumPy` array, all of one length
+    /// `n`, of positions inside the dimension, in any order and with
+    /// repeats (#176). Point `j` is the element at the `j`-th position of
+    /// every such array (a pointwise, or vectorized, selection); its
+    /// dimensions' `ranges` and `steps` are then only checked, not used, and
+    /// none of them may also have `positions`. The result is `n` rows, one
+    /// per point in order, each the outer selection of the other
+    /// dimensions. Only the chunks, and of a sharded array the inner chunks,
+    /// that hold a point are fetched (see [`read_points_output`]).
+    ///
     /// Returns a 1-D `NumPy` array of length `prod(len(selected_i))`, where
-    /// `selected_i` is `range(start_i, stop_i, step_i)` or `positions[i]`;
-    /// the Python adapter (`RustyBackendArray`) reshapes to the requested
-    /// shape.
+    /// `selected_i` is `range(start_i, stop_i, step_i)` or `positions[i]`
+    /// (times `n` over the point dimensions, which count once); the Python
+    /// adapter (`RustyBackendArray`) reshapes to the requested shape.
     ///
     /// Releases the GIL while the chunk read is in flight so concurrent
     /// loads from a `concurrent.futures` thread pool actually overlap on
@@ -1582,13 +2153,14 @@ impl ZarrsArrayHandle {
         clippy::needless_pass_by_value,
         reason = "PyO3 argument extraction requires owned types; cannot take &[(u64, u64)]"
     )]
-    #[pyo3(signature = (ranges, steps=None, *, positions=None))]
+    #[pyo3(signature = (ranges, steps=None, *, positions=None, points=None))]
     fn read_subset<'py>(
         &self,
         py: Python<'py>,
         ranges: Vec<(u64, u64)>,
         steps: Option<Vec<u64>>,
         positions: Option<Vec<Option<PyReadonlyArray1<'py, u64>>>>,
+        points: Option<Vec<Option<PyReadonlyArray1<'py, u64>>>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if ranges.len() != self.array.dimensionality() {
             return Err(PyIndexError::new_err(format!(
@@ -1624,12 +2196,14 @@ impl ZarrsArrayHandle {
                 )));
             }
         }
+        let points = selection_points(shape, points, positions.as_deref())?;
         let axes = selection_axes(shape, &ranges, &steps, positions)?;
+        let points = points.as_ref();
 
         // String-like dtypes (`string`, `fixed_length_utf32`) are handled ahead
         // of the numeric `for_each_supported_dtype!` macro (which is shared with
         // the eager-fetch path and stays numeric-only).
-        if let Some(result) = self.read_string_subset(py, &axes)? {
+        if let Some(result) = self.read_string_subset(py, &axes, points)? {
             return Ok(result);
         }
 
@@ -1650,7 +2224,7 @@ impl ZarrsArrayHandle {
             // would, from a single code path.
             let output = py.detach(|| -> PyResult<ReadOutput<T>> {
                 runtime
-                    .block_on(read_stepped_selection_output::<T>(&array, shards, &axes))
+                    .block_on(read_output::<T>(&array, shards, &axes, points))
                     .map_err(|err| read_failed(&err))
             })?;
             match output {
@@ -2494,8 +3068,8 @@ mod tests {
         };
 
         use super::super::{
-            AxisSelection, Pick, Source, copy_stepped, read_axes, read_stepped_selection,
-            stepped_axes,
+            AxisSelection, Pick, Points, Source, copy_stepped, read_axes, read_points_output,
+            read_stepped_selection, stepped_axes, with_cells,
         };
 
         type Counted = PerformanceMetricsStorageAdapter<AsyncMemoryStore>;
@@ -2513,13 +3087,30 @@ mod tests {
             Arc<Counted>,
             Arc<Array<dyn AsyncReadableListableStorageTraits>>,
         ) {
+            array_on_grid(
+                shape,
+                &format!(
+                    r#"{{"name": "regular", "configuration": {{"chunk_shape": {chunks:?}}}}}"#
+                ),
+            )
+            .await
+        }
+
+        /// [`array`] on the chunk grid of the metadata `grid`.
+        async fn array_on_grid(
+            shape: &[u64],
+            grid: &str,
+        ) -> (
+            Arc<Counted>,
+            Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+        ) {
             let store = Arc::new(PerformanceMetricsStorageAdapter::new(Arc::new(
                 AsyncMemoryStore::new(),
             )));
             let metadata: ArrayMetadata = serde_json::from_str(&format!(
                 r#"{{"zarr_format": 3, "node_type": "array", "shape": {shape:?},
                     "data_type": "int32",
-                    "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": {chunks:?}}}}},
+                    "chunk_grid": {grid},
                     "chunk_key_encoding": {{"name": "default"}},
                     "fill_value": -1,
                     "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}"#,
@@ -2769,6 +3360,126 @@ mod tests {
                     .expect("read");
                 assert_eq!(actual, Vec::<i32>::new());
                 assert_eq!(store.reads(), 0);
+            });
+        }
+
+        /// The values of `array(shape, ..)` that `points` and, along each
+        /// other axis, `axes` select: one row per point, in order.
+        fn expected_points(shape: &[u64], axes: &[AxisSelection], points: &Points) -> Vec<i32> {
+            let others: Vec<Vec<u64>> = (0..shape.len())
+                .filter(|axis| !points.axes.contains(axis))
+                .map(|axis| axes[axis].positions().collect())
+                .collect();
+            let cells: Vec<Vec<u64>> = (0..points.coords.first().map_or(0, |c| c.len()))
+                .map(|j| points.coords.iter().map(|coords| coords[j]).collect())
+                .collect();
+            with_cells(&points.axes, &cells, others)
+                .into_iter()
+                .map(|p| {
+                    let index = p.iter().zip(shape).fold(0, |flat, (&p, &n)| flat * n + p);
+                    i32::try_from(index).expect("small")
+                })
+                .collect()
+        }
+
+        /// Points on a rectilinear chunk grid (#176), whose chunks along an
+        /// axis differ in length, are found in their chunks by the chunks'
+        /// starts (`AxisGrid::Starts`): each chunk holding one is fetched
+        /// once, and no other.
+        #[test]
+        fn points_find_their_chunks_on_a_rectilinear_grid() {
+            crate::runtime::handle().block_on(async {
+                let shape = [20, 6];
+                let (store, array) = array_on_grid(
+                    &shape,
+                    r#"{"name": "rectilinear", "configuration": {"kind": "inline",
+                        "chunk_shapes": [[2, 3, 5, 10], [4, 2]]}}"#,
+                )
+                .await;
+                let axes = vec![AxisSelection::range(0, 20), AxisSelection::range(0, 6)];
+                // Rows 1, 2, 4, 5, 9, 10, 19 are in chunks 0, 1, 1, 2, 2, 3,
+                // 3; columns 3 and 4 in chunks 0 and 1. Chunks (0, 0), (1, 0),
+                // (1, 1), (2, 1), (3, 0), (3, 1): six reads, of eight.
+                let points = Points {
+                    axes: vec![0, 1],
+                    coords: vec![[1, 2, 4, 5, 9, 10, 19].into(), [3, 3, 4, 4, 5, 3, 4].into()],
+                };
+                store.reset();
+                let actual = read_points_output::<i32>(&array, None, &axes, &points)
+                    .await
+                    .and_then(|output| output.into_elements(array.data_type()))
+                    .expect("read");
+                assert_eq!(actual, expected_points(&shape, &axes, &points));
+                assert_eq!(store.reads(), 6);
+            });
+        }
+
+        /// Points (#176) fetch each chunk that holds one once, however many
+        /// it holds, and no other; along any other axis, the chunks that
+        /// hold a selected position, as a list of positions does.
+        #[test]
+        fn points_fetch_only_the_chunks_holding_one() {
+            crate::runtime::handle().block_on(async {
+                let shape = [60, 9, 7];
+                let (store, array) = array(&shape, &[1, 4, 3]).await;
+                let whole = |n: u64| AxisSelection::range(0, n);
+                let points = |axes: &[usize], coords: &[&[u64]]| Points {
+                    axes: axes.to_vec(),
+                    coords: coords.iter().map(|&c| c.into()).collect(),
+                };
+                let every = vec![whole(60), whole(9), whole(7)];
+                for (axes, points, chunks) in [
+                    // Chunks (0, 0), (59, 2) and (3, 1), each with every
+                    // chunk along the third axis; (0, 0) twice, unsorted.
+                    (
+                        every.clone(),
+                        points(&[0, 1], &[&[0, 59, 3, 0], &[0, 8, 4, 0]]),
+                        3 * 3,
+                    ),
+                    // Two points in chunk (5, 0, 0) and one in (6, 2, 2):
+                    // the outer selection would read 2 x 2 x 2.
+                    (
+                        every.clone(),
+                        points(&[0, 1, 2], &[&[5, 5, 6], &[1, 2, 8], &[0, 1, 6]]),
+                        2,
+                    ),
+                    // Points on the first and last axes, positions 1 and 8
+                    // (chunks 0 and 2) along the middle one.
+                    (
+                        vec![whole(60), AxisSelection::Positions([1, 8].into()), whole(7)],
+                        points(&[0, 2], &[&[2, 40], &[6, 0]]),
+                        2 * 2,
+                    ),
+                    // A stepped middle axis selecting one position, and two
+                    // points in one chunk.
+                    (
+                        vec![
+                            whole(60),
+                            AxisSelection::Stepped {
+                                start: 4,
+                                stop: 9,
+                                step: 9,
+                            },
+                            whole(7),
+                        ],
+                        points(&[0, 2], &[&[59, 59], &[5, 3]]),
+                        1,
+                    ),
+                    // No point: nothing is read.
+                    (every.clone(), points(&[0, 1], &[&[], &[]]), 0),
+                ] {
+                    store.reset();
+                    let actual = read_points_output::<i32>(&array, None, &axes, &points)
+                        .await
+                        .and_then(|output| output.into_elements(array.data_type()))
+                        .expect("read");
+                    assert_eq!(
+                        actual,
+                        expected_points(&shape, &axes, &points),
+                        "{points:?}"
+                    );
+                    assert_eq!(store.reads(), chunks, "{points:?}");
+                }
             });
         }
 
