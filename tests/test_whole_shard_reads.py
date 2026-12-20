@@ -76,8 +76,9 @@ ARRAYS: dict[str, tuple[str, dict[str, Any], bool]] = {
     "bool": ("bool", {}, False),
     "utf32": ("<U4", {}, False),
     "strings": ("string", {}, False),
-    # Inner chunk (1, 0) (row 1, columns 0:3) and the whole of shard 1 (rows
-    # 4:8) hold the fill value only, so zarr-python never writes them.
+    # Inner chunk (1, 0) (row 1, the first inner chunk of columns) and the
+    # whole of shard 1 (rows 4:8) hold the fill value only, so zarr-python
+    # never writes them (checked in `_write_layout`).
     "gaps": ("float64", {}, True),
     "gaps_strings": ("string", {}, True),
 }
@@ -98,6 +99,19 @@ def _values(name: str, dtype: str, shape: tuple[int, ...]) -> np.ndarray:
     return values.astype(dtype)
 
 
+def _unwritten_inner_chunks(arr: zarr.Array, shard: str) -> list[int]:
+    """The inner chunks (row-major, flat) the index of shard ``shard`` of
+    ``arr`` lists as never written. The index is where zarr-python writes it
+    by default: at the end, ``bytes`` then ``crc32c``."""
+    from zarr.core.buffer import default_buffer_prototype
+    from zarr.core.sync import sync
+
+    data = sync(arr.store.get(f"{arr.path}/c/{shard}", prototype=default_buffer_prototype()))
+    count = int(np.prod(np.array(arr.shards) // np.array(arr.chunks)))
+    index = np.frombuffer(data.to_bytes()[-(16 * count + 4) : -4], dtype="<u8").reshape(-1, 2)
+    return [i for i, (offset, length) in enumerate(index) if offset == length == 2**64 - 1]
+
+
 def _write_layout(root: zarr.Group, layout: str) -> None:
     shape, inner, shard = LAYOUTS[layout]
     for name, (dtype, extra, gaps) in ARRAYS.items():
@@ -114,9 +128,13 @@ def _write_layout(root: zarr.Group, layout: str) -> None:
         )
         values = _values(name, dtype, shape)
         if gaps:
-            values[1, 0:3] = fill
+            values[1, 0 : inner[1]] = fill
             values[4:8] = fill
         arr[...] = values
+        if gaps:
+            # Shard 0 is written but its inner chunk (1, 0) is not, so a read
+            # of the whole shard meets an unwritten inner chunk.
+            assert _unwritten_inner_chunks(arr, "0/0") == [shard[1] // inner[1]], layout
     # A shard larger than the array: one ragged shard of 4 x 6 over 3 x 5.
     big = root.create_array(
         "big_shard",
@@ -383,14 +401,14 @@ def test_shards_of_tiny_inner_chunks_are_decoded_whole(tmp_path: Path, kind: str
     It grows peak RSS about as much as a read of the first 10,000 alone,
     ten whole shards, which zarrs decodes whole on any build. Decoded inner
     chunk by inner chunk, each a task and a part of its own, the read grew
-    peak RSS by 11 to 12 MiB against 1 to 3 MiB and took about 12 ms instead
-    of 2 (#208; `RAYON_NUM_THREADS=4`, 12-CPU laptop, release builds). A
-    debug build grows more on both reads, so the bound is relative: 4 MiB
-    above the read of whole shards.
+    peak RSS by about 8 to 9.5 MiB against about 2 MiB and took about 12 ms
+    instead of 2 (#208; `RAYON_NUM_THREADS=4`, 12-CPU laptop, release
+    builds, three runs each). A debug build grows more on both reads, so the bound is
+    relative: 4 MiB above the read of whole shards.
     """
     source, _ = _build(kind, tmp_path, _write_tiny)
 
-    def growth(read: str) -> float:
+    def growth(read: str, elements: int) -> float:
         result = subprocess.run(
             [sys.executable, "-c", _PEAK_SCRIPT, source, "tiny", read],
             capture_output=True,
@@ -398,11 +416,55 @@ def test_shards_of_tiny_inner_chunks_are_decoded_whole(tmp_path: Path, kind: str
             check=True,
             env={**measurement_env(), "RAYON_NUM_THREADS": "4"},
         )
-        growth_mb, _ = map(float, result.stdout.split())
+        growth_mb, result_mb = map(float, result.stdout.split())
+        assert result_mb == pytest.approx(elements * 8 / 2**20), read
         return growth_mb
 
-    whole_shards, ragged = growth("whole_shards"), growth("all")
+    whole_shards, ragged = growth("whole_shards", 10_000), growth("all", 10_001)
     assert ragged < whole_shards + 4, (
         f"reading 10,001 one-element inner chunks grew peak RSS by {ragged:.1f} MiB, "
         f"the first 10,000 by {whole_shards:.1f} MiB"
     )
+
+
+@pytest.mark.parametrize(
+    ("inner", "error"), [((2, 2), "out-of-bounds bytes"), ((2, 1024), "invalid byte range")]
+)
+def test_a_shard_index_past_u64_fails_a_read_of_several_shards(
+    tmp_path: Path, inner: tuple, error: str
+) -> None:
+    """A shard whose index gives an inner chunk an offset whose sum with its
+    length wraps `u64` fails a read of several shards that is not a set of
+    whole shards with a ValueError, for small inner chunks (decoded whole by
+    zarrs, which would panic on it, so the index is checked first, with
+    zarrs's message) and large ones (decoded by inner chunk) (#208). Before
+    #208 the small case raised a PanicException. A read of exactly whole
+    shards still goes to zarrs unchecked and panics (#210)."""
+    import struct
+
+    from zarr.codecs import ShardingCodec
+
+    path = tmp_path / "corrupt.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    arr = root.create_array(
+        "v",
+        shape=(16, inner[1] * 2),
+        chunks=(8, inner[1] * 2),
+        serializer=ShardingCodec(
+            chunk_shape=inner, codecs=[BytesCodec()], index_codecs=[BytesCodec()]
+        ),
+        compressors=None,
+        dtype="int32",
+        fill_value=-1,
+        dimension_names=("r", "c"),
+    )
+    arr[...] = np.arange(16 * inner[1] * 2, dtype="int32").reshape(16, -1)
+    shard = path / "v" / "c" / "0" / "0"
+    data = bytearray(shard.read_bytes())
+    # The first index entry (at the end: 4 x 2 inner chunks of two u64).
+    at = len(data) - 8 * 16
+    data[at : at + 8] = struct.pack("<Q", 2**64 - 2)
+    shard.write_bytes(bytes(data))
+    ds = _open(str(path), "rustytree")
+    with pytest.raises(ValueError, match=error):
+        ds["v"].isel(r=slice(0, 9)).values
