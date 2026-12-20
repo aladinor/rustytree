@@ -2,9 +2,10 @@
 //!
 //! Compiled from the user's `group=` glob pattern. Used by
 //! `walk_recursive` to prune subtrees that *cannot* match the
-//! pattern — saving `Group::async_open` + `node_location::child_nodes`
-//! per pruned subtree on vanilla Zarr v3, and `Array::new_with_metadata`
-//! + Phase C eager-fetch per skipped descendant on icechunk.
+//! pattern — saving `node_location::child_nodes` (a listing and the
+//! metadata reads of its children) per pruned group on vanilla Zarr v3,
+//! and `Array::new_with_metadata` + Phase C eager-fetch per skipped
+//! descendant on icechunk.
 //!
 //! The Python `_filter_by_glob` post-filter
 //! (`pathlib.PurePosixPath.match`) is the source of truth for which

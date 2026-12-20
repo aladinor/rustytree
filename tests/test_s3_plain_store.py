@@ -209,26 +209,29 @@ def _small(var: str = "t") -> xr.Dataset:
 
 
 #: The requests of a default open of `{"/", "/g", "/g/in", "/h"}` and of an
-#: `open_dataset(group="/g")`, as rustytree sent them before the walk listed
-#: children itself (#153, measured on 0b0361f). The open must cost no more.
+#: `open_dataset(group="/g")`. Before #177 (measured on 4a1a9f6) the walk
+#: listed every group twice and read each node's `zarr.json` again to open
+#: it: unconsolidated, each array's three times and each group's four (the
+#: root's twice). Now each `zarr.json` is read once, and each group is
+#: listed once. The open must cost no more.
 OPEN_REQUESTS = {
     "tree consolidated": {
-        "get zarr.json": 2, "get t/zarr.json": 1, "get x/zarr.json": 1, "get x/c/0": 1,
-        "get g/zarr.json": 2, "get g/t/zarr.json": 3, "list g/": 2,
-        "get g/in/zarr.json": 4, "get g/in/t/zarr.json": 3, "list g/in/": 2,
-        "get h/zarr.json": 2, "get h/t/zarr.json": 3, "list h/": 2,
+        "get zarr.json": 1, "get t/zarr.json": 1, "get x/zarr.json": 1, "get x/c/0": 1,
+        "get g/zarr.json": 1, "get g/t/zarr.json": 1, "list g/": 1,
+        "get g/in/zarr.json": 1, "get g/in/t/zarr.json": 1, "list g/in/": 1,
+        "get h/zarr.json": 1, "get h/t/zarr.json": 1, "list h/": 1,
     },
     "tree unconsolidated": {
-        "get zarr.json": 2, "get t/zarr.json": 3, "get x/zarr.json": 3, "get x/c/0": 1,
-        "list ": 2, "get g/zarr.json": 4, "get g/t/zarr.json": 3, "list g/": 2,
-        "get g/in/zarr.json": 4, "get g/in/t/zarr.json": 3, "list g/in/": 2,
-        "get h/zarr.json": 4, "get h/t/zarr.json": 3, "list h/": 2,
+        "get zarr.json": 1, "get t/zarr.json": 1, "get x/zarr.json": 1, "get x/c/0": 1,
+        "list ": 1, "get g/zarr.json": 1, "get g/t/zarr.json": 1, "list g/": 1,
+        "get g/in/zarr.json": 1, "get g/in/t/zarr.json": 1, "list g/in/": 1,
+        "get h/zarr.json": 1, "get h/t/zarr.json": 1, "list h/": 1,
     },
     "group consolidated": {
-        "get g/zarr.json": 1, "get g/t/zarr.json": 2, "get g/in/zarr.json": 1, "list g/": 1,
+        "get g/zarr.json": 1, "get g/t/zarr.json": 1, "get g/in/zarr.json": 1, "list g/": 1,
     },
     "group unconsolidated": {
-        "get g/zarr.json": 1, "get g/t/zarr.json": 2, "get g/in/zarr.json": 1, "list g/": 1,
+        "get g/zarr.json": 1, "get g/t/zarr.json": 1, "get g/in/zarr.json": 1, "list g/": 1,
     },
 }  # fmt: skip
 
@@ -236,8 +239,8 @@ OPEN_REQUESTS = {
 @pytest.mark.parametrize("consolidated", [True, False], ids=["consolidated", "unconsolidated"])
 def test_an_open_sends_the_requests_it_sent(s3: S3Stub, tmp_path: Path, consolidated: bool) -> None:
     """The walk lists a group's children itself since #153, with the
-    requests zarrs's listing sent: an open of a store with no `__` name
-    sends the very requests it sent before."""
+    requests zarrs's listing sent, and reads each node's metadata once since
+    #177: an open of a store with no `__` name sends these requests."""
     tree = {"/": _small(), "/g": _small(), "/g/in": _small(), "/h": _small()}
     path = tmp_path / "store.zarr"
     xr.DataTree.from_dict(tree).to_zarr(path, zarr_format=3, consolidated=consolidated)
