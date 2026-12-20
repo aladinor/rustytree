@@ -21,9 +21,6 @@ a ragged last shard, a shard larger than the array, unsharded arrays and a
 
 from __future__ import annotations
 
-import subprocess
-import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +28,12 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import measurement_env, write_icechunk
+from conftest import (
+    assert_same_array,
+    needs_proc_clear_refs,
+    peak_read_growth,
+    write_store,
+)
 from zarr.codecs import BytesCodec
 
 #: Two layouts of shards of rows 0:4, 4:8 and the ragged 8:12 (one row in
@@ -189,24 +191,10 @@ def _write_layout(root: zarr.Group, layout: str) -> None:
 def stores(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
     """What rustytree opens and what ``engine="zarr"`` opens, and the layout."""
     kind, layout = request.param
-    source, store = _build(
+    source, store = write_store(
         kind, tmp_path_factory.mktemp(kind), lambda root: _write_layout(root, layout)
     )
     return source, store, layout
-
-
-def _build(kind: str, base: Path, layout: Callable[[zarr.Group], None]) -> tuple[str, Any]:
-    """Write ``layout`` into a ``kind`` store under ``base``; return what
-    rustytree opens and what ``engine="zarr"`` opens."""
-    if kind == "vanilla":
-        path = str(base / "store.zarr")
-        layout(zarr.create_group(store=path, zarr_format=3))
-        return path, path
-    path = base / "repo"
-    store = write_icechunk(
-        path, lambda store: layout(zarr.create_group(store=store, zarr_format=3))
-    )
-    return str(path), store
 
 
 def _points(positions: list[int]) -> xr.DataArray:
@@ -236,16 +224,6 @@ SELECTIONS: dict[str, tuple[Any, Any]] = {
 }
 
 
-def _same(actual: np.ndarray, expected: np.ndarray, what: str) -> None:
-    assert actual.shape == expected.shape, what
-    assert actual.dtype == expected.dtype, what
-    if expected.dtype.kind in "OT":
-        assert actual.tolist() == expected.tolist(), what
-    else:
-        # Bytes, so NaN payloads and signed zeros count too.
-        assert actual.tobytes() == expected.tobytes(), what
-
-
 def _open(source: Any, engine: str) -> xr.Dataset:
     kwargs = {"consolidated": False} if engine == "zarr" else {}
     return xr.open_dataset(source, engine=engine, cache=False, mask_and_scale=False, **kwargs)
@@ -258,7 +236,7 @@ def test_reads_through_whole_shards_match_zarr_engine(stores: tuple, name: str) 
     actual, reference = _open(source, "rustytree")[name], _open(zarr_store, "zarr")[name]
     for label, (rows, columns) in SELECTIONS.items():
         sel = dict(zip(reference.dims, (rows, columns), strict=True))
-        _same(actual.isel(sel).values, reference.isel(sel).values, f"{name}[{label}]")
+        assert_same_array(actual.isel(sel).values, reference.isel(sel).values, f"{name}[{label}]")
 
 
 def test_a_shard_larger_than_the_array_and_a_0d_array(stores: tuple) -> None:
@@ -267,12 +245,12 @@ def test_a_shard_larger_than_the_array_and_a_0d_array(stores: tuple) -> None:
     source, zarr_store, _ = stores
     actual, reference = _open(source, "rustytree"), _open(zarr_store, "zarr")
     for sel in [{}, {"big_r": slice(0, 2)}, {"big_c": slice(1, 5)}, {"big_c": [0, 4]}]:
-        _same(
+        assert_same_array(
             actual["big_shard"].isel(sel).values,
             reference["big_shard"].isel(sel).values,
             f"big_shard[{sel}]",
         )
-    _same(actual["scalar"].values, reference["scalar"].values, "scalar")
+    assert_same_array(actual["scalar"].values, reference["scalar"].values, "scalar")
 
 
 def test_tiny_inner_chunks_and_edge_crossing_inner_chunks(stores: tuple) -> None:
@@ -300,31 +278,9 @@ def test_tiny_inner_chunks_and_edge_crossing_inner_chunks(stores: tuple) -> None
             )
         ]
     for name, sel in cases:
-        _same(actual[name].isel(sel).values, reference[name].isel(sel).values, f"{name}[{sel}]")
-
-
-#: Peak RSS of one read in a fresh interpreter: growth over the read, and the
-#: result's size, in MiB.
-_PEAK_SCRIPT = """
-import sys
-import xarray as xr
-
-def status_kb(field):
-    with open("/proc/self/status") as f:
-        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
-
-ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False, mask_and_scale=False)
-var = ds[sys.argv[2]]
-if sys.argv[3] == "every_16th_row":
-    var = var.isel(y=slice(0, None, 16))
-elif sys.argv[3] == "whole_shards":
-    var = var.isel({var.dims[0]: slice(0, 10_000)})
-with open("/proc/self/clear_refs", "w") as f:
-    f.write("5")
-before = status_kb("VmRSS")
-values = var.values
-print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
-"""
+        assert_same_array(
+            actual[name].isel(sel).values, reference[name].isel(sel).values, f"{name}[{sel}]"
+        )
 
 
 def _write_large_layout(root: zarr.Group) -> None:
@@ -344,7 +300,7 @@ def _write_large_layout(root: zarr.Group) -> None:
     arr[...] = np.round(rng.standard_normal((4096, 4096), dtype=np.float32) / 2)
 
 
-@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@needs_proc_clear_refs
 @pytest.mark.parametrize("kind", ["vanilla", "icechunk"])
 def test_a_read_through_whole_shards_never_holds_a_decoded_shard(tmp_path: Path, kind: str) -> None:
     """Every 16th row of two 32 MiB shards touches every inner chunk of
@@ -358,18 +314,14 @@ def test_a_read_through_whole_shards_never_holds_a_decoded_shard(tmp_path: Path,
     against 132 to 134 and 141 to 144 MiB before. The bound is two decoded
     shards.
 
-    The child gets `measurement_env()`, without allocator settings, so one
-    left in this process cannot hide growth.
+    The read is measured by `peak_read_growth`: a fresh child with
+    `measurement_env()`, so allocator settings left in this process cannot
+    hide growth, and `RAYON_NUM_THREADS=4`.
     """
-    source, _ = _build(kind, tmp_path, _write_large_layout)
-    result = subprocess.run(
-        [sys.executable, "-c", _PEAK_SCRIPT, source, "big", "every_16th_row"],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**measurement_env(), "RAYON_NUM_THREADS": "4"},
+    source, _ = write_store(kind, tmp_path, _write_large_layout)
+    growth_mb, result_mb = peak_read_growth(
+        source, "big", {"y": slice(0, None, 16)}, mask_and_scale=False
     )
-    growth_mb, result_mb = map(float, result.stdout.split())
     assert result_mb == 4.0
     assert growth_mb < 64, (
         f"reading {result_mb:.0f} MiB through two whole 32 MiB shards grew peak RSS by "
@@ -392,7 +344,7 @@ def _write_tiny(root: zarr.Group, dim: str = "t") -> None:
     tiny[...] = _values("tiny", "int64", (10_001,))
 
 
-@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@needs_proc_clear_refs
 @pytest.mark.parametrize("kind", ["vanilla", "icechunk"])
 def test_shards_of_tiny_inner_chunks_are_decoded_whole(tmp_path: Path, kind: str) -> None:
     """A whole read of 10,001 `int64` (78 KiB) in one-element inner chunks:
@@ -403,24 +355,21 @@ def test_shards_of_tiny_inner_chunks_are_decoded_whole(tmp_path: Path, kind: str
     chunk by inner chunk, each a task and a part of its own, the read grew
     peak RSS by about 8 to 9.5 MiB against about 2 MiB and took about 12 ms
     instead of 2 (#208; `RAYON_NUM_THREADS=4`, 12-CPU laptop, release
-    builds, three runs each). A debug build grows more on both reads, so the bound is
-    relative: 4 MiB above the read of whole shards.
+    builds, three runs each). A debug build grows more on both reads, so
+    the bound is relative: 4 MiB above the read of whole shards.
     """
-    source, _ = _build(kind, tmp_path, _write_tiny)
+    source, _ = write_store(kind, tmp_path, _write_tiny)
 
-    def growth(read: str, elements: int) -> float:
-        result = subprocess.run(
-            [sys.executable, "-c", _PEAK_SCRIPT, source, "tiny", read],
-            capture_output=True,
-            text=True,
-            check=True,
-            env={**measurement_env(), "RAYON_NUM_THREADS": "4"},
+    def growth(elements: int) -> float:
+        """Peak-RSS growth of reading the first ``elements``, each read in
+        its own fresh child (`peak_read_growth`)."""
+        growth_mb, result_mb = peak_read_growth(
+            source, "tiny", {"t": slice(0, elements)}, mask_and_scale=False
         )
-        growth_mb, result_mb = map(float, result.stdout.split())
-        assert result_mb == pytest.approx(elements * 8 / 2**20), read
+        assert result_mb == pytest.approx(elements * 8 / 2**20), elements
         return growth_mb
 
-    whole_shards, ragged = growth("whole_shards", 10_000), growth("all", 10_001)
+    whole_shards, ragged = growth(10_000), growth(10_001)
     assert ragged < whole_shards + 4, (
         f"reading 10,001 one-element inner chunks grew peak RSS by {ragged:.1f} MiB, "
         f"the first 10,000 by {whole_shards:.1f} MiB"
