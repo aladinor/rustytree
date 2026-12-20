@@ -56,7 +56,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Fixed
 
 - An open of a `group=` on a writable icechunk session with uncommitted
-  changes outside that group ([#NN], #178). icechunk's
+  changes outside that group ([#190], #178). icechunk's
   `Session::list_nodes(group)` returns the committed nodes under the group
   and every uncommitted node of the session, wherever it lies, and the walk
   kept them all. An uncommitted array whose parent group lay outside the
@@ -2257,4 +2257,4 @@ below.
 [#175]: https://github.com/aladinor/rustytree/pull/175
 [#184]: https://github.com/aladinor/rustytree/pull/184
 [#185]: https://github.com/aladinor/rustytree/pull/185
-[#NN]: https://github.com/aladinor/rustytree/pull/NN
+[#190]: https://github.com/aladinor/rustytree/pull/190
