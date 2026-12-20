@@ -17,17 +17,14 @@ through chunks or reaches a ragged edge, and a stepped selection.
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import icechunk
 import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import measurement_env
+from conftest import assert_same_array, needs_proc_clear_refs, peak_read_growth, write_store
 from zarr.codecs import BytesCodec
 
 from rustytree._rustytree import open_datatree
@@ -147,34 +144,9 @@ def _write_layout(root: zarr.Group) -> None:
             assert arr.nchunks_initialized == int(np.prod(grid)) - len(spec.unwritten), name
 
 
-def _build(kind: str, tmp_path: Path) -> tuple[Any, Any]:
-    """Write the layout to a store of ``kind``; return what rustytree opens
-    and what ``engine="zarr"`` opens."""
-    if kind == "vanilla":
-        path = tmp_path / "store.zarr"
-        _write_layout(zarr.create_group(store=str(path), zarr_format=3))
-        return str(path), str(path)
-    path = tmp_path / "repo"
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
-    _write_layout(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("parallel reads")
-    return str(path), repo.readonly_session("main").store
-
-
 @pytest.fixture(scope="module", params=["vanilla", "icechunk"])
 def stores(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
-    return _build(request.param, tmp_path_factory.mktemp(request.param))
-
-
-def _same(actual: np.ndarray, expected: np.ndarray, what: str) -> None:
-    assert actual.shape == expected.shape, what
-    assert actual.dtype == expected.dtype, what
-    if expected.dtype.kind in "OT":
-        assert actual.tolist() == expected.tolist(), what
-    else:
-        # Bytes, so NaN payloads and signed zeros count too.
-        assert actual.tobytes() == expected.tobytes(), what
+    return write_store(request.param, tmp_path_factory.mktemp(request.param), _write_layout)
 
 
 @pytest.mark.parametrize("name", ARRAYS)
@@ -185,12 +157,12 @@ def test_reads_match_zarr_engine_byte_for_byte(stores: tuple, name: str) -> None
     opts = {"mask_and_scale": False, "decode_times": False}
     reference = xr.open_dataset(zarr_store, engine="zarr", consolidated=False, **opts)[name]
     actual = xr.open_dataset(source, engine="rustytree", cache=False, **opts)[name]
-    _same(actual.values, reference.values, f"{name}[...]")
+    assert_same_array(actual.values, reference.values, f"{name}[...]")
     if not ARRAYS[name].shape:
         return
     for label, key in KEYS.items():
         sel = dict(zip(reference.dims, key, strict=True))
-        _same(actual.isel(sel).values, reference.isel(sel).values, f"{name}[{label}]")
+        assert_same_array(actual.isel(sel).values, reference.isel(sel).values, f"{name}[{label}]")
 
 
 def test_handle_reads_match_numpy(stores: tuple) -> None:
@@ -246,7 +218,7 @@ def test_a_failing_chunk_fails_the_read(tmp_path: Path, key: tuple) -> None:
     """A chunk that cannot be decoded fails the whole read with its error,
     on every path that reads several chunks; nothing partial is returned,
     and the next read of good chunks still works."""
-    source, _ = _build("vanilla", tmp_path)
+    source, _ = write_store("vanilla", tmp_path, _write_layout)
     _corrupt_chunk(Path(source), "float32", (2, 0, 0))
     ds = xr.open_dataset(source, engine="rustytree", cache=False, mask_and_scale=False)
     sel = dict(zip(ds["float32"].dims, key, strict=True))
@@ -256,26 +228,6 @@ def test_a_failing_chunk_fails_the_read(tmp_path: Path, key: tuple) -> None:
     expected = _values("float32", ARRAYS["float32"])[0:4, :, 0:6].copy()
     expected[2:4, :, 3:6] = 3
     assert good.tobytes() == expected.tobytes()
-
-
-#: Peak RSS of one read in a fresh interpreter: growth over the read, and the
-#: result's size, in MiB.
-_PEAK_SCRIPT = """
-import sys
-import xarray as xr
-
-def status_kb(field):
-    with open("/proc/self/status") as f:
-        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
-
-ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False, mask_and_scale=False)
-var = ds[sys.argv[2]]
-with open("/proc/self/clear_refs", "w") as f:
-    f.write("5")
-before = status_kb("VmRSS")
-values = var.values
-print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
-"""
 
 
 def _write_large_layout(root: zarr.Group) -> None:
@@ -294,7 +246,7 @@ def _write_large_layout(root: zarr.Group) -> None:
     arr[...] = np.round(rng.normal(size=(192, 256, 256)) * 4).astype("float32") / 4
 
 
-@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@needs_proc_clear_refs
 @pytest.mark.parametrize("kind", ["vanilla", "icechunk"])
 def test_whole_chunk_read_memory_follows_the_result(tmp_path: Path, kind: str) -> None:
     """A read of many whole chunks decodes them into the output and hands it
@@ -302,29 +254,11 @@ def test_whole_chunk_read_memory_follows_the_result(tmp_path: Path, kind: str) -
     flight (encoded chunks waiting, one chunk being decoded per decode
     slot), not a multiple of the result (the read before #97 held the
     decoded bytes and a converted copy at once). Measured on a 12-CPU
-    laptop: about 1.25 times the result.
-
-    The child gets `measurement_env()`, without allocator settings, so one
-    left in this process (``dask.distributed`` sets ``MALLOC_TRIM_THRESHOLD_``
-    when it starts a cluster) cannot hide growth.
+    laptop: about 1.25 times the result, with or without rayon's threads
+    pinned (#196).
     """
-    if kind == "vanilla":
-        source = str(tmp_path / "store.zarr")
-        _write_large_layout(zarr.create_group(store=source, zarr_format=3))
-    else:
-        source = str(tmp_path / "repo")
-        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(source))
-        session = repo.writable_session("main")
-        _write_large_layout(zarr.create_group(store=session.store, zarr_format=3))
-        session.commit("big")
-    result = subprocess.run(
-        [sys.executable, "-c", _PEAK_SCRIPT, source, "big"],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=measurement_env(),
-    )
-    growth_mb, result_mb = map(float, result.stdout.split())
+    source, _ = write_store(kind, tmp_path, _write_large_layout)
+    growth_mb, result_mb = peak_read_growth(source, "big", mask_and_scale=False)
     assert result_mb == 48.0
     assert growth_mb < 1.5 * result_mb, (
         f"reading {result_mb:.0f} MiB of whole chunks grew peak RSS by {growth_mb:.0f} MiB"
