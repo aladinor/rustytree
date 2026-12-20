@@ -414,9 +414,11 @@ def test_literal_group_no_leading_slash_icechunk(
 def test_v3_compatible_kwargs_pass_through(multilevel_zarr_store: Path, kwargs: dict) -> None:
     """xarray's stock `engine="zarr"` accepts `zarr_format` and
     `consolidated` kwargs. We accept them too for call-site
-    compatibility — anything that implies Zarr v3 (or unspecified)
-    must pass through silently and produce the same result as the
-    no-kwarg call.
+    compatibility: `zarr_format` None or 3 and `consolidated` None or
+    False open the store without error. `consolidated=False` reads the
+    store instead of its consolidated metadata, so it opens what the
+    default opens only where the map is current (#199; the stale cases
+    are in `test_consolidated_metadata.py`).
     """
     dt = xr.open_datatree(str(multilevel_zarr_store), engine="rustytree", **kwargs)
     assert isinstance(dt, xr.DataTree)
@@ -430,16 +432,25 @@ def test_v3_compatible_kwargs_pass_through(multilevel_zarr_store: Path, kwargs: 
         # Any non-3 zarr_format is rejected — covers hypothetical v4+
         # as well, not just v2. Keeps the "v3 only" contract explicit.
         ({"zarr_format": 4}, "Zarr v3 only"),
-        ({"consolidated": True}, "consolidated metadata"),
-        # Both v2-implying kwargs together: zarr_format check fires first.
+        (
+            {"consolidated": True},
+            re.escape(
+                "rustytree does not accept `consolidated=True`. Omit the kwarg to "
+                "use a Zarr v3 store's consolidated metadata (the default, as "
+                "zarr-python uses it), or pass `consolidated=False` to read the "
+                "store instead."
+            ),
+        ),
+        # Both refused kwargs together: zarr_format check fires first.
         ({"zarr_format": 2, "consolidated": True}, "Zarr v3 only"),
     ],
 )
 def test_v2_implying_kwargs_rejected(multilevel_zarr_store: Path, kwargs: dict, match: str) -> None:
-    """`zarr_format=2` and `consolidated=True` both imply the Zarr v2
-    path, which rustytree does not support. The entrypoint must
-    reject them with a clear `NotImplementedError` pointing the user
-    at `engine="zarr"`."""
+    """`zarr_format=2` (a Zarr v2 store) is refused with a
+    `NotImplementedError` pointing the user at `engine="zarr"`;
+    `consolidated=True` is refused with one that names the default (the
+    kwarg omitted: the store's consolidated metadata is used) and
+    `consolidated=False` (#199)."""
     with pytest.raises(NotImplementedError, match=match):
         xr.open_datatree(str(multilevel_zarr_store), engine="rustytree", **kwargs)
 

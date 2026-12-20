@@ -114,9 +114,12 @@ with consolidated metadata `engine="zarr"` raises `KeyError` for these
 (and for `"//"` in `open_dataset`) through a zarr-python lookup quirk.
 As a backslash is a separator, a node whose name holds one cannot be
 selected with `group=`. On a store without consolidated metadata it is still in the
-tree, and `group_filter=` matches it (`group_filter="/a\\b"`); with
-consolidated metadata it is not in the tree, and a full open raises
-`KeyError` when a nested `a/b` also exists.
+tree, and `group_filter=` matches it (`group_filter="/a\\b"`). On a store
+whose root holds consolidated metadata the tree is the map's, as with
+`engine="zarr"` (#199): for a group `x` renamed on disk to `a\b` beside a
+nested `a/b`, then consolidated with `zarr.consolidate_metadata`, both
+engines open `/`, `/a`, `/a/b` and a `/b` that only the map holds (before
+#199 rustytree raised `KeyError` there, #183).
 
 **Ancestor variables on a `group=` root.** Unlike `engine="zarr"`, an
 `xr.open_datatree` with a literal `group=` merges the variables of the
@@ -153,34 +156,68 @@ to `open_dataset` raises `NotImplementedError` pointing at
 A plain Zarr v3 store can hold consolidated metadata: the root's
 `zarr.json` (`DataTree.to_zarr(consolidated=True)`, xarray's default, or
 `zarr.consolidate_metadata`) carries the metadata of every node below it.
-rustytree uses it as `engine="zarr"` does (#199):
+rustytree uses it as `engine="zarr"` does (#199). With `consolidated`
+omitted:
 
 - An open of the root reads the root's `zarr.json` and nothing else but
   the chunks it pre-fetches: every group and array comes from that
   metadata, with no listing. An open of a group below the root
   (`group=`) reads the root's `zarr.json` first and takes the group and
-  everything below it from there; a group the metadata does not hold
-  raises `KeyError`.
-- A store whose root has none (consolidated on a subgroup only) is read
-  node by node, as before, except that a group with consolidated metadata
-  of its own takes its arrays from it, and an open of that group
-  (`group=`) takes its whole subtree from it. One request more than before
-  #199: an open of a group below the root of such a store reads the
-  root's `zarr.json` first, as zarr-python does.
+  everything below it from there. A group the metadata does not hold
+  raises `KeyError: group /g3 is not in the consolidated metadata of /;
+  pass consolidated=False to read the store`.
+- An `open_datatree(group=...)` that merges its ancestors' variables (the
+  default, see above) opens the group's subtree, then each ancestor, and
+  reads the root's `zarr.json` once for all of them: on a consolidated
+  store every one comes from that read (one metadata request at any depth,
+  where the walk before #199 sent 24, 23 and 22 for a group 1, 2 and 3
+  deep in the 9-group store of `test_a_group_open_reads_the_root_once`);
+  on a store without consolidated metadata it sends the requests it sent
+  before #199.
+- Any other open of a group below the root of a store without
+  consolidated metadata at its root (`open_dataset(group=)`,
+  `open_groups(group=)`, `open_datatree(group=, include_ancestor_coords=False)`)
+  reads the root's `zarr.json` first, as zarr-python does: one request
+  more than before #199. A root that is missing, does not parse, is not a
+  Zarr v3 group, or that the credentials may not read (HTTP 403 or 401, a
+  local file the process may not open) has no map to use, and the group is
+  read from the store as before; any other error reading it (a server
+  error after the store's retries, any other refusal) fails the open with
+  `RuntimeError: failed to read the consolidated metadata of /: ...`, where
+  the walk before #199, which did not read the root, opened the group.
+- A store whose root has no consolidated metadata but a group has
+  (`zarr.consolidate_metadata(path, path="g")`) is read node by node, as
+  before, except that the group takes its arrays from its map, its child
+  groups are those the map names (each read from the store), and an open
+  of that group (`group=`) takes its whole subtree from the map.
 - **Consolidated metadata older than the store is trusted**, as by
-  `engine="zarr"`: a node added after the store was consolidated is not
-  in the tree, a removed one still is (its chunks read as the fill value),
-  and shapes, dimensions and attributes are those of the consolidated
-  metadata. Before #199 rustytree read every node's own `zarr.json`, so
-  shapes and attributes were the store's (though nodes were still named
-  by the consolidated metadata).
+  `engine="zarr"`: the tree is the map's. A node added after the store was
+  consolidated is not in the tree, and a `group=` naming it raises the
+  `KeyError` above; a removed one is still there (its chunks read as the
+  fill value); shapes, data types, dimensions and attributes are the
+  map's. Before #199 the walk used the root's map only to name the root's
+  direct children: it read each of them from the store and listed every group
+  below them. So a group added below the first level was in its tree (a
+  `/g1/new` added after consolidation was in the tree and is missing now),
+  and a removed group failed the open (with `/g2` deleted, it raised
+  `KeyError: not found: group /g2 not found in store`; now `/g2` opens from
+  the map, its values the fill value).
 - `consolidated=False` opts out, as with `engine="zarr"`: the root's
-  consolidated metadata is not read, and the opened group's own is not
-  used; the store is listed and every node read from it. A group below
-  it keeps the consolidated metadata of its own `zarr.json`, as with
+  consolidated metadata is not read, the opened group's own is not used,
+  and the store is listed and every node read from it. A group below it
+  keeps the consolidated metadata of its own `zarr.json`, as with
   `engine="zarr"` (xarray writes consolidated metadata on the root only).
-  `consolidated=True` still raises `NotImplementedError` (see
-  [Errors](#errors)). icechunk stores ignore `consolidated`.
+  On a store without consolidated metadata it sends the requests it sent
+  before #199. On a consolidated store it sends more than before, when the
+  walk named the root's children from the map instead of listing the root: an
+  `open_dataset()` of the root 6 metadata requests instead of 3 (5 reads
+  and a listing), an `open_datatree()` 28 instead of 27 and an
+  `open_datatree(group="/a/b/c")` 25 instead of 22 in the store above;
+  zarr-python reads 5, 45 and 13 `zarr.json` for the same opens with
+  `consolidated=False` (the last without the ancestors rustytree merges).
+- `consolidated=True` raises `NotImplementedError` (see [Errors](#errors)):
+  omit the keyword to use the consolidated metadata. icechunk stores ignore
+  `consolidated`.
 
 ```python
 # After writing to a consolidated store in place (a new group, new
@@ -1035,17 +1072,21 @@ a remote cluster.
 
 | Condition | Error |
 |---|---|
-| `group=` literal path not present in the store (or, on a store whose root has consolidated metadata, not in that metadata) | `KeyError` |
+| `group=` literal path not present in the store | `KeyError` |
+| `group=` literal path not in the consolidated metadata of a store whose root has some (`consolidated` omitted) | `KeyError: group /g is not in the consolidated metadata of /; pass consolidated=False to read the store` |
+| A root `zarr.json` the store fails to serve for another reason than a missing key or a refused permission, on an open of a group below the root (`consolidated` omitted) | `RuntimeError: failed to read the consolidated metadata of /: ...` |
 | `s3://bucket/prefix` with no Zarr group at `prefix` (or at `group=` below it) | `KeyError` naming the missing object, `s3://bucket/prefix/zarr.json` |
 | `s3://` URL whose prefix an object key path cannot hold (`a//b`, a `.` or `..` segment, an ASCII control character) | `ValueError` |
 | `group=` with a `.` or `..` segment in `open_dataset`, or a `..` segment in `open_datatree` (as with `engine="zarr"`) | `ValueError` |
 | `open_dataset(group_filter=...)` (a glob pattern) | `NotImplementedError` |
-| `zarr_format=2` (any value other than 3) or `consolidated=True` | `NotImplementedError` |
+| `zarr_format=2` (any value other than 3) | `NotImplementedError` (rustytree reads Zarr v3 only) |
+| `consolidated=True` | `NotImplementedError`: omit the keyword to use a store's consolidated metadata, or pass `consolidated=False` to read the store |
 | Zarr v2 metadata (`.zgroup` / `.zarray`) reached by the walk | `NotImplementedError` naming the path |
 | `s3://` URL with malformed `storage_options` (unknown key) | `ValueError` |
 | `bytes` input that's not a valid icechunk session blob | `ValueError` |
-| Local plain Zarr store holding a group or array whose name has an ASCII control character (tab, newline, ...) | `RuntimeError` naming the name (a `group=` name that does not exist is a `KeyError`, as above) |
-| `s3://` plain Zarr store with a group or array name holding an ASCII control character | `RuntimeError` naming the name |
+| Local or `s3://` plain Zarr store holding a group or array whose name has an ASCII control character (tab, newline, ...), without consolidated metadata at the root (or with `consolidated=False`) | `RuntimeError` at open, naming the name (a `group=` name that does not exist is a `KeyError`, as above) |
+| The same, with consolidated metadata at the root, and the node is or holds a dimension coordinate of its own (its 1-D self-named coordinate, read at open) | `ValueError` at open, naming the key the store cannot address; with `lazy_indexes=True` the open succeeds and the `ValueError` comes at load |
+| The same, with consolidated metadata at the root, and no such coordinate | The open succeeds (the tree is `engine="zarr"`'s); reading the node's values raises `ValueError` naming the key |
 | Filesystem / network I/O failure | `OSError` |
 | Other Rust-side failure (catch-all) | `RuntimeError` |
 

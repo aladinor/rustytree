@@ -39,7 +39,7 @@ use crate::error::{Result, RustytreeError};
 use crate::glob::GlobPredicate;
 use crate::node::{EagerElements, NodeData, VarMeta};
 use crate::node_location::{
-    Children, Consolidated, Member, child_nodes, listed_child_nodes, locate, root_consolidated,
+    At, Children, Consolidated, MAP_ROOT, Root, child_nodes, listed_child_nodes, locate, read_root,
 };
 use crate::store::WalkSource;
 
@@ -206,6 +206,19 @@ fn group_from_metadata(
 /// A group opened by the vanilla walk.
 type VanillaGroup = Group<dyn AsyncReadableListableStorageTraits>;
 
+/// What a read of the store's root group found ([`Root`]), kept for the
+/// other walks of one Python open (#199): an `open_datatree(group=...)`
+/// opens the group's subtree, then each of its ancestors, one walk each,
+/// and the root's `zarr.json` (on a store with consolidated metadata, the
+/// whole map) is read by the first walk that needs it and, when it is a
+/// Zarr v3 group, by no other, so that every walk of the open takes its
+/// nodes from the same map. A root that is not (missing, unreadable, not
+/// a v3 group) is read again by the walk that opens it, for its error.
+pub(crate) type RootCell = tokio::sync::OnceCell<Root>;
+
+/// A node of consolidated metadata: the map, shared, and the node in it.
+type InMap = (Arc<Consolidated>, At);
+
 /// Where the vanilla walk takes a group's metadata from, and so its
 /// children's: the rules of zarr-python's open, which xarray's
 /// `engine="zarr"` makes of the group it starts at (#199).
@@ -225,46 +238,62 @@ enum Origin {
     /// it is listed (xarray's `consolidated=False`).
     Start { trust: bool },
     /// Named by the consolidated metadata of an ancestor the walk read from
-    /// the store: read from the store too, its arrays taken from its own
-    /// consolidated metadata or a listing, its child groups named by its
-    /// children there.
-    Named(Consolidated),
+    /// the store (`names`, the group's node there): read from the store
+    /// too, or built from the metadata its parent's listing read (`listed`),
+    /// with no second read; its arrays taken from its own consolidated
+    /// metadata or a listing, its child groups named by its children in
+    /// `names`.
+    Named {
+        names: InMap,
+        listed: Option<GroupMetadata>,
+    },
     /// Its metadata, read by its parent's listing (#177).
     Listed(GroupMetadata),
-    /// Its metadata and its children's, taken from the consolidated
-    /// metadata of the group the walk starts at (or the root's).
-    Consolidated(GroupMetadata, Consolidated),
+    /// Its node in the consolidated metadata of the group the walk starts at
+    /// (or the root's): it and every node below it are taken from there.
+    Consolidated(InMap),
 }
 
 /// How the walk starts at the group at `path`: as zarr-python's open does.
 /// For a group below the root, it reads the root's `zarr.json` first (one
-/// request); when the root holds consolidated metadata, the group and every
-/// node below it are taken from there, a group it does not hold is not
-/// found, and nothing else is read. Without it, or with `trust` off
-/// (`consolidated=False`), the group itself is read, as before #199. A
-/// `path` the root's metadata names as an array is read too, so that its
-/// open reports it as before: unlike zarr-python, which fails on it, the
-/// walk opens the group the store holds there, if any.
-async fn start(store: &AsyncReadableListableStorage, path: &str, trust: bool) -> Result<Origin> {
+/// request, unless an earlier walk of the same open read it, see
+/// [`RootCell`]); when the root holds consolidated metadata, the group and
+/// every node below it are taken from there, a group it does not hold is
+/// [`RustytreeError::NotInConsolidated`], and nothing else is read. Without
+/// it, or with `trust` off (`consolidated=False`), the group itself is
+/// read, as before #199. A `path` the root's metadata names as an array is
+/// read too, so that its open reports it as before: unlike zarr-python,
+/// which fails on it, the walk opens the group the store holds there, if
+/// any.
+async fn start(
+    store: &AsyncReadableListableStorage,
+    path: &str,
+    trust: bool,
+    root: &RootCell,
+) -> Result<Origin> {
     let relative = path.trim_matches('/');
-    if trust && !relative.is_empty() {
-        let root = root_consolidated(store).await.map_err(|err| {
-            RustytreeError::Other(format!(
-                "failed to read the consolidated metadata of /: {err}"
-            ))
-        })?;
-        if let Some(root) = root {
-            return match root.take(relative) {
-                Some(Member {
-                    metadata: NodeMetadata::Group(metadata),
-                    children,
-                }) => Ok(Origin::Consolidated(metadata, children)),
-                Some(_) => Ok(Origin::Start { trust }),
-                None => Err(RustytreeError::NotFound(group_not_found_message(path))),
-            };
-        }
+    if !trust || relative.is_empty() {
+        return Ok(Origin::Start { trust });
     }
-    Ok(Origin::Start { trust })
+    let root = root
+        .get_or_try_init(|| async {
+            read_root(store).await.map_err(|err| {
+                RustytreeError::Other(format!(
+                    "failed to read the consolidated metadata of /: {err}"
+                ))
+            })
+        })
+        .await?;
+    let Some(map) = &root.map else {
+        return Ok(Origin::Start { trust });
+    };
+    match map.find(relative) {
+        Some(at) if matches!(map.metadata(at), Some(NodeMetadata::Group(_))) => {
+            Ok(Origin::Consolidated((Arc::clone(map), at)))
+        }
+        Some(_) => Ok(Origin::Start { trust }),
+        None => Err(RustytreeError::NotInConsolidated(path.to_string())),
+    }
 }
 
 /// A group the vanilla walk visits, with what its listing found: enough to
@@ -274,54 +303,92 @@ struct ListedGroup {
     attrs: BTreeMap<String, serde_json::Value>,
     /// Its child arrays, each with the metadata the listing or consolidated
     /// metadata gave.
-    arrays: Vec<(String, ArrayMetadata)>,
+    arrays: Arrays,
 }
 
-/// A group's child arrays, each with its metadata, and its child groups,
-/// each with where to take it from.
-type Split = (Vec<(String, ArrayMetadata)>, Vec<(String, Origin)>);
+/// A group's child arrays, each with its path and metadata.
+type Arrays = Vec<(String, ArrayMetadata)>;
 
-/// The children of the group at `path` in consolidated metadata, each child
-/// group taken from where `origin` says, given its metadata and its own
-/// children in that metadata.
-fn split_map(
-    path: &str,
-    members: Consolidated,
-    origin: impl Fn(GroupMetadata, Consolidated) -> Origin,
-) -> Split {
-    let mut split = Split::default();
-    for (child, member) in members.into_children(path) {
-        match member.metadata {
-            NodeMetadata::Array(metadata) => split.0.push((child, metadata)),
-            NodeMetadata::Group(metadata) => {
-                split.1.push((child, origin(metadata, member.children)));
-            }
-        }
+/// The child arrays of the node `at` of `map`, the group at `path`, each
+/// with its metadata.
+fn map_arrays(path: &str, map: &Consolidated, at: At) -> Arrays {
+    map.children(at, path)
+        .filter_map(|(child, node)| match map.metadata(node) {
+            Some(NodeMetadata::Array(metadata)) => Some((child, metadata.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The child groups of the node `at` of `map`, the group at `path`, each
+/// with its node in `map`.
+fn map_groups(path: &str, map: &Consolidated, at: At) -> Vec<(String, At)> {
+    map.children(at, path)
+        .filter(|&(_, node)| matches!(map.metadata(node), Some(NodeMetadata::Group(_))))
+        .collect()
+}
+
+/// The group at `path`, the node `at` of `map`, built from the map with no
+/// request, with its arrays and its child groups' nodes.
+fn from_map(
+    store: &AsyncReadableListableStorage,
+    path: String,
+    map: &Consolidated,
+    at: At,
+    ctx: &str,
+) -> Result<(ListedGroup, Vec<(String, At)>)> {
+    let Some(NodeMetadata::Group(metadata)) = map.metadata(at) else {
+        return Err(RustytreeError::Other(format!(
+            "consolidated metadata names {path} as a group and holds no group there"
+        )));
+    };
+    let group = group_from_metadata(store, &path, metadata.clone(), ctx)?;
+    let (arrays, groups) = (map_arrays(&path, map, at), map_groups(&path, map, at));
+    Ok((ListedGroup::new(path, &group, arrays), groups))
+}
+
+/// The group at `path` taken from `map` (its node `at`) and every group
+/// below it there that `glob` may select, in pre-order, with no request
+/// (#199). A loop, not a recursion: the depth of the map's tree is what one
+/// `zarr.json` says, thousands of groups deep if it likes.
+fn consolidated_subtree(
+    store: &AsyncReadableListableStorage,
+    path: String,
+    (map, at): InMap,
+    glob: Option<&GlobPredicate>,
+    out: &mut Vec<ListedGroup>,
+) -> Result<()> {
+    let mut pending = vec![(path, at)];
+    while let Some((path, at)) = pending.pop() {
+        let (listed, groups) = from_map(store, path, &map, at, " during walk")?;
+        out.push(listed);
+        // Reversed, so that the first child is taken next: pre-order.
+        pending.extend(
+            groups
+                .into_iter()
+                .rev()
+                .filter(|(child, _)| glob.is_none_or(|g| g.could_descendant_match(child))),
+        );
     }
-    split
+    Ok(())
 }
 
 /// The children a listing found, each child group taken from the metadata
 /// the listing read (#177).
-fn split_listing(nodes: Vec<(String, NodeMetadata)>) -> Split {
-    let mut split = Split::default();
+fn split_listing(nodes: Vec<(String, NodeMetadata)>) -> (Arrays, Vec<(String, GroupMetadata)>) {
+    let mut arrays = Vec::new();
+    let mut groups = Vec::new();
     for (child, metadata) in nodes {
         match metadata {
-            NodeMetadata::Array(metadata) => split.0.push((child, metadata)),
-            NodeMetadata::Group(metadata) => split.1.push((child, Origin::Listed(metadata))),
+            NodeMetadata::Array(metadata) => arrays.push((child, metadata)),
+            NodeMetadata::Group(metadata) => groups.push((child, metadata)),
         }
     }
-    split
-}
-
-/// A child group named by consolidated metadata below the group a walk
-/// starts at: read from the store (see [`Origin`]).
-fn named(_: GroupMetadata, children: Consolidated) -> Origin {
-    Origin::Named(children)
+    (arrays, groups)
 }
 
 impl ListedGroup {
-    fn new(path: String, group: &VanillaGroup, arrays: Vec<(String, ArrayMetadata)>) -> Self {
+    fn new(path: String, group: &VanillaGroup, arrays: Arrays) -> Self {
         Self {
             path,
             attrs: clone_attrs(group.attributes()),
@@ -356,12 +423,32 @@ impl ListedGroup {
     }
 }
 
+/// Child groups named by the consolidated metadata of a group below the
+/// start: each read from the store, or built from the metadata `listed`
+/// holds for it (see [`Origin::Named`]).
+fn named(
+    map: &Arc<Consolidated>,
+    groups: Vec<(String, At)>,
+    mut listed: BTreeMap<String, GroupMetadata>,
+) -> Vec<(String, Origin)> {
+    groups
+        .into_iter()
+        .map(|(child, at)| {
+            let listed = listed.remove(&child);
+            let names = (Arc::clone(map), at);
+            (child, Origin::Named { names, listed })
+        })
+        .collect()
+}
+
 /// Visit the group at `path`: open or build it as `origin` says and find
 /// its children, the arrays kept in the [`ListedGroup`] and the groups
 /// returned with where to take each from (see [`Origin`]). A group is
 /// listed only when it was read from the store (`Start`, `Named`) or by its
 /// parent's listing (`Listed`) and has no consolidated metadata of its own,
-/// or its own is not to be used (`consolidated=False`).
+/// or its own is not to be used (`consolidated=False`). The root group, when
+/// an earlier walk of the same open read it ([`RootCell`]), is built from
+/// that read.
 ///
 /// `recursive` picks the error texts of the walk (`" during walk"`, "child
 /// groups") or of `recursive=false` (none, "arrays"), as before #199.
@@ -370,6 +457,7 @@ async fn visit(
     path: String,
     origin: Origin,
     recursive: bool,
+    root: &RootCell,
 ) -> Result<(ListedGroup, Vec<(String, Origin)>)> {
     let ctx = if recursive { " during walk" } else { "" };
     let listing_err = |err| {
@@ -377,27 +465,52 @@ async fn visit(
         RustytreeError::Other(format!("failed to list {what} in {path}: {err}"))
     };
     let (group, children, names) = match origin {
-        Origin::Consolidated(metadata, members) => {
-            let group = group_from_metadata(store, &path, metadata, ctx)?;
-            let (arrays, groups) = split_map(&path, members, Origin::Consolidated);
-            return Ok((ListedGroup::new(path, &group, arrays), groups));
+        Origin::Consolidated((map, at)) => {
+            let (listed, groups) = from_map(store, path, &map, at, ctx)?;
+            return Ok((listed, consolidated(&map, groups)));
         }
         Origin::Start { trust } => {
-            let group = open_group(store, &path, ctx).await?;
-            let children = if trust {
-                child_nodes(store, &path, &group).await
+            let read = match root.get() {
+                Some(Root {
+                    group: Some(metadata),
+                    map,
+                }) if path == "/" => Some((metadata.clone(), map.clone())),
+                _ => None,
+            };
+            let (group, children) = if let Some((metadata, map)) = read {
+                // The root, as an earlier walk of the open read it.
+                let group = group_from_metadata(store, &path, metadata, ctx)?;
+                (group, map.filter(|_| trust).map(Children::Consolidated))
             } else {
-                // xarray's `consolidated=False` drops the start group's own
-                // consolidated metadata, and only that group's.
-                listed_child_nodes(store, &path).await.map(Children::Listed)
-            }
-            .map_err(listing_err)?;
-            if let Children::Consolidated(members) = children {
+                let group = open_group(store, &path, ctx).await?;
+                let children = if trust {
+                    Some(
+                        child_nodes(store, &path, &group)
+                            .await
+                            .map_err(listing_err)?,
+                    )
+                } else {
+                    None
+                };
+                (group, children)
+            };
+            let children = match children {
                 // The start group's own consolidated metadata: every node
                 // below it is taken from there.
-                let (arrays, groups) = split_map(&path, members, Origin::Consolidated);
-                return Ok((ListedGroup::new(path, &group, arrays), groups));
-            }
+                Some(Children::Consolidated(map)) => {
+                    let arrays = map_arrays(&path, &map, MAP_ROOT);
+                    let groups = consolidated(&map, map_groups(&path, &map, MAP_ROOT));
+                    return Ok((ListedGroup::new(path, &group, arrays), groups));
+                }
+                Some(children) => children,
+                // xarray's `consolidated=False` drops the start group's own
+                // consolidated metadata, and only that group's.
+                None => Children::Listed(
+                    listed_child_nodes(store, &path)
+                        .await
+                        .map_err(listing_err)?,
+                ),
+            };
             (group, children, None)
         }
         Origin::Listed(metadata) => {
@@ -407,25 +520,55 @@ async fn visit(
                 .map_err(listing_err)?;
             (group, children, None)
         }
-        Origin::Named(names) => {
-            let group = open_group(store, &path, ctx).await?;
+        Origin::Named { names, listed } => {
+            let group = match listed {
+                Some(metadata) => group_from_metadata(store, &path, metadata, ctx)?,
+                None => open_group(store, &path, ctx).await?,
+            };
             let children = child_nodes(store, &path, &group)
                 .await
                 .map_err(listing_err)?;
             (group, children, Some(names))
         }
     };
+    // Its arrays from its own consolidated metadata, else from its listing;
+    // its child groups likewise, unless an ancestor's consolidated metadata
+    // named this group: then they are the groups that metadata names, each
+    // built from the metadata its listing read, if it did.
     let (arrays, groups) = match children {
-        Children::Consolidated(members) => split_map(&path, members, named),
-        Children::Listed(nodes) => split_listing(nodes),
-    };
-    // A group named by an ancestor's consolidated metadata: its child
-    // groups are those that metadata names.
-    let groups = match names {
-        Some(names) => split_map(&path, names, named).1,
-        None => groups,
+        Children::Consolidated(map) => {
+            let arrays = map_arrays(&path, &map, MAP_ROOT);
+            let groups = match names {
+                Some((names, at)) => named(&names, map_groups(&path, &names, at), BTreeMap::new()),
+                None => named(&map, map_groups(&path, &map, MAP_ROOT), BTreeMap::new()),
+            };
+            (arrays, groups)
+        }
+        Children::Listed(nodes) => {
+            let (arrays, groups) = split_listing(nodes);
+            let groups = match names {
+                Some((names, at)) => named(
+                    &names,
+                    map_groups(&path, &names, at),
+                    groups.into_iter().collect(),
+                ),
+                None => groups
+                    .into_iter()
+                    .map(|(child, metadata)| (child, Origin::Listed(metadata)))
+                    .collect(),
+            };
+            (arrays, groups)
+        }
     };
     Ok((ListedGroup::new(path, &group, arrays), groups))
+}
+
+/// Child groups taken from consolidated metadata, with every node below.
+fn consolidated(map: &Arc<Consolidated>, groups: Vec<(String, At)>) -> Vec<(String, Origin)> {
+    groups
+        .into_iter()
+        .map(|(child, at)| (child, Origin::Consolidated((Arc::clone(map), at))))
+        .collect()
 }
 
 /// Recursively walk every descendant group starting at `root_path` and
@@ -477,6 +620,10 @@ async fn visit(
 /// matches the pattern nor is an ancestor of a match), since the walk's
 /// conservative prune keeps some of those; see [`GlobPredicate::selects`].
 ///
+/// `root` is what the walks of one open have read of the store's root
+/// group ([`RootCell`]); a vanilla walk reads the root at most once
+/// through it. Icechunk walks ignore it.
+///
 /// With `RUSTYTREE_TIMING` set, prints the `walk (metadata)` and
 /// `eager phase` spans (see [`crate::runtime::timing`]).
 #[expect(
@@ -489,6 +636,7 @@ pub(crate) async fn walk_recursive(
     max_concurrency: Option<usize>,
     recursive: bool,
     consolidated: bool,
+    root: &RootCell,
     glob: Option<&GlobPredicate>,
     eager_coords: bool,
     drop_variables: &BTreeSet<String>,
@@ -512,7 +660,16 @@ pub(crate) async fn walk_recursive(
             .await?
         }
         WalkSource::Vanilla(store) => {
-            walk_via_zarrs(&store, root_path, &semaphore, recursive, consolidated, glob).await?
+            walk_via_zarrs(
+                &store,
+                root_path,
+                &semaphore,
+                recursive,
+                consolidated,
+                glob,
+                root,
+            )
+            .await?
         }
     };
     crate::runtime::timing("walk (metadata)", walk_start);
@@ -545,9 +702,10 @@ pub(crate) async fn walk_recursive(
 /// start group has consolidated metadata (its own, or the root's), every
 /// node is taken from it and nothing else is read (#199). Otherwise each
 /// node's metadata is read once: the start group's by its open, every other
-/// node's by its parent's listing, or by its own open when its parent's
-/// consolidated metadata named it. With `recursive=false` only `root_path`
-/// itself is visited.
+/// node's by its parent's listing, or by its own open when an ancestor's
+/// consolidated metadata named it and no listing read it. The root's
+/// `zarr.json` is read once for every walk handed the same `root` (see
+/// [`RootCell`]). With `recursive=false` only `root_path` itself is visited.
 ///
 /// Every group the walk visits and every array it lists is checked for Zarr
 /// v2 metadata, which raises [`RustytreeError::ZarrV2`] before any chunk is
@@ -560,11 +718,12 @@ async fn walk_via_zarrs(
     recursive: bool,
     consolidated: bool,
     glob: Option<&GlobPredicate>,
+    root: &RootCell,
 ) -> Result<Vec<NodeData>> {
-    let origin = start(store, root_path, consolidated).await?;
+    let origin = start(store, root_path, consolidated, root).await?;
     if !recursive {
         // The group and its arrays; its child groups are skipped.
-        let (listed, _groups) = visit(store, root_path.to_string(), origin, false).await?;
+        let (listed, _groups) = visit(store, root_path.to_string(), origin, false, root).await?;
         return Ok(vec![listed.into_node(store)?]);
     }
     let mut groups = Vec::new();
@@ -574,6 +733,7 @@ async fn walk_via_zarrs(
         origin,
         semaphore,
         glob,
+        root,
         &mut groups,
     )
     .await?;
@@ -885,6 +1045,10 @@ fn var_signature(
 /// a start group with consolidated metadata (#199): `origin` says where the
 /// group's metadata, and its children's, come from ([`visit`]).
 ///
+/// A subtree taken from consolidated metadata is built in a loop
+/// ([`consolidated_subtree`]); the descent recurses only through groups it
+/// reads from the store, as deep as the store's own tree.
+///
 /// The result is in pre-order traversal order so that `from_dict`-style
 /// consumers see parents before children — matters for xarray's
 /// `DataTree.from_dict` which auto-creates intermediate nodes but works
@@ -902,15 +1066,21 @@ fn discover_groups<'a>(
     origin: Origin,
     semaphore: &'a Arc<Semaphore>,
     glob: Option<&'a GlobPredicate>,
+    root: &'a RootCell,
     out: &'a mut Vec<ListedGroup>,
 ) -> futures::future::BoxFuture<'a, Result<()>> {
     Box::pin(async move {
+        if let Origin::Consolidated(node) = origin {
+            // No request below here: the subtree is built in a loop, not by
+            // a future per level (see `consolidated_subtree`).
+            return consolidated_subtree(store, path, node, glob, out);
+        }
         let (listed, child_groups) = {
             let _permit = semaphore
                 .acquire()
                 .await
                 .map_err(|_| RustytreeError::Other("walk semaphore closed unexpectedly".into()))?;
-            visit(store, path, origin, true).await?
+            visit(store, path, origin, true, root).await?
         };
         // permit dropped here; safe to recurse.
         out.push(listed);
@@ -926,7 +1096,7 @@ fn discover_groups<'a>(
         let sub_results: Vec<Vec<ListedGroup>> =
             try_join_all(child_groups.map(|(child, origin)| async move {
                 let mut sub = Vec::new();
-                discover_groups(store, child, origin, semaphore, glob, &mut sub).await?;
+                discover_groups(store, child, origin, semaphore, glob, root, &mut sub).await?;
                 Ok::<_, RustytreeError>(sub)
             }))
             .await?;
@@ -1250,9 +1420,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        eager_phase, group_is_array_message, in_subtree, map_group_open_err, normalize_path,
-        parent_of, should_eager_fetch, var_signature, walk_icechunk_session_snapshot,
-        walk_recursive, walk_via_zarrs,
+        RootCell, eager_phase, group_is_array_message, in_subtree, map_group_open_err,
+        normalize_path, parent_of, should_eager_fetch, var_signature,
+        walk_icechunk_session_snapshot, walk_recursive, walk_via_zarrs,
     };
     use crate::array::zarrs_dtype_to_numpy_str;
     use crate::error::RustytreeError;
@@ -1475,7 +1645,7 @@ mod tests {
                 (false, no_drops(), vec![]),
                 (false, drop_y, vec![]),
             ] {
-                let mut nodes = walk_via_zarrs(&walk_store, "/", &semaphore, true, true, None)
+                let mut nodes = walk_fresh(&walk_store, "/", &semaphore, true, true, None)
                     .await
                     .expect("walk");
                 store.reset();
@@ -1512,6 +1682,7 @@ mod tests {
                     None,
                     true,
                     true,
+                    &RootCell::default(),
                     Some(&glob),
                     true,
                     &no_drops(),
@@ -1923,6 +2094,29 @@ mod tests {
         store
     }
 
+    /// [`walk_via_zarrs`] as one walk of its own open (a [`RootCell`] of
+    /// its own).
+    async fn walk_fresh(
+        store: &AsyncReadableListableStorage,
+        root_path: &str,
+        semaphore: &Arc<Semaphore>,
+        recursive: bool,
+        consolidated: bool,
+        glob: Option<&GlobPredicate>,
+    ) -> crate::error::Result<Vec<NodeData>> {
+        let root = RootCell::default();
+        walk_via_zarrs(
+            store,
+            root_path,
+            semaphore,
+            recursive,
+            consolidated,
+            glob,
+            &root,
+        )
+        .await
+    }
+
     /// The keys a walk read (`get`), each with how many times.
     fn reads(calls: &[String]) -> BTreeMap<&str, usize> {
         let mut reads = BTreeMap::new();
@@ -1985,10 +2179,9 @@ mod tests {
             ] {
                 for consolidated in [true, false] {
                     recording.take();
-                    let nodes =
-                        walk_via_zarrs(&store, root, &semaphore, recursive, consolidated, glob)
-                            .await
-                            .expect("walk");
+                    let nodes = walk_fresh(&store, root, &semaphore, recursive, consolidated, glob)
+                        .await
+                        .expect("walk");
                     let case = format!(
                         "root={root} recursive={recursive} glob={} consolidated={consolidated}",
                         glob.is_some()
@@ -2093,7 +2286,7 @@ mod tests {
                 ("/__r", true, None, tree(&[("/__r", &["__v"])])),
             ] {
                 recording.take();
-                let nodes = walk_via_zarrs(&store, root, &semaphore, recursive, true, glob)
+                let nodes = walk_fresh(&store, root, &semaphore, recursive, true, glob)
                     .await
                     .expect("walk");
                 let case = format!("root={root} recursive={recursive}");
@@ -2101,17 +2294,20 @@ mod tests {
                 assert_eq!(recording.take(), ["get zarr.json"], "{case}");
             }
             for missing in ["/nope", "/g/nope", "/x/y"] {
-                let err = walk_via_zarrs(&store, missing, &semaphore, true, true, None)
+                let err = walk_fresh(&store, missing, &semaphore, true, true, None)
                     .await
                     .map(drop)
                     .expect_err("missing");
                 assert!(
-                    matches!(err, RustytreeError::NotFound(_)),
+                    matches!(err, RustytreeError::NotInConsolidated(_)),
                     "{missing}: {err}"
                 );
                 assert_eq!(
                     err.to_string(),
-                    format!("not found: group {missing} not found in store")
+                    format!(
+                        "group {missing} is not in the consolidated metadata of /; pass \
+                         consolidated=False to read the store"
+                    )
                 );
                 assert_eq!(recording.take(), ["get zarr.json"], "{missing}");
             }
@@ -2122,7 +2318,7 @@ mod tests {
                 .map(drop)
                 .map_err(|err| map_group_open_err("/x", " during walk", err).to_string());
             recording.take();
-            let walk = walk_via_zarrs(&store, "/x", &semaphore, true, true, None)
+            let walk = walk_fresh(&store, "/x", &semaphore, true, true, None)
                 .await
                 .map(drop)
                 .map_err(|err| err.to_string());
@@ -2164,14 +2360,14 @@ mod tests {
                     .map(|node| node.attrs["title"].clone())
             };
 
-            let trusted = walk_via_zarrs(&store, "/", &semaphore, true, true, None)
+            let trusted = walk_fresh(&store, "/", &semaphore, true, true, None)
                 .await
                 .expect("walk");
             assert_eq!(walked(&trusted), tree(&[("/", &[]), ("/g", &["a"])]));
             assert_eq!(title(&trusted), Some("old".into()));
             assert_eq!(recording.take(), ["get zarr.json"]);
 
-            let listed = walk_via_zarrs(&store, "/", &semaphore, true, false, None)
+            let listed = walk_fresh(&store, "/", &semaphore, true, false, None)
                 .await
                 .expect("walk");
             assert_eq!(
@@ -2191,7 +2387,7 @@ mod tests {
                 "{calls:?}"
             );
             for consolidated in [true, false] {
-                let one = walk_via_zarrs(&store, "/g", &semaphore, false, consolidated, None)
+                let one = walk_fresh(&store, "/g", &semaphore, false, consolidated, None)
                     .await
                     .expect("walk");
                 let expected = if consolidated { "old" } else { "new" };
@@ -2237,7 +2433,7 @@ mod tests {
             let store: AsyncReadableListableStorage = recording.clone();
             let semaphore = Arc::new(Semaphore::new(2));
 
-            let nodes = walk_via_zarrs(&store, "/", &semaphore, true, true, None)
+            let nodes = walk_fresh(&store, "/", &semaphore, true, true, None)
                 .await
                 .expect("walk");
             assert_eq!(
@@ -2260,7 +2456,7 @@ mod tests {
             assert!(!calls.contains(&"list_dir g/".to_string()), "{calls:?}");
             assert!(calls.contains(&"list_dir g/h/".to_string()), "{calls:?}");
 
-            let nodes = walk_via_zarrs(&store, "/g", &semaphore, true, true, None)
+            let nodes = walk_fresh(&store, "/g", &semaphore, true, true, None)
                 .await
                 .expect("walk");
             assert_eq!(walked(&nodes), tree(&[("/g", &["a"]), ("/g/h", &["c"])]));
@@ -2273,7 +2469,7 @@ mod tests {
             .expect("g");
             g["attributes"] = serde_json::json!({});
             recording.put("g/zarr.json", &g.to_string()).await;
-            let err = walk_via_zarrs(&store, "/", &semaphore, true, true, None)
+            let err = walk_fresh(&store, "/", &semaphore, true, true, None)
                 .await
                 .map(drop)
                 .expect_err("/g/h/k is not in the store");
@@ -2282,7 +2478,129 @@ mod tests {
                 err.to_string(),
                 "not found: group /g/h/k not found in store"
             );
+
+            // A group the map names below a group without a map of its own
+            // is built from the metadata its parent's listing read, not read
+            // again.
+            recording.put("g/h/k/zarr.json", GROUP_ZARR_JSON).await;
+            recording.take();
+            let nodes = walk_fresh(&store, "/", &semaphore, true, true, None)
+                .await
+                .expect("walk");
+            assert_eq!(
+                walked(&nodes),
+                tree(&[
+                    ("/", &[]),
+                    ("/g", &[]),
+                    ("/g/h", &["c", "d"]),
+                    ("/g/h/k", &[])
+                ])
+            );
+            let calls = recording.take();
+            let reads = reads(&calls);
+            assert!(reads.values().all(|&n| n == 1), "{calls:?}");
+            assert_eq!(reads.get("g/h/k/zarr.json"), Some(&1), "{calls:?}");
         });
+    }
+
+    /// The walks of one open that share a [`RootCell`] read the root's
+    /// `zarr.json` once between them (#199): the first walk that needs it
+    /// reads it, and the root group is built from that read.
+    #[test]
+    fn the_walks_of_one_open_read_the_root_once() {
+        crate::runtime::handle().block_on(async {
+            let semaphore = Arc::new(Semaphore::new(2));
+            let array = array_json();
+            let consolidated = Recording::new();
+            consolidated
+                .put(
+                    "zarr.json",
+                    &consolidated_root(&[
+                        ("x", array.clone()),
+                        ("g", group_json()),
+                        ("g/h", group_json()),
+                        ("g/h/c", array.clone()),
+                    ]),
+                )
+                .await;
+            let plain = plain_tree().await;
+            // The consolidated store holds no node but its root's
+            // `zarr.json`: it is opened with the map trusted only.
+            for (recording, consolidated, trust) in [
+                (consolidated, true, true),
+                (plain.clone(), false, true),
+                (plain, false, false),
+            ] {
+                let store: AsyncReadableListableStorage = recording.clone();
+                {
+                    let root = RootCell::default();
+                    recording.take();
+                    let mut calls = Vec::new();
+                    // `open_datatree(group="/g/h")`: the subtree, then each
+                    // ancestor, closest first.
+                    let subtree =
+                        walk_via_zarrs(&store, "/g/h", &semaphore, true, trust, None, &root)
+                            .await
+                            .expect("subtree");
+                    assert_eq!(walked(&subtree)[0].0, "/g/h");
+                    calls.extend(recording.take());
+                    for ancestor in ["/g", "/"] {
+                        let nodes =
+                            walk_via_zarrs(&store, ancestor, &semaphore, false, trust, None, &root)
+                                .await
+                                .expect("ancestor");
+                        assert_eq!(walked(&nodes)[0].0, ancestor);
+                        calls.extend(recording.take());
+                    }
+                    let case = format!("consolidated={consolidated} trust={trust}");
+                    let reads = reads(&calls);
+                    assert_eq!(reads.get("zarr.json"), Some(&1), "{case}: {calls:?}");
+                    if consolidated && trust {
+                        assert_eq!(calls, ["get zarr.json"], "{case}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// A map of a chain of groups thousands deep (one `zarr.json` can name
+    /// one) is walked in a loop: the walk does not recurse over the depth
+    /// of the map's tree, here on a thread of a 256 KiB stack, nor does the
+    /// map, built or dropped (#199).
+    #[test]
+    fn a_deep_map_is_walked_without_recursion() {
+        const DEPTH: usize = 3000;
+        let entries: Vec<(String, serde_json::Value)> = (1..=DEPTH)
+            .map(|depth| (vec!["a"; depth].join("/"), group_json()))
+            .collect();
+        let entries: Vec<(&str, serde_json::Value)> = entries
+            .iter()
+            .map(|(key, json)| (key.as_str(), json.clone()))
+            .collect();
+        let root = consolidated_root(&entries);
+        let walked = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                crate::runtime::handle().block_on(async {
+                    let recording = Recording::new();
+                    recording.put("zarr.json", &root).await;
+                    let store: AsyncReadableListableStorage = recording.clone();
+                    let semaphore = Arc::new(Semaphore::new(2));
+                    let mut counts = Vec::new();
+                    for start in ["/", "/a/a"] {
+                        let nodes = walk_fresh(&store, start, &semaphore, true, true, None)
+                            .await
+                            .expect("walk");
+                        let deepest = nodes.last().map(|node| node.path.matches('/').count());
+                        counts.push((nodes.len(), deepest));
+                    }
+                    counts
+                })
+            })
+            .expect("thread")
+            .join()
+            .expect("no overflow");
+        assert_eq!(walked, [(DEPTH + 1, Some(DEPTH)), (DEPTH - 1, Some(DEPTH))]);
     }
 
     /// A node built from the metadata a listing read, or from consolidated
@@ -2373,7 +2691,7 @@ mod tests {
                 let from_map: AsyncReadableListableStorage = consolidated.clone();
                 for (store, source) in [(&store, "listing"), (&from_map, "consolidated")] {
                     for &(root, recursive) in walks {
-                        let walk = walk_via_zarrs(store, root, &semaphore, recursive, true, None)
+                        let walk = walk_fresh(store, root, &semaphore, recursive, true, None)
                             .await
                             .map(drop)
                             .map_err(|err| {
@@ -2420,7 +2738,7 @@ mod tests {
                 .await;
             for recording in [recording, consolidated] {
                 let store: AsyncReadableListableStorage = recording.clone();
-                let nodes = walk_via_zarrs(&store, "/", &semaphore, true, true, None)
+                let nodes = walk_fresh(&store, "/", &semaphore, true, true, None)
                     .await
                     .expect("walk");
                 assert_eq!(walked(&nodes), tree(&[("/", &[]), ("/g", &["a"])]));

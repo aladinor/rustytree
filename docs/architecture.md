@@ -99,10 +99,15 @@ encoding in the file name it opens, while its listings report names as they
 are on disk. `LiteralNames` (`src/store.rs`) decodes each path before it
 reaches `LocalFileSystem`, so a key reads the file of the same name, as
 zarr-python writes it (issue #123). `LocalFileSystem` cannot address a name
-holding an ASCII control character at all: a node with such a name that
-exists raises `RuntimeError` naming it, and the walk never drops it
-silently; a read of such a name that does not exist is "not found", so an
-absent `group=` stays a `KeyError`.
+holding an ASCII control character at all, and the walk never drops such a
+node silently. A walk that lists its parent fails the open with
+`RuntimeError` naming it. A walk that takes it from consolidated metadata
+(#199) builds it without a read, as `engine="zarr"` does, and the first read
+of its chunks fails with the read's `ValueError` naming the key: at open
+when the node is or holds a dimension coordinate of its own (the pre-fetch
+of that coordinate; at load with `lazy_indexes=True`), otherwise at load. A
+read of such a name that does not exist is "not found", so an absent
+`group=` stays a `KeyError`.
 
 Node names starting with `__` (issue #153): the Zarr v3 specification
 reserves the prefix, and zarrs refuses such a node path (`NodePath::new`), so
@@ -157,14 +162,36 @@ holds the two pieces the walk uses instead:
 - Consolidated metadata is trusted as zarr-python trusts it (#199). Where
   the walk starts (`start`, `Origin`): a walk from the root opens it; a
   walk from a group below the root (`group=`) reads the root's `zarr.json`
-  first (one request, `node_location::root_consolidated`), as xarray's
-  zarr engine opens the root (`open_consolidated`) and then the group
-  (`Group.__getitem__`). When that start group has consolidated metadata,
-  its own or the root's entry for it, every node below it is built from
-  there (`Origin::Consolidated`, `split_map`) and nothing
-  else is read or listed; a `group=` the root's map does not hold is not
-  found (`KeyError`), and one it names as an array is opened, failing as
-  before. `node_location::Consolidated` nests the map as zarr-python's
+  first (one request, `node_location::read_root`), as xarray's zarr engine
+  opens the root (`open_consolidated`) and then the group
+  (`Group.__getitem__`). A root that is missing, does not parse, is not a
+  Zarr v3 group, or that the store refuses for want of permission
+  (`access_denied`: `object_store`'s 403 and 401, a local file the process
+  may not open) has no map, and the group is read from the store as before;
+  any other storage error fails the open. The read is kept in a `RootCell`
+  (a `tokio::sync::OnceCell`) shared by every walk of one Python
+  `open_datatree` call (the subtree's, then each ancestor's, #200): the
+  entrypoint makes a private `_RootRead` per call and passes it as the
+  `_root` keyword, the first walk that needs the root reads it, and a walk
+  that starts at the root builds it from that read
+  (`group_from_metadata`), so the root's `zarr.json` is read once per open
+  and every walk takes its nodes from the same map. When the start group
+  has consolidated metadata, its own or the root's entry for it, every
+  node below it is built from there (`Origin::Consolidated`,
+  `consolidated_subtree`) and nothing else is read or listed; a `group=`
+  the root's map does not hold is `RustytreeError::NotInConsolidated` (a
+  `KeyError` that `store::name_s3_not_found` does not rewrite), and one it
+  names as an array is opened, failing as before. `node_location::Consolidated`
+  keeps the map in an arena (`Vec` of nodes, each child an index): one
+  `zarr.json` can name a chain of groups thousands deep, and neither the
+  build of the map, its lookup (`find`), its drop, nor the walk of a
+  subtree taken from it (`consolidated_subtree`, a loop with an explicit
+  stack, pre-order) recurses over that depth. Only the nesting of maps
+  inside entries recurses, which `serde_json` bounds at 128 levels. Each
+  group's own `consolidated_metadata` field is taken out of its metadata
+  once nested (unless marked `must_understand`, which the group's build
+  then refuses as zarrs's open does), so the map's values are held once.
+  It nests the map as zarr-python's
   `ConsolidatedMetadata.from_dict` does: zarr-python writes it flat, one
   key per descendant, a group's entry with an empty map of its own, so a
   group's children are the keys one level below it; a nested entry no key
@@ -172,12 +199,13 @@ holds the two pieces the walk uses instead:
   replaced. Without consolidated metadata at the start, the walk lists as
   above, and a group below it with consolidated metadata of its own takes
   its arrays from it, and its child groups are named by it at every depth,
-  each read from the store (`Origin::Named`, which carries the part of the
-  map below the group): xarray finds the groups by walking the ones that
+  each read from the store (`Origin::Named`, which carries the group's
+  node in that map): xarray finds the groups by walking the ones that
   map built (`_iter_zarr_groups`) and reads each from the store
   (`Group.__getitem__` of the group it opens). A group named so takes its
-  arrays from its own map, else from a listing whose child groups are
-  ignored. So a map older than the store opens as it was written, as with
+  arrays from its own map, else from a listing; the listing's child groups
+  are not walked, but a child the map names that the listing read is built
+  from the metadata the listing read, not read again. So a map older than the store opens as it was written, as with
   `engine="zarr"`: a node added later is missing, a removed one is still
   there (its chunks read as the fill value), and shapes and attributes are
   the map's. `consolidated=False` (`Origin::Start { trust: false }`) does

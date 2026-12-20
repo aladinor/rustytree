@@ -31,6 +31,7 @@ use zarrs::array::ArrayMetadata;
 use zarrs::config::{UseConsolidatedMetadata, global_config};
 use zarrs::group::{Group, GroupMetadata};
 use zarrs::metadata::v2::{ArrayMetadataV2, GroupMetadataV2};
+use zarrs::metadata::v3::{AdditionalFieldV3, AdditionalFieldsV3};
 use zarrs::metadata_ext::group::consolidated_metadata::ConsolidatedMetadata;
 use zarrs::node::{NodeCreateError, NodeMetadata, NodePath};
 use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator};
@@ -210,7 +211,7 @@ pub(crate) enum Children {
     Listed(Vec<(String, NodeMetadata)>),
     /// The group's consolidated metadata, nested (no request): it can be
     /// older than a child's own metadata.
-    Consolidated(Consolidated),
+    Consolidated(Arc<Consolidated>),
 }
 
 /// The children of the group at `path` of `store`, as zarrs's
@@ -226,7 +227,7 @@ pub(crate) async fn child_nodes<TStorage: ?Sized>(
     group: &Group<TStorage>,
 ) -> Result<Children, NodeCreateError> {
     if let Some(consolidated) = Consolidated::of(group.metadata())? {
-        return Ok(Children::Consolidated(consolidated));
+        return Ok(Children::Consolidated(Arc::new(consolidated)));
     }
     // zarrs's `resolve_consolidated_policy`.
     if global_config().use_consolidated_metadata() == UseConsolidatedMetadata::Must {
@@ -275,16 +276,39 @@ fn consolidated_key(key: &str) -> Result<Option<&str>, NodeCreateError> {
 /// always replaced, by an empty map when no key names a child of it. Within
 /// a map kept so the same rules apply, recursively, and a key can name a
 /// child of a group such a kept map holds. A key whose parent is not a group
-/// the map reaches is dropped (zarr-python fails on it).
-#[derive(Debug, Default)]
-pub(crate) struct Consolidated(BTreeMap<String, Member>);
-
-/// A node of [`Consolidated`] metadata: its metadata and, for a group, its
-/// own children (none for an array).
+/// the map reaches is dropped: zarr-python fails on a parent the map does
+/// not hold, and leaves a key below an array at the top of the map.
+///
+/// The nodes are kept in one arena, each node an index into it ([`At`]),
+/// node 0 the group the map belongs to: one `zarr.json` of a few megabytes
+/// can name a chain of thousands of groups, and a map kept as nested values
+/// would be built, walked and dropped by recursion over that depth, which
+/// overflows the stack. Here nothing recurses over the depth of the tree;
+/// only the nesting of maps inside entries recurses, which the JSON parser
+/// bounds (`serde_json` refuses more than 128 levels of nesting).
 #[derive(Debug)]
-pub(crate) struct Member {
-    pub(crate) metadata: NodeMetadata,
-    pub(crate) children: Consolidated,
+pub(crate) struct Consolidated {
+    nodes: Vec<Node>,
+}
+
+/// A node of [`Consolidated`] metadata, by its index in the map. An index is
+/// only meaningful in the map that gave it (`find`, `children`, `MAP_ROOT`);
+/// another map's may be out of range, and indexing panics.
+pub(crate) type At = usize;
+
+/// The name of the field of a group's metadata that holds its consolidated
+/// metadata.
+const FIELD: &str = "consolidated_metadata";
+
+/// The group a [`Consolidated`] map belongs to.
+pub(crate) const MAP_ROOT: At = 0;
+
+/// A node of [`Consolidated`] metadata: its metadata (none for the group the
+/// map belongs to) and, for a group, its children by name.
+#[derive(Debug, Default)]
+struct Node {
+    metadata: Option<NodeMetadata>,
+    children: BTreeMap<String, At>,
 }
 
 impl Consolidated {
@@ -293,108 +317,182 @@ impl Consolidated {
     /// is ignored, as zarrs ignores it) and zarrs's policy does not turn it
     /// off. A key zarrs refuses is its error, as for [`child_nodes`].
     pub(crate) fn of(metadata: &GroupMetadata) -> Result<Option<Self>, NodeCreateError> {
-        if global_config().use_consolidated_metadata() == UseConsolidatedMetadata::Never {
-            return Ok(None);
-        }
-        let GroupMetadata::V3(metadata) = metadata else {
-            return Ok(None);
-        };
-        let Some(field) = metadata.additional_fields.get("consolidated_metadata") else {
-            return Ok(None);
-        };
-        match ConsolidatedMetadata::deserialize(field.as_value()) {
-            Ok(consolidated) => Self::nest(consolidated).map(Some),
-            Err(_) => Ok(None),
+        match Self::field(metadata) {
+            Some(field) => Self::with_root(|nodes| Self::nest_into(nodes, field.as_value())),
+            None => Ok(None),
         }
     }
 
-    /// `consolidated` nested by zarr-python's rules (see [`Consolidated`]),
-    /// step by step as `ConsolidatedMetadata.from_dict` takes them: each
-    /// group's own map is nested first; then, shallowest first, each key
-    /// one level below another takes that key's place in the map, moved
-    /// under its parent, whose map it replaces with the other keys of its
-    /// level (`_flat_to_nested`). A top-level key is its own parent there,
-    /// so a top-level group's map is always replaced. A key whose parent is
-    /// not a group the map reaches is dropped, where zarr-python fails.
-    fn nest(consolidated: ConsolidatedMetadata) -> Result<Self, NodeCreateError> {
+    /// As [`Consolidated::of`], the map then taken out of `metadata` (see
+    /// [`Consolidated::take_field`]).
+    pub(crate) fn take_from(metadata: &mut GroupMetadata) -> Result<Option<Self>, NodeCreateError> {
+        if Self::field(metadata).is_none() {
+            return Ok(None);
+        }
+        let GroupMetadata::V3(group) = metadata else {
+            return Ok(None);
+        };
+        Self::with_root(|nodes| Self::take_field(nodes, &mut group.additional_fields))
+    }
+
+    /// The `consolidated_metadata` field of `metadata`, when zarrs's policy
+    /// uses consolidated metadata.
+    fn field(metadata: &GroupMetadata) -> Option<&AdditionalFieldV3> {
+        if global_config().use_consolidated_metadata() == UseConsolidatedMetadata::Never {
+            return None;
+        }
+        let GroupMetadata::V3(group) = metadata else {
+            return None;
+        };
+        group.additional_fields.get(FIELD)
+    }
+
+    /// The map whose top-level nodes `nest` adds to its arena, below the
+    /// node of the group the map belongs to; `None` when `nest` finds none.
+    fn with_root(
+        nest: impl FnOnce(&mut Vec<Node>) -> Result<Option<BTreeMap<String, At>>, NodeCreateError>,
+    ) -> Result<Option<Self>, NodeCreateError> {
+        let mut nodes = vec![Node::default()];
+        let Some(children) = nest(&mut nodes)? else {
+            return Ok(None);
+        };
+        nodes[MAP_ROOT].children = children;
+        Ok(Some(Self { nodes }))
+    }
+
+    /// The consolidated metadata in `fields`, nested into `nodes` (see
+    /// [`Consolidated::nest_into`]), then taken out of `fields`, so that its
+    /// values are held once, by the map. A field marked `must_understand`
+    /// is left in place: the group is then refused as zarrs refuses it.
+    fn take_field(
+        nodes: &mut Vec<Node>,
+        fields: &mut AdditionalFieldsV3,
+    ) -> Result<Option<BTreeMap<String, At>>, NodeCreateError> {
+        let Some(field) = fields.get(FIELD) else {
+            return Ok(None);
+        };
+        let nested = Self::nest_into(nodes, field.as_value())?;
+        if !field.must_understand() {
+            fields.remove(FIELD);
+        }
+        Ok(nested)
+    }
+
+    /// The map `value` nested by zarr-python's rules (see [`Consolidated`])
+    /// into `nodes`, step by step as `ConsolidatedMetadata.from_dict` takes
+    /// them: each group's own map is nested first (and taken out of the
+    /// group's metadata); then, shallowest first, each key one level below
+    /// another takes that key's place in the map, moved under its parent,
+    /// whose map it replaces with the other keys of its level
+    /// (`_flat_to_nested`). A top-level key is its own parent there, so a
+    /// top-level group's map is always replaced. A key whose parent is not a
+    /// group the map reaches is dropped, where zarr-python fails. Returns the
+    /// map's top-level nodes, or `None` for a map zarrs cannot read.
+    fn nest_into(
+        nodes: &mut Vec<Node>,
+        value: &Value,
+    ) -> Result<Option<BTreeMap<String, At>>, NodeCreateError> {
+        let Ok(consolidated) = ConsolidatedMetadata::deserialize(value) else {
+            return Ok(None);
+        };
         let mut entries = Vec::with_capacity(consolidated.metadata.len());
-        for (key, metadata) in consolidated.metadata {
+        for (key, mut metadata) in consolidated.metadata {
             let Some(relative) = consolidated_key(&key)? else {
                 continue;
             };
-            let children = match &metadata {
-                NodeMetadata::Group(group) => Self::of(group)?.unwrap_or_default(),
-                NodeMetadata::Array(_) => Self::default(),
-            };
             let relative = relative.to_string();
-            entries.push((relative, key, Member { metadata, children }));
+            let children = match &mut metadata {
+                NodeMetadata::Group(GroupMetadata::V3(group)) => {
+                    Self::take_field(nodes, &mut group.additional_fields)?.unwrap_or_default()
+                }
+                NodeMetadata::Group(GroupMetadata::V2(_)) | NodeMetadata::Array(_) => {
+                    BTreeMap::new()
+                }
+            };
+            nodes.push(Node {
+                metadata: Some(metadata),
+                children,
+            });
+            entries.push((
+                relative.matches('/').count(),
+                relative,
+                key,
+                nodes.len() - 1,
+            ));
         }
         // Shallowest first, as zarr-python sorts them; of one depth, by key,
         // so that of two keys for one node (`g` and `/g`) the same one is
         // kept on every open (zarrs reads the map into a `HashMap`).
-        entries.sort_by(|(a, a_key, _), (b, b_key, _)| {
-            (a.matches('/').count(), a_key).cmp(&(b.matches('/').count(), b_key))
+        entries.sort_by(|(a_depth, _, a_key, _), (b_depth, _, b_key, _)| {
+            (a_depth, a_key).cmp(&(b_depth, b_key))
         });
-        // Each key under its parent's, parents in the order they come.
-        let mut parents: Vec<(String, Vec<String>)> = Vec::new();
-        let mut index = BTreeMap::new();
+        // Each key under its parent's. A parent comes before every key below
+        // it (its path is a prefix of theirs), so it is moved under its own
+        // parent before its children are moved under it.
+        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut flat = BTreeMap::new();
-        for (relative, _, member) in entries {
+        for (_, relative, _, at) in entries {
             let parent = relative
                 .rsplit_once('/')
                 .map_or(&*relative, |(parent, _)| parent);
-            let at = *index.entry(parent.to_string()).or_insert_with(|| {
-                parents.push((parent.to_string(), Vec::new()));
-                parents.len() - 1
-            });
-            parents[at].1.push(relative.clone());
-            flat.insert(relative, member);
+            parents
+                .entry(parent.to_string())
+                .or_default()
+                .push(relative.clone());
+            flat.insert(relative, at);
         }
         for (parent, keys) in parents {
             let moved: BTreeMap<_, _> = keys
                 .iter()
                 .filter(|key| **key != parent)
                 .filter_map(|key| {
-                    let member = flat.remove(key)?;
+                    let at = flat.remove(key)?;
                     let name = key.rsplit_once('/').map_or(key.as_str(), |(_, name)| name);
-                    Some((name.to_string(), member))
+                    Some((name.to_string(), at))
                 })
                 .collect();
             let mut names = parent.split('/');
-            let first = names.next().unwrap_or_default();
-            let mut node = flat.get_mut(first);
+            let mut node = names.next().and_then(|first| flat.get(first).copied());
             for name in names {
-                node = node.and_then(|node| node.children.0.get_mut(name));
+                node = node.and_then(|at| nodes[at].children.get(name).copied());
             }
-            if let Some(node) = node.filter(|node| matches!(node.metadata, NodeMetadata::Group(_)))
+            if let Some(at) =
+                node.filter(|&at| matches!(nodes[at].metadata, Some(NodeMetadata::Group(_))))
             {
-                node.children = Self(moved);
+                nodes[at].children = moved;
             }
         }
         // Every key below the top level was moved: one whose parent is not
         // a group the map reaches went with `moved`, dropped.
-        Ok(Self(flat))
+        Ok(Some(flat))
     }
 
-    /// The node at `relative` (names joined by `/`, `""` for none), taken
-    /// out of the map, as zarr-python's `_getitem_consolidated` finds it:
-    /// `None` when the map does not hold it.
-    pub(crate) fn take(mut self, relative: &str) -> Option<Member> {
-        let mut names = relative.split('/');
-        let mut member = self.0.remove(names.next()?)?;
-        for name in names {
+    /// The node at `relative` (names joined by `/`), as zarr-python's
+    /// `_getitem_consolidated` finds it: `None` when the map does not hold
+    /// it.
+    pub(crate) fn find(&self, relative: &str) -> Option<At> {
+        relative.split('/').try_fold(MAP_ROOT, |at, name| {
             // An array has no children: a path through one is not found.
-            member = member.children.0.remove(name)?;
-        }
-        Some(member)
+            self.nodes[at].children.get(name).copied()
+        })
     }
 
-    /// The direct children of the group at `parent`, each with its path,
+    /// The metadata of the node `at` (none for [`MAP_ROOT`]).
+    pub(crate) fn metadata(&self, at: At) -> Option<&NodeMetadata> {
+        self.nodes[at].metadata.as_ref()
+    }
+
+    /// The direct children of the node `at`, at `parent`, each with its path,
     /// sorted by name.
-    pub(crate) fn into_children(self, parent: &str) -> impl Iterator<Item = (String, Member)> {
-        self.0
-            .into_iter()
-            .map(move |(name, member)| (child_path(parent, &name), member))
+    pub(crate) fn children<'a>(
+        &'a self,
+        at: At,
+        parent: &'a str,
+    ) -> impl Iterator<Item = (String, At)> + 'a {
+        self.nodes[at]
+            .children
+            .iter()
+            .map(move |(name, &child)| (child_path(parent, name), child))
     }
 }
 
@@ -428,21 +526,69 @@ pub(crate) async fn listed_child_nodes(
     Ok(children)
 }
 
-/// The consolidated metadata of the store's root group, nested, read with
-/// one request (its `zarr.json`), as zarr-python's open of a group below
-/// the root reads it first (`open_consolidated` of the root, then
-/// `Group.__getitem__`). `None` when the root has no such metadata: no
-/// `zarr.json`, one that is not a Zarr v3 group or does not parse, or no
-/// consolidated metadata zarrs reads in it; whoever reads the group itself
-/// then reports what is wrong with it, as before #199.
-pub(crate) async fn root_consolidated(
+/// What one read of the store's root group (its `zarr.json`) found
+/// (#199): the group's metadata, when it is a Zarr v3 group, and its
+/// consolidated metadata, nested and taken out of it.
+#[derive(Debug, Default)]
+pub(crate) struct Root {
+    pub(crate) group: Option<GroupMetadata>,
+    pub(crate) map: Option<Arc<Consolidated>>,
+}
+
+/// Read the store's root group with one request (its `zarr.json`), as
+/// zarr-python's open of a group below the root reads it first
+/// (`open_consolidated` of the root, then `Group.__getitem__`).
+///
+/// A root with nothing to use is an empty [`Root`]: no `zarr.json`, one
+/// that does not parse or is not a Zarr v3 group, and a root the
+/// credentials may not read ([`access_denied`]: a key scoped to the group's
+/// prefix, with which main opened any group below the root); whoever reads
+/// the group itself then reports what is wrong with it, as before #199. Any
+/// other storage error (a server error after the store's retries, a
+/// timeout) is the open's error: going on would open the store's tree in
+/// place of the map's, a different one when the map is older than the store.
+pub(crate) async fn read_root(
     store: &AsyncReadableListableStorage,
-) -> Result<Option<Consolidated>, NodeCreateError> {
+) -> Result<Root, NodeCreateError> {
     let key = StoreKey::new("zarr.json").map_err(|err| StorageError::Other(err.to_string()))?;
     match parsed::<NodeMetadata>(store, key).await {
-        Ok(Some(NodeMetadata::Group(metadata))) => Consolidated::of(&metadata),
-        Ok(_) | Err(_) => Ok(None),
+        Ok(Some(NodeMetadata::Group(mut group @ GroupMetadata::V3(_)))) => {
+            let map = Consolidated::take_from(&mut group)?.map(Arc::new);
+            Ok(Root {
+                group: Some(group),
+                map,
+            })
+        }
+        // Missing, not a Zarr v3 group, or not parsed (`parsed`'s error).
+        Ok(_) | Err(StorageError::InvalidMetadata(..)) => Ok(Root::default()),
+        Err(err) if access_denied(&err) => Ok(Root::default()),
+        Err(err) => Err(err.into()),
     }
+}
+
+/// Whether `err` is `object_store`'s refusal of a request for want of
+/// permission or credentials: HTTP 403 or 401 from an object store, or a
+/// local file the process may not open. `zarrs_object_store` hands every
+/// `object_store` error on as [`StorageError::Other`] with its text, so it
+/// is told by that text. The test `access_denied_is_object_store_permission_errors`
+/// pins the 403 and 401 texts against the `object_store` this crate builds
+/// with; `object_store`'s local error cannot be built outside it, so the
+/// local text is pinned end to end by the Python test
+/// `test_a_group_below_a_root_it_may_not_read_opens`.
+fn access_denied(err: &StorageError) -> bool {
+    let StorageError::Other(text) = err else {
+        return false;
+    };
+    text.starts_with("The operation lacked the necessary privileges to complete")
+        || text.starts_with("The operation lacked valid authentication credentials")
+        || (text.starts_with("Generic LocalFileSystem error: Unable to open file ")
+            && text.ends_with(&local_access_denied().to_string()))
+}
+
+/// The error the operating system gives for a file the process may not
+/// open (`EACCES`, Windows's `ERROR_ACCESS_DENIED`).
+fn local_access_denied() -> std::io::Error {
+    std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 })
 }
 
 /// A key below `prefix`.
@@ -532,8 +678,8 @@ mod tests {
     };
 
     use super::{
-        Children, Consolidated, Member, NodeRooted, child_nodes, locate, reserved_name_prefix,
-        root_consolidated,
+        At, Children, Consolidated, MAP_ROOT, NodeRooted, child_nodes, locate, read_root,
+        reserved_name_prefix,
     };
     use crate::test_support::Recording;
 
@@ -576,10 +722,9 @@ mod tests {
     fn direct(children: Children, path: &str) -> (Vec<(String, NodeMetadata)>, bool) {
         match children {
             Children::Listed(nodes) => (nodes, false),
-            Children::Consolidated(members) => (
-                members
-                    .into_children(path)
-                    .map(|(path, member)| (path, member.metadata))
+            Children::Consolidated(map) => (
+                map.children(MAP_ROOT, path)
+                    .map(|(path, at)| (path, map.metadata(at).expect("a node").clone()))
                     .collect(),
                 true,
             ),
@@ -902,18 +1047,23 @@ mod tests {
         Consolidated::of(&root).expect("nested")
     }
 
-    /// Every node of `consolidated` below `at`, pre-order: its path, then
-    /// `/` for a group.
-    fn nodes_of(consolidated: Consolidated, at: &str) -> Vec<String> {
+    /// Every node of `consolidated` below the root of the map, pre-order:
+    /// its path, then `/` for a group.
+    fn nodes_of(consolidated: &Consolidated, path: &str) -> Vec<String> {
+        nodes_below(consolidated, MAP_ROOT, path)
+    }
+
+    /// Every node of `consolidated` below its node `at`, at `path`.
+    fn nodes_below(consolidated: &Consolidated, at: At, path: &str) -> Vec<String> {
         let mut nodes = Vec::new();
-        for (path, member) in consolidated.into_children(at) {
-            let group = matches!(member.metadata, NodeMetadata::Group(_));
+        for (child, node) in consolidated.children(at, path) {
+            let group = matches!(consolidated.metadata(node), Some(NodeMetadata::Group(_)));
             nodes.push(if group {
-                format!("{path}/")
+                format!("{child}/")
             } else {
-                path.clone()
+                child.clone()
             });
-            nodes.extend(nodes_of(member.children, &path));
+            nodes.extend(nodes_below(consolidated, node, &child));
         }
         nodes
     }
@@ -947,7 +1097,7 @@ mod tests {
             "g/h/b": array_json("g/h/b"),
         }));
         assert_eq!(
-            nodes_of(written.expect("map"), "/"),
+            nodes_of(&written.expect("map"), "/"),
             ["/g/", "/g/a", "/g/h/", "/g/h/b", "/x"]
         );
         // A top-level entry's own map is replaced by its flat children,
@@ -955,7 +1105,7 @@ mod tests {
         let top = nested(&serde_json::json!({"g": group_json(Some(serde_json::json!({
             "a": array_json("g/a"),
         })))}));
-        assert_eq!(nodes_of(top.expect("map"), "/"), ["/g/"]);
+        assert_eq!(nodes_of(&top.expect("map"), "/"), ["/g/"]);
         // A nested entry no key names a child of keeps its own map, nested
         // by the same rules (its own top-level `k` loses its map).
         let kept = nested(&serde_json::json!({
@@ -967,7 +1117,7 @@ mod tests {
             }))),
         }));
         assert_eq!(
-            nodes_of(kept.expect("map"), "/"),
+            nodes_of(&kept.expect("map"), "/"),
             ["/g/", "/g/h/", "/g/h/b", "/g/h/k/", "/g/h/k/c"]
         );
         // One a key names a child of takes its flat children instead; one
@@ -979,7 +1129,7 @@ mod tests {
             "g/n": group_json(None),
         }));
         assert_eq!(
-            nodes_of(replaced.expect("map"), "/"),
+            nodes_of(&replaced.expect("map"), "/"),
             ["/g/", "/g/h/", "/g/h/b", "/g/n/"]
         );
         // A leading `/` is tolerated and the group's own entry skipped, as
@@ -991,7 +1141,7 @@ mod tests {
             "q/r": array_json("q/r"),
             "g/a/s": array_json("g/a/s"),
         }));
-        assert_eq!(nodes_of(odd.expect("map"), "/"), ["/g/", "/g/a"]);
+        assert_eq!(nodes_of(&odd.expect("map"), "/"), ["/g/", "/g/a"]);
         // A key can name a child of a group a kept map holds: `g/h` keeps
         // its own map, which holds `k`, the parent of `g/h/k/c`.
         let deeper = nested(&serde_json::json!({
@@ -1000,17 +1150,16 @@ mod tests {
             "g/h/k/c": array_json("g/h/k/c"),
         }));
         assert_eq!(
-            nodes_of(deeper.expect("map"), "/"),
+            nodes_of(&deeper.expect("map"), "/"),
             ["/g/", "/g/h/", "/g/h/k/", "/g/h/k/c"]
         );
         // Of two keys for one node, `g` wins over `/g` on every open.
         let group = |key: &str| serde_json::json!({"zarr_format": 3, "node_type": "group", "attributes": {"key": key}});
         for _ in 0..8 {
-            let twice = nested(&serde_json::json!({"/g": group("/g"), "g": group("g")}));
-            let Some(Member {
-                metadata: NodeMetadata::Group(GroupMetadata::V3(kept)),
-                ..
-            }) = twice.expect("map").take("g")
+            let twice =
+                nested(&serde_json::json!({"/g": group("/g"), "g": group("g")})).expect("map");
+            let Some(NodeMetadata::Group(GroupMetadata::V3(kept))) =
+                twice.find("g").and_then(|at| twice.metadata(at))
             else {
                 panic!("a group");
             };
@@ -1021,7 +1170,41 @@ mod tests {
             "__g": group_json(empty()),
             "__g/__v": array_json("__g/__v"),
         }));
-        assert_eq!(nodes_of(reserved.expect("map"), "/"), ["/__g/", "/__g/__v"]);
+        assert_eq!(
+            nodes_of(&reserved.expect("map"), "/"),
+            ["/__g/", "/__g/__v"]
+        );
+    }
+
+    /// A group's own consolidated metadata is taken out of its metadata once
+    /// nested, unless it is marked `must_understand` (as a field without
+    /// `"must_understand": false` is): that one stays, for the build of the
+    /// group to refuse it as zarrs's open does.
+    #[test]
+    fn a_map_marked_must_understand_stays_in_its_group() {
+        let marked = serde_json::json!({
+            "zarr_format": 3, "node_type": "group", "attributes": {},
+            "consolidated_metadata": {"kind": "inline", "metadata": {}},
+        });
+        let map = nested(&serde_json::json!({
+            "g": marked,
+            "h": group_json(Some(serde_json::json!({}))),
+        }))
+        .expect("map");
+        for (name, kept) in [("g", true), ("h", false)] {
+            let Some(NodeMetadata::Group(GroupMetadata::V3(group))) =
+                map.find(name).and_then(|at| map.metadata(at))
+            else {
+                panic!("a group");
+            };
+            assert_eq!(
+                group
+                    .additional_fields
+                    .contains_key("consolidated_metadata"),
+                kept,
+                "{name}"
+            );
+        }
     }
 
     /// The node at a path of the map, as zarr-python's
@@ -1038,13 +1221,14 @@ mod tests {
             }))
             .expect("map")
         };
-        let found = map().take("g/h").expect("g/h");
-        assert!(matches!(found.metadata, NodeMetadata::Group(_)));
-        assert_eq!(nodes_of(found.children, "/g/h"), ["/g/h/b"]);
-        let array = map().take("g/h/b").expect("g/h/b");
-        assert!(matches!(array.metadata, NodeMetadata::Array(_)));
+        let map = map();
+        let found = map.find("g/h").expect("g/h");
+        assert!(matches!(map.metadata(found), Some(NodeMetadata::Group(_))));
+        assert_eq!(nodes_below(&map, found, "/g/h"), ["/g/h/b"]);
+        let array = map.find("g/h/b").expect("g/h/b");
+        assert!(matches!(map.metadata(array), Some(NodeMetadata::Array(_))));
         for absent in ["nope", "g/nope", "x/y", "g/h/b/c", ""] {
-            assert!(map().take(absent).is_none(), "{absent:?}");
+            assert!(map.find(absent).is_none(), "{absent:?}");
         }
     }
 
@@ -1080,39 +1264,140 @@ mod tests {
         });
     }
 
-    /// The root's consolidated metadata is read with one request, and is
-    /// none when the root has no `zarr.json`, an unreadable one, or one
-    /// that is not a group with consolidated metadata.
+    /// The root is read with one request. It gives nothing when it has no
+    /// `zarr.json`, one that does not parse, or one that is not a Zarr v3
+    /// group, or when the store refuses it for want of permission; its
+    /// metadata alone when it holds no consolidated metadata; its map,
+    /// taken out of its metadata, when it does. Any other storage error is
+    /// the read's error.
     #[test]
-    fn root_consolidated_reads_the_root_zarr_json_once() {
+    fn read_root_reads_the_root_zarr_json_once() {
         crate::runtime::handle().block_on(async {
-            let recording = Recording::new();
-            let store: AsyncReadableListableStorage = recording.clone();
             for root in [
                 None,
                 Some("{not json"),
-                Some(GROUP),
                 Some(&array("x") as &str),
+                Some(r#"{"zarr_format": 2}"#),
+                Some(r#"{"zarr_format": 3, "node_type": "group", "attributes": 1}"#),
             ] {
-                let other = Recording::new();
+                let recording = Recording::new();
                 if let Some(root) = root {
-                    other.put("zarr.json", root).await;
+                    recording.put("zarr.json", root).await;
                 }
-                let other_store: AsyncReadableListableStorage = other.clone();
-                let found = root_consolidated(&other_store).await.expect("read");
-                assert!(found.is_none(), "{root:?}");
-                assert_eq!(other.take(), ["get zarr.json"], "{root:?}");
+                let store: AsyncReadableListableStorage = recording.clone();
+                let found = read_root(&store).await.expect("read");
+                assert!(found.group.is_none() && found.map.is_none(), "{root:?}");
+                assert_eq!(recording.take(), ["get zarr.json"], "{root:?}");
             }
+            let recording = Recording::new();
+            recording.put("zarr.json", GROUP).await;
+            let store: AsyncReadableListableStorage = recording.clone();
+            let found = read_root(&store).await.expect("read");
+            assert!(found.group.is_some() && found.map.is_none());
+            assert_eq!(recording.take(), ["get zarr.json"]);
+
+            let recording = Recording::new();
             recording
                 .put(
                     "zarr.json",
                     &consolidated_group(&[("g", GROUP.to_string()), ("g/a", array("g/a"))]),
                 )
                 .await;
-            let found = root_consolidated(&store).await.expect("read").expect("map");
-            assert_eq!(nodes_of(found, "/"), ["/g/", "/g/a"]);
+            let store: AsyncReadableListableStorage = recording.clone();
+            let found = read_root(&store).await.expect("read");
+            assert_eq!(
+                nodes_of(found.map.as_ref().expect("map"), "/"),
+                ["/g/", "/g/a"]
+            );
+            let Some(GroupMetadata::V3(group)) = found.group else {
+                panic!("a v3 group");
+            };
+            assert!(
+                !group
+                    .additional_fields
+                    .contains_key("consolidated_metadata")
+            );
             assert_eq!(recording.take(), ["get zarr.json"]);
+
+            for (error, denied) in [
+                (denied_error(), true),
+                (unauthenticated_error(), true),
+                (
+                    "Generic S3 error: Error after 10 retries: HTTP 503".to_string(),
+                    false,
+                ),
+            ] {
+                let recording = Recording::new();
+                recording.fail_gets(&error);
+                let store: AsyncReadableListableStorage = recording.clone();
+                let found = read_root(&store).await;
+                match found {
+                    Ok(root) => {
+                        assert!(denied, "{error}");
+                        assert!(root.group.is_none() && root.map.is_none());
+                    }
+                    Err(err) => {
+                        assert!(!denied, "{error}");
+                        assert!(err.to_string().contains(&error), "{err}");
+                    }
+                }
+                assert_eq!(recording.take(), ["get zarr.json"], "{error}");
+            }
         });
+    }
+
+    /// The text `zarrs_object_store` hands on for `object_store`'s refusal
+    /// of a read for want of permission (HTTP 403).
+    fn denied_error() -> String {
+        zarrs_object_store::object_store::Error::PermissionDenied {
+            path: "zarr.json".into(),
+            source: "HTTP 403".into(),
+        }
+        .to_string()
+    }
+
+    /// As [`denied_error`], for want of credentials (HTTP 401).
+    fn unauthenticated_error() -> String {
+        zarrs_object_store::object_store::Error::Unauthenticated {
+            path: "zarr.json".into(),
+            source: "HTTP 401".into(),
+        }
+        .to_string()
+    }
+
+    /// The text of a local file the process may not read, as
+    /// `object_store`'s `LocalFileSystem` reports it.
+    fn local_denied_error() -> String {
+        zarrs_object_store::object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: format!(
+                "Unable to open file /x/zarr.json: {}",
+                super::local_access_denied()
+            )
+            .into(),
+        }
+        .to_string()
+    }
+
+    /// `access_denied` tells `object_store`'s permission errors by the
+    /// text `zarrs_object_store` hands on, pinned here against the
+    /// `object_store` this crate builds with.
+    #[test]
+    fn access_denied_is_object_store_permission_errors() {
+        use zarrs_storage::StorageError;
+        for (text, denied) in [
+            (denied_error(), true),
+            (unauthenticated_error(), true),
+            (local_denied_error(), true),
+            ("Generic S3 error: HTTP 500".to_string(), false),
+            ("Object at location zarr.json not found".to_string(), false),
+        ] {
+            assert_eq!(
+                super::access_denied(&StorageError::Other(text.clone())),
+                denied,
+                "{text}"
+            );
+        }
     }
 
     /// Zarr v2 metadata is returned as such, for the walk to refuse it,

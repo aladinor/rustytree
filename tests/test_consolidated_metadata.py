@@ -23,10 +23,13 @@ counts its reads. Request counts do not depend on the build.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import subprocess
+import sys
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +57,7 @@ def _tree() -> dict[str, xr.Dataset]:
 
 
 def _deep() -> dict[str, xr.Dataset]:
-    """79 groups below the root, names with `__` included."""
+    """15 groups below the root, three deep, names with `__` included."""
     tree = {"/": _ds(1, "root")}
     for a in ("a0", "a1", "__a2"):
         tree[f"/{a}"] = _ds(3, a)
@@ -434,3 +437,305 @@ def test_nodes_from_the_map_are_refused_as_their_open(tmp_path: Path) -> None:
     for open_ in (xr.open_datatree, xr.open_groups, xr.open_dataset):
         with pytest.raises(RuntimeError, match="^failed to open group /g1/v0"):
             open_(str(path), engine="rustytree", group="/g1/v0")
+
+
+def test_a_group_missing_from_the_map_is_named_so(s3: S3Stub, tmp_path: Path) -> None:
+    """A `group=` the root's consolidated metadata does not hold (here added
+    to the store after it was consolidated) is a `KeyError` that says so and
+    points at `consolidated=False`, locally and on S3, where the message is
+    not taken for a missing object. A store without consolidated metadata
+    keeps the message of a group the store lacks."""
+    path = _store(tmp_path, "d_added_group")
+    s3.put_tree(path, "store.zarr")
+    message = (
+        "group /g3 is not in the consolidated metadata of /; pass consolidated=False "
+        "to read the store"
+    )
+    url = f"s3://{BUCKET}/store.zarr"
+    for source, options in ((str(path), {}), (url, {"storage_options": s3_options(s3)})):
+        for open_ in (xr.open_datatree, xr.open_groups, xr.open_dataset):
+            with pytest.raises(KeyError) as raised:
+                open_(source, engine="rustytree", group="/g3", **options)
+            assert raised.value.args == (message,), (source, open_)
+            opened = open_(source, engine="rustytree", group="/g3", consolidated=False, **options)
+            assert opened is not None
+    plain = _write(tmp_path / "plain.zarr", _tree(), False)
+    s3.put_tree(plain, "plain.zarr")
+    with pytest.raises(KeyError) as raised:
+        xr.open_dataset(str(plain), engine="rustytree", group="/g3")
+    assert raised.value.args == ("not found: group /g3 not found in store",)
+    with pytest.raises(KeyError) as raised:
+        xr.open_dataset(
+            f"s3://{BUCKET}/plain.zarr",
+            engine="rustytree",
+            group="/g3",
+            storage_options=s3_options(s3),
+        )
+    assert raised.value.args == (
+        f"not found: group /g3 not found in store s3://{BUCKET}/plain.zarr: "
+        f"no object s3://{BUCKET}/plain.zarr/g3/zarr.json",
+    )
+
+
+def test_consolidated_false_reaches_the_ancestor_merge(tmp_path: Path) -> None:
+    """The ancestors a default `group=` tree open merges in are opened with
+    the open's `consolidated`: a root variable changed after consolidation
+    is the map's by default, the store's with `consolidated=False`."""
+    root = xr.Dataset({"r": ("x", np.arange(4.0))}, coords={"x": np.arange(4)})
+    path = _write(tmp_path / "store.zarr", {"/": root, "/g1": _ds(1, "g1")}, True)
+    _edit(path / "r/zarr.json", lambda m: m["attributes"].update(note="new"))
+    trusted = xr.open_datatree(str(path), engine="rustytree", group="/g1")
+    fresh = xr.open_datatree(str(path), engine="rustytree", group="/g1", consolidated=False)
+    assert "note" not in trusted["r"].attrs
+    assert fresh["r"].attrs["note"] == "new"
+
+
+# ---- The root read once per open ---------------------------------------------
+
+
+def _chain() -> dict[str, xr.Dataset]:
+    """Groups three deep below the root, each with a sibling."""
+    tree = {"/": _ds(1, "root")}
+    for group in ("/a", "/a/b", "/a/b/c", "/a/b/c/d"):
+        tree[group] = _ds(1, group)
+        tree[f"{group.rpartition('/')[0]}/s{group.count('/')}"] = _ds(1, "sibling")
+    return tree
+
+
+#: The metadata requests (`zarr.json` reads and listings) of a default
+#: `open_datatree(group=...)`, which opens the group's subtree, then each of
+#: its ancestors (#200), by the group and whether the store's root holds
+#: consolidated metadata. The open reads the root's `zarr.json` once for
+#: all of its walks (#199): on a consolidated store every walk takes its
+#: nodes from that one read; on a store without consolidated metadata the
+#: requests are those of 9b12aad (before #199). On a consolidated store
+#: 9b12aad sent 24, 23 and 22 (measured with its build).
+GROUP_OPEN_REQUESTS = {
+    ("/a", False): 27,
+    ("/a/b", False): 26,
+    ("/a/b/c", False): 25,
+    ("/a", True): 1,
+    ("/a/b", True): 1,
+    ("/a/b/c", True): 1,
+}
+
+
+@pytest.mark.parametrize("consolidated", [False, True], ids=["unconsolidated", "consolidated"])
+@pytest.mark.parametrize("group", ["/a", "/a/b", "/a/b/c"], ids=["depth1", "depth2", "depth3"])
+def test_a_group_open_reads_the_root_once(
+    s3: S3Stub, tmp_path: Path, group: str, consolidated: bool
+) -> None:
+    """A default `open_datatree(group=...)` reads the root's `zarr.json`
+    once, however many walks it makes, and sends the metadata requests of
+    `GROUP_OPEN_REQUESTS`."""
+    path = _write(tmp_path / "store.zarr", _chain(), consolidated)
+    s3.put_tree(path, "store.zarr")
+    sent = _metadata(_rustytree_requests(s3, "store.zarr", xr.open_datatree, group=group))
+    assert sent["get zarr.json"] == 1, sent
+    assert sent.total() == GROUP_OPEN_REQUESTS[group, consolidated], sent
+
+
+# ---- A root with no map to use ------------------------------------------------
+
+
+def _break_root(path: Path, how: str) -> None:
+    root = path / "zarr.json"
+    if how == "missing":
+        root.unlink()
+    elif how == "invalid_json":
+        root.write_text("{not json")
+    elif how == "zarr_v2":
+        root.unlink()
+        (path / ".zgroup").write_text('{"zarr_format": 2}')
+    elif how == "array":
+        root.write_bytes((path / "g1/v0/zarr.json").read_bytes())
+
+
+#: The opens of a group below a broken root: the opener and its arguments.
+BROKEN_ROOT_OPENS: dict[str, tuple[Callable[..., Any], dict[str, Any]]] = {
+    "dataset": (xr.open_dataset, {}),
+    "groups": (xr.open_groups, {}),
+    "tree": (xr.open_datatree, {"include_ancestor_coords": False}),
+}
+
+
+def _assert_opens_as_without_map(source: str, **options: Any) -> None:
+    """Each open of `/g1` of `source` is that with `consolidated=False`."""
+    for open_, own in BROKEN_ROOT_OPENS.values():
+        actual = _load(open_(source, engine="rustytree", group="/g1", **own, **options))
+        expected = _load(
+            open_(source, engine="rustytree", group="/g1", consolidated=False, **own, **options)
+        )
+        _assert_identical(actual, expected)
+
+
+@pytest.mark.parametrize("how", ["missing", "invalid_json", "zarr_v2", "array"])
+def test_a_group_below_a_root_without_a_map_opens(s3: S3Stub, tmp_path: Path, how: str) -> None:
+    """A root `zarr.json` that is missing, does not parse, or is not a Zarr
+    v3 group has no consolidated metadata to use: an open of a group below
+    it reads the group from the store, as before #199, locally and on S3."""
+    path = _write(tmp_path / "store.zarr", _tree(), True)
+    _break_root(path, how)
+    s3.put_tree(path, "store.zarr")
+    _assert_opens_as_without_map(str(path))
+    _assert_opens_as_without_map(f"s3://{BUCKET}/store.zarr", storage_options=s3_options(s3))
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root user")
+def test_a_group_below_a_root_it_may_not_read_opens(s3: S3Stub, tmp_path: Path) -> None:
+    """A root the credentials may not read (a key scoped to the group's
+    prefix: an HTTP 403 on S3, a file the process may not open locally) is
+    taken as a root with no map: the group opens from the store, as before
+    #199. Any other error reading the root fails the open."""
+    path = _write(tmp_path / "store.zarr", _tree(), True)
+    s3.put_tree(path, "store.zarr")
+    url = f"s3://{BUCKET}/store.zarr"
+    s3.refused["store.zarr/zarr.json"] = 403
+    _assert_opens_as_without_map(url, storage_options=s3_options(s3))
+    # An error object_store does not retry, which is not a refusal.
+    s3.refused["store.zarr/zarr.json"] = 400
+    for open_, own in BROKEN_ROOT_OPENS.values():
+        with pytest.raises(RuntimeError, match="^failed to read the consolidated metadata of /: "):
+            open_(url, engine="rustytree", group="/g1", storage_options=s3_options(s3), **own)
+        opened = open_(
+            url,
+            engine="rustytree",
+            group="/g1",
+            consolidated=False,
+            storage_options=s3_options(s3),
+            **own,
+        )
+        assert opened is not None
+    root = path / "zarr.json"
+    root.chmod(0)
+    try:
+        _assert_opens_as_without_map(str(path))
+    finally:
+        root.chmod(0o644)
+
+
+# ---- Maps deep and wide -------------------------------------------------------
+
+_GROUP = {
+    "zarr_format": 3,
+    "node_type": "group",
+    "attributes": {},
+    "consolidated_metadata": {"kind": "inline", "must_understand": False, "metadata": {}},
+}
+
+
+def _map_store(path: Path, keys: Iterable[str]) -> Path:
+    """A store whose root `zarr.json` alone holds a map of a group at each
+    of `keys` (no other node has metadata in the store)."""
+    path.mkdir()
+    root = dict(_GROUP)
+    root["consolidated_metadata"] = {
+        "kind": "inline",
+        "must_understand": False,
+        "metadata": dict.fromkeys(keys, _GROUP),
+    }
+    (path / "zarr.json").write_text(json.dumps(root))
+    return path
+
+
+#: Opens a store in a fresh interpreter with each open named in `argv[2]`, on
+#: its main thread, then on a thread of a 1 MiB stack, and prints what each
+#: did: the number of groups, or the exception's type. A crash shows as the
+#: process's exit status.
+_OPEN_IN_A_THREAD = """
+import sys, threading
+import xarray as xr
+from rustytree._rustytree import open_datatree
+
+def outcome(open_):
+    try:
+        return f"{len(open_())} groups"
+    except BaseException as err:
+        return type(err).__name__
+
+opens = {
+    "rust": lambda: open_datatree(sys.argv[1]),
+    "groups": lambda: xr.open_groups(sys.argv[1], engine="rustytree"),
+    "tree": lambda: list(xr.open_datatree(sys.argv[1], engine="rustytree").subtree),
+}
+threading.stack_size(1 << 20)
+for name in sys.argv[2].split(","):
+    print(name, "main", outcome(opens[name]), flush=True)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(outcome(opens[name])))
+    thread.start()
+    thread.join()
+    print(name, "thread", result[0], flush=True)
+"""
+
+
+def _open_in_a_subprocess(path: Path, opens: str) -> dict[tuple[str, str], str]:
+    """What each of `opens` (names of `_OPEN_IN_A_THREAD`'s opens, joined by
+    `,`) did on the main thread and on a small-stack thread."""
+    done = subprocess.run(
+        [sys.executable, "-c", _OPEN_IN_A_THREAD, str(path), opens],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert done.returncode == 0, (done.returncode, done.stdout, done.stderr[-2000:])
+    outcomes = {}
+    for line in done.stdout.splitlines():
+        name, where, outcome = line.split(" ", 2)
+        outcomes[name, where] = outcome
+    return outcomes
+
+
+def test_a_deep_map_opens_without_a_crash(tmp_path: Path) -> None:
+    """A map naming a chain of 3000 groups, each in the one before (one
+    `zarr.json` can name any depth): the walk takes the chain from the map in
+    a loop, not by recursion, so it opens on the main thread and on a thread
+    of a 1 MiB stack (#199; a walk recursing once per level crashed the
+    process at about 2500 levels on the main thread, 400 on such a thread).
+    xarray's own build of a DataTree that deep takes about 45 s, so the tree
+    open is checked 600 deep."""
+    depth = 3000
+    keys = ("/".join(["a"] * level) for level in range(1, depth + 1))
+    outcomes = _open_in_a_subprocess(_map_store(tmp_path / "deep.zarr", keys), "rust,groups")
+    expected = f"{depth + 1} groups"
+    assert set(outcomes.values()) == {expected}, outcomes
+    assert len(outcomes) == 4, outcomes
+    keys = ("/".join(["a"] * level) for level in range(1, 601))
+    outcomes = _open_in_a_subprocess(_map_store(tmp_path / "tree.zarr", keys), "tree")
+    assert outcomes == {("tree", "main"): "601 groups", ("tree", "thread"): "601 groups"}
+
+
+def test_a_wide_map_opens(tmp_path: Path) -> None:
+    """A map of 100,000 groups below the root opens from the root's
+    `zarr.json` alone, on the main thread and on a small-stack thread."""
+    width = 100_000
+    path = _map_store(tmp_path / "wide.zarr", (f"g{i}" for i in range(width)))
+    outcomes = _open_in_a_subprocess(path, "rust")
+    assert outcomes == {
+        ("rust", "main"): f"{width + 1} groups",
+        ("rust", "thread"): f"{width + 1} groups",
+    }
+
+
+@pytest.mark.filterwarnings("ignore::zarr.errors.ZarrUserWarning")
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a backslash")
+def test_a_backslash_name_in_the_map_opens_as_engine_zarr(tmp_path: Path) -> None:
+    """The layout of #183: a group renamed on disk to `a\\b`, a nested
+    `a/b`, then the store consolidated. The open takes the tree from the
+    map, as `engine="zarr"` does, so it is `engine="zarr"`'s, the group
+    `/b` that only the map holds included; before #199 it raised
+    `KeyError`."""
+    path = tmp_path / "store.zarr"
+    root = zarr.create_group(str(path), zarr_format=3)
+    x = root.create_group("x").create_array("v", shape=(2,), dtype="i4", dimension_names=["k"])
+    x[:] = [1, 2]
+    nested = root.create_group("a").create_group("b")
+    nested.create_array("w", shape=(2,), dtype="i4", dimension_names=["k"])[:] = [3, 4]
+    (path / "x").rename(path / "a\\b")
+    zarr.consolidate_metadata(str(path))
+    expected = xr.open_datatree(path, engine="zarr")
+    actual = xr.open_datatree(str(path), engine="rustytree")
+    assert sorted(actual.groups) == sorted(expected.groups)
+    assert "/b" in actual.groups
+    xr.testing.assert_identical(actual.load(), expected.load())

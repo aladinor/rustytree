@@ -87,6 +87,14 @@ use crate::url::StoreSpec;
 /// not used and the root's is not read, as xarray's `consolidated=False`.
 /// Ignored for icechunk inputs.
 ///
+/// `_root` (private, default none) is a [`RootRead`] the Python entrypoint
+/// makes for one `open_datatree` call and passes to each of the call's
+/// walks (the subtree of `group`, then each of its ancestors), so that the
+/// store's root `zarr.json` is read by the first walk that reads it and,
+/// when it is a Zarr v3 group, by no other, and every walk takes its nodes
+/// from the same consolidated metadata (#199). A walk without one makes its own. Every walk handed one
+/// `RootRead` must open the same store; icechunk inputs ignore it.
+///
 /// `recursive` (default `true`) controls whether the walk descends past
 /// `group`. With `recursive=false` the result contains exactly one
 /// node — the requested group itself, with its arrays. The Python
@@ -127,10 +135,14 @@ use crate::url::StoreSpec;
 /// }
 /// ```
 #[pyfunction]
-#[pyo3(signature = (source, *, group = None, branch = None, storage_options = None, max_concurrency = None, recursive = None, consolidated = None, glob = None, eager_coords = None, drop_variables = None))]
+#[pyo3(signature = (source, *, group = None, branch = None, storage_options = None, max_concurrency = None, recursive = None, consolidated = None, glob = None, eager_coords = None, drop_variables = None, _root = None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "PyO3 kwargs surface; bundling would change the user-facing signature."
+)]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "`_root` is the private keyword's Python name, which PyO3 takes from the binding"
 )]
 fn open_datatree<'py>(
     py: Python<'py>,
@@ -144,6 +156,7 @@ fn open_datatree<'py>(
     glob: Option<&str>,
     eager_coords: Option<bool>,
     drop_variables: Option<Vec<String>>,
+    _root: Option<&RootRead>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let group_path = group.unwrap_or("/").to_string();
     let max_concurrency_val = max_concurrency;
@@ -152,6 +165,7 @@ fn open_datatree<'py>(
     let eager_coords_val = eager_coords.unwrap_or(true);
     let drop_variables: BTreeSet<String> = drop_variables.unwrap_or_default().into_iter().collect();
     let glob_predicate = glob.map(crate::glob::GlobPredicate::parse);
+    let root = _root.map_or_else(Arc::default, |root| Arc::clone(&root.0));
 
     // Branch on input type: `bytes` = icechunk session handoff;
     // `str`/`Path` = local path or vanilla Zarr v3 URL.
@@ -178,6 +192,7 @@ fn open_datatree<'py>(
                     max_concurrency_val,
                     recursive_val,
                     consolidated_val,
+                    &root,
                     glob_predicate.as_ref(),
                     eager_coords_val,
                     &drop_variables,
@@ -222,6 +237,7 @@ fn open_datatree<'py>(
                 max_concurrency_val,
                 recursive_val,
                 consolidated_val,
+                &root,
                 glob_predicate.as_ref(),
                 eager_coords_val,
                 &drop_variables,
@@ -240,6 +256,21 @@ fn open_datatree<'py>(
     // Vanilla `s3://` / local stores are not picklable yet (no icechunk Session
     // to mirror) — hand the handles no reopen spec, so they refuse to pickle.
     nodes_to_pydict(py, &nodes, None, &contents)
+}
+
+/// What one `open_datatree` call of the Python entrypoint has read of the
+/// store's root group, shared by the call's walks (see `_root` of
+/// [`open_datatree`]). Private: made and passed by `rustytree.backend`.
+#[pyclass(module = "rustytree._rustytree", name = "_RootRead", frozen)]
+#[derive(Default)]
+struct RootRead(Arc<walk::RootCell>);
+
+#[pymethods]
+impl RootRead {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
 }
 
 /// Convert a Python dict of `storage_options` into an owned
@@ -439,5 +470,6 @@ fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // so `pickle` can import it by name on a dask worker.
     m.add_function(wrap_pyfunction!(array::reopen_array_handle, m)?)?;
     m.add_class::<ZarrsArrayHandle>()?;
+    m.add_class::<RootRead>()?;
     Ok(())
 }

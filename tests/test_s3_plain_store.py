@@ -106,9 +106,9 @@ def test_store_under_prefix_matches_engine_zarr(s3: S3Stub, tmp_path: Path, pref
 def test_names_are_literal_keys(
     s3: S3Stub, tmp_path: Path, name: str, consolidated: bool, prefix: str
 ) -> None:
-    """`name` as a child of the root (reached through consolidated metadata
-    when there is any), as a nested group (always reached by listing), and
-    as a variable."""
+    """`name` as a child of the root, as a nested group, and as a variable,
+    each reached through the root's consolidated metadata when the store
+    has some (#199), else by listing its parent."""
     tree = {
         "/": _dataset(),
         f"/{name}": _dataset(),

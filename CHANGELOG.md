@@ -222,26 +222,68 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   the S3 stand-in with 5 ms added to each request 54.3 to 21.4 ms and 221.2
   to 74.9 ms. Stores without consolidated metadata open as before (the same
   requests for an open of the root, 8.4 / 8.3 ms and 109.0 / 109.1 ms).
-  Behaviour changes, each as `engine="zarr"` behaves:
-  - **Consolidated metadata older than the store is trusted.** A group or
-    array added after consolidation is not in the tree, and a `group=`
-    that names such a group raises `KeyError`; a removed one is still in
-    the tree, its values the fill value; attributes, shapes and dimension
-    names are those of the metadata. Before, the tree held the store's
-    nodes named by the metadata, with their own attributes and shapes.
-    `consolidated=False` reads the store as before (the same requests);
-    the old mix of the two is not available.
-  - An open of a group below the root (`group=`) reads the root's
-    `zarr.json` first: one request more than before on a store without
-    consolidated metadata at the root (`consolidated=False` leaves it out).
+  A default `open_datatree(group=...)`, which opens the group's subtree
+  and then each ancestor to merge their variables (#200), reads the root's
+  `zarr.json` once for all of them, and on a consolidated store takes every
+  walk's nodes from that one read: 1 metadata request for a group 1, 2 or
+  3 deep instead of 24, 23 and 22 (on a store without consolidated metadata
+  the requests are unchanged: 27, 26 and 25). The walk of a subtree taken
+  from consolidated metadata is a loop, and the map is kept in an arena,
+  so a map naming a chain of thousands of groups opens on any thread.
+  Behaviour changes, each as `engine="zarr"` behaves unless said:
+  - **Consolidated metadata older than the store is trusted.** The tree is
+    the map's. Before, the walk used the root's map only to name the
+    root's direct children, read each of them from the store, and listed
+    every group below them. So a group added below the first level after
+    consolidation was in the tree and is no longer (a new `/g1/new`); a
+    group added at the first level (`/g3`) was already left out of the
+    tree, and an `open_dataset(group="/g3")` that opened it now raises
+    `KeyError: group /g3 is not in the consolidated metadata of /; pass
+    consolidated=False to read the store`. A removed group made the open
+    fail (with `/g2` deleted, `KeyError: not found: group /g2 not found in
+    store`); it now opens from the map, its values the fill value. A
+    removed array is still in the tree, its values the fill value. Shapes,
+    dimension names, attributes and data types are the map's (a data type
+    changed in the store makes the read of the array fail, with
+    `ValueError` here and in `engine="zarr"`). `consolidated=False` reads
+    the store instead.
+  - An open of a group below the root that does not merge ancestors
+    (`open_dataset(group=)`, `open_groups(group=)`,
+    `open_datatree(group=, include_ancestor_coords=False)`) reads the
+    root's `zarr.json` first: one request more than before on a store
+    without consolidated metadata at the root (`consolidated=False` leaves
+    it out). A root that is missing, does not parse, is not a Zarr v3 group
+    or that the credentials may not read (HTTP 403 or 401, a local file the
+    process may not open) is taken as having no map, and these opens
+    succeed as before; any other error reading the root (a server error
+    after the store's retries, an HTTP 400) now fails them with
+    `RuntimeError: failed to read the consolidated metadata of /: ...`
+    (a deliberate difference: going on would open the store's tree where
+    the map may name another).
+  - `consolidated=False` is now passed to the walk: it reads neither the
+    root's consolidated metadata nor that of the group opened. On a
+    consolidated store it lists the root where the walk named its children
+    from the map, so it sends more requests than before: an
+    `open_dataset()` of the root 6 metadata requests instead of 3, a tree
+    open 28 instead of 27, a default `group=` open 3 deep 25 instead of 22;
+    zarr-python reads 5, 45 and 13 `zarr.json` for the first two and the
+    last without its ancestors. `consolidated=True` still raises
+    `NotImplementedError`, now with a message that names the default and
+    `consolidated=False`.
   - A store whose root has none but a group has (consolidated with
     `zarr.consolidate_metadata(path=...)`) takes that group's arrays from
     it, and the groups below it are those it names, each read from the
     store; an open of that group takes its whole subtree from it.
   - A node whose name holds an ASCII control character, which the local
-    and S3 stores cannot address, now opens from consolidated metadata as
-    with `engine="zarr"`, and reading its values raises `ValueError`
-    naming the key; before, the open raised `RuntimeError`.
+    and S3 stores cannot address, is now taken from consolidated metadata
+    as with `engine="zarr"`, where the open raised `RuntimeError`. When the
+    node is or holds a dimension coordinate of its own, its pre-fetch fails
+    the open with `ValueError` naming the key (with `lazy_indexes=True`,
+    the load does); otherwise the open succeeds and the load raises
+    `ValueError`. `engine="zarr"` opens and loads it.
+  - A node whose name holds a backslash, in a consolidated store
+    (#183): a full open is now `engine="zarr"`'s, including a group that
+    only the map holds; it raised `KeyError`.
   - A node taken from consolidated metadata is refused as before when its
     open would refuse it (Zarr v2 metadata, a field marked
     `must_understand`, an unknown codec or data type), with the same error;
@@ -251,10 +293,6 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     Zarr v3 `zarr.json` raises the Zarr v2 `NotImplementedError` naming
     the array, where it raised `RuntimeError` (`engine="zarr"` raises
     `AttributeError`).
-  - `consolidated=False` is now passed to the walk: it reads neither the
-    root's consolidated metadata nor that of the group opened, as with
-    `engine="zarr"`. `consolidated=True` still raises
-    `NotImplementedError`.
 
 ### Fixed
 
