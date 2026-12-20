@@ -191,3 +191,44 @@ def test_uncommitted_group_opens_as_engine_zarr(tmp_path: Path, group: str) -> N
     session = _session(tmp_path, "everything")
     ours = xr.open_datatree(session, engine="rustytree", group=group, include_ancestor_coords=False)
     xr.testing.assert_identical(ours, xr.open_datatree(session.store, **_zarr_kwargs(group=group)))
+
+
+# ---- a `group=` that names an array or no node ------------------------------
+#
+# The error types are those of main before #178, entry point by entry point;
+# they differ from each other and from engine="zarr" (`ContainsArrayError`,
+# `GroupNotFoundError`), which is not this module's subject.
+
+
+@pytest.mark.parametrize(
+    ("name", "arrays"),
+    [("readonly", ["/a/v"]), ("everything", ["/a/v", "/a/v2"])],
+    ids=["read-only", "writable"],
+)
+def test_group_naming_an_array_raises_as_before(
+    tmp_path: Path, name: str, arrays: list[str]
+) -> None:
+    # `/a/v` is committed, `/a/v2` uncommitted.
+    session = _session(tmp_path, name)
+    for group in arrays:
+        for open_ in (xr.open_datatree, xr.open_groups):
+            with pytest.raises(RuntimeError, match=f"group '{group}' is an array, not a group"):
+                open_(session, engine="rustytree", group=group)
+        with pytest.raises(KeyError, match=f"group '{group}' not found"):
+            xr.open_dataset(session, engine="rustytree", group=group)
+
+
+def test_group_naming_an_array_of_a_plain_store_raises_as_before(tmp_path: Path) -> None:
+    path = str(tmp_path / "store.zarr")
+    _array(zarr.open_group(path, mode="w", zarr_format=3).create_group("a"), "v", [1, 2], "x")
+    for open_ in (xr.open_datatree, xr.open_groups, xr.open_dataset):
+        with pytest.raises(RuntimeError, match="failed to open group /a/v"):
+            open_(path, engine="rustytree", group="/a/v")
+
+
+@pytest.mark.parametrize("name", ["readonly", "everything"])
+def test_missing_group_raises_key_error(tmp_path: Path, name: str) -> None:
+    session = _session(tmp_path, name)
+    for open_ in (xr.open_datatree, xr.open_groups, xr.open_dataset):
+        with pytest.raises(KeyError, match="group '/nope' not found"):
+            open_(session, engine="rustytree", group="/nope")

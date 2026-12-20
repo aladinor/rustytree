@@ -99,6 +99,11 @@ pub(crate) fn group_not_found_message(path: &str) -> String {
     format!("group {path} not found in store")
 }
 
+/// The [`RustytreeError::Other`] message for a `group=` that names an array.
+fn group_is_array_message(path: &str) -> String {
+    format!("group '{path}' is an array, not a group")
+}
+
 /// Refuse a group whose metadata zarrs read from Zarr v2 keys
 /// (`.zgroup`). `Group::async_open` tries `zarr.json` first and falls back
 /// to `.zgroup` only when it is absent, and records which one it read in
@@ -349,43 +354,39 @@ async fn walk_icechunk_session_snapshot(
     // parent group. The second pass needs the first's keys, so we
     // can't fuse them.
     //
-    // Three filters apply during materialisation. icechunk's
-    // `list_nodes` always returns the full subtree (from the snapshot,
-    // fetched on a new session's first call and in memory on a cached
-    // one), so we filter at construction time — the win is skipping
-    // the CPU-bound `Array::new_with_metadata` for nodes we'd
-    // otherwise drop.
-    //   - Always: keep only the root group, its descendant groups and
-    //     the arrays under them (`in_subtree`). On a writable session,
-    //     icechunk 2.5's `list_nodes` also returns every uncommitted node
-    //     of the session wherever it lies (`updated_nodes` chains the
-    //     change set's new nodes without a parent filter; its own callers
-    //     filter them), so a `group=` walk would otherwise keep new groups
-    //     outside the root and fail on a new array whose parent group is
-    //     outside it (#178).
-    //   - `recursive=false`: keep only the root group itself + arrays
-    //     whose immediate parent is `root_path`.
-    //   - `glob=Some(_)`: keep only groups whose path could be an
-    //     ancestor of (or equal to) a glob match, and arrays whose
-    //     parent group survives the same predicate. Conservative
-    //     bias: false positives are safe because Python's
-    //     `_filter_by_glob` post-filter is authoritative.
+    // icechunk's `list_nodes` always returns the full subtree (from the
+    // snapshot, fetched on a new session's first call and in memory on a
+    // cached one), so we filter at construction time — the win is
+    // skipping the CPU-bound `Array::new_with_metadata` for nodes we'd
+    // otherwise drop. A group is kept, and an array kept with its parent
+    // group, when `keeps_group` holds for that group's path:
+    //   - `recursive=true`: the root group or a descendant of it
+    //     (`in_subtree`). On a writable session, icechunk 2.5's
+    //     `list_nodes` also returns every uncommitted node of the session
+    //     wherever it lies (`updated_nodes` chains the change set's new
+    //     nodes without a parent filter; its own callers filter them), so
+    //     a `group=` walk would otherwise keep new groups outside the root
+    //     and fail on a new array whose parent group is outside it (#178).
+    //   - `recursive=false`: the root group itself.
+    //   - `glob=Some(_)`: also a path that could be an ancestor of (or
+    //     equal to) a glob match. Conservative bias: false positives are
+    //     safe because Python's `_filter_by_glob` post-filter is
+    //     authoritative.
     let root_normalized = normalize_path(root_path);
+    let keeps_group = |group: &str| {
+        (if recursive {
+            in_subtree(group, &root_normalized)
+        } else {
+            group == root_normalized
+        }) && glob.is_none_or(|g| g.could_descendant_match(group))
+    };
     let mut groups: BTreeMap<String, NodeData> = BTreeMap::new();
     let mut arrays: Vec<icechunk::format::snapshot::NodeSnapshot> = Vec::new();
     for snap in snapshots {
         match &snap.node_data {
             IceNodeData::Group => {
                 let path = ice_path_to_string(&snap.path);
-                if !in_subtree(&path, &root_normalized) {
-                    continue;
-                }
-                if !recursive && path != root_normalized {
-                    continue;
-                }
-                if let Some(g) = glob
-                    && !g.could_descendant_match(&path)
-                {
+                if !keeps_group(&path) {
                     continue;
                 }
                 let attrs = parse_group_attrs(&snap.user_data, &path)?;
@@ -400,16 +401,16 @@ async fn walk_icechunk_session_snapshot(
             }
             IceNodeData::Array { .. } => {
                 let array_path = ice_path_to_string(&snap.path);
-                let parent = parent_of(&array_path);
-                if !in_subtree(&parent, &root_normalized) {
-                    continue;
+                // `list_nodes(root)` also returns the node at `root`: an
+                // array there fails a recursive walk (`RuntimeError`), and
+                // the `recursive=false` walk of `open_dataset` drops it
+                // (`KeyError` in Python), as before #178 (#191).
+                if recursive && array_path == root_normalized {
+                    return Err(RustytreeError::Other(group_is_array_message(
+                        &root_normalized,
+                    )));
                 }
-                if !recursive && parent != root_normalized {
-                    continue;
-                }
-                if let Some(g) = glob
-                    && !g.could_descendant_match(&parent)
-                {
+                if !keeps_group(&parent_of(&array_path)) {
                     continue;
                 }
                 arrays.push(snap);
@@ -986,8 +987,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        eager_phase, in_subtree, map_group_open_err, normalize_path, parent_of, should_eager_fetch,
-        var_signature, walk_icechunk_session_snapshot, walk_recursive, walk_via_zarrs,
+        eager_phase, group_is_array_message, in_subtree, map_group_open_err, normalize_path,
+        parent_of, should_eager_fetch, var_signature, walk_icechunk_session_snapshot,
+        walk_recursive, walk_via_zarrs,
     };
     use crate::array::zarrs_dtype_to_numpy_str;
     use crate::error::RustytreeError;
@@ -1452,13 +1454,11 @@ mod tests {
         session: &Arc<RwLock<Session>>,
         root: &str,
         recursive: bool,
-    ) -> Vec<(String, Vec<String>)> {
+    ) -> crate::error::Result<Vec<(String, Vec<String>)>> {
         let store: AsyncReadableListableStorage =
             Arc::new(AsyncIcechunkStore::from(session.clone()));
-        let nodes = walk_icechunk_session_snapshot(session, &store, root, recursive, None)
-            .await
-            .expect("walk");
-        nodes
+        let nodes = walk_icechunk_session_snapshot(session, &store, root, recursive, None).await?;
+        Ok(nodes
             .into_iter()
             .map(|node| {
                 let mut vars: Vec<String> =
@@ -1466,7 +1466,23 @@ mod tests {
                 vars.sort_unstable();
                 (node.path, vars)
             })
-            .collect()
+            .collect())
+    }
+
+    /// A `group=` naming an array: the recursive walk raises what it raised
+    /// before #178 (`Other`, a `RuntimeError`), saying what the node is;
+    /// the `recursive=false` walk of `open_dataset` returns no group, which
+    /// Python turns into `KeyError`, as before.
+    async fn assert_array_root_errors(session: &Arc<RwLock<Session>>, array: &str) {
+        let err = walk_session(session, array, true)
+            .await
+            .expect_err("an array is not a group");
+        assert!(matches!(err, RustytreeError::Other(_)), "{err}");
+        assert_eq!(err.to_string(), group_is_array_message(array));
+        assert_eq!(
+            walk_session(session, array, false).await.expect("walk"),
+            Vec::<(String, Vec<String>)>::new()
+        );
     }
 
     fn tree(expected: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
@@ -1521,11 +1537,15 @@ mod tests {
                     .expect("read-only session"),
             ));
             let committed_a = tree(&[("/a", &["v"]), ("/a/c", &["cv"])]);
-            assert_eq!(walk_session(&readonly, "/a", true).await, committed_a);
             assert_eq!(
-                walk_session(&readonly, "/", true).await,
+                walk_session(&readonly, "/a", true).await.expect("walk"),
+                committed_a
+            );
+            assert_eq!(
+                walk_session(&readonly, "/", true).await.expect("walk"),
                 tree(&[("/", &[]), ("/a", &["v"]), ("/a/c", &["cv"]), ("/b", &[]),])
             );
+            assert_array_root_errors(&readonly, "/a/v").await;
 
             let second = AsyncIcechunkStore::new(
                 repo.writable_session("main")
@@ -1539,6 +1559,8 @@ mod tests {
             )
             .await;
             let writable = second.session();
+            assert_array_root_errors(&writable, "/a/v").await;
+            assert_array_root_errors(&writable, "/a/v2").await;
             for (root, recursive, expected) in [
                 (
                     "/a",
@@ -1566,7 +1588,9 @@ mod tests {
                 ),
             ] {
                 assert_eq!(
-                    walk_session(&writable, root, recursive).await,
+                    walk_session(&writable, root, recursive)
+                        .await
+                        .expect("walk"),
                     expected,
                     "root={root} recursive={recursive}"
                 );

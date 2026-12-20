@@ -70,10 +70,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   and its descendants, by whole path segments, so the tree, the groups and
   the values match `engine="zarr"` on the session's store. Uncommitted
   nodes inside the group, deleted nodes and nodes moved in or out of it
-  show as before; `open_dataset(group=...)`, `group="/"`, `group_filter`
-  and read-only sessions are unchanged, and an open sends the same
-  requests. `open_groups` no longer filters the walk's groups itself
-  (#172 added that filter for the uncommitted groups).
+  show as before; `open_dataset(group=...)`, `group="/"` and
+  `group_filter` open as before. A missing `group=` on such a session now
+  raises `KeyError`, as on any other store, where an uncommitted array
+  elsewhere made it a `RuntimeError`. A `group=` that names an array, on
+  any icechunk session, still raises `RuntimeError` from `open_datatree`
+  and `open_groups`, now with the message
+  `group '/a/v' is an array, not a group` instead of
+  `icechunk: arrays under /a have no parent group`; `open_dataset` still
+  raises `KeyError` for it (#191 tracks aligning these errors). Read-only
+  sessions, and writable ones with no uncommitted node outside the group,
+  send the same requests as before; one with uncommitted groups outside
+  the group no longer fetches their coordinates. `open_groups` no longer
+  filters the walk's groups itself (#172 added that filter for the
+  uncommitted groups).
 
 ## [0.7.0] - 2026-12-19
 
