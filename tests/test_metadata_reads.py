@@ -15,7 +15,8 @@ reads). Request counts do not depend on the build.
 
 from __future__ import annotations
 
-import urllib.parse
+import json
+import re
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -25,7 +26,7 @@ import numpy as np
 import pytest
 import xarray as xr
 from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, s3_options
+from conftest import S3Stub, s3_options, sent_requests
 from zarr.storage import LocalStore
 
 
@@ -66,12 +67,10 @@ def _rustytree_reads(s3: S3Stub, prefix: str, open_: Callable[..., Any], **kwarg
     s3.requests.clear()
     open_(f"s3://{BUCKET}/{prefix}", engine="rustytree", storage_options=s3_options(s3), **kwargs)
     reads: Counter[str] = Counter()
-    for line in s3.requests:
-        method, target, _ = line.split()
-        assert method == "GET", line
-        path, _, query = target.partition("?")
-        if not query and path.endswith("/zarr.json"):
-            reads[urllib.parse.unquote(path).removeprefix(f"/{BUCKET}/{prefix}/")] += 1
+    for request, n in sent_requests(s3, prefix).items():
+        verb, _, key = request.partition(" ")
+        if verb == "get" and key.rpartition("/")[2] == "zarr.json":
+            reads[key] = n
     return reads
 
 
@@ -175,3 +174,39 @@ def test_opens_match_engine_zarr(tmp_path: Path, layout: str, consolidated: bool
                 xr.testing.assert_identical(actual[key].load(), ds.load())
         else:
             xr.testing.assert_identical(actual.load(), expected.load())
+
+
+_EXTENSION = [{"name": "foo", "must_understand": True}]
+
+
+@pytest.mark.parametrize(
+    ("node", "message"),
+    [
+        ("g/v", "failed to open array /g/v"),
+        ("g/h", "failed to open group /g/h during walk"),
+    ],
+    ids=["array", "group"],
+)
+def test_a_node_built_from_a_listing_is_refused_as_its_open(
+    tmp_path: Path, node: str, message: str
+) -> None:
+    """A node the walk builds from its parent's listing is refused with the
+    error its own open gives: here one whose `extensions` holds an entry
+    marked `must_understand`, which zarrs 0.23.14 refuses as an additional
+    field it does not support (as before #177)."""
+    path = tmp_path / "store.zarr"
+    data = xr.Dataset({"w": ("x", np.arange(3.0))})
+    xr.DataTree.from_dict({"/": xr.Dataset(), "/g": data.rename(w="v"), "/g/h": data}).to_zarr(
+        path, zarr_format=3, consolidated=False
+    )
+    metadata_file = path / node / "zarr.json"
+    metadata = json.loads(metadata_file.read_text())
+    metadata["extensions"] = _EXTENSION
+    metadata_file.write_text(json.dumps(metadata))
+    value = json.dumps(_EXTENSION, separators=(",", ":"))
+    expected = (
+        f"^{re.escape(f'{message}: unsupported additional field extensions with value {value}')}$"
+    )
+    for kwargs in ({}, {"group": "/g"}):
+        with pytest.raises(RuntimeError, match=expected):
+            xr.open_datatree(str(path), engine="rustytree", **kwargs)

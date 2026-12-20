@@ -760,7 +760,7 @@ def test_glob_prune_preserves_python_filter_truth_icechunk(
 ) -> None:
     """Same parity sweep as the vanilla version, against the icechunk
     snapshot walker. The icechunk path applies the predicate at a
-    different call site (snapshot filter rather than `discover_paths`
+    different call site (snapshot filter rather than `discover_groups`
     recursion), so it could regress independently.
     """
     from rustytree._rustytree import open_datatree as _rust_open

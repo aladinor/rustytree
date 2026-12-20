@@ -126,6 +126,11 @@ fn refuse_v2_group<TStorage: ?Sized>(group: &Group<TStorage>, path: &str) -> Res
 /// zarrs): Zarr v3 metadata may not hold an additional field marked
 /// `must_understand`. A group built from metadata a listing read is checked
 /// with it, so that it fails where `Group::async_open` would have.
+///
+/// This and [`validate_array_metadata`] copy zarrs's `validate_metadata` of
+/// `Group` and `Array` as of zarrs 0.23.14: re-check them on every zarrs
+/// bump. The test `nodes_built_from_a_listing_fail_as_their_open_would`
+/// compares the walk with the open and is what notices a drift.
 fn validate_group_metadata(metadata: &GroupMetadata) -> std::result::Result<(), GroupCreateError> {
     match metadata {
         GroupMetadata::V3(v3) => match unsupported_field(&v3.additional_fields) {
@@ -137,7 +142,9 @@ fn validate_group_metadata(metadata: &GroupMetadata) -> std::result::Result<(), 
 }
 
 /// zarrs's check of the metadata `Array::async_open` read (private in
-/// zarrs), as [`validate_group_metadata`] for groups.
+/// zarrs), as [`validate_group_metadata`] for groups. A copy of zarrs
+/// 0.23.14's: re-check it on every zarrs bump (see
+/// [`validate_group_metadata`]).
 fn validate_array_metadata(metadata: &ArrayMetadata) -> std::result::Result<(), ArrayCreateError> {
     match metadata {
         ArrayMetadata::V3(v3) => match unsupported_field(&v3.additional_fields) {
@@ -1929,6 +1936,16 @@ mod tests {
     /// would have, with the same error: an array whose metadata holds a
     /// field marked `must_understand`, an unknown codec or data type; a
     /// group with such a field. A field not marked so is accepted.
+    ///
+    /// The walk's checks mirror zarrs's private `validate_metadata` (see
+    /// [`validate_group_metadata`]), so this test is what notices when a
+    /// zarrs release changes it. One change zarrs has in waiting: its check
+    /// of `extensions[*].must_understand` is commented out in 0.23.14, which
+    /// reads `extensions` as an additional field and refuses it whatever its
+    /// `must_understand` (an array is not an object that can say `false`).
+    /// The `extensions` cases ask only that the walk and the open agree,
+    /// built or refused, so they hold today and fail if a release makes the
+    /// open refuse what the walk builds, or the reverse.
     #[test]
     fn nodes_built_from_a_listing_fail_as_their_open_would() {
         crate::runtime::handle().block_on(async {
@@ -1940,15 +1957,26 @@ mod tests {
             codec["codecs"][0]["name"] = "no-such-codec".into();
             let mut dtype = array_json();
             dtype["data_type"] = "float1024".into();
-            let mut group: serde_json::Value =
-                serde_json::from_str(GROUP_ZARR_JSON).expect("group");
+            let group_json =
+                || -> serde_json::Value { serde_json::from_str(GROUP_ZARR_JSON).expect("group") };
+            let mut group = group_json();
             group["ext"] = field;
+            let extended = |mut metadata: serde_json::Value, must_understand: bool| {
+                metadata["extensions"] =
+                    serde_json::json!([{"name": "foo", "must_understand": must_understand}]);
+                metadata
+            };
             let semaphore = Arc::new(Semaphore::new(2));
-            for (key, metadata) in [
-                ("g/a", must_understand),
-                ("g/a", codec),
-                ("g/a", dtype),
-                ("g/h", group),
+            // The key, its metadata, and whether the open must refuse it.
+            for (key, metadata, refused) in [
+                ("g/a", must_understand, true),
+                ("g/a", codec, true),
+                ("g/a", dtype, true),
+                ("g/h", group, true),
+                ("g/a", extended(array_json(), true), false),
+                ("g/a", extended(array_json(), false), false),
+                ("g/h", extended(group_json(), true), false),
+                ("g/h", extended(group_json(), false), false),
             ] {
                 let recording = Recording::new();
                 recording.put("zarr.json", GROUP_ZARR_JSON).await;
@@ -1959,16 +1987,21 @@ mod tests {
                 let store: AsyncReadableListableStorage = recording.clone();
                 let path = format!("/{key}");
                 let opened = if key == "g/h" {
-                    let Err(err) = Group::async_open(store.clone(), &path).await else {
-                        panic!("{path} opened");
-                    };
-                    map_group_open_err(&path, " during walk", err).to_string()
+                    Group::async_open(store.clone(), &path)
+                        .await
+                        .map(drop)
+                        .map_err(|err| map_group_open_err(&path, " during walk", err).to_string())
                 } else {
-                    let Err(err) = Array::async_open(store.clone(), &path).await else {
-                        panic!("{path} opened");
-                    };
-                    RustytreeError::Other(format!("failed to open array {path}: {err}")).to_string()
+                    Array::async_open(store.clone(), &path)
+                        .await
+                        .map(drop)
+                        .map_err(|err| {
+                            RustytreeError::Other(format!("failed to open array {path}: {err}"))
+                                .to_string()
+                        })
                 };
+                let case = format!("{key} {metadata}");
+                assert!(!refused || opened.is_err(), "{case}: opened");
                 // `recursive=false` does not visit `/g/h`.
                 let walks: &[(&str, bool)] = if key == "g/h" {
                     &[("/", true), ("/g", true)]
@@ -1976,24 +2009,21 @@ mod tests {
                     &[("/", true), ("/g", true), ("/g", false)]
                 };
                 for &(root, recursive) in walks {
-                    let Err(err) = walk_via_zarrs(&store, root, &semaphore, recursive, None).await
-                    else {
-                        panic!("{key}: the walk of {root} succeeded");
-                    };
-                    assert!(matches!(err, RustytreeError::Other(_)), "{err}");
-                    assert_eq!(
-                        err.to_string(),
-                        opened,
-                        "{key} root={root} recursive={recursive}"
-                    );
+                    let walk = walk_via_zarrs(&store, root, &semaphore, recursive, None)
+                        .await
+                        .map(drop)
+                        .map_err(|err| {
+                            assert!(matches!(err, RustytreeError::Other(_)), "{err}");
+                            err.to_string()
+                        });
+                    assert_eq!(walk, opened, "{case} root={root} recursive={recursive}");
                 }
             }
 
             let recording = Recording::new();
             let mut array = array_json();
             array["ext"] = ignored.clone();
-            let mut group: serde_json::Value =
-                serde_json::from_str(GROUP_ZARR_JSON).expect("group");
+            let mut group = group_json();
             group["ext"] = ignored;
             recording.put("zarr.json", GROUP_ZARR_JSON).await;
             recording.put("g/zarr.json", &group.to_string()).await;

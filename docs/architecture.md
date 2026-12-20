@@ -268,8 +268,11 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   (**64**, a constant in `runtime.rs`) threads (#146); tokio's default is
   512. `object_store`'s `LocalFileSystem` runs every file operation of a
   local store (plain Zarr or Icechunk) as a `spawn_blocking` job on it, a
-  `get` as two (open, then read). The vanilla walk reads the `zarr.json`
-  of every discovered group and array at once, so before #146 a local open
+  `get` as two (open, then read). The vanilla walk's listings read each
+  child's `zarr.json`, as many listings at once as the walk semaphore
+  allows (below), and then, all at once, the `zarr.json` of each array
+  consolidated metadata names. Before #146 and #177 the walk read the
+  `zarr.json` of every discovered group and array at once, so a local open
   started a thread for most of those reads. Jobs beyond the cap wait in
   tokio's queue, which they share with icechunk's own `spawn_blocking`
   jobs (asset decodes) and hyper's DNS lookups. zarr-python runs all local
@@ -960,7 +963,7 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
   group as a flat Dataset.
 - **Glob pre-discovery prune** ([#25]): glob `group=` patterns
   compile to a conservative prefix predicate; subtrees that can't
-  match are skipped before `Group::async_open` (vanilla) or
+  match are skipped before they are listed (vanilla) or built with
   `Array::new_with_metadata` (icechunk). On KLOT glob, ~1.8× over
   the post-walk-only filter.
 
@@ -968,9 +971,12 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
 
 Every var dict produced by `_rustytree.open_datatree(...)` carries a
 `handle` field — a `ZarrsArrayHandle` PyO3 class wrapping the opened
-`zarrs::Array`. The walk was already paying for the `Array::async_open`
-calls (to populate `VarMeta`); the handle keeps the resulting
-`Arc<Array>` alive instead of dropping it.
+`zarrs::Array`. The walk already holds a built `zarrs::Array` per
+variable to populate `VarMeta` (`Array::new_with_metadata` from the
+metadata its group's listing read, or `Array::async_open` for an array
+consolidated metadata names; `Array::new_with_metadata` from the snapshot
+for icechunk); the handle keeps that `Arc<Array>` alive instead of
+dropping it.
 
 `ZarrsArrayHandle` exposes:
 

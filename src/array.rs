@@ -1,7 +1,7 @@
 //! `ZarrsArrayHandle`: `PyO3` wrapper around an opened `zarrs::Array` that
 //! defers chunk reads until Python asks for them.
 //!
-//! The walk eagerly opens every array (one `Array::async_open` per array,
+//! The walk eagerly builds every array (from one read of its metadata,
 //! which reads `<path>/zarr.json` from the store). That gives us shape,
 //! dtype, dims, and attributes without having to fetch any chunks. The
 //! resulting `Array` is then handed out wrapped in a `ZarrsArrayHandle`

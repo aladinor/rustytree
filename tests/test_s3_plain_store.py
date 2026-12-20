@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 import xarray as xr
 from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, s3_options
+from conftest import S3Stub, s3_options, sent_requests
 
 #: One name per class of character: some `object_store` leaves alone, the
 #: rest it percent-encodes. `%41` and `%C3%A9` are literal names, not
@@ -191,17 +191,7 @@ def _open_requests(s3: S3Stub, prefix: str, **kwargs: object) -> Counter[str]:
         xr.open_dataset(url, engine="rustytree", storage_options=s3_options(s3), **kwargs)
     else:
         xr.open_datatree(url, engine="rustytree", storage_options=s3_options(s3), **kwargs)
-    sent: Counter[str] = Counter()
-    for line in s3.requests:
-        method, target, _ = line.split()
-        assert method == "GET", line
-        path, _, query = target.partition("?")
-        if query:
-            listed = urllib.parse.parse_qs(query)["prefix"][0]
-            sent[f"list {listed.removeprefix(prefix + '/')}"] += 1
-        else:
-            sent[f"get {urllib.parse.unquote(path).removeprefix(f'/{BUCKET}/{prefix}/')}"] += 1
-    return sent
+    return sent_requests(s3, prefix)
 
 
 def _small(var: str = "t") -> xr.Dataset:
