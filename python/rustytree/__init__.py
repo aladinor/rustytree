@@ -5,6 +5,8 @@ The Rust extension (``rustytree._rustytree``) is loaded lazily by
 plugin discovery) doesn't pay the cdylib load cost upfront.
 """
 
+from importlib import metadata as _metadata
+
 from rustytree._index import LazyIndex, to_pandas_indexes
 from rustytree.backend import RustytreeBackendEntrypoint
 
@@ -28,4 +30,17 @@ def clear_session_cache() -> None:
 
 
 __all__ = ["LazyIndex", "RustytreeBackendEntrypoint", "clear_session_cache", "to_pandas_indexes"]
-__version__ = "0.7.0"
+
+
+def _installed_version() -> str:
+    """The installed distribution's version, which maturin takes from Cargo.toml (#187).
+
+    ``"0+unknown"`` when imported from a source tree that is not installed.
+    """
+    try:
+        return _metadata.version("rustytree-xarray")
+    except _metadata.PackageNotFoundError:
+        return "0+unknown"
+
+
+__version__ = _installed_version()

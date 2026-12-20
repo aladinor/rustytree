@@ -21,33 +21,53 @@ should not.
 
 1. Confirm `main` is green and look at `[Unreleased]` in
    [`CHANGELOG.md`](../CHANGELOG.md) to pick a version.
-2. Open a `chore/release-vX.Y.Z` branch and bump the version in
-   four places (must stay in sync):
-   - `Cargo.toml` `[package].version`
-   - `pyproject.toml` `[project].version`
-   - `python/rustytree/__init__.py` `__version__`
-   - `tests/test_phase1_scaffold.py::test_package_imports_with_version`
-     — the hardcoded `assert rustytree.__version__ == "X.Y.Z"`. It
-     stays hardcoded on purpose: reading the version from
-     `pyproject.toml` would tautologically compare the package
-     against itself, whereas a literal asserts the bump actually
-     landed everywhere it had to.
+2. Open a `chore/release-vX.Y.Z` branch and bump `[package].version`
+   in `Cargo.toml`, the only place the version is written. maturin
+   copies it into the wheel and sdist metadata (`pyproject.toml`
+   declares `dynamic = ["version"]`), and `rustytree.__version__`
+   reads it from the installed package's metadata. A pre-release is
+   written in semver (`X.Y.Z-rc.1`); the wheel carries its PEP 440
+   form (`X.Y.Zrc1`).
 
-   Then the `rustytree` package entry in `Cargo.lock`: edit its
-   `version` line only (0.7.0 did it with `sed`), and check that no
-   dependency moved and that Cargo accepts the lock as it is:
+   Then move the `rustytree` package entry in `Cargo.lock` to it,
+   and check that no dependency moved and that Cargo accepts the
+   lock as it is:
    ```bash
+   cargo update --workspace --offline                     # the workspace's own entry only
    git diff Cargo.lock                                    # one line
    cargo metadata --locked --format-version 1 >/dev/null  # fails if the lock needs changes
    ```
-   (#187 proposes deriving the version from `Cargo.toml` alone.)
+   In CI, `tests/test_phase1_scaffold.py` checks that the metadata
+   maturin writes for each pytest job's `maturin develop` install
+   carries `Cargo.toml`'s version, and the cargo job's `--locked`
+   fails on a `Cargo.lock` left behind. The release wheels and sdist
+   are built by `release.yml`, which uploads them without installing
+   or testing them: step 4's dry run is what checks their version.
 3. Roll the CHANGELOG: rename `## [Unreleased]` to
    `## [X.Y.Z] - YYYY-MM-DD`, add a fresh empty `## [Unreleased]`
    block above it, and update the link refs at the bottom of the
    file.
 4. Run the validation chain locally
-   (see [`contributing.md`](contributing.md)) and merge the
-   release-prep PR.
+   (see [`contributing.md`](contributing.md)). Dry-run the release
+   matrix on the release-prep branch (the `workflow_dispatch` run
+   described under [What the workflow builds](#what-the-workflow-builds))
+   and check that every artefact carries the new version: each
+   filename, each wheel's `METADATA` and the sdist's `PKG-INFO` (a
+   pre-release shows its PEP 440 form, `X.Y.Zrc1`). Nothing checks
+   the tag against this version automatically yet
+   ([#197](https://github.com/aladinor/rustytree/issues/197)).
+   ```bash
+   gh workflow run release.yml --ref chore/release-vX.Y.Z
+   sleep 10                                   # let the run register
+   RUN=$(gh run list --workflow release.yml --branch chore/release-vX.Y.Z \
+     --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId')
+   gh run watch "$RUN" --exit-status
+   gh run download "$RUN" --dir dist-check    # one directory per artefact
+   ls dist-check/*/                           # 9 wheels + 1 sdist, all X.Y.Z
+   for w in dist-check/*/*.whl; do unzip -p "$w" '*.dist-info/METADATA' | grep ^Version; done
+   for s in dist-check/sdist/*.tar.gz; do tar -xzOf "$s" "$(basename "$s" .tar.gz)/PKG-INFO" | grep ^Version; done
+   ```
+   Then merge the release-prep PR.
 5. Tag and push from `main`:
    ```bash
    git checkout main && git pull --ff-only

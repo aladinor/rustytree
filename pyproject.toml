@@ -10,7 +10,9 @@ build-backend = "maturin"
 # `-`/`_`/case so they collapse). Users `pip install rustytree-xarray`,
 # then `import rustytree`.
 name = "rustytree-xarray"
-version = "0.7.0"
+# The version is `[package].version` in Cargo.toml, the only place it is
+# written: maturin copies it into the wheel and sdist metadata (#187).
+dynamic = ["version"]
 description = "Rust-backed xarray DataTree backend for fast Zarr access from object storage"
 readme = "README.md"
 requires-python = ">=3.12"
