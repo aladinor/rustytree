@@ -118,6 +118,31 @@ tree, and `group_filter=` matches it (`group_filter="/a\\b"`); with
 consolidated metadata it is not in the tree, and a full open raises
 `KeyError` when a nested `a/b` also exists.
 
+**Ancestor variables on a `group=` root.** Unlike `engine="zarr"`, an
+`xr.open_datatree` with a literal `group=` merges the variables of the
+group's ancestors onto the new root, unless `include_ancestor_coords=False`:
+their coordinates, as the full tree's
+`dt[group].to_dataset(inherit="all_coords")` has them, and their data
+variables too, which that view leaves out. The new root's own variables are
+those of `engine="zarr"`'s `group=` open, each a coordinate or a data
+variable as there. Each name is taken from the nearest group that holds it,
+the new root first, then the closest ancestor, with its status there. An
+ancestor variable is left out when it cannot sit beside the variables kept
+so far (the root's own, then closer ancestors') without an error or without
+a variable becoming a coordinate on some opens only:
+
+- one of its dimensions has another length there;
+- it is named like a dimension there that it is not on alone, and it is a
+  scalar or a data variable;
+- one of its dimensions is named like a variable there that is not on it
+  alone and is a scalar or a data variable (the root's scalar `t`, or its
+  data variable `t` on `k`, leaves out every ancestor variable on `t`).
+
+A farther ancestor's variable of the same name does not take the place of
+one left out. A non-index coordinate named like a dimension it is not on is
+merged in. With `include_ancestor_coords=False` the new root holds only its
+own variables, as with `engine="zarr"`.
+
 `xr.open_dataset` accepts only a literal `group=` — a single Dataset is
 the wrong return shape for a multi-match glob. Passing `group_filter=`
 to `open_dataset` raises `NotImplementedError` pointing at
@@ -612,7 +637,7 @@ coordinate matches its parent's, which compares two different `LazyIndex`
 objects by value. Those reads go one at a time through the lazy backend,
 where the default open pre-fetches the coordinates during the walk. A
 literal `group=` subtree open rooted at such a child does not read them: the
-merge that brings the ancestors' coordinates onto the subtree root
+merge that brings the ancestors' variables onto the subtree root
 (`include_ancestor_coords=True`, the default) runs before the lazy indexes
 are attached, as on a default open, so it compares nothing and the child's
 own coordinate wins.
