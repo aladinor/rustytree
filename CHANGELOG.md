@@ -257,7 +257,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   filters the walk's groups itself (#172 added that filter for the
   uncommitted groups).
 - The peak-memory tests measure their reads with zarrs's rayon pool pinned
-  to 4 decode threads ([#PRNUM], #196). Only the one-chunk reads of [#192]
+  to 4 decode threads ([#205], #196). Only the one-chunk reads of [#192]
   and the pointwise reads of [#202] did; a read whose decode runs on that
   pool, such as a shard's inner chunks, grows about 0.3 MiB per thread, so
   the others depended on the host's CPU count wherever their reads reach it.
@@ -2463,3 +2463,4 @@ below.
 [#198]: https://github.com/aladinor/rustytree/pull/198
 [#201]: https://github.com/aladinor/rustytree/pull/201
 [#202]: https://github.com/aladinor/rustytree/pull/202
+[#205]: https://github.com/aladinor/rustytree/pull/205
