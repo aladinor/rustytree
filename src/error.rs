@@ -6,7 +6,7 @@
 //!
 //! The `From<RustytreeError> for PyErr` impl maps:
 //!   - I/O failures   -> `OSError`
-//!   - missing keys   -> `KeyError`
+//!   - missing keys, and groups missing from consolidated metadata -> `KeyError`
 //!   - bad input      -> `ValueError`
 //!   - Zarr v2 metadata found in the store -> `NotImplementedError`
 //!   - everything else (catch-all upstream errors) -> `RuntimeError`
@@ -33,6 +33,17 @@ pub(crate) enum RustytreeError {
     /// A key (e.g. group path or chunk coordinate) was not found in the store.
     #[error("not found: {0}")]
     NotFound(String),
+
+    /// The group (its absolute path) an open starts at is not in the
+    /// consolidated metadata of the store's root group, which the open
+    /// trusts (#199): the store may hold it, the map is older. Its own
+    /// variant, so that no caller can take it for a group missing from the
+    /// store (`store::name_s3_not_found` names the store's key for those).
+    #[error(
+        "group {0} is not in the consolidated metadata of /; pass consolidated=False to read \
+         the store"
+    )]
+    NotInConsolidated(String),
 
     /// Caller-supplied input was rejected (malformed URL, invalid kwargs, etc.).
     #[error("invalid input: {0}")]
@@ -74,7 +85,9 @@ impl From<RustytreeError> for PyErr {
         let msg = err.to_string();
         match err {
             RustytreeError::Io(_) => PyOSError::new_err(msg),
-            RustytreeError::NotFound(_) => PyKeyError::new_err(msg),
+            RustytreeError::NotFound(_) | RustytreeError::NotInConsolidated(_) => {
+                PyKeyError::new_err(msg)
+            }
             // `InvalidInput` (caller-supplied kwargs) and
             // `IcechunkSession` (caller-supplied bytes blob) both
             // surface as `ValueError` — identical body intentional;

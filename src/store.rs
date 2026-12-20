@@ -877,7 +877,10 @@ impl ObjectStore for LiteralKeys {
 /// Name the store and the missing object in the walk's "not found" error of
 /// an `s3://` open. When the requested group itself is missing (the store is
 /// absent, or `group=` names no group), the message gives the full key of its
-/// metadata, `s3://bucket/prefix/group/zarr.json`.
+/// metadata, `s3://bucket/prefix/group/zarr.json`. Only
+/// [`RustytreeError::NotFound`] is named: a group missing from the root's
+/// consolidated metadata ([`RustytreeError::NotInConsolidated`]) is no
+/// missing object, and is passed on as it is.
 pub(crate) fn name_s3_not_found(
     err: RustytreeError,
     bucket: &str,
