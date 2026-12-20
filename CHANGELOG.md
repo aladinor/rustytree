@@ -79,6 +79,34 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   that holds it, even when that group's variable is left out. Layouts
   without such a clash open as on 0.7.0, a non-index coordinate named like
   a dimension included.
+- A read of exactly one whole chunk, or one whole shard, of an integer or
+  float dtype (`int8` to `int64`, `uint8` to `uint64`, `float32`,
+  `float64`; CF-encoded times and durations stored as integers included) no
+  longer copies the decoded chunk ([#192], #179). It went through zarrs's
+  own read, which decodes the chunk and then converts the decoded bytes
+  into a typed `Vec`, a second buffer the size of the result; now the
+  buffer the codecs decode into is handed to NumPy as it is, as a read of
+  several whole chunks already was. The request is the same (one per
+  chunk), the decode still runs on the calling thread, and values are
+  unchanged. `bool` and strings, fixed-width (`<U`) or variable-length,
+  keep their conversion, as on 0.7.0. Measured on release builds of this
+  change and of the commit before it on a 12-thread Intel i7-9750H laptop
+  shared with other jobs (load average 5 to 6), from a local-disk plain
+  store, each figure the range over three runs of the median of 15 reads,
+  each read after a fresh open in one process: one 32 MiB zstd-compressed
+  `float32` chunk 63.5-63.9 ms to 49.3-51.4 ms (zarr-python 54.4-60.7),
+  uncompressed 27.1-30.3 to 14.5-15.2 (19.2-26.9); one 16 MiB shard of 64
+  inner chunks 9.7-12.6 to 4.2-5.4 (16.3-20.7); one 32 MiB shard
+  33.0-36.2 to 20.4-21.7 (31.7-48.9). That is still slower than reading
+  63 of its 64 inner chunks by range, a path this change leaves alone
+  (13.0-16.8 ms before, 13.5-16.2 after, the same within run-to-run
+  spread), partly because glibc maps the whole-shard read's two 32 MiB
+  buffers (the shard as fetched and the result) afresh on every read. Peak
+  memory, the growth of peak RSS over one read in a fresh process, for one
+  32 MiB chunk of compressible `float32`, or one shard of it in 256 KiB
+  inner chunks: 64.0-67.7 MiB to 36.9-40.6 MiB on the plain store, 68.8-73.2
+  to 41.7-45.8 on a local icechunk repository. A partial read that covers
+  a whole shard is unchanged.
 
 ### Fixed
 
@@ -2316,4 +2344,5 @@ below.
 [#185]: https://github.com/aladinor/rustytree/pull/185
 [#189]: https://github.com/aladinor/rustytree/pull/189
 [#190]: https://github.com/aladinor/rustytree/pull/190
+[#192]: https://github.com/aladinor/rustytree/pull/192
 [#195]: https://github.com/aladinor/rustytree/pull/195
