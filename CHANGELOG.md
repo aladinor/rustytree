@@ -204,9 +204,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   alternated: on local disk 10.2 to 8.3 ms (41 nodes) and 68.0 to 58.0 ms
   (291 nodes); on the S3 stand-in with 5 ms added to each request 186 to
   108 ms and 367 to 275 ms.
-- A read of several shards that is not exactly a set of whole shards (a
-  whole shard plus a slot of the next, every inner chunk of two shards cut
-  by a stepped or listed selection or by points) no longer has zarrs decode
+- A read of several shards that is not exactly a set of whole shards, of an
+  array whose only codec is `sharding_indexed` (a whole shard plus a slot of
+  the next, every inner chunk of two shards cut by a stepped or listed
+  selection or by points), no longer has zarrs decode
   a shard whose every inner chunk it touches whole when its inner chunks
   hold at least 4 KiB decoded each ([#208], #193); a read of exactly whole
   shards is unchanged. The shard is still fetched whole with one
@@ -217,10 +218,14 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   selection into a third, each the size of the shard. A shard of smaller
   inner chunks is still decoded whole by zarrs, which is faster for many
   small inner chunks, but in such a read its index is now checked first,
-  and dropped before zarrs decodes the shard: an index entry whose end wraps
-  `u64` raises `ValueError` where zarrs panicked. The reads zarrs still
-  decodes unchecked still panic on such an index: a read of exactly one
-  shard, and a read of exactly two or more whole shards (#210). A chunk that lies wholly inside a by-chunk
+  and dropped before zarrs decodes the shard. So in a read this change
+  covers, a shard read whole whose index has an entry whose end wraps `u64`
+  raises `ValueError` where zarrs panicked, whether its inner chunks are
+  decoded one by one or by zarrs. Every other read still hands such a shard
+  to zarrs unchecked and still panics (#210): any read that touches only
+  one shard, whether it covers it exactly or not; a read of exactly whole
+  shards; and any read of an array with a codec around `sharding_indexed`.
+  A chunk that lies wholly inside a by-chunk
   read is no longer gathered into a copy before it is written to the
   output. Values and requests are unchanged. Measured on release builds
   (`maturin develop --release` of this change and of the commit before it,
@@ -238,11 +243,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   132-134 MiB. Over shards of 64 to 16,384 inner chunks of 4 KiB to 1 MiB
   (shards up to 64 MiB of `float32`, a shard plus one element), reads took
   as long as before or up to 2.1 times less; with inner chunks of 256 B or
-  less, decoded whole as before, as long as before. Seven shards of 131,072
-  one-byte inner chunks plus one element (`int8`, index checked, then
-  decoded whole by zarrs) grew peak RSS by 31.5-36.7 MiB against 31.6-32.7
-  (zstd: 39.6-40.1 against 36.0-36.6), the index being decoded once more in
-  each decode task. What did not improve,
+  less, decoded whole as before, as long as before. Shards of one-byte
+  inner chunks (`int8` (1,048,576) in shards of 131,072, index checked, then
+  decoded whole by zarrs) peak a little higher than before, as the index (16
+  bytes per inner chunk) is decoded once more in each decode task. The size
+  of the residue depends on the method. When a read of seven shards plus one
+  element is the first read of a fresh process, it grows peak RSS by up to
+  about 2 to 8 MiB more than before, depending on the index codecs. With
+  the index stored as `bytes` and `crc32c`: 31.5-36.7 against 31.6-32.7 MiB
+  here (zstd inner chunks: 39.6-40.1 against 36.0-36.6), and 34.6-38.1
+  against 31.9-36.3 in review measurements. With `bytes` alone: 27.6-34.7
+  against 21.4-27.9 (review). After a small warm-up read in the same
+  process, the two builds' ranges overlap (review). What did not improve,
   or got heavier: a read of a whole shard plus a slot peaks about as
   before or slightly higher, as one shard's parts are all collected before
   they are copied out and the fetched shard stays until its last inner

@@ -373,9 +373,12 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   shard still come back together, so such a read can hold, besides its
   output, about one shard's worth of selected elements, and the fetched
   shard stays until its last inner chunk is decoded: a 32 MiB shard plus
-  one slot of the next peaks about as before or a little higher (70.9 to
-  74.6 MiB of growth against 66.5 to 73.8), a 64 MiB uncompressed shard of 1 MiB
-  inner chunks at 153 MiB against 129 (#208),
+  one slot of the next peaks about as before or higher (70.9 to 74.6 MiB of
+  growth against 66.5 to 73.8 for #193's `uint16` array of 512 KiB inner
+  chunks and `float32` shards of 256 KiB ones, uncompressed and zstd; 75.4
+  to 76.2 against 67.0 to 67.1, about 9 MiB more, for an uncompressed
+  `float32` shard of 512 KiB inner chunks plus one element), a 64 MiB
+  uncompressed shard of 1 MiB inner chunks at 153 MiB against 129 (#208),
   while every 16th row of two 32 MiB shards grows 24 to 26 MiB instead of
   132 to 134 (release builds, 12-CPU laptop, three to five runs each). On icechunk, a
   chunk or shard stored in more than 12 MiB is held twice while it is
@@ -1168,9 +1171,11 @@ dropping it.
   process, three runs, on release builds of this change and of the commit
   before it on a 12-thread Intel i7-9750H laptop: by inner chunk, batched,
   was as fast or faster from 4 KiB up, and up to 3 times slower at 256 B
-  and below. When it is the read's only shard, or the read is exactly a set
-  of whole shards, zarrs decodes each shard whole without that check, as
-  before, and panics on such an index (#210). Of any
+  and below. When it is the read's only shard (whether the read covers it
+  exactly or not), when the read is exactly a set of whole shards, and for
+  any read of an array with a codec around `sharding_indexed`, zarrs
+  decodes each shard whole without that check, as before, and panics on
+  such an index (#210). Of any
   other shard the read fetches the shard index (a suffix range of the
   index's size, or a range from the start when `index_location` is
   `start`) and then only the inner chunks holding a selected position,
