@@ -208,6 +208,40 @@ def measurement_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith(_MEASUREMENT_ENV_DROP)}
 
 
+#: Left to pytest by `restored_environ`: pytest sets it at the start of each
+#: test phase and removes it after teardown, so restoring the "(setup)" value
+#: during teardown would be stale.
+_PYTEST_PHASE_VARIABLE = "PYTEST_CURRENT_TEST"
+
+
+@contextmanager
+def restored_environ() -> Iterator[None]:
+    """Put `os.environ` back as it was when the block began.
+
+    Variables the block added are removed; changed or removed ones get their
+    old value back. Variables the block left alone are not touched, and
+    neither is `PYTEST_CURRENT_TEST`, which pytest manages itself.
+    """
+    saved = {k: v for k, v in os.environ.items() if k != _PYTEST_PHASE_VARIABLE}
+    try:
+        yield
+    finally:
+        for name in os.environ.keys() - saved.keys() - {_PYTEST_PHASE_VARIABLE}:
+            del os.environ[name]
+        for name, value in saved.items():
+            if os.environ.get(name) != value:
+                os.environ[name] = value
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ() -> Iterator[None]:
+    """Undo whatever a test leaves in `os.environ`, so it cannot reach the
+    child processes of later tests (a `dask.distributed` cluster leaves its
+    worker settings there; see `measurement_env`)."""
+    with restored_environ():
+        yield
+
+
 # ---- Peak memory of one read --------------------------------------------
 #
 # Measured in a fresh interpreter, so nothing an earlier test allocated counts.
@@ -258,9 +292,9 @@ def peak_read_growth(
 
     The child gets `measurement_env()`, so allocator settings left in this
     process (``dask.distributed`` sets ``MALLOC_TRIM_THRESHOLD_`` when it
-    starts a cluster) cannot hide growth, and 4 rayon decode threads. The selection
-    goes to it pickled, so it may hold slices, lists, NumPy arrays and
-    `DataArray` indexers.
+    starts a cluster) cannot hide growth, and 4 rayon decode threads. The
+    selection goes to it pickled, so it may hold slices, lists, NumPy
+    arrays and `DataArray` indexers.
 
     Parameters
     ----------
@@ -289,40 +323,6 @@ def peak_read_growth(
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     growth_mb, result_mb = map(float, result.stdout.split())
     return growth_mb, result_mb
-
-
-#: Left to pytest by `restored_environ`: pytest sets it at the start of each
-#: test phase and removes it after teardown, so restoring the "(setup)" value
-#: during teardown would be stale.
-_PYTEST_PHASE_VARIABLE = "PYTEST_CURRENT_TEST"
-
-
-@contextmanager
-def restored_environ() -> Iterator[None]:
-    """Put `os.environ` back as it was when the block began.
-
-    Variables the block added are removed; changed or removed ones get their
-    old value back. Variables the block left alone are not touched, and
-    neither is `PYTEST_CURRENT_TEST`, which pytest manages itself.
-    """
-    saved = {k: v for k, v in os.environ.items() if k != _PYTEST_PHASE_VARIABLE}
-    try:
-        yield
-    finally:
-        for name in os.environ.keys() - saved.keys() - {_PYTEST_PHASE_VARIABLE}:
-            del os.environ[name]
-        for name, value in saved.items():
-            if os.environ.get(name) != value:
-                os.environ[name] = value
-
-
-@pytest.fixture(autouse=True)
-def _restore_environ() -> Iterator[None]:
-    """Undo whatever a test leaves in `os.environ`, so it cannot reach the
-    child processes of later tests (a `dask.distributed` cluster leaves its
-    worker settings there; see `measurement_env`)."""
-    with restored_environ():
-        yield
 
 
 @pytest.fixture

@@ -21,12 +21,17 @@ import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import icechunk
 import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import measurement_env, vars_by_name
+from conftest import (
+    measurement_env,
+    needs_proc_clear_refs,
+    peak_read_growth,
+    vars_by_name,
+    write_store,
+)
 
 from xarray.core import indexing
 
@@ -111,24 +116,9 @@ def _write_layout(root: zarr.Group) -> None:
 KINDS = ["vanilla", "icechunk"]
 
 
-def _build(kind: str, tmp_path: Path, write: Any) -> tuple[Any, Any]:
-    """Write a store of ``kind``; return what rustytree opens and what
-    ``engine="zarr"`` opens."""
-    if kind == "vanilla":
-        path = tmp_path / "store.zarr"
-        write(zarr.create_group(store=str(path), zarr_format=3))
-        return str(path), str(path)
-    path = tmp_path / "repo"
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
-    write(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("stepped")
-    return str(path), repo.readonly_session("main").store
-
-
 @pytest.fixture(scope="module", params=KINDS)
 def stores(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
-    return _build(request.param, tmp_path_factory.mktemp(request.param), _write_layout)
+    return write_store(request.param, tmp_path_factory.mktemp(request.param), _write_layout)
 
 
 def _axis_slices(n: int) -> list[slice]:
@@ -507,31 +497,31 @@ def test_list_isel_fetches_no_chunk_in_the_gaps(tmp_path: Path, positions: list[
         ds["v"].isel(t=slice(min(positions), max(positions) + 1)).values  # noqa: B018
 
 
-# Peak memory of one stepped read, or of a read of a list of positions,
-# measured in a fresh interpreter as in `test_unwritten_chunks.py`: writing 5
-# to /proc/self/clear_refs resets the peak-RSS mark (VmHWM), so the peak after
-# the read less the RSS before it is what the read added at its highest.
-# Prints that growth and the result size, in MB. Linux only.
-_PEAK_SCRIPT = """
+#: The scan reads the memory test measures: every 50th scan, and a list of
+#: 20 scans spread unevenly over the array, from the first to the last.
+_SCAN_READS: dict[str, dict[str, Any]] = {
+    "stepped": {"t": slice(0, None, 50)},
+    "list": {"t": [*range(0, 950, 50), 999]},
+}
+
+# The mask read keeps its own child (#196), which builds the mask, a dense
+# boolean mask of about half of `flat`, itself. Building it frees a 16 MB
+# float64 array, which raises glibc's dynamic mmap threshold, and its bound
+# below was measured after that: 5 to 6 MiB. Built in the parent and sent to
+# `peak_read_growth`, the same read grows 19 to 23 MiB on a 12-CPU laptop,
+# over the bound. Writing 5 to /proc/self/clear_refs resets the peak-RSS mark
+# (VmHWM); the child prints the growth and the result size, in MiB.
+_MASK_PEAK_SCRIPT = """
 import sys
 import numpy as np
 import xarray as xr
-
-# Every 50th scan, a list of 20 scans spread unevenly over the array, from
-# the first to the last, and a dense boolean mask of about half of `flat`.
-SELECTIONS = {
-    "stepped": ("scans", {"t": slice(0, None, 50)}),
-    "list": ("scans", {"t": [*range(0, 950, 50), 999]}),
-    "mask": ("flat", {"n": np.random.default_rng(0).random(2_000_000) < 0.5}),
-}
 
 def status_kb(field):
     with open("/proc/self/status") as f:
         return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
 
 ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False)
-name, selection = SELECTIONS[sys.argv[2]]
-var = ds[name].isel(selection)
+var = ds["flat"].isel(n=np.random.default_rng(0).random(2_000_000) < 0.5)
 with open("/proc/self/clear_refs", "w") as f:
     f.write("5")
 before = status_kb("VmRSS")
@@ -570,7 +560,7 @@ def _write_scans(root: zarr.Group) -> None:
         scans[start : start + 100] = np.broadcast_to(block, (100, 128, 128))
 
 
-@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@needs_proc_clear_refs
 @pytest.mark.parametrize("selection", ["stepped", "list", "mask"])
 @pytest.mark.parametrize("kind", KINDS)
 def test_stepped_read_memory_follows_the_selection(
@@ -580,19 +570,20 @@ def test_stepped_read_memory_follows_the_selection(
     (#162), is the result plus the chunks in flight, not the covering range
     from the first to the last selected scan; and a dense mask's million
     positions cost a few bytes each, not a Python object each."""
-    source, _ = _build(kind, tmp_path, _write_scans)
-    result = subprocess.run(
-        [sys.executable, "-c", _PEAK_SCRIPT, source, selection],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=measurement_env(),
-    )
-    growth_mb, result_mb = map(float, result.stdout.split())
+    source, _ = write_store(kind, tmp_path, _write_scans)
     if selection == "mask":
+        result = subprocess.run(
+            [sys.executable, "-c", _MASK_PEAK_SCRIPT, source],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=measurement_env(),
+        )
+        growth_mb, result_mb = map(float, result.stdout.split())
         selected = int((np.random.default_rng(0).random(2_000_000) < 0.5).sum())
         assert result_mb == pytest.approx(selected / 2**20)
     else:
+        growth_mb, result_mb = peak_read_growth(source, "scans", _SCAN_READS[selection])
         assert result_mb == pytest.approx(1.25)
     assert growth_mb < _PEAK_LIMIT_MB, (
         f"a read of {result_mb:.2f} MB ({selection}) grew peak RSS by {growth_mb:.0f} MB"

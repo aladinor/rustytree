@@ -256,19 +256,23 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   the group no longer fetches their coordinates. `open_groups` no longer
   filters the walk's groups itself (#172 added that filter for the
   uncommitted groups).
-- Every peak-memory test now measures its read with zarrs's rayon pool
-  pinned to 4 decode threads ([#PRNUM], #196). Only the one-chunk reads of
-  #192 did; a read whose decode runs on that pool, such as a shard's inner
-  chunks, grows about 0.3 MiB per thread, so the others depended on the
-  host's CPU count wherever their reads reach it. On a 12-CPU laptop the
-  pin moves none of their figures (their reads decode on rustytree's own
-  runtime), so it guards hosts with many cores and later changes. The
+- The peak-memory tests measure their reads with zarrs's rayon pool pinned
+  to 4 decode threads ([#PRNUM], #196). Only the one-chunk reads of [#192]
+  and the pointwise reads of [#202] did; a read whose decode runs on that
+  pool, such as a shard's inner chunks, grows about 0.3 MiB per thread, so
+  the others depended on the host's CPU count wherever their reads reach it.
+  On a 12-CPU laptop the pin moves none of their figures (their reads
+  decode on rustytree's own runtime, which still follows the CPU count, up
+  to 16 threads), so it guards hosts with many cores and later changes. The
   child script, the `clear_refs` reset and the subprocess call around it are
   one helper, `peak_read_growth` in `tests/conftest.py`, instead of a copy
-  per module; the vanilla and icechunk store builder (`write_store`) and the
-  byte-for-byte comparison (`assert_same_array`) are shared too. No bound
-  changed and no assertion was dropped. rustytree's own decode runtime still
-  follows the CPU count, up to 16 threads. Test-only.
+  in each of five modules; the vanilla and icechunk store builder
+  (`write_store`) and the byte-for-byte comparison (`assert_same_array`) are
+  shared too. No bound changed and no assertion was dropped. The read of a
+  dense boolean mask in `test_stepped_reads.py` keeps its own child, which
+  builds the mask itself: its 16 MiB bound was measured after that build
+  freed a 16 MB array, which raises glibc's dynamic mmap threshold, and the
+  same read measured from a clean child grows 19 to 23 MiB. Test-only.
 
 ## [0.7.0] - 2026-12-19
 
