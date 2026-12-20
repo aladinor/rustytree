@@ -75,9 +75,9 @@ def _sources(tmp_path: Path, kind: str, groups: dict[str, xr.Dataset]) -> tuple[
     """The store holding ``groups``, as ``(rustytree source, zarr source)``:
     a path for a plain store; a read-only Session and its store for an
     icechunk repository; for ``"writable"``, a writable Session and its store
-    in which the `_UNCOMMITTED` groups are written but not committed (the
-    walk of such a session also returns them for a ``group=`` they are not
-    under)."""
+    in which the `_UNCOMMITTED` groups are written but not committed
+    (icechunk's `list_nodes` returns them for a ``group=`` they are not
+    under; the walk leaves them out, #178)."""
     if kind == "plain":
         path = tmp_path / "store.zarr"
         _write(str(path), groups)
@@ -184,9 +184,10 @@ def test_open_groups_leaves_out_uncommitted_groups_outside_the_group(
     tmp_path: Path, group: str
 ) -> None:
     """A writable icechunk session whose uncommitted groups (`/ab`, `/d`) lie
-    outside ``group``: the walk returns them, `open_groups` keeps only the
-    group and its descendants, as `engine="zarr"` does on the session's
-    store (they raised `ValueError` from `relative_to` before)."""
+    outside ``group``: `open_groups` keeps only the group and its
+    descendants, as `engine="zarr"` does on the session's store (they raised
+    `ValueError` from `relative_to` before #172; the walk leaves them out
+    since #178)."""
     rusty_source, zarr_source = _sources(tmp_path, "writable", _aligned_groups())
     _assert_same_groups(_rusty(rusty_source, group=group), _zarr(zarr_source, group=group))
 
