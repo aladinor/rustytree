@@ -204,6 +204,46 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   alternated: on local disk 10.2 to 8.3 ms (41 nodes) and 68.0 to 58.0 ms
   (291 nodes); on the S3 stand-in with 5 ms added to each request 186 to
   108 ms and 367 to 275 ms.
+- A read that touches every inner chunk of a shard and at least one other
+  shard (a whole shard plus a slot of the next, every inner chunk of two
+  shards cut by a stepped or listed selection or by points) no longer has
+  zarrs decode that shard whole ([#PRNUM], #193). The shard is still
+  fetched whole with one request, as zarr-python fetches it; its index is
+  now read from those bytes and each inner chunk is decoded on the decode
+  runtime, as the inner chunks of a partial read are. zarrs decoded the
+  shard into one buffer, converted it into a second and gathered the
+  selection into a third, each the size of the shard. A chunk that lies
+  wholly inside a by-chunk read is also no longer gathered into a copy
+  before it is written to the output. Values and requests are unchanged.
+  Measured on release builds (`maturin develop --release` of this change
+  and of the commit before it, each in its own environment) on a
+  12-thread Intel i7-9750H laptop, from a local-disk store and a local
+  icechunk repository, each figure the range over three runs of the median
+  of 15 reads in a fresh process; peak memory the growth of peak RSS over
+  one read in a fresh process, three runs. 32 MiB shards of 512 KiB inner
+  chunks plus one slot of the next shard (the case of #193): 57.5-61.2 to
+  31.7-32.2 ms (zarr-python 32.1-33.3 ms) on local disk and 65.8-73.0 to
+  40.1-43.8 ms (zarr-python 43.5-45.5 ms) on icechunk; page faults 43k to
+  27k. With 256 KiB zstd inner chunks: 51.5-51.8 to 22.8-23.2 ms. 2,000
+  points across two sharded 32 MiB shards: 43.0-43.2 to 24.1-25.2 ms and
+  133 to 21 MiB of peak growth. Every 16th row of two 32 MiB shards grew
+  peak RSS by 24-26 MiB instead of 132-134 MiB (plain) and 33-35 instead of
+  141-144 MiB (icechunk; `RAYON_NUM_THREADS=4`). What did not improve: a
+  whole shard plus one slot still peaks at about the same memory, as one
+  shard's parts are all collected before they are copied out (71.9-72.9
+  against 72.9-73.7 MiB for the 512 KiB inner chunks; with 256 KiB zstd
+  inner chunks 70.1-70.9 against 70.1-70.2 MiB plain and 75.1-76.1 against
+  74.5-74.6 MiB on icechunk; with uncompressed ones 68.9-69.9 against
+  66.7-66.8 MiB, slightly heavier); a read of
+  exactly one shard is still decoded whole by zarrs on the calling thread;
+  unsharded reads that cut a chunk stay slower than zarr-python (a 32 MiB
+  uncompressed chunk plus one slot of the next: 44.5-46.5 ms against
+  21.8-23.5 ms, from 57.5-59.3 ms). An uncompressed chunk of more than
+  12 MiB read from icechunk still peaks at about twice its size (#194): the
+  second copy is made inside icechunk 2.5.0, which splits the request and
+  collects every part before joining them; icechunk-python alone shows the
+  same growth (31.8 MiB for a 16 MiB chunk, 16.4 MiB with
+  `ideal_concurrent_request_size` raised past it).
 
 ### Fixed
 

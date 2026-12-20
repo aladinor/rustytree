@@ -363,7 +363,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   that lies wholly inside a by-chunk read is copied into the output from
   its decoded buffer, not gathered into a new one first. The parts of one
   shard still come back together, so such a read can hold, besides its
-  output, about one shard's worth of selected elements. On icechunk, a
+  output, about one shard's worth of selected elements: a 32 MiB shard plus
+  one slot of the next peaks about as before (70 to 73 MiB of growth),
+  while every 16th row of two 32 MiB shards grows 24 to 26 MiB instead of
+  132 to 134 (release builds, 12-CPU laptop, three to five runs each). On icechunk, a
   chunk or shard stored in more than 12 MiB is held twice while it is
   fetched: icechunk splits the request (its `ideal_concurrent_request_size`,
   12 MiB by default) and collects every part before copying them into one
