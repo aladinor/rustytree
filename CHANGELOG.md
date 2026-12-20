@@ -118,7 +118,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   (`cargo update --workspace --offline`); `pyproject.toml`, `__init__.py`
   and the test no longer hold the version, and
   `tests/test_phase1_scaffold.py` now checks the installed metadata against
-  `Cargo.toml`, so a build whose metadata disagrees with the crate fails.
+  `Cargo.toml`, so a CI build whose metadata disagrees with the crate fails
+  the test. The release wheels and sdist are checked by the dry run that
+  `docs/release-process.md` describes, not by a test.
 
 ### Fixed
 

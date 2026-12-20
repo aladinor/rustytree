@@ -37,16 +37,37 @@ should not.
    git diff Cargo.lock                                    # one line
    cargo metadata --locked --format-version 1 >/dev/null  # fails if the lock needs changes
    ```
-   `tests/test_phase1_scaffold.py` checks that the installed
-   metadata, and so the built wheel, carries `Cargo.toml`'s version;
-   the cargo CI job's `--locked` fails on a `Cargo.lock` left behind.
+   In CI, `tests/test_phase1_scaffold.py` checks that the metadata
+   maturin writes for each pytest job's `maturin develop` install
+   carries `Cargo.toml`'s version, and the cargo job's `--locked`
+   fails on a `Cargo.lock` left behind. The release wheels and sdist
+   are built by `release.yml`, which uploads them without installing
+   or testing them: step 4's dry run is what checks their version.
 3. Roll the CHANGELOG: rename `## [Unreleased]` to
    `## [X.Y.Z] - YYYY-MM-DD`, add a fresh empty `## [Unreleased]`
    block above it, and update the link refs at the bottom of the
    file.
 4. Run the validation chain locally
-   (see [`contributing.md`](contributing.md)) and merge the
-   release-prep PR.
+   (see [`contributing.md`](contributing.md)). Dry-run the release
+   matrix on the release-prep branch (the `workflow_dispatch` run
+   described under [What the workflow builds](#what-the-workflow-builds))
+   and check that every artefact carries the new version: each
+   filename, each wheel's `METADATA` and the sdist's `PKG-INFO` (a
+   pre-release shows its PEP 440 form, `X.Y.Zrc1`). Nothing checks
+   the tag against this version automatically yet
+   ([#197](https://github.com/aladinor/rustytree/issues/197)).
+   ```bash
+   gh workflow run release.yml --ref chore/release-vX.Y.Z
+   sleep 10                                   # let the run register
+   RUN=$(gh run list --workflow release.yml --branch chore/release-vX.Y.Z \
+     --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId')
+   gh run watch "$RUN" --exit-status
+   gh run download "$RUN" --dir dist-check    # one directory per artefact
+   ls dist-check/*/                           # 9 wheels + 1 sdist, all X.Y.Z
+   for w in dist-check/*/*.whl; do unzip -p "$w" '*.dist-info/METADATA' | grep ^Version; done
+   for s in dist-check/sdist/*.tar.gz; do tar -xzOf "$s" "$(basename "$s" .tar.gz)/PKG-INFO" | grep ^Version; done
+   ```
+   Then merge the release-prep PR.
 5. Tag and push from `main`:
    ```bash
    git checkout main && git pull --ff-only
