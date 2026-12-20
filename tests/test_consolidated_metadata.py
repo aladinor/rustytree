@@ -806,18 +806,20 @@ print((status_kb("VmHWM") - before) / 1024)
 """
 
 #: Peak-RSS growth allowed for an open of one group of `_large_map_store`'s
-#: 2,000 (a `zarr.json` of 9.6 MB). Measured on release builds, with two
-#: threads of each pool: 41 MiB, of which about 30 MiB is the cost of any
-#: first open in the process (an open of a map of 2 groups grows peak RSS by
-#: 29.7 MiB); 324 MiB on round 2 of #199, which built every node of the map
-#: and held it while the group decoded.
-_GROUP_OPEN_PEAK_LIMIT_MB = 64
+#: 2,000 (a `zarr.json` of 9.6 MB) beyond that of the same open of a map of
+#: 2 groups, which is the cost of any first open in a process (about 30 MiB
+#: on a release build, more on a debug one). Measured on release builds,
+#: with two threads of each pool: 41 - 30 = 11 MiB; on round 2 of #199,
+#: which built every node of the map and held it while the group decoded,
+#: 324 - 30 = 294 MiB.
+_GROUP_OPEN_PEAK_LIMIT_MB = 48
 
 
 def _large_map_store(path: Path, groups: int, arrays: int) -> Path:
     """A store whose root `zarr.json` alone holds a map of `groups` groups
     of `arrays` arrays each (no other node has metadata in the store; an
     open of a group reads no chunk)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     zarr.create_array(
         str(path.parent / "template.zarr"), shape=(4,), dtype="f8", dimension_names=["x"]
     )
@@ -839,20 +841,25 @@ def test_a_group_open_of_a_large_map_builds_its_part_alone(tmp_path: Path, open_
     memory is that of parsing the map's JSON, not of the map's nodes. The
     child process runs with two threads of each pool, so the measure does
     not depend on the machine's CPUs."""
-    path = _large_map_store(tmp_path / "large.zarr", 2000, 10)
     env = {key: value for key, value in measurement_env().items() if "THREADS" not in key}
     env.update(RAYON_NUM_THREADS="2", TOKIO_WORKER_THREADS="2")
-    result = subprocess.run(
-        [sys.executable, "-c", _GROUP_OPEN_PEAK, str(path), open_name],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=env,
-        timeout=300,
-    )
-    growth_mb = float(result.stdout)
-    assert growth_mb < _GROUP_OPEN_PEAK_LIMIT_MB, (
-        f"an open of /g1 ({open_name}) grew peak RSS by {growth_mb:.0f} MiB"
+
+    def growth(groups: int) -> float:
+        path = _large_map_store(tmp_path / f"{groups}" / "store.zarr", groups, 10)
+        result = subprocess.run(
+            [sys.executable, "-c", _GROUP_OPEN_PEAK, str(path), open_name],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+            timeout=300,
+        )
+        return float(result.stdout)
+
+    small, large = growth(2), growth(2000)
+    assert large - small < _GROUP_OPEN_PEAK_LIMIT_MB, (
+        f"an open of /g1 ({open_name}) of a map of 2,000 groups grew peak RSS by "
+        f"{large:.0f} MiB, one of a map of 2 groups by {small:.0f} MiB"
     )
 
 
