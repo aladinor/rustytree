@@ -57,7 +57,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   dimension, indexers of two or more dimensions, or the positions of a 2-D
   mask (`np.nonzero`), now reads only the chunks, and of a sharded array
   only the inner chunks, that hold a point, as zarr-python's `vindex` does,
-  and allocates only the points ([#NN], #176). Since [#185] xarray read
+  and allocates only the points ([#202], #176). Since [#185] xarray read
   such a key as the outer selection of the positions it names along each
   dimension (every combination of them) and picked the points from it in
   memory. `RustyBackendArray.__getitem__` now reads a `VectorizedIndexer`
@@ -2405,3 +2405,4 @@ below.
 [#190]: https://github.com/aladinor/rustytree/pull/190
 [#192]: https://github.com/aladinor/rustytree/pull/192
 [#195]: https://github.com/aladinor/rustytree/pull/195
+[#202]: https://github.com/aladinor/rustytree/pull/202
