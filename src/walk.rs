@@ -2236,11 +2236,9 @@ mod tests {
     /// root's or the root's entry for the group, takes every node from it
     /// and reads only the root's `zarr.json`, as zarr-python does: here no
     /// other node has metadata in the store, and `/g/a` is named only by a
-    /// flat key (its group's entry holds an empty map). The nodes come in
-    /// pre-order, siblings by name (`/g/h` and its child before `/g/i`), as
-    /// a walk of the store gives them. The glob still prunes; a group the
-    /// map does not hold is not found; one it names as an array is opened,
-    /// failing as before.
+    /// flat key (its group's entry holds an empty map). The glob still
+    /// prunes; a group the map does not hold is not found; one it names as
+    /// an array is opened, failing as before.
     #[test]
     fn a_consolidated_start_reads_only_the_root_zarr_json() {
         crate::runtime::handle().block_on(async {
@@ -2255,8 +2253,6 @@ mod tests {
                         ("g/a", array.clone()),
                         ("g/h", group_json()),
                         ("g/h/c", array.clone()),
-                        ("g/h/k", group_json()),
-                        ("g/i", group_json()),
                         ("__r", group_json()),
                         ("__r/__v", array.clone()),
                     ]),
@@ -2275,27 +2271,10 @@ mod tests {
                         ("/__r", &["__v"]),
                         ("/g", &["a"]),
                         ("/g/h", &["c"]),
-                        ("/g/h/k", &[]),
-                        ("/g/i", &[]),
                     ]),
                 ),
-                (
-                    "/g",
-                    true,
-                    None,
-                    tree(&[
-                        ("/g", &["a"]),
-                        ("/g/h", &["c"]),
-                        ("/g/h/k", &[]),
-                        ("/g/i", &[]),
-                    ]),
-                ),
-                (
-                    "/g/h",
-                    true,
-                    None,
-                    tree(&[("/g/h", &["c"]), ("/g/h/k", &[])]),
-                ),
+                ("/g", true, None, tree(&[("/g", &["a"]), ("/g/h", &["c"])])),
+                ("/g/h", true, None, tree(&[("/g/h", &["c"])])),
                 ("/g", false, None, tree(&[("/g", &["a"])])),
                 ("/", false, None, tree(&[("/", &["x"])])),
                 (
@@ -2580,6 +2559,39 @@ mod tests {
                         assert_eq!(calls, ["get zarr.json"], "{case}");
                     }
                 }
+            }
+        });
+    }
+
+    /// Groups taken from consolidated metadata come in pre-order, siblings
+    /// by name, as a walk of the store gives them: below a group the map
+    /// gives, `/g/h` and its child before `/g/i` (#199).
+    #[test]
+    fn groups_from_a_map_come_in_pre_order() {
+        crate::runtime::handle().block_on(async {
+            let recording = Recording::new();
+            let root = consolidated_root(&[
+                ("g", group_json()),
+                ("g/h", group_json()),
+                ("g/h/k", group_json()),
+                ("g/i", group_json()),
+                ("g/i/a", array_json()),
+            ]);
+            recording.put("zarr.json", &root).await;
+            let store: AsyncReadableListableStorage = recording.clone();
+            let semaphore = Arc::new(Semaphore::new(2));
+            for start in ["/", "/g"] {
+                let nodes = walk_fresh(&store, start, &semaphore, true, true, None)
+                    .await
+                    .expect("walk");
+                let paths: Vec<&str> = nodes.iter().map(|node| node.path.as_str()).collect();
+                let below = ["/g", "/g/h", "/g/h/k", "/g/i"];
+                let expected = if start == "/" {
+                    [&["/"][..], &below].concat()
+                } else {
+                    below.to_vec()
+                };
+                assert_eq!(paths, expected, "start={start}");
             }
         });
     }
