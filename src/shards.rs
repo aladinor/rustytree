@@ -138,6 +138,15 @@ impl AxisSelection {
     }
 }
 
+/// The decoded size, in bytes, an inner chunk must reach for a shard whose
+/// inner chunks a read all touches to be decoded inner chunk by inner chunk
+/// (`read_whole_shard` in [`crate::array`]); a shard of smaller inner chunks
+/// is decoded whole by zarrs, as before #193, which decodes many small inner
+/// chunks faster than a task per batch of them can. Chosen from a sweep of
+/// inner chunk sizes and counts (#208). Every read uses it
+/// ([`Shards::min_inner_chunk_bytes`]).
+pub(crate) const MIN_INNER_CHUNK_BYTES: usize = 4096;
+
 /// What a partial read of a sharded array needs: the layout of its shards
 /// (the inner chunk shape and codecs, and how the index is stored), built
 /// once per array handle, and the indexes read so far ([`Shards::index`]).
@@ -157,6 +166,10 @@ pub(crate) struct Shards {
     /// reads it again. `None`: every index is kept for this [`Shards`]'s
     /// life (one read).
     snapshot: Option<Snapshot>,
+    /// [`MIN_INNER_CHUNK_BYTES`] for every read; tests set another
+    /// ([`Shards::with_min_inner_chunk_bytes`]) to run both decodes of a
+    /// shard read whole on the same small arrays.
+    min_inner_chunk_bytes: usize,
 }
 
 /// The layout of an array's shards, from its sharding codec.
@@ -201,7 +214,17 @@ impl Shards {
             layout: Arc::new(layout),
             indexes: IndexCache::new(INDEX_CACHE_BYTES),
             snapshot: None,
+            min_inner_chunk_bytes: MIN_INNER_CHUNK_BYTES,
         })
+    }
+
+    /// These [`Shards`] with [`Shards::min_inner_chunk_bytes`] `bytes`.
+    #[cfg(test)]
+    pub(crate) fn with_min_inner_chunk_bytes(self, bytes: usize) -> Self {
+        Self {
+            min_inner_chunk_bytes: bytes,
+            ..self
+        }
     }
 
     /// These [`Shards`], to be kept across the reads of a handle on
@@ -221,6 +244,7 @@ impl Shards {
             layout: Arc::clone(&self.layout),
             indexes: IndexCache::new(INDEX_CACHE_BYTES),
             snapshot: None,
+            min_inner_chunk_bytes: self.min_inner_chunk_bytes,
         }
     }
 
@@ -232,6 +256,13 @@ impl Shards {
     /// The codecs of every inner chunk.
     pub(crate) fn inner_codecs(&self) -> &Arc<CodecChain> {
         &self.layout.inner_codecs
+    }
+
+    /// The decoded size an inner chunk must reach for a shard read whole to
+    /// be decoded inner chunk by inner chunk: [`MIN_INNER_CHUNK_BYTES`],
+    /// unless a test set another.
+    pub(crate) fn min_inner_chunk_bytes(&self) -> usize {
+        self.min_inner_chunk_bytes
     }
 
     /// How many inner chunks the shard of `shard_shape` holds along each
@@ -1297,7 +1328,7 @@ mod reads {
         StoreKeysPrefixes, StorePrefix,
     };
 
-    use super::{AxisSelection, Shards};
+    use super::{AxisSelection, MIN_INNER_CHUNK_BYTES, Shards};
     use crate::array::{
         Points, ZarrsArrayHandle, read_axes, read_points_output, read_selection,
         read_stepped_selection_with, stepped_axes,
@@ -1577,6 +1608,20 @@ mod reads {
         sorted(store.take())
     }
 
+    /// A new [`Shards`] of `array` with [`Shards::min_inner_chunk_bytes`]
+    /// `min_inner_chunk_bytes`.
+    fn shards_with(array: &Shared, min_inner_chunk_bytes: usize) -> Arc<Shards> {
+        Arc::new(
+            Shards::new(array.as_ref())
+                .expect("sharded")
+                .with_min_inner_chunk_bytes(min_inner_chunk_bytes),
+        )
+    }
+
+    /// Both decodes of a shard read whole, for the small inner chunks here:
+    /// whole by zarrs (the threshold every read uses) and by inner chunk.
+    const BOTH_DECODES: [usize; 2] = [MIN_INNER_CHUNK_BYTES, 0];
+
     fn sorted(mut requests: Vec<Request>) -> Vec<Request> {
         requests.sort_by(|a, b| {
             (&a.key, format!("{:?}", a.ranges)).cmp(&(&b.key, format!("{:?}", b.ranges)))
@@ -1683,11 +1728,12 @@ mod reads {
     }
 
     /// Read the rows `rows` and the columns `columns`, each a list of
-    /// positions, with a new [`Shards`], check the values, and return the
-    /// requests, sorted.
+    /// positions, with `shards` (`None`: a new one), check the values, and
+    /// return the requests, sorted.
     fn read_listed(
         store: &Recording,
         array: &Shared,
+        shards: Option<&Arc<Shards>>,
         rows: &[u64],
         columns: &[u64],
     ) -> Vec<Request> {
@@ -1695,7 +1741,7 @@ mod reads {
             AxisSelection::Positions(rows.into()),
             AxisSelection::Positions(columns.into()),
         ];
-        read_axes_checked(store, array, None, &axes)
+        read_axes_checked(store, array, shards, &axes)
     }
 
     /// A list of positions (#162) reads, of each shard that holds one, the
@@ -1711,7 +1757,7 @@ mod reads {
             let (s1, e1) = span(&array, &[[6, 0], [6, 1]]);
             let (s3, e3) = span(&array, &[[13, 0], [13, 1]]);
             assert_eq!(
-                read_listed(&store, &array, &[0, 5, 13, 26], &[0, 1, 2, 3]),
+                read_listed(&store, &array, None, &[0, 5, 13, 26], &[0, 1, 2, 3]),
                 sorted(vec![
                     index(0, location),
                     range(0, s0, e0),
@@ -1726,7 +1772,7 @@ mod reads {
             let (s0, e0) = span(&array, &[[2, 1]]);
             let (s1, e1) = span(&array, &[[6, 1]]);
             assert_eq!(
-                read_listed(&store, &array, &[5, 13], &[3]),
+                read_listed(&store, &array, None, &[5, 13], &[3]),
                 sorted(vec![
                     index(0, location),
                     range(0, s0, e0),
@@ -1738,7 +1784,7 @@ mod reads {
             // A row in every inner chunk row of shard 1, and a column in
             // each inner chunk column: the shard whole, with no index.
             assert_eq!(
-                read_listed(&store, &array, &[8, 11, 12, 15], &[1, 2]),
+                read_listed(&store, &array, None, &[8, 11, 12, 15], &[1, 2]),
                 vec![Request {
                     key: "a/c/1/0".to_owned(),
                     ranges: None,
@@ -1748,7 +1794,7 @@ mod reads {
             // The unwritten inner chunk (1, 0) and the unwritten shard 2:
             // the indexes alone, and the fill value.
             assert_eq!(
-                read_listed(&store, &array, &[3, 17], &[0]),
+                read_listed(&store, &array, None, &[3, 17], &[0]),
                 sorted(vec![index(0, location), index(2, location)]),
                 "{location}"
             );
@@ -1757,75 +1803,91 @@ mod reads {
 
     /// A read of several shards that touches every inner chunk of some of
     /// them (#193): each such shard is still fetched whole, with one request
-    /// and no index request, as zarr-python fetches it, whatever the
-    /// selection (a range, a list of positions, points), and its values come
-    /// out right however its index is stored and its inner chunks encoded,
-    /// its unwritten inner chunk (1, 0) included. The shards it touches only
-    /// in part are read by range, and the unwritten shard 2 as the fill
-    /// value.
+    /// and no index request, as zarr-python fetches it and as before #193,
+    /// whatever the selection (a range, a list of positions, points), and its
+    /// values come out right however its index is stored and its inner chunks
+    /// encoded, its unwritten inner chunk (1, 0) included, whether zarrs
+    /// decodes it whole (the threshold every read uses: these inner chunks
+    /// hold 16 bytes) or it is decoded inner chunk by inner chunk (#208). The
+    /// shards it touches only in part are read by range, and the unwritten
+    /// shard 2 as the fill value.
     #[test]
     fn a_read_through_whole_shards_fetches_them_whole() {
         let whole = |shard: u64| Request {
             key: format!("a/c/{shard}/0"),
             ranges: None,
         };
-        for codecs in [RAW, ZSTD, TRANSPOSED] {
-            for location in ["end", "start"] {
-                let what = format!("{location} {codecs}");
-                let (store, array) = recorded(location, codecs);
-                // Shard 0 whole and the first inner chunk row of shard 1.
-                let (s1, e1) = span(&array, &[[4, 0], [4, 1]]);
-                assert_eq!(
-                    read(&store, &array, None, &[(0, 10), (0, 4)], &[1, 1]),
-                    sorted(vec![whole(0), index(1, location), range(1, s1, e1)]),
-                    "{what}"
-                );
-                // Every inner chunk of shards 0 and 1 touched, none covered.
-                assert_eq!(
-                    read(&store, &array, None, &[(1, 15), (1, 3)], &[1, 1]),
-                    sorted(vec![whole(0), whole(1)]),
-                    "{what}"
-                );
-                // Shard 1 whole, the unwritten shard 2 (found missing) and
-                // the first inner chunk row of the ragged shard 3.
-                let (s3, e3) = span(&array, &[[12, 0], [12, 1]]);
-                assert_eq!(
-                    read(&store, &array, None, &[(8, 26), (0, 4)], &[1, 1]),
-                    sorted(vec![
-                        whole(1),
-                        whole(2),
-                        index(3, location),
-                        range(3, s3, e3)
-                    ]),
-                    "{what}"
-                );
-                // A row in every inner chunk row of shard 0, one in shard 1.
-                let (s1, e1) = span(&array, &[[5, 0], [5, 1]]);
-                assert_eq!(
-                    read_listed(&store, &array, &[0, 3, 4, 7, 10], &[0, 1, 2, 3]),
-                    sorted(vec![whole(0), index(1, location), range(1, s1, e1)]),
-                    "{what}"
-                );
-                // A point in every inner chunk of shard 1, one in shard 0.
-                let (s0, e0) = span(&array, &[[0, 1]]);
-                assert_eq!(
-                    read_points(
-                        &store,
-                        &array,
-                        &[8, 9, 10, 11, 12, 13, 14, 15, 1],
-                        &[0, 3, 1, 2, 0, 3, 1, 2, 3]
-                    ),
-                    sorted(vec![whole(1), index(0, location), range(0, s0, e0)]),
-                    "{what}"
-                );
+        for min_bytes in BOTH_DECODES {
+            for codecs in [RAW, ZSTD, TRANSPOSED] {
+                for location in ["end", "start"] {
+                    let what = format!("{min_bytes} {location} {codecs}");
+                    let (store, array) = recorded(location, codecs);
+                    let shards = || shards_with(&array, min_bytes);
+                    // Shard 0 whole and the first inner chunk row of shard 1.
+                    let (s1, e1) = span(&array, &[[4, 0], [4, 1]]);
+                    assert_eq!(
+                        read(&store, &array, Some(&shards()), &[(0, 10), (0, 4)], &[1, 1]),
+                        sorted(vec![whole(0), index(1, location), range(1, s1, e1)]),
+                        "{what}"
+                    );
+                    // Every inner chunk of shards 0 and 1 touched, none
+                    // covered.
+                    assert_eq!(
+                        read(&store, &array, Some(&shards()), &[(1, 15), (1, 3)], &[1, 1]),
+                        sorted(vec![whole(0), whole(1)]),
+                        "{what}"
+                    );
+                    // Shard 1 whole, the unwritten shard 2 (found missing)
+                    // and the first inner chunk row of the ragged shard 3.
+                    let (s3, e3) = span(&array, &[[12, 0], [12, 1]]);
+                    assert_eq!(
+                        read(&store, &array, Some(&shards()), &[(8, 26), (0, 4)], &[1, 1]),
+                        sorted(vec![
+                            whole(1),
+                            whole(2),
+                            index(3, location),
+                            range(3, s3, e3)
+                        ]),
+                        "{what}"
+                    );
+                    // A row in every inner chunk row of shard 0, one in
+                    // shard 1.
+                    let (s1, e1) = span(&array, &[[5, 0], [5, 1]]);
+                    assert_eq!(
+                        read_listed(
+                            &store,
+                            &array,
+                            Some(&shards()),
+                            &[0, 3, 4, 7, 10],
+                            &[0, 1, 2, 3]
+                        ),
+                        sorted(vec![whole(0), index(1, location), range(1, s1, e1)]),
+                        "{what}"
+                    );
+                    // A point in every inner chunk of shard 1, one in shard 0.
+                    let (s0, e0) = span(&array, &[[0, 1]]);
+                    assert_eq!(
+                        read_points(
+                            &store,
+                            &array,
+                            Some(&shards()),
+                            &[8, 9, 10, 11, 12, 13, 14, 15, 1],
+                            &[0, 3, 1, 2, 0, 3, 1, 2, 3]
+                        ),
+                        sorted(vec![whole(1), index(0, location), range(0, s0, e0)]),
+                        "{what}"
+                    );
+                }
             }
         }
     }
 
     /// A shard read whole by a read of several shards whose index puts an
-    /// inner chunk past the shard's end fails the read with zarrs's own
-    /// message, as zarrs's decode of the whole shard fails it, and does not
-    /// panic.
+    /// inner chunk past the shard's end, or gives it an offset whose sum with
+    /// its length wraps `u64`, fails the read and does not panic, whether
+    /// zarrs decodes the shard whole (the index is checked first: zarrs
+    /// panics on the wrapping offset; zarrs's own message for both) or it is
+    /// decoded inner chunk by inner chunk (#208).
     #[test]
     fn an_index_past_the_shard_fails_the_read() {
         // The index without its checksum, so that it can be edited.
@@ -1846,9 +1908,12 @@ mod reads {
         // shard's end, then an offset whose sum with the length wraps `u64`.
         let past_the_end: fn(usize) -> u64 = |len| u64::try_from(len).expect("small");
         let wrapping: fn(usize) -> u64 = |_| u64::MAX - 1;
-        for (offset, error) in [
-            (past_the_end, "references out-of-bounds bytes"),
-            (wrapping, "invalid byte range"),
+        let out_of_bounds = "references out-of-bounds bytes";
+        for (min_bytes, offset, error) in [
+            (MIN_INNER_CHUNK_BYTES, past_the_end, out_of_bounds),
+            (MIN_INNER_CHUNK_BYTES, wrapping, out_of_bounds),
+            (0, past_the_end, out_of_bounds),
+            (0, wrapping, "invalid byte range"),
         ] {
             let (store, array) = recorded_with(metadata.clone());
             let key = StoreKey::new("a/c/0/0").expect("valid key");
@@ -1860,10 +1925,9 @@ mod reads {
                 shard[at..at + 8].copy_from_slice(&offset.to_le_bytes());
                 store.inner.set(&key, shard.into()).await.expect("set");
             });
-            let err = crate::runtime::handle()
-                .block_on(read_selection::<i32>(&array, &[(0, 10), (0, 4)]))
+            let err = read_with_shards(&array, min_bytes, &[(0, 10), (0, 4)])
                 .expect_err("an inner chunk outside the shard");
-            assert!(err.to_string().contains(error), "{err}");
+            assert!(err.to_string().contains(error), "{min_bytes}: {err}");
         }
     }
 
@@ -1918,7 +1982,8 @@ mod reads {
     /// A shard read whole whose inner chunks cross the array's edge (#208):
     /// in (7, 5), shards of 4 x 4 and inner chunks of 2 x 2, rows 4:7 touch
     /// every inner chunk of shard (1, 0), whose inner chunks of rows 6:8
-    /// reach past row 7; their parts are the rows inside the array.
+    /// reach past row 7; their parts are the rows inside the array, whether
+    /// zarrs decodes the shard whole or it is decoded by inner chunk.
     #[test]
     fn a_whole_shard_with_inner_chunks_across_the_edge_reads_right() {
         let (_, array) = numbered(
@@ -1936,17 +2001,18 @@ mod reads {
             [7, 5],
             [4, 4],
         );
-        let values = crate::runtime::handle()
-            .block_on(read_selection::<i32>(&array, &[(4, 7), (0, 5)]))
-            .expect("read");
         let expected: Vec<i32> = (4..7)
             .flat_map(|r| (0..5).map(move |c| 5 * r + c))
             .collect();
-        assert_eq!(values, expected);
+        for min_bytes in BOTH_DECODES {
+            let values = read_with_shards(&array, min_bytes, &[(4, 7), (0, 5)]).expect("read");
+            assert_eq!(values, expected, "{min_bytes}");
+        }
     }
 
     /// A shard of 200 inner chunks read whole is decoded in batches of four
-    /// inner chunks (#208), and every value comes out right.
+    /// inner chunks (#208), and every value comes out right, as when zarrs
+    /// decodes it whole.
     #[test]
     fn a_whole_shard_of_many_inner_chunks_is_decoded_in_batches() {
         let (_, array) = numbered(
@@ -1964,20 +2030,37 @@ mod reads {
             [2, 400],
             [1, 400],
         );
-        let values = crate::runtime::handle()
-            .block_on(read_selection::<i32>(&array, &[(0, 2), (0, 399)]))
-            .expect("read");
         let expected: Vec<i32> = (0..2)
             .flat_map(|r| (0..399).map(move |c| 400 * r + c))
             .collect();
-        assert_eq!(values, expected);
+        for min_bytes in BOTH_DECODES {
+            let values = read_with_shards(&array, min_bytes, &[(0, 2), (0, 399)]).expect("read");
+            assert_eq!(values, expected, "{min_bytes}");
+        }
     }
 
-    /// Read the points at `rows[j], columns[j]` (#176), check each value,
-    /// and return the requests in a stable order.
+    /// Read `ranges` of `array` with [`shards_with`] `min_bytes`.
+    fn read_with_shards(
+        array: &Shared,
+        min_bytes: usize,
+        ranges: &[(u64, u64)],
+    ) -> Result<Vec<i32>, ArrayError> {
+        let shards = shards_with(array, min_bytes);
+        let steps = vec![1; ranges.len()];
+        crate::runtime::handle().block_on(read_stepped_selection_with::<i32>(
+            array,
+            Some(&shards),
+            &stepped_axes(ranges, &steps),
+        ))
+    }
+
+    /// Read the points at `rows[j], columns[j]` (#176) with `shards` (`None`:
+    /// a new one), check each value, and return the requests in a stable
+    /// order.
     fn read_points(
         store: &Recording,
         array: &Shared,
+        shards: Option<&Arc<Shards>>,
         rows: &[u64],
         columns: &[u64],
     ) -> Vec<Request> {
@@ -1988,7 +2071,9 @@ mod reads {
         };
         let axes = [AxisSelection::range(0, 28), AxisSelection::range(0, 4)];
         let actual = crate::runtime::handle().block_on(async {
-            let shards = Shards::new(array.as_ref()).map(Arc::new);
+            let shards = shards
+                .cloned()
+                .or_else(|| Shards::new(array.as_ref()).map(Arc::new));
             read_points_output::<i32>(array, shards.as_ref(), &axes, &points)
                 .await
                 .and_then(|output| output.into_elements(array.data_type()))
@@ -2017,7 +2102,7 @@ mod reads {
             let (s0, e0) = span(&array, &[[0, 0], [2, 1]]);
             let (s3, e3) = span(&array, &[[13, 0]]);
             assert_eq!(
-                read_points(&store, &array, &[5, 26, 0, 0, 5], &[3, 1, 0, 1, 3]),
+                read_points(&store, &array, None, &[5, 26, 0, 0, 5], &[3, 1, 0, 1, 3]),
                 sorted(vec![
                     index(0, location),
                     range(0, s0, e0),
@@ -2032,6 +2117,7 @@ mod reads {
                 read_points(
                     &store,
                     &array,
+                    None,
                     &[8, 9, 10, 11, 12, 13, 14, 15],
                     &[0, 3, 1, 2, 0, 3, 1, 2]
                 ),
@@ -2044,12 +2130,12 @@ mod reads {
             // The unwritten inner chunk (1, 0) and the unwritten shard 2:
             // the indexes alone, and the fill value.
             assert_eq!(
-                read_points(&store, &array, &[3, 17], &[0, 2]),
+                read_points(&store, &array, None, &[3, 17], &[0, 2]),
                 sorted(vec![index(0, location), index(2, location)]),
                 "{location}"
             );
             // No point: no request.
-            assert_eq!(read_points(&store, &array, &[], &[]), vec![]);
+            assert_eq!(read_points(&store, &array, None, &[], &[]), vec![]);
         }
     }
 

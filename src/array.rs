@@ -1712,8 +1712,9 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E>
 /// chunk itself when the selection takes all of it,
 /// [`ChunkSelection::owned_part`]). A shard that `selection` touches all of
 /// is fetched whole and, when its inner chunks hold at least
-/// [`MIN_INNER_CHUNK_BYTES`] decoded each, decoded inner chunk by inner chunk
-/// rather than whole ([`read_whole_shard`]). One chunk is read on the calling
+/// [`MIN_INNER_CHUNK_BYTES`](crate::shards::MIN_INNER_CHUNK_BYTES) decoded
+/// each, decoded inner chunk by inner chunk rather than whole
+/// ([`read_whole_shard`]). One chunk is read on the calling
 /// thread and copied straight into `out`, as before #97, unless it is a
 /// shard read by inner chunk, whose inner chunks are decoded on the decode
 /// runtime.
@@ -1916,17 +1917,20 @@ where
 /// inner chunk.
 ///
 /// The shard is fetched whole, with one request, as zarr-python fetches a
-/// shard whose every inner chunk a read touches (`_is_total_shard`), and its
-/// index is decoded from those bytes. When its inner chunks are large enough
-/// ([`decodes_by_inner_chunk`]), each inner chunk the index lists as written
-/// is decoded on the decode runtime, in at most
-/// [`MAX_DECODE_TASKS_PER_SHARD`] batches, as [`read_inner_chunks`] decodes
-/// the inner chunks it fetches, so the decoded shard is never held whole
-/// (#193). A shard of smaller inner chunks is decoded whole by zarrs on the
-/// decode runtime, as before #193, once its index is found to hold only
+/// shard whose every inner chunk a read touches (`_is_total_shard`). When its
+/// inner chunks are large enough ([`decodes_by_inner_chunk`] of
+/// [`Shards::min_inner_chunk_bytes`]), its index is decoded from those bytes
+/// and each inner chunk the index lists as written is decoded on the decode
+/// runtime, in at most [`MAX_DECODE_TASKS_PER_SHARD`] batches, as
+/// [`read_inner_chunks`] decodes the inner chunks it fetches, so the decoded
+/// shard is never held whole (#193). A shard of smaller inner chunks is
+/// decoded whole by zarrs on the decode runtime, as before #193; there, in
+/// the same decode task, its index is first decoded and checked to hold only
 /// byte ranges inside the shard (zarrs's decode panics on one whose end
-/// overflows). A shard that was never written, and an inner chunk the index
-/// lists as never written, keep the fill value.
+/// overflows `u64`), and dropped before zarrs decodes the shard, so no
+/// decoded index is held while the task waits for a decode slot or while
+/// zarrs decodes. A shard that was never written, and an inner chunk the
+/// index lists as never written, keep the fill value.
 async fn read_whole_shard<E, S>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: &Arc<Shards>,
@@ -1947,15 +1951,20 @@ where
     else {
         return Ok(Vec::new());
     };
-    let index = shards.index_in(array, shard_indices, &bytes)?;
-    if !decodes_by_inner_chunk::<E>(shards.inner_shape(), min_inner_chunk_bytes()) {
-        index.check_within(bytes.len())?;
+    if !decodes_by_inner_chunk::<E>(shards.inner_shape(), shards.min_inner_chunk_bytes()) {
         let array = Arc::clone(array);
+        let shards = Arc::clone(shards);
         let indices = shard_indices.to_vec();
         let selection = Arc::clone(selection);
         let options = Arc::clone(options);
         return decoder
             .decode(move || {
+                // zarrs panics on an index entry whose end wraps `u64`. The
+                // index is a temporary, dropped before zarrs decodes the
+                // shard (and its index again).
+                shards
+                    .index_in(&array, &indices, &bytes)?
+                    .check_within(bytes.len())?;
                 let shard = decode_chunk::<E>(&array, &indices, bytes, &options)?;
                 Ok(vec![
                     selection.owned_part(&array.chunk_subset(&indices)?, shard)?,
@@ -1963,7 +1972,10 @@ where
             })
             .await;
     }
-    let ranges = written_inner_chunks(array, shards, shard_indices, &index, index.inner_chunks())?;
+    let ranges = {
+        let index = shards.index_in(array, shard_indices, &bytes)?;
+        written_inner_chunks(array, shards, shard_indices, &index, index.inner_chunks())?
+    };
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
@@ -1985,23 +1997,8 @@ pub(crate) fn decode_batch(count: usize) -> NonZeroUsize {
 /// The most decode tasks [`read_whole_shard`] makes of one shard: its inner
 /// chunks are decoded in this many batches or fewer, however many there
 /// are, so the tasks and futures in flight for a shard stay bounded (four
-/// per decode thread at most).
+/// per decode slot at the cap of 16 slots, more per slot below it).
 const MAX_DECODE_TASKS_PER_SHARD: usize = 64;
-
-/// The decoded size, in bytes, an inner chunk must reach for a shard whose
-/// inner chunks a read all touches to be decoded inner chunk by inner chunk
-/// ([`read_whole_shard`]); a shard of smaller inner chunks is decoded whole
-/// by zarrs, as before #193, which decodes many small inner chunks faster
-/// than a task per batch of them can. Chosen from a sweep of inner chunk
-/// sizes and counts (#208).
-const MIN_INNER_CHUNK_BYTES: usize = 4096;
-
-/// [`MIN_INNER_CHUNK_BYTES`]; 0 in unit tests, so that their small arrays
-/// are read inner chunk by inner chunk ([`decodes_by_inner_chunk`] is tested
-/// on its own).
-const fn min_inner_chunk_bytes() -> usize {
-    if cfg!(test) { 0 } else { MIN_INNER_CHUNK_BYTES }
-}
 
 /// Whether a shard of inner chunks of `inner_shape`, every one of which a
 /// read touches, is decoded inner chunk by inner chunk ([`read_whole_shard`]):
@@ -2088,26 +2085,21 @@ where
     Vec<E>: FromArrayBytes,
     S: ChunkSelection<E>,
 {
-    let mut batches: Vec<Vec<(ArraySubset, Bytes)>> = Vec::new();
-    for (subset, offset, length) in members {
-        let encoded = usize::try_from(offset)
+    let encoded = members.into_iter().map(|(subset, offset, length)| {
+        usize::try_from(offset)
             .ok()
             .zip(usize::try_from(length).ok())
             .and_then(|(start, length)| start.checked_add(length).map(|end| start..end))
             .filter(|range| range.end <= bytes.len())
-            .map(|range| bytes.slice(range))
+            .map(|range| (subset, bytes.slice(range)))
             .ok_or_else(|| {
                 ArrayError::CodecError(CodecError::Other(
                     "The shard index references out-of-bounds bytes. The chunk may be corrupted."
                         .to_owned(),
                 ))
-            })?;
-        match batches.last_mut() {
-            Some(last) if last.len() < batch.get() => last.push((subset, encoded)),
-            _ => batches.push(vec![(subset, encoded)]),
-        }
-    }
-    let chunk_reads = batches.into_iter().map(|members| {
+            })
+    });
+    let chunk_reads = in_batches(encoded, batch)?.into_iter().map(|members| {
         let array = Arc::clone(array);
         let shards = Arc::clone(shards);
         let options = Arc::clone(options);
@@ -2130,6 +2122,26 @@ where
     });
     let parts = futures::future::try_join_all(chunk_reads).await?;
     Ok(parts.into_iter().flatten().collect())
+}
+
+/// `items` in order, in batches of `batch`, the last one shorter when
+/// `batch` does not divide their number, or the first error among them.
+fn in_batches<T, Err>(
+    items: impl IntoIterator<Item = Result<T, Err>>,
+    batch: NonZeroUsize,
+) -> Result<Vec<Vec<T>>, Err> {
+    let mut batches: Vec<Vec<T>> = Vec::new();
+    for item in items {
+        match batches.last_mut() {
+            Some(last) if last.len() < batch.get() => last.push(item?),
+            _ => {
+                let mut next = Vec::with_capacity(batch.get());
+                next.push(item?);
+                batches.push(next);
+            }
+        }
+    }
+    Ok(batches)
 }
 
 /// The elements of `chunk` (row-major over `chunk_subset`) that lie in
@@ -2728,11 +2740,13 @@ mod tests {
 
     /// The rule for a shard read whole (#208): decoded inner chunk by inner
     /// chunk when an inner chunk holds at least 4 KiB decoded, in at most 64
-    /// tasks however many inner chunks there are.
+    /// tasks (batches) however many inner chunks there are.
     #[test]
     fn a_whole_shard_is_decoded_by_inner_chunk_when_they_are_large() {
-        use super::{MIN_INNER_CHUNK_BYTES, decode_batch, decodes_by_inner_chunk};
-        use std::num::NonZeroU64;
+        use super::{decode_batch, decodes_by_inner_chunk, in_batches};
+        use crate::shards::MIN_INNER_CHUNK_BYTES;
+        use std::convert::Infallible;
+        use std::num::{NonZeroU64, NonZeroUsize};
         let shape = |dims: &[u64]| -> Vec<NonZeroU64> {
             dims.iter()
                 .map(|&n| NonZeroU64::new(n).expect("nonzero"))
@@ -2772,9 +2786,25 @@ mod tests {
             (16_384, 256, 64),
             (100_000, 1563, 64),
         ] {
-            let got = decode_batch(count).get();
-            assert_eq!((got, count.div_ceil(got)), (batch, tasks), "{count}");
+            let got = decode_batch(count);
+            let batches = in_batches((0..count).map(Ok::<_, Infallible>), got).expect("no error");
+            assert_eq!((got.get(), batches.len()), (batch, tasks), "{count}");
+            // Full batches, the last one holding the rest, in order.
+            let (last, full) = batches.split_last().expect("a batch");
+            assert!(full.iter().all(|b| b.len() == batch), "{count}");
+            assert_eq!(last.len(), count - batch * full.len(), "{count}");
+            assert!(batches.concat().into_iter().eq(0..count), "{count}");
         }
+        let three = NonZeroUsize::new(3).expect("3");
+        assert_eq!(
+            in_batches((1..=7).map(Ok::<_, Infallible>), three).expect("no error"),
+            vec![vec![1, 2, 3], vec![4, 5, 6], vec![7]]
+        );
+        // The first error, whichever batch it falls in.
+        assert_eq!(
+            in_batches([Ok(1), Ok(2), Ok(3), Ok(4), Err("e")], three),
+            Err("e")
+        );
     }
 
     /// `copy_overlap`: the run-wise copy of a chunk's overlap with the
