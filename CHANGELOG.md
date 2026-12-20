@@ -268,17 +268,19 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     time and memory grow with the store's map. It builds only the nodes it
     needs (the group's subtree and its ancestors' children; every other
     entry is parsed as JSON and skipped, never read as metadata) and lets
-    the map go before anything is decoded. For a store of 2,000 groups of
-    10 arrays (a root `zarr.json` of 8.9 MB), the second
-    `open_dataset(group="/g1")` in a fresh process takes 0.028 s and peaks
-    at 128 MiB (the interpreter alone 81 MiB), against 0.0014 s and
-    110 MiB before (which read the group's own `zarr.json`) and 2.9 s and
-    195 MiB with `engine="zarr"`; `open_groups(group=)` and
-    `open_datatree(group=)` with or without the ancestors' coordinates
-    likewise (0.029 to 0.030 s, 128 MiB; the default `open_datatree(group=)`
-    took 0.48 s and 420 MiB before, as it listed the root). On a store of
-    317 nodes 0.0014 s instead of 0.0007 s. An open of the root is as
-    before this change (2.6 s, 530 MiB for that store). `consolidated=False`
+    the map go before anything is decoded. Measured on release builds on a
+    12-thread Intel i7-9750H laptop, local disk, the median of 3 fresh
+    processes of the second open in each: for a store of 2,000 groups of
+    10 arrays (a root `zarr.json` of 8.9 MB), `open_dataset(group="/g1")`
+    takes 0.028 s and peaks at 127 MiB (the interpreter alone 81 MiB),
+    against 0.0014 s and 110 MiB before (which read the group's own
+    `zarr.json`) and 2.9 s and 195 MiB with `engine="zarr"`;
+    `open_groups(group=)` and `open_datatree(group=)` with or without the
+    ancestors' coordinates likewise (0.028 to 0.031 s, 127 to 128 MiB; the
+    default `open_datatree(group=)` took 0.48 s and 420 MiB before, as it
+    listed the root). On a store of 317 nodes 0.0013 s instead of
+    0.0007 s. An open of the root of the 2,000-group store takes 2.71 s
+    and 529 MiB, against 3.00 s and 575 MiB before. `consolidated=False`
     reads the group from the store instead. An entry of the map outside
     what the open needs is not checked: one zarrs could not read no longer
     makes the open ignore the map.
@@ -292,12 +294,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     groups open of `/g` or a group above it). It is never read as a path.
     An open of any other group opens, and the default
     `open_datatree(group=)` of a group below it leaves the key out of the
-    ancestors it merges. Before, an open of the root failed with that error
-    and an open of a group below the root read the group from the store;
-    so an `open_dataset(group="/g")` or a tree open of `/g` that opened now
-    raises, as with `engine="zarr"`, which refuses the opens of that group
-    for `g/..` and every open of the store for `g/../w` (its map does not
-    parse), and opens `g/` with a child named "".
+    ancestors it merges. Before, the opens of the root and every default
+    `open_datatree(group=)` (whose ancestor walk read the root's map)
+    failed with that error, and the other opens of a group below the root
+    read the group from the store. So `open_dataset(group="/g")`,
+    `open_groups(group="/g")` and `open_datatree(group="/g",
+    include_ancestor_coords=False)`, which opened, now raise, as with
+    `engine="zarr"` (which refuses the opens of that group for `g/..`,
+    every open of the store for `g/../w`, its map not parsing, and opens
+    `g/` with a child named ""); and a default `open_datatree(group=)` of
+    any group the key does not reach, which raised, now opens.
+  - A default `open_datatree(group=)` now walks each ancestor it merges
+    before it decodes the subtree, on any store, consolidated or not: when
+    both an ancestor and the subtree are broken, the error raised can be
+    the ancestor's walk error where it was the subtree's decode error.
+    Every open that succeeded still succeeds with the same result.
   - `consolidated=False` is now passed to the walk: it reads neither the
     root's consolidated metadata nor that of the group opened. On a
     consolidated store it lists the root where the walk named its children

@@ -880,7 +880,8 @@ impl<'de> Visitor<'de> for Covered<'_> {
 /// pins the 403 and 401 texts against the `object_store` this crate builds
 /// with; `object_store`'s local error cannot be built outside it, so the
 /// local text is pinned end to end by the Python test
-/// `test_a_group_below_a_root_it_may_not_read_opens`.
+/// `test_a_group_below_a_local_root_it_may_not_read_opens` (skipped when the
+/// suite runs as root).
 fn access_denied(err: &StorageError) -> bool {
     let StorageError::Other(text) = err else {
         return false;
