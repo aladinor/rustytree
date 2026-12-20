@@ -21,26 +21,25 @@ should not.
 
 1. Confirm `main` is green and look at `[Unreleased]` in
    [`CHANGELOG.md`](../CHANGELOG.md) to pick a version.
-2. Open a `chore/release-vX.Y.Z` branch and bump the version in
-   four places (must stay in sync):
-   - `Cargo.toml` `[package].version`
-   - `pyproject.toml` `[project].version`
-   - `python/rustytree/__init__.py` `__version__`
-   - `tests/test_phase1_scaffold.py::test_package_imports_with_version`
-     — the hardcoded `assert rustytree.__version__ == "X.Y.Z"`. It
-     stays hardcoded on purpose: reading the version from
-     `pyproject.toml` would tautologically compare the package
-     against itself, whereas a literal asserts the bump actually
-     landed everywhere it had to.
+2. Open a `chore/release-vX.Y.Z` branch and bump `[package].version`
+   in `Cargo.toml`, the only place the version is written. maturin
+   copies it into the wheel and sdist metadata (`pyproject.toml`
+   declares `dynamic = ["version"]`), and `rustytree.__version__`
+   reads it from the installed package's metadata. A pre-release is
+   written in semver (`X.Y.Z-rc.1`); the wheel carries its PEP 440
+   form (`X.Y.Zrc1`).
 
-   Then the `rustytree` package entry in `Cargo.lock`: edit its
-   `version` line only (0.7.0 did it with `sed`), and check that no
-   dependency moved and that Cargo accepts the lock as it is:
+   Then move the `rustytree` package entry in `Cargo.lock` to it,
+   and check that no dependency moved and that Cargo accepts the
+   lock as it is:
    ```bash
+   cargo update --workspace --offline                     # the workspace's own entry only
    git diff Cargo.lock                                    # one line
    cargo metadata --locked --format-version 1 >/dev/null  # fails if the lock needs changes
    ```
-   (#187 proposes deriving the version from `Cargo.toml` alone.)
+   `tests/test_phase1_scaffold.py` checks that the installed
+   metadata, and so the built wheel, carries `Cargo.toml`'s version;
+   the cargo CI job's `--locked` fails on a `Cargo.lock` left behind.
 3. Roll the CHANGELOG: rename `## [Unreleased]` to
    `## [X.Y.Z] - YYYY-MM-DD`, add a fresh empty `## [Unreleased]`
    block above it, and update the link refs at the bottom of the
