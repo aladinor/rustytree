@@ -409,7 +409,7 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
 8. open_groups_as_dict returns the groups          → dict[str, Dataset]
      (keys relative to a given `group=`, "." for the group itself).
    open_datatree re-roots a literal `group=`, merges (by default) its ancestors'
-   coordinates, then
+   variables that fit (`_merge_ancestors`), then
    _datatree_from_groups(groups)                     → xr.DataTree
      (one node per group, attached to its parent through the
      `children` setter; as `datatree_from_dict_with_io_cleanup`,
@@ -606,10 +606,24 @@ group: a copy and a merge of the whole Dataset.)
 
 On a literal `group=` subtree open with `include_ancestor_coords=True`,
 `open_datatree` (`python/rustytree/backend.py`) merges the ancestors'
-Datasets onto the subtree root. That merge runs on un-indexed Datasets
-(the ancestors come from `_open_unindexed_dataset`, which skips the
-pre-fetch but attaches no index, and the subtree root is built without
-one), exactly as on a default open, and `attach_lazy_indexes` runs on the
+Datasets onto the subtree root (`_merge_ancestors`): every ancestor
+variable, coordinate or data variable, except one whose name a nearer group
+(the root, then closer ancestors) holds, kept or left out, and one that does
+not fit beside the variables kept so far (`_fits`): a dimension of another
+length there; a name that is a dimension there it is not on alone, for a
+scalar or a data variable; a dimension named like a variable there that is
+not on it alone and is a scalar or a data variable. xarray rejects a scalar
+`t` beside a variable on `t` (#181), and turns a data variable `t` on other
+dimensions beside one into a coordinate when it next rebuilds the Dataset
+(`assign_coords`, the default-index pass), which a default open with
+`create_default_indexes=False` does not do (#182); a non-index coordinate
+`t` stays a coordinate either way and is merged in. Leaving those variables
+out keeps each of the root's own variables as `engine="zarr"` has it. Since
+no name is then in two of the merged Datasets, xarray's merge overrides
+nothing and never has to pick a status; the merged root keeps the subtree
+root's attrs and closer. That merge runs on un-indexed Datasets (the
+ancestors come from `_open_unindexed_dataset`, which skips the pre-fetch but
+attaches no index, and the subtree root is built without one), exactly as on a default open, and `attach_lazy_indexes` runs on the
 merged root afterwards. Merging Datasets that already carried a `LazyIndex`
 would align them, and outer-join a child's own copy of an ancestor's
 coordinate with the ancestor's, where the default open lets the child's

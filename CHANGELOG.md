@@ -52,6 +52,44 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   zarr-python reads only the chunks holding a point (#176). Reads by slice,
   stepped slice and integer, and dask reads, send the same requests as
   before.
+- A literal `group=` open (`include_ancestor_coords=True`, the default)
+  merges the ancestors' variables onto its root as before, except in these
+  cases, where 0.7.0 also raised xarray's `UserWarning` "unable to
+  unambiguously determine if these variables should be coordinates or not",
+  which is no longer raised ([#189], #182):
+  - A data variable named like a dimension it is not on, beside a variable
+    on that dimension, came out a coordinate on lazy opens and on default
+    opens with `create_default_indexes=True`, and a data variable on default
+    opens with `create_default_indexes=False`. The ancestor variable that
+    caused it is now left out, and the variable keeps its status on every
+    open. For example, with `t` on `k` a data variable of the group and
+    `on_t` on `t` a data variable of its parent, `on_t` is left out and `t`
+    is a data variable, as with `engine="zarr"`; with `t` on `x` a data
+    variable of the group, `q` on `t` in its parent and another `q` in the
+    root, the merged root has no `q` (0.7.0 gave the parent's).
+  - A name held by two ancestors with different status now keeps the closer
+    one's status (0.7.0 made it a data variable). For example, a
+    coordinate `s` in the parent and a data variable `s` in the root give
+    the parent's coordinate `s`.
+
+  A variable is judged against the variables kept so far: the group's own,
+  then those of closer ancestors. Each name is taken from the nearest group
+  that holds it, even when that group's variable is left out. Layouts
+  without such a clash open as on 0.7.0, a non-index coordinate named like
+  a dimension included.
+
+### Fixed
+
+- A literal `group=` open no longer fails where 0.7.0 raised ([#189], #181):
+  with `ValueError: dimension 't' already exists as a scalar variable` when
+  a scalar `t` (of the group or of a closer ancestor) meets an ancestor's
+  variable on `t`, or an ancestor's scalar `t` meets a variable on `t`; and
+  with `AlignmentError` when an ancestor's variable has a dimension of
+  another length than the group's (such as the group's own copy of an
+  ancestor's dimension coordinate). The ancestor variable that raised is
+  left out of the merged root.
+- The merged root of a literal `group=` open keeps its group's closer
+  ([#189], #182); it had none, while every other node has one.
 
 ## [0.7.0] - 2026-12-19
 
@@ -2235,3 +2273,4 @@ below.
 [#175]: https://github.com/aladinor/rustytree/pull/175
 [#184]: https://github.com/aladinor/rustytree/pull/184
 [#185]: https://github.com/aladinor/rustytree/pull/185
+[#189]: https://github.com/aladinor/rustytree/pull/189
