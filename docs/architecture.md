@@ -370,8 +370,11 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   dtype. A chunk that lies wholly inside a by-chunk read is copied into the
   output from its decoded buffer, not gathered into a new one first. The parts of one
   shard still come back together, so such a read can hold, besides its
-  output, about one shard's worth of selected elements: a 32 MiB shard plus
-  one slot of the next peaks about as before (70 to 73 MiB of growth),
+  output, about one shard's worth of selected elements, and the fetched
+  shard stays until its last inner chunk is decoded: a 32 MiB shard plus
+  one slot of the next peaks about as before or a little higher (72 to 75
+  MiB of growth against 67 to 74), a 64 MiB uncompressed shard of 1 MiB
+  inner chunks at 153 MiB against 129 (#208),
   while every 16th row of two 32 MiB shards grows 24 to 26 MiB instead of
   132 to 134 (release builds, 12-CPU laptop, three to five runs each). On icechunk, a
   chunk or shard stored in more than 12 MiB is held twice while it is
