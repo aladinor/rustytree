@@ -5,8 +5,8 @@
 //!   - [`walk_recursive`] is the public dispatcher. For icechunk inputs
 //!     it routes to [`walk_icechunk_session_snapshot`] (the in-memory
 //!     snapshot fast-path); for vanilla Zarr v3 it routes to the
-//!     generic [`walk_via_zarrs`] which does per-node `Group::async_open`
-//!     + `Array::async_open` round-trips.
+//!     generic [`walk_via_zarrs`], which lists each group and builds every
+//!     node from the metadata its parent's listing read (#177).
 //!   - Phase C eager-fetch runs after either path produces `NodeData`.
 //!
 //! No chunk data is fetched at the metadata stage; the lazy chunk-read
@@ -21,9 +21,12 @@ use icechunk::format::Path as IcePath;
 use icechunk::format::snapshot::NodeData as IceNodeData;
 use icechunk::session::Session;
 use tokio::sync::{RwLock, Semaphore};
-use zarrs::array::{Array, ArrayMetadata, data_type};
+use zarrs::array::{
+    AdditionalFieldUnsupportedError, Array, ArrayCreateError, ArrayMetadata, data_type,
+};
 use zarrs::group::{Group, GroupCreateError, GroupMetadata};
-use zarrs::node::NodeMetadata;
+use zarrs::metadata::v3::AdditionalFieldsV3;
+use zarrs::node::{NodeMetadata, NodePath};
 use zarrs_storage::{AsyncReadableListableStorage, AsyncReadableListableStorageTraits};
 
 use crate::array::{
@@ -34,7 +37,7 @@ use crate::dtype_dispatch::for_each_supported_dtype;
 use crate::error::{Result, RustytreeError};
 use crate::glob::GlobPredicate;
 use crate::node::{EagerElements, NodeData, VarMeta};
-use crate::node_location::{child_nodes, locate};
+use crate::node_location::{ChildSource, Children, child_nodes, locate};
 use crate::store::WalkSource;
 
 /// Cap on element count for eager pre-fetching numeric vars. Coords
@@ -80,9 +83,10 @@ const EAGER_FETCH_MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 /// contract shared by both vanilla open sites; duplicating it risks the two
 /// copies drifting and only one backend keeping the `KeyError` behaviour.
 /// Absent metadata means the group is genuinely gone: at the requested root
-/// it never existed; at a discovered descendant (pre-verified during
-/// enumeration) it can only mean a concurrent deletion, for which "not
-/// found" is still the right report.
+/// it never existed; at a descendant (only one its parent's consolidated
+/// metadata named is opened, the others are built from the metadata the
+/// listing read) it was named but has no metadata of its own, for which
+/// "not found" is still the right report.
 fn map_group_open_err(path: &str, ctx: &str, err: GroupCreateError) -> RustytreeError {
     match err {
         GroupCreateError::MissingMetadata => {
@@ -118,75 +122,201 @@ fn refuse_v2_group<TStorage: ?Sized>(group: &Group<TStorage>, path: &str) -> Res
     }
 }
 
-/// Open a single group and capture its metadata + that of its child arrays.
+/// zarrs's check of the metadata `Group::async_open` read (private in
+/// zarrs): Zarr v3 metadata may not hold an additional field marked
+/// `must_understand`. A group built from metadata a listing read is checked
+/// with it, so that it fails where `Group::async_open` would have.
 ///
-/// Raises [`RustytreeError::ZarrV2`] if the group or any of its child
-/// arrays carries Zarr v2 metadata.
-pub(crate) async fn open_single(
+/// This and [`validate_array_metadata`] copy zarrs's `validate_metadata` of
+/// `Group` and `Array` as of zarrs 0.23.14: re-check them on every zarrs
+/// bump. The test `nodes_built_from_a_listing_fail_as_their_open_would`
+/// compares the walk with the open and is what notices a drift.
+fn validate_group_metadata(metadata: &GroupMetadata) -> std::result::Result<(), GroupCreateError> {
+    match metadata {
+        GroupMetadata::V3(v3) => match unsupported_field(&v3.additional_fields) {
+            Some(err) => Err(GroupCreateError::AdditionalFieldUnsupportedError(err)),
+            None => Ok(()),
+        },
+        GroupMetadata::V2(_) => Ok(()),
+    }
+}
+
+/// zarrs's check of the metadata `Array::async_open` read (private in
+/// zarrs), as [`validate_group_metadata`] for groups. A copy of zarrs
+/// 0.23.14's: re-check it on every zarrs bump (see
+/// [`validate_group_metadata`]).
+fn validate_array_metadata(metadata: &ArrayMetadata) -> std::result::Result<(), ArrayCreateError> {
+    match metadata {
+        ArrayMetadata::V3(v3) => match unsupported_field(&v3.additional_fields) {
+            Some(err) => Err(ArrayCreateError::AdditionalFieldUnsupportedError(err)),
+            None => Ok(()),
+        },
+        ArrayMetadata::V2(_) => Ok(()),
+    }
+}
+
+/// The first additional field marked `must_understand`, in zarrs's order
+/// (by name), as the error zarrs reports for it.
+fn unsupported_field(fields: &AdditionalFieldsV3) -> Option<AdditionalFieldUnsupportedError> {
+    fields
+        .iter()
+        .find(|(_, field)| field.must_understand())
+        .map(|(name, field)| {
+            AdditionalFieldUnsupportedError::new(name.clone(), field.as_value().clone())
+        })
+}
+
+/// Open the group at `path`, reading its metadata, and refuse it if it is
+/// Zarr v2. `ctx` is the suffix of [`map_group_open_err`].
+async fn open_group(
     store: &AsyncReadableListableStorage,
     path: &str,
-) -> Result<NodeData> {
+    ctx: &str,
+) -> Result<VanillaGroup> {
     let (group_store, group_path) = locate(store, path);
     let group = Group::async_open(group_store, group_path)
         .await
-        .map_err(|err| map_group_open_err(path, "", err))?;
+        .map_err(|err| map_group_open_err(path, ctx, err))?;
     refuse_v2_group(&group, path)?;
+    Ok(group)
+}
 
+/// The group at `path` built from `metadata`, which its parent's listing
+/// read from the store: no request. It fails as `Group::async_open` would
+/// have on the same metadata (the path, then `must_understand` fields), and
+/// is refused if it is Zarr v2.
+fn group_from_metadata(
+    store: &AsyncReadableListableStorage,
+    path: &str,
+    metadata: GroupMetadata,
+) -> Result<VanillaGroup> {
+    let (group_store, group_path) = locate(store, path);
+    let group = Group::new_with_metadata(group_store, group_path, metadata)
+        .and_then(|group| validate_group_metadata(group.metadata()).map(|()| group))
+        .map_err(|err| map_group_open_err(path, " during walk", err))?;
+    refuse_v2_group(&group, path)?;
+    Ok(group)
+}
+
+/// A group opened by the vanilla walk.
+type VanillaGroup = Group<dyn AsyncReadableListableStorageTraits>;
+
+/// A group the vanilla walk visits, with what its listing found: enough to
+/// build its [`NodeData`] without reading any node's metadata again.
+struct ListedGroup {
+    path: String,
+    attrs: BTreeMap<String, serde_json::Value>,
+    /// Its child arrays, each with the metadata the listing gave.
+    arrays: Vec<(String, ArrayMetadata)>,
+    /// Where that metadata came from.
+    source: ChildSource,
+}
+
+impl ListedGroup {
+    /// Split the `children` of `group` (at `path`) into its arrays, kept
+    /// here, and its child groups, returned with the metadata to build each
+    /// from: `None` for a group consolidated metadata named, which is opened.
+    fn new(
+        path: String,
+        group: &VanillaGroup,
+        children: Children,
+    ) -> (Self, Vec<(String, Option<GroupMetadata>)>) {
+        let read = children.source == ChildSource::Store;
+        let mut arrays = Vec::new();
+        let mut groups = Vec::new();
+        for (child, metadata) in children.nodes {
+            match metadata {
+                NodeMetadata::Array(metadata) => arrays.push((child, metadata)),
+                NodeMetadata::Group(metadata) => groups.push((child, read.then_some(metadata))),
+            }
+        }
+        let listed = Self {
+            path,
+            attrs: clone_attrs(group.attributes()),
+            arrays,
+            source: children.source,
+        };
+        (listed, groups)
+    }
+
+    /// The group's [`NodeData`]. A Zarr v2 array is refused before any
+    /// array is built. An array the listing read is built from that
+    /// metadata, with no request (#177); one consolidated metadata named is
+    /// opened, reading its own `zarr.json` once, since consolidated
+    /// metadata can be older than the node's own.
+    async fn into_node(self, store: &AsyncReadableListableStorage) -> Result<NodeData> {
+        if let Some((path, _)) = self
+            .arrays
+            .iter()
+            .find(|(_, metadata)| matches!(metadata, ArrayMetadata::V2(_)))
+        {
+            return Err(RustytreeError::ZarrV2 {
+                kind: "array",
+                path: path.clone(),
+            });
+        }
+        let vars = match self.source {
+            ChildSource::Store => self
+                .arrays
+                .into_iter()
+                .map(|(path, metadata)| array_from_metadata(store, path, metadata))
+                .collect::<Result<Vec<_>>>()?,
+            // Each array's metadata read at once with `try_join_all`. Not
+            // gated by the walk semaphore (`max_concurrency`); on a local
+            // store each file operation is a blocking job, and the main
+            // runtime's blocking pool caps those at
+            // `runtime::BLOCKING_THREADS` threads (#146).
+            ChildSource::Consolidated => {
+                try_join_all(
+                    self.arrays
+                        .into_iter()
+                        .map(|(path, _)| open_array_meta(store, path)),
+                )
+                .await?
+            }
+        };
+        Ok(NodeData {
+            path: self.path,
+            attrs: self.attrs,
+            vars,
+        })
+    }
+}
+
+/// The group at `path` and its arrays, without walking further: the walk of
+/// `recursive=false`.
+///
+/// Raises [`RustytreeError::ZarrV2`] if the group or any of its child
+/// arrays carries Zarr v2 metadata.
+async fn open_single(store: &AsyncReadableListableStorage, path: &str) -> Result<NodeData> {
+    let group = open_group(store, path, "").await?;
     // `child_nodes` reads each child's metadata to tell arrays from groups,
-    // as zarrs's `async_children` does. Keeping that metadata, a Zarr v2
-    // array is refused here, before `Array::async_open`, at no extra
-    // request. Child groups are skipped: the recursive walk opens (and
-    // checks) the ones it visits.
+    // as zarrs's `async_children` does; the arrays are built from it. Child
+    // groups are skipped.
     let children = child_nodes(store, path, &group)
         .await
         .map_err(|err| RustytreeError::Other(format!("failed to list arrays in {path}: {err}")))?;
-    let mut array_paths = Vec::new();
-    for (child, metadata) in children {
-        match metadata {
-            NodeMetadata::Array(ArrayMetadata::V3(_)) => array_paths.push(child),
-            NodeMetadata::Array(ArrayMetadata::V2(_)) => {
-                return Err(RustytreeError::ZarrV2 {
-                    kind: "array",
-                    path: child,
-                });
-            }
-            NodeMetadata::Group(_) => {}
-        }
-    }
-
-    // Opening each array's metadata is independent of the others — fan out
-    // with `try_join_all`, all of the group's arrays at once. Not gated by
-    // the walk semaphore (`max_concurrency`); on a local store each file
-    // operation is a blocking job, and the main runtime's blocking pool caps
-    // those at `runtime::BLOCKING_THREADS` threads (#146).
-    let vars = try_join_all(
-        array_paths
-            .into_iter()
-            .map(|array_path| open_array_meta(store, array_path)),
-    )
-    .await?;
-
-    Ok(NodeData {
-        path: path.to_string(),
-        attrs: clone_attrs(group.attributes()),
-        vars,
-    })
+    let (listed, _groups) = ListedGroup::new(path.to_string(), &group, children);
+    listed.into_node(store).await
 }
 
 /// Recursively walk every descendant group starting at `root_path` and
 /// return one [`NodeData`] per group, root first.
 ///
-/// Discovery and metadata-fetch are split into two phases:
-///   1. Walk the group tree from `root_path` to discover every descendant
-///      group path. The walk is async and parallel; concurrent
-///      `Group::async_open` calls are gated by `max_concurrency`.
-///   2. Fan out [`open_single`] across every discovered path via
-///      `try_join_all`. Each per-group call internally fans out array
-///      opens, so every group's and array's metadata is requested at once.
-///      `max_concurrency` does not gate this phase. On a local store each
-///      file operation runs on the main runtime's blocking pool, which
-///      keeps at most `runtime::BLOCKING_THREADS` threads (#146); a remote
-///      store's requests are async and not bounded here.
+/// On a vanilla store, discovery and the build of the nodes are split into
+/// two phases:
+///   1. Walk the group tree from `root_path`, listing every descendant
+///      group. The walk is async and parallel; concurrent listings (and
+///      group opens) are gated by `max_concurrency`. A listing reads each
+///      child's metadata, which is kept.
+///   2. Build every group's arrays via `try_join_all`, once every group is
+///      listed. An array whose metadata the listing read is built from it,
+///      with no request; only an array named by consolidated metadata is
+///      opened, all of them at once. `max_concurrency` does not gate this
+///      phase. On a local store each file operation runs on the main
+///      runtime's blocking pool, which keeps at most
+///      `runtime::BLOCKING_THREADS` threads (#146); a remote store's
+///      requests are async and not bounded here.
 ///
 /// `max_concurrency` defaults to **32** when `None` — empirically a good
 /// balance for object-storage backends that pipeline ~16 in-flight
@@ -199,8 +329,8 @@ pub(crate) async fn open_single(
 ///
 /// `glob` (optional) is a conservative prefix predicate compiled
 /// from the user's glob pattern. When provided, both walkers prune
-/// subtrees that cannot match — saving `Group::async_open` calls on
-/// vanilla and `Array::new_with_metadata` work on icechunk. The
+/// subtrees that cannot match — saving the listing of every group in
+/// them on vanilla and `Array::new_with_metadata` work on icechunk. The
 /// Python `_filter_by_glob` post-filter is the source of truth for
 /// matching, so this predicate is purely an optimisation.
 ///
@@ -274,13 +404,15 @@ pub(crate) async fn walk_recursive(
     Ok(nodes)
 }
 
-/// Generic zarrs-based walker for vanilla Zarr v3 stores. Discovers
-/// every descendant group via async `list_dir` + `Group::async_open`,
-/// then fans out per-group metadata fetches via `open_single`. With
-/// `recursive=false` the discovery step is skipped: only `root_path`
-/// itself is opened.
+/// Generic zarrs-based walker for vanilla Zarr v3 stores. Lists every
+/// descendant group ([`discover_groups`]), then builds each group's arrays
+/// ([`ListedGroup::into_node`]). Each node's metadata is read once: the
+/// root's by its open, every other node's by its parent's listing, unless
+/// the parent's consolidated metadata named it, in which case the node is
+/// opened, as before #177. With `recursive=false` only `root_path` itself
+/// is opened and listed ([`open_single`]).
 ///
-/// Every group the walk opens and every array it lists is checked for Zarr
+/// Every group the walk visits and every array it lists is checked for Zarr
 /// v2 metadata, which raises [`RustytreeError::ZarrV2`] before any chunk is
 /// read. The checks inspect metadata zarrs has already read, so a v3 store
 /// costs no extra request.
@@ -291,18 +423,26 @@ async fn walk_via_zarrs(
     recursive: bool,
     glob: Option<&GlobPredicate>,
 ) -> Result<Vec<NodeData>> {
-    let paths: Vec<String> = if recursive {
-        let mut paths = Vec::new();
-        discover_paths(store, root_path.to_string(), semaphore, glob, &mut paths).await?;
-        paths
-    } else {
-        vec![root_path.to_string()]
-    };
+    if !recursive {
+        return Ok(vec![open_single(store, root_path).await?]);
+    }
+    let mut groups = Vec::new();
+    discover_groups(
+        store,
+        root_path.to_string(),
+        None,
+        semaphore,
+        glob,
+        &mut groups,
+    )
+    .await?;
 
-    // All groups' metadata in parallel. Each `open_single` itself fans
-    // out per-array work via `try_join_all`, so this gives true two-level
-    // concurrency. Not gated by `semaphore` (see `walk_recursive`).
-    try_join_all(paths.iter().map(|p| open_single(store, p))).await
+    // Every group's arrays, once every group is listed (so a listing error
+    // is reported before a Zarr v2 array, as before #177). An array the
+    // listing read is built with no request; only the arrays of consolidated
+    // metadata are read, all at once. Not gated by `semaphore` (see
+    // `walk_recursive`).
+    try_join_all(groups.into_iter().map(|group| group.into_node(store))).await
 }
 
 /// Snapshot-fast-path walker for icechunk sessions.
@@ -565,37 +705,7 @@ fn build_var_meta_from_snapshot(
             "icechunk: failed to construct Array from snapshot for {array_path}: {err}"
         ))
     })?;
-
-    let dims: Vec<String> = array.dimension_names().as_ref().map_or_else(
-        || {
-            (0..array.shape().len())
-                .map(|i| format!("dim_{i}"))
-                .collect()
-        },
-        |names| {
-            names
-                .iter()
-                .enumerate()
-                .map(|(i, n)| n.clone().unwrap_or_else(|| format!("dim_{i}")))
-                .collect()
-        },
-    );
-
-    let dtype = zarrs_dtype_to_numpy_str(array.data_type());
-    let shape = array.shape().to_vec();
-    let attrs = clone_attrs(array.attributes());
-    let sig = var_signature(&array, &dtype, &dims, &attrs);
-
-    Ok(VarMeta {
-        path: array_path.to_string(),
-        dims,
-        dtype,
-        shape,
-        attrs,
-        array: Arc::new(array),
-        eager: None,
-        sig,
-    })
+    Ok(var_meta_of(array_path.to_string(), array))
 }
 
 /// The signature of an array: its `NumPy` dtype, dimension names and
@@ -625,9 +735,16 @@ fn var_signature(
     Some(format!("{head}\u{0}{codecs}"))
 }
 
-/// Depth-first descent that records every group path beneath `path`
-/// (inclusive). Each level's `Group::async_open` + child-listing happens
-/// concurrently with siblings; the semaphore caps total in-flight work.
+/// Depth-first descent that lists every group beneath `path` (inclusive).
+/// Each level's child-listing happens concurrently with siblings; the
+/// semaphore caps total in-flight work.
+///
+/// Each node's metadata is read once (#177). `metadata` is the group's own,
+/// when its parent's listing read it from the store: the group is built
+/// from it. Otherwise (`None`: the root, or a child its parent's
+/// consolidated metadata named) the group is opened, reading its metadata.
+/// The listing reads each child's metadata, which [`ListedGroup`] keeps for
+/// the arrays and this passes on to the child groups.
 ///
 /// The result is in pre-order traversal order so that `from_dict`-style
 /// consumers see parents before children — matters for xarray's
@@ -639,59 +756,52 @@ fn var_signature(
 /// any `max_concurrency` smaller than the tree depth — children fight the
 /// parent for permits the parent has no intent to drop until children
 /// return. The acquire/release window covers exactly the I/O that needs
-/// bounding (`Group::async_open` + `child_nodes`).
-fn discover_paths<'a>(
+/// bounding (the group's open, if any, and `child_nodes`).
+fn discover_groups<'a>(
     store: &'a AsyncReadableListableStorage,
     path: String,
+    metadata: Option<GroupMetadata>,
     semaphore: &'a Arc<Semaphore>,
     glob: Option<&'a GlobPredicate>,
-    out: &'a mut Vec<String>,
+    out: &'a mut Vec<ListedGroup>,
 ) -> futures::future::BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        let children = {
+        let (group, children) = {
             let _permit = semaphore
                 .acquire()
                 .await
                 .map_err(|_| RustytreeError::Other("walk semaphore closed unexpectedly".into()))?;
 
-            let (group_store, group_path) = locate(store, &path);
-            let group = Group::async_open(group_store, group_path)
-                .await
-                .map_err(|err| map_group_open_err(&path, " during walk", err))?;
-            refuse_v2_group(&group, &path)?;
-
-            child_nodes(store, &path, &group).await.map_err(|err| {
+            let group = match metadata {
+                Some(metadata) => group_from_metadata(store, &path, metadata)?,
+                None => open_group(store, &path, " during walk").await?,
+            };
+            let children = child_nodes(store, &path, &group).await.map_err(|err| {
                 RustytreeError::Other(format!("failed to list child groups in {path}: {err}"))
-            })?
+            })?;
+            (group, children)
         };
         // permit dropped here; safe to recurse.
 
-        out.push(path);
+        let (listed, child_groups) = ListedGroup::new(path, &group, children);
+        out.push(listed);
 
         // Prune child subtrees the glob predicate proves can't match
         // anything. Conservative: when `glob` is `None` or the
         // predicate can't reason about the pattern, every child is
         // walked (false positives are safe — Python's
         // `_filter_by_glob` post-filter is authoritative).
-        let child_strs: Vec<String> = children
+        let child_groups = child_groups
             .into_iter()
-            .filter(|(_, metadata)| matches!(metadata, NodeMetadata::Group(_)))
-            .map(|(p, _)| p)
-            .filter(|p| glob.is_none_or(|g| g.could_descendant_match(p)))
-            .collect();
-        let mut sub_results: Vec<Vec<String>> = try_join_all(child_strs.into_iter().map(|c| {
-            let store = store.clone();
-            let sem = Arc::clone(semaphore);
-            async move {
+            .filter(|(child, _)| glob.is_none_or(|g| g.could_descendant_match(child)));
+        let sub_results: Vec<Vec<ListedGroup>> =
+            try_join_all(child_groups.map(|(child, metadata)| async move {
                 let mut sub = Vec::new();
-                discover_paths(&store, c, &sem, glob, &mut sub).await?;
+                discover_groups(store, child, metadata, semaphore, glob, &mut sub).await?;
                 Ok::<_, RustytreeError>(sub)
-            }
-        }))
-        .await?;
-        for sub in sub_results.drain(..) {
-            out.extend(sub);
-        }
+            }))
+            .await?;
+        out.extend(sub_results.into_iter().flatten());
         Ok(())
     })
 }
@@ -707,18 +817,49 @@ fn clone_attrs(
     map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-/// Open one array and project its metadata into a `VarMeta`. The opened
-/// array is kept alive in an `Arc` so `ZarrsArrayHandle` can read chunks
-/// later without re-opening.
+/// Open one array, reading its metadata, and project it into a `VarMeta`.
 async fn open_array_meta(
     store: &AsyncReadableListableStorage,
     array_path: String,
 ) -> Result<VarMeta> {
     let (array_store, at) = locate(store, &array_path);
-    let array = Array::async_open(array_store, at).await.map_err(|err| {
-        RustytreeError::Other(format!("failed to open array {array_path}: {err}"))
-    })?;
+    let array = Array::async_open(array_store, at)
+        .await
+        .map_err(|err| array_open_err(&array_path, &err))?;
+    Ok(var_meta_of(array_path, array))
+}
 
+/// Build one array from `metadata`, which its group's listing read from the
+/// store, with no request, and project it into a `VarMeta`. It fails as
+/// `Array::async_open` would have on the same metadata, with the same
+/// error: the path is checked first, then `must_understand` fields, then
+/// the array is built.
+fn array_from_metadata(
+    store: &AsyncReadableListableStorage,
+    array_path: String,
+    metadata: ArrayMetadata,
+) -> Result<VarMeta> {
+    let (array_store, at) = locate(store, &array_path);
+    let array = NodePath::new(at)
+        .map_err(ArrayCreateError::from)
+        .and_then(|_| validate_array_metadata(&metadata))
+        .and_then(|()| Array::new_with_metadata(array_store, at, metadata))
+        .map_err(|err| array_open_err(&array_path, &err))?;
+    Ok(var_meta_of(array_path, array))
+}
+
+/// The error of an array the vanilla walk could not open.
+fn array_open_err(array_path: &str, err: &ArrayCreateError) -> RustytreeError {
+    RustytreeError::Other(format!("failed to open array {array_path}: {err}"))
+}
+
+/// Project an array's metadata into a `VarMeta`. The array is kept alive
+/// in an `Arc` so `ZarrsArrayHandle` can read chunks later without
+/// re-opening.
+fn var_meta_of(
+    array_path: String,
+    array: Array<dyn AsyncReadableListableStorageTraits>,
+) -> VarMeta {
     let dims: Vec<String> = array.dimension_names().as_ref().map_or_else(
         || {
             (0..array.shape().len())
@@ -741,7 +882,7 @@ async fn open_array_meta(
     let attrs = clone_attrs(array.attributes());
     let sig = var_signature(&array, &dtype, &dims, &attrs);
 
-    Ok(VarMeta {
+    VarMeta {
         path: array_path,
         dims,
         dtype,
@@ -750,7 +891,7 @@ async fn open_array_meta(
         array: Arc::new(array),
         eager: None,
         sig,
-    })
+    }
 }
 
 /// Decide whether a var's values should be pre-fetched during the walk
@@ -922,8 +1063,8 @@ async fn eager_phase(
     }
 
     // Each task acquires a permit so at most `max_concurrency` pre-fetches
-    // run at once (the same semaphore gates `discover_paths`; `open_single`
-    // is not gated). The permit is held for the full read.
+    // run at once (the same semaphore gates `discover_groups`; the build of
+    // the arrays is not gated). The permit is held for the full read.
     let results = try_join_all(work.into_iter().map(|(ni, vi, array)| {
         let sem = Arc::clone(semaphore);
         async move {
@@ -1000,7 +1141,7 @@ mod tests {
     use crate::glob::GlobPredicate;
     use crate::node::{NodeData, VarMeta};
     use crate::store::WalkSource;
-    use crate::test_support::unique_temp_dir;
+    use crate::test_support::{Recording, unique_temp_dir};
     use icechunk::Repository;
     use icechunk::repository::VersionInfo;
     use icechunk::session::Session;
@@ -1008,7 +1149,7 @@ mod tests {
     use tokio::sync::RwLock;
     use tokio::sync::Semaphore;
     use zarrs::array::{Array, ArrayMetadata};
-    use zarrs::group::GroupCreateError;
+    use zarrs::group::{Group, GroupCreateError};
     use zarrs_icechunk::AsyncIcechunkStore;
     use zarrs_object_store::AsyncObjectStore;
     use zarrs_object_store::object_store::memory::InMemory;
@@ -1462,15 +1603,7 @@ mod tests {
         let store: AsyncReadableListableStorage =
             Arc::new(AsyncIcechunkStore::from(session.clone()));
         let nodes = walk_icechunk_session_snapshot(session, &store, root, recursive, None).await?;
-        Ok(nodes
-            .into_iter()
-            .map(|node| {
-                let mut vars: Vec<String> =
-                    node.vars.iter().map(|v| v.name().to_string()).collect();
-                vars.sort_unstable();
-                (node.path, vars)
-            })
-            .collect())
+        Ok(walked(&nodes))
     }
 
     /// A `group=` naming an array, committed or not: the recursive walk
@@ -1633,6 +1766,273 @@ mod tests {
                     "recursive={recursive}"
                 );
             }
+        });
+    }
+
+    /// The paths of the groups a walk returned, each with its arrays' names.
+    fn walked(nodes: &[NodeData]) -> Vec<(String, Vec<String>)> {
+        nodes
+            .iter()
+            .map(|node| {
+                let mut vars: Vec<String> =
+                    node.vars.iter().map(|v| v.name().to_string()).collect();
+                vars.sort_unstable();
+                (node.path.clone(), vars)
+            })
+            .collect()
+    }
+
+    /// The JSON of a one-chunk `float64` array of shape `[3]` along `x`.
+    fn array_json() -> serde_json::Value {
+        serde_json::to_value(array_metadata("float64", &[3], &["x"])).expect("array metadata")
+    }
+
+    /// A plain store of nested groups and arrays, names with `__` included,
+    /// and a prefix holding no metadata.
+    async fn plain_tree() -> Arc<Recording> {
+        let store = Recording::new();
+        let array = array_json().to_string();
+        for group in ["", "g/", "g/h/", "__r/"] {
+            store
+                .put(&format!("{group}zarr.json"), GROUP_ZARR_JSON)
+                .await;
+        }
+        for array_key in ["x", "g/a", "g/b", "g/h/c", "__r/__v"] {
+            store.put(&format!("{array_key}/zarr.json"), &array).await;
+        }
+        store.put("junk/data", "not a node").await;
+        store
+    }
+
+    /// The keys a walk read (`get`), each with how many times.
+    fn reads(calls: &[String]) -> BTreeMap<&str, usize> {
+        let mut reads = BTreeMap::new();
+        for key in calls.iter().filter_map(|call| call.strip_prefix("get ")) {
+            *reads.entry(key).or_insert(0) += 1;
+        }
+        reads
+    }
+
+    /// #177: the walk of a plain store reads each node's metadata once:
+    /// the listing of its parent (the root: its open) reads it, and the
+    /// node is built from that. Before, each array's `zarr.json` was read
+    /// three times and each group's four.
+    #[test]
+    fn vanilla_walk_reads_each_node_metadata_once() {
+        crate::runtime::handle().block_on(async {
+            let recording = plain_tree().await;
+            let store: AsyncReadableListableStorage = recording.clone();
+            let semaphore = Arc::new(Semaphore::new(2));
+            let glob = GlobPredicate::parse("/g");
+            for (root, recursive, glob, tree_expected, metadata) in [
+                (
+                    "/",
+                    true,
+                    None,
+                    tree(&[
+                        ("/", &["x"]),
+                        ("/__r", &["__v"]),
+                        ("/g", &["a", "b"]),
+                        ("/g/h", &["c"]),
+                    ]),
+                    &[
+                        "", "x/", "g/", "g/a/", "g/b/", "g/h/", "g/h/c/", "__r/", "__r/__v/",
+                        "junk/",
+                    ][..],
+                ),
+                (
+                    "/g",
+                    true,
+                    None,
+                    tree(&[("/g", &["a", "b"]), ("/g/h", &["c"])]),
+                    &["g/", "g/a/", "g/b/", "g/h/", "g/h/c/"][..],
+                ),
+                (
+                    "/g",
+                    false,
+                    None,
+                    tree(&[("/g", &["a", "b"])]),
+                    &["g/", "g/a/", "g/b/", "g/h/"][..],
+                ),
+                (
+                    "/",
+                    true,
+                    Some(&glob),
+                    tree(&[("/", &["x"]), ("/g", &["a", "b"])]),
+                    &["", "x/", "g/", "g/a/", "g/b/", "g/h/", "__r/", "junk/"][..],
+                ),
+            ] {
+                recording.take();
+                let nodes = walk_via_zarrs(&store, root, &semaphore, recursive, glob)
+                    .await
+                    .expect("walk");
+                let case = format!("root={root} recursive={recursive} glob={}", glob.is_some());
+                assert_eq!(walked(&nodes), tree_expected, "{case}");
+                let calls = recording.take();
+                let reads = reads(&calls);
+                assert!(reads.values().all(|&n| n == 1), "{case}: {reads:?}");
+                let mut read: Vec<&str> = reads
+                    .keys()
+                    .filter_map(|key| key.strip_suffix("zarr.json"))
+                    .collect();
+                read.sort_unstable();
+                let mut metadata = metadata.to_vec();
+                metadata.sort_unstable();
+                assert_eq!(read, metadata, "{case}");
+            }
+        });
+    }
+
+    /// A root whose consolidated metadata names its children, as
+    /// zarr-python writes it: a child group's entry holds consolidated
+    /// metadata of its own with no entries, though the group has children.
+    /// The walk opens each child the root's consolidated metadata names,
+    /// reading its own `zarr.json` once, as before #177, rather than
+    /// building it from that entry (which would lose `/g/a`).
+    #[test]
+    fn consolidated_children_are_read_once_from_the_store() {
+        crate::runtime::handle().block_on(async {
+            let recording = Recording::new();
+            let array = array_json();
+            let empty =
+                serde_json::json!({"kind": "inline", "must_understand": false, "metadata": {}});
+            let mut group: serde_json::Value =
+                serde_json::from_str(GROUP_ZARR_JSON).expect("group");
+            group["consolidated_metadata"] = empty;
+            let root = serde_json::json!({
+                "zarr_format": 3, "node_type": "group", "attributes": {},
+                "consolidated_metadata": {
+                    "kind": "inline", "must_understand": false,
+                    "metadata": {"x": array, "g": group, "g/a": array},
+                },
+            });
+            recording.put("zarr.json", &root.to_string()).await;
+            recording.put("x/zarr.json", &array.to_string()).await;
+            recording.put("g/zarr.json", GROUP_ZARR_JSON).await;
+            recording.put("g/a/zarr.json", &array.to_string()).await;
+            let store: AsyncReadableListableStorage = recording.clone();
+            let semaphore = Arc::new(Semaphore::new(2));
+            recording.take();
+            let nodes = walk_via_zarrs(&store, "/", &semaphore, true, None)
+                .await
+                .expect("walk");
+            assert_eq!(walked(&nodes), tree(&[("/", &["x"]), ("/g", &["a"])]));
+            let calls = recording.take();
+            assert_eq!(
+                reads(&calls),
+                BTreeMap::from([
+                    ("g/a/zarr.json", 1),
+                    ("g/zarr.json", 1),
+                    ("x/zarr.json", 1),
+                    ("zarr.json", 1),
+                ]),
+                "{calls:?}"
+            );
+            assert!(calls.contains(&"list_dir g/".to_string()), "{calls:?}");
+        });
+    }
+
+    /// A node built from the metadata a listing read fails as opening it
+    /// would have, with the same error: an array whose metadata holds a
+    /// field marked `must_understand`, an unknown codec or data type; a
+    /// group with such a field. A field not marked so is accepted.
+    ///
+    /// The walk's checks mirror zarrs's private `validate_metadata` (see
+    /// [`validate_group_metadata`]), so this test is what notices when a
+    /// zarrs release changes it. One change zarrs has in waiting: its check
+    /// of `extensions[*].must_understand` is commented out in 0.23.14, which
+    /// reads `extensions` as an additional field and refuses it whatever its
+    /// `must_understand` (an array is not an object that can say `false`).
+    /// The `extensions` cases ask only that the walk and the open agree,
+    /// built or refused, so they hold today and fail if a release makes the
+    /// open refuse what the walk builds, or the reverse.
+    #[test]
+    fn nodes_built_from_a_listing_fail_as_their_open_would() {
+        crate::runtime::handle().block_on(async {
+            let field = serde_json::json!({"must_understand": true, "k": 1});
+            let ignored = serde_json::json!({"must_understand": false, "k": 1});
+            let mut must_understand = array_json();
+            must_understand["ext"] = field.clone();
+            let mut codec = array_json();
+            codec["codecs"][0]["name"] = "no-such-codec".into();
+            let mut dtype = array_json();
+            dtype["data_type"] = "float1024".into();
+            let group_json =
+                || -> serde_json::Value { serde_json::from_str(GROUP_ZARR_JSON).expect("group") };
+            let mut group = group_json();
+            group["ext"] = field;
+            let extended = |mut metadata: serde_json::Value, must_understand: bool| {
+                metadata["extensions"] =
+                    serde_json::json!([{"name": "foo", "must_understand": must_understand}]);
+                metadata
+            };
+            let semaphore = Arc::new(Semaphore::new(2));
+            // The key, its metadata, and whether the open must refuse it.
+            for (key, metadata, refused) in [
+                ("g/a", must_understand, true),
+                ("g/a", codec, true),
+                ("g/a", dtype, true),
+                ("g/h", group, true),
+                ("g/a", extended(array_json(), true), false),
+                ("g/a", extended(array_json(), false), false),
+                ("g/h", extended(group_json(), true), false),
+                ("g/h", extended(group_json(), false), false),
+            ] {
+                let recording = Recording::new();
+                recording.put("zarr.json", GROUP_ZARR_JSON).await;
+                recording.put("g/zarr.json", GROUP_ZARR_JSON).await;
+                recording
+                    .put(&format!("{key}/zarr.json"), &metadata.to_string())
+                    .await;
+                let store: AsyncReadableListableStorage = recording.clone();
+                let path = format!("/{key}");
+                let opened = if key == "g/h" {
+                    Group::async_open(store.clone(), &path)
+                        .await
+                        .map(drop)
+                        .map_err(|err| map_group_open_err(&path, " during walk", err).to_string())
+                } else {
+                    Array::async_open(store.clone(), &path)
+                        .await
+                        .map(drop)
+                        .map_err(|err| {
+                            RustytreeError::Other(format!("failed to open array {path}: {err}"))
+                                .to_string()
+                        })
+                };
+                let case = format!("{key} {metadata}");
+                assert!(!refused || opened.is_err(), "{case}: opened");
+                // `recursive=false` does not visit `/g/h`.
+                let walks: &[(&str, bool)] = if key == "g/h" {
+                    &[("/", true), ("/g", true)]
+                } else {
+                    &[("/", true), ("/g", true), ("/g", false)]
+                };
+                for &(root, recursive) in walks {
+                    let walk = walk_via_zarrs(&store, root, &semaphore, recursive, None)
+                        .await
+                        .map(drop)
+                        .map_err(|err| {
+                            assert!(matches!(err, RustytreeError::Other(_)), "{err}");
+                            err.to_string()
+                        });
+                    assert_eq!(walk, opened, "{case} root={root} recursive={recursive}");
+                }
+            }
+
+            let recording = Recording::new();
+            let mut array = array_json();
+            array["ext"] = ignored.clone();
+            let mut group = group_json();
+            group["ext"] = ignored;
+            recording.put("zarr.json", GROUP_ZARR_JSON).await;
+            recording.put("g/zarr.json", &group.to_string()).await;
+            recording.put("g/a/zarr.json", &array.to_string()).await;
+            let store: AsyncReadableListableStorage = recording.clone();
+            let nodes = walk_via_zarrs(&store, "/", &semaphore, true, None)
+                .await
+                .expect("walk");
+            assert_eq!(walked(&nodes), tree(&[("/", &[]), ("/g", &["a"])]));
         });
     }
 
