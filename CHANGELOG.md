@@ -207,7 +207,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 - A read that touches every inner chunk of a shard and at least one other
   shard (a whole shard plus a slot of the next, every inner chunk of two
   shards cut by a stepped or listed selection or by points) no longer has
-  zarrs decode that shard whole ([#PRNUM], #193). The shard is still
+  zarrs decode that shard whole ([#208], #193). The shard is still
   fetched whole with one request, as zarr-python fetches it; its index is
   now read from those bytes and each inner chunk is decoded on the decode
   runtime, as the inner chunks of a partial read are. zarrs decoded the
@@ -2486,3 +2486,4 @@ below.
 [#198]: https://github.com/aladinor/rustytree/pull/198
 [#201]: https://github.com/aladinor/rustytree/pull/201
 [#202]: https://github.com/aladinor/rustytree/pull/202
+[#208]: https://github.com/aladinor/rustytree/pull/208
