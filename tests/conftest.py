@@ -97,6 +97,16 @@ class DecodeCalls:
         )
 
 
+def write_icechunk(path: Path, write: Callable[[Any], object]) -> Any:
+    """Create an icechunk repository at ``path``, call ``write`` with a writable
+    session's store, commit, and return the store of a read-only session."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    write(session.store)
+    session.commit("init")
+    return repo.readonly_session("main").store
+
+
 def vars_by_name(tree: dict, group: str = "/") -> dict[str, dict]:
     """Index one walked group's vars by name.
 

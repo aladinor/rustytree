@@ -52,33 +52,42 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   zarr-python reads only the chunks holding a point (#176). Reads by slice,
   stepped slice and integer, and dask reads, send the same requests as
   before.
-- A literal `group=` open (`include_ancestor_coords=True`, the default) no
-  longer merges onto its root an ancestor variable that does not fit beside
-  the root's own variables ([#189], #181, #182): one on a dimension of
-  another length there, on a dimension named like a variable that is not on
-  that dimension alone, or named like a dimension there that it is not on
-  alone. Where the root has its own `t` on other dimensions, the ancestors'
-  variables on `t` used to be merged in, and the root's `t` then came out a
-  coordinate on a lazy open and on a default one with the default
-  `create_default_indexes=True`, and a data variable on a default open with
-  `create_default_indexes=False`; those ancestor variables are now left out
-  and the root's `t` is a data variable or a coordinate as with
-  `engine="zarr"`, on every open. Ancestor data variables and coordinates
-  that fit are still merged in, as before. An ancestor variable named like
-  one of the root's is left out before the merge (the root's still wins), so
-  xarray's `UserWarning` "unable to unambiguously determine if these
-  variables should be coordinates or not" is no longer raised where the two
-  differ in status.
+- A literal `group=` open (`include_ancestor_coords=True`, the default)
+  merges the ancestors' variables onto its root as before, except in these
+  cases, where 0.7.0 also raised xarray's `UserWarning` "unable to
+  unambiguously determine if these variables should be coordinates or not",
+  which is no longer raised ([#189], #182):
+  - A data variable named like a dimension it is not on, beside a variable
+    on that dimension, came out a coordinate on lazy opens and on default
+    opens with `create_default_indexes=True`, and a data variable on default
+    opens with `create_default_indexes=False`. The ancestor variable that
+    caused it is now left out, and the variable keeps its status on every
+    open. For example, with `t` on `k` a data variable of the group and
+    `on_t` on `t` a data variable of its parent, `on_t` is left out and `t`
+    is a data variable, as with `engine="zarr"`; with `t` on `x` a data
+    variable of the group, `q` on `t` in its parent and another `q` in the
+    root, the merged root has no `q` (0.7.0 gave the parent's).
+  - A name held by two ancestors with different status now keeps the closer
+    one's status (0.7.0 made it a data variable). For example, a
+    coordinate `s` in the parent and a data variable `s` in the root give
+    the parent's coordinate `s`.
+
+  A variable is judged against the variables kept so far: the group's own,
+  then those of closer ancestors. Each name is taken from the nearest group
+  that holds it, even when that group's variable is left out. Layouts
+  without such a clash open as on 0.7.0, a non-index coordinate named like
+  a dimension included.
 
 ### Fixed
 
-- A literal `group=` open whose root has a scalar variable named like a
-  dimension of an ancestor's variable (the root's `t` beside the
-  ancestor's data variable or non-index coordinate on `t`) no longer fails
-  with `ValueError: dimension 't' already exists as a scalar variable`
-  ([#189], #181); one whose root has a dimension of another length than an
-  ancestor's variable on it no longer fails with `AlignmentError`. Such
-  ancestor variables are left out of the merged root (see Changed).
+- A literal `group=` open no longer fails where 0.7.0 raised ([#189], #181):
+  with `ValueError: dimension 't' already exists as a scalar variable` when
+  a scalar `t` (of the group or of a closer ancestor) meets an ancestor's
+  variable on `t`, or an ancestor's scalar `t` meets a variable on `t`; and
+  with `AlignmentError` when an ancestor's variable has a dimension of
+  another length than the group's (such as the group's own copy of an
+  ancestor's dimension coordinate). The ancestor variable that raised is
+  left out of the merged root.
 - The merged root of a literal `group=` open keeps its group's closer
   ([#189], #182); it had none, while every other node has one.
 

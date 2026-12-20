@@ -30,7 +30,7 @@ import json
 import logging
 import os
 import warnings
-from collections.abc import Hashable, Iterable, Mapping
+from collections.abc import Collection, Hashable, Iterable, Mapping
 from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 
@@ -648,15 +648,17 @@ def _merge_ancestors(root: Dataset, ancestors: Iterable[Dataset]) -> Dataset:
     """``root`` with the variables of ``ancestors`` (closest first), data
     variables and coordinates, merged in.
 
-    ``root``'s own variables win over the ancestors', and a closer ancestor's
-    over a farther one's; an ancestor variable that does not `_fits` beside
-    the variables kept so far is left out (#181, #182). So ``root``'s own
-    variables stay those of ``engine="zarr"``'s ``group=`` open, each a data
-    variable or a coordinate as there. The result has ``root``'s attrs and no
-    closer.
+    A name is taken from the nearest Dataset that holds it, ``root`` first,
+    with its status there, even when that variable is left out: an ancestor
+    variable that does not `_fits` beside the variables kept so far (``root``'s
+    own, then closer ancestors') is left out (#181, #182), and a farther
+    ancestor's variable of the same name does not take its place. So
+    ``root``'s own variables stay those of ``engine="zarr"``'s ``group=`` open.
+    The result has ``root``'s attrs and no closer.
     """
-    variables = dict(root.variables)
+    seen = set(root.variables)
     sizes = dict(root.sizes)
+    blocking = _blocking(root)
     kept = [root]
     for ds in ancestors:
         # Checked against the variables kept before this ancestor: its own
@@ -664,10 +666,11 @@ def _merge_ancestors(root: Dataset, ancestors: Iterable[Dataset]) -> Dataset:
         drop = [
             name
             for name, var in ds.variables.items()
-            if name in variables or not _fits(name, var, variables, sizes)
+            if name in seen or not _fits(name, var, name in ds.coords, blocking, sizes)
         ]
+        seen.update(ds.variables)
         ds = ds.drop_vars(drop)
-        variables.update(ds.variables)
+        blocking |= _blocking(ds)
         sizes.update(ds.sizes)
         kept.append(ds)
     # No name is in two of `kept`, so nothing is overridden and no status is
@@ -678,28 +681,45 @@ def _merge_ancestors(root: Dataset, ancestors: Iterable[Dataset]) -> Dataset:
 def _fits(
     name: Hashable,
     var: Variable,
-    variables: Mapping[Hashable, Variable],
+    is_coord: bool,
+    blocking: Collection[Hashable],
     sizes: Mapping[Hashable, int],
 ) -> bool:
-    """Whether ``var``, named ``name``, can join ``variables`` (whose dimension
-    sizes are ``sizes``) unchanged. It cannot when:
+    """Whether ``var``, named ``name`` (a coordinate if ``is_coord``), can join
+    the variables kept so far (whose dimension sizes are ``sizes``, and of
+    which ``blocking`` `_clashes` with a dimension of its name) without an
+    error and without a variable changing status. It cannot when:
 
-    - ``name`` is a dimension there and ``var`` is not on it alone, or
-    - one of its dimensions has another size there, or is named like a
-      variable that is not on that dimension alone.
+    - one of its dimensions has another size there;
+    - ``name`` is a dimension there and ``var`` `_clashes` with it;
+    - one of its dimensions is in ``blocking``.
 
-    xarray rejects a scalar ``t`` beside a variable on ``t``, and makes a ``t``
-    on other dimensions beside one a coordinate when it next rebuilds the
-    Dataset (``assign_coords``, the default-index pass)."""
-    if name in sizes and var.dims != (name,):
+    These mirror xarray's own rules: `calculate_dimensions` rejects a scalar
+    ``t`` beside a variable on ``t`` and a dimension of two sizes, and
+    `merge_core` (``xarray.structure.merge``) makes every variable named like
+    a dimension a coordinate. A data variable ``t`` on other dimensions beside
+    one is therefore ambiguous to `merge` (a ``UserWarning``, the status taken
+    from the first Dataset) and becomes a coordinate when xarray next rebuilds
+    the Dataset (``assign_coords``, the default-index pass), which a default
+    open with ``create_default_indexes=False`` does not do. A non-index
+    coordinate ``t`` is a coordinate either way.
+    """
+    if name in sizes and _clashes(name, var, is_coord):
         return False
-    for dim, size in var.sizes.items():
-        if sizes.get(dim, size) != size:
-            return False
-        other = variables.get(dim)
-        if other is not None and other.dims != (dim,):
-            return False
-    return True
+    return all(
+        sizes.get(dim, size) == size and dim not in blocking for dim, size in var.sizes.items()
+    )
+
+
+def _blocking(ds: Dataset) -> set[Hashable]:
+    """The variables of ``ds`` that `_clashes` with a dimension of their name."""
+    return {name for name, var in ds.variables.items() if _clashes(name, var, name in ds.coords)}
+
+
+def _clashes(name: Hashable, var: Variable, is_coord: bool) -> bool:
+    """Whether ``var``, named ``name``, cannot sit beside a dimension ``name``:
+    it is not on that dimension alone and is a scalar or a data variable."""
+    return var.dims != (name,) and (not var.dims or not is_coord)
 
 
 def _unindex_shadowed_coordinates(groups: dict[str, Dataset]) -> dict[str, Dataset]:
