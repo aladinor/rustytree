@@ -768,7 +768,7 @@ mod tests {
     use super::{
         AxisSelection, COALESCE_MAX_BYTES, COALESCE_MAX_GAP_BYTES, Found, INDEX_CACHE_BYTES,
         IndexCache, RangeGroup, SLOT_OVERHEAD_BYTES, ShardIndex, Slot, axis_hits, coalesce,
-        row_major,
+        row_major, with_cells,
     };
 
     fn axis(start: u64, end: u64, by: u64) -> AxisSelection {
@@ -935,6 +935,41 @@ mod tests {
         );
         assert_eq!(row_major(vec![]).collect::<Vec<_>>(), [Vec::<u64>::new()]);
         assert_eq!(row_major(vec![vec![1], vec![]]).count(), 0);
+    }
+
+    /// `with_cells` puts each cell's values at the point axes and the other
+    /// axes' values between and after them, cells outermost, the other axes
+    /// row-major; with no point axes it is `row_major`.
+    #[test]
+    fn with_cells_interleaves_the_point_axes() {
+        let all = with_cells(
+            &[0, 2],
+            &[vec![1, 7], vec![4, 0]],
+            vec![vec![5, 6], vec![8, 9]],
+        );
+        assert_eq!(
+            all,
+            [
+                [1, 5, 7, 8],
+                [1, 5, 7, 9],
+                [1, 6, 7, 8],
+                [1, 6, 7, 9],
+                [4, 5, 0, 8],
+                [4, 5, 0, 9],
+                [4, 6, 0, 8],
+                [4, 6, 0, 9],
+            ]
+            .map(Vec::from)
+        );
+        assert_eq!(
+            with_cells(&[1], &[vec![3]], vec![vec![0], vec![2, 4]]),
+            [[0, 3, 2], [0, 3, 4]].map(Vec::from)
+        );
+        assert_eq!(
+            with_cells(&[], &[vec![]], vec![vec![1, 2], vec![5]]),
+            [[1, 5], [2, 5]].map(Vec::from)
+        );
+        assert_eq!(with_cells(&[0], &[], vec![vec![1]]), Vec::<Vec<u64>>::new());
     }
 
     #[test]

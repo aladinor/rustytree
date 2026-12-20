@@ -231,7 +231,8 @@ def test_pointwise_isel_matches_zarr_engine(stores: tuple, open_kwargs: dict, ca
 @pytest.mark.parametrize("open_kwargs", OPENS.values(), ids=OPENS.keys())
 def test_sel_nearest_by_points_matches_zarr_engine(stores: tuple, open_kwargs: dict) -> None:
     """`.sel(..., method="nearest")` with indexers along a new dimension
-    selects points, as `engine="zarr"` does."""
+    selects points, as `engine="zarr"` does (on the `chunks={}` open, values
+    only: see `OPENS`)."""
     if "chunks" in open_kwargs:
         pytest.importorskip("dask")
     source, zarr_store = stores
@@ -437,17 +438,30 @@ def test_read_subset_checks_its_points(stores: tuple) -> None:
     np.testing.assert_array_equal(got, whole[[3, 0, 3]][:, [0, 2, 30]].ravel())
     assert handle.read_subset(ranges, points=[u64(), u64()]).size == 0
     np.testing.assert_array_equal(handle.read_subset(ranges, points=[None, None]), whole.ravel())
-    with pytest.raises(IndexError, match="past dim size 31"):
-        handle.read_subset(ranges, points=[u64(0, 1), u64(0, 31)])
-    with pytest.raises(ValueError, match="contiguous"):
-        handle.read_subset(ranges, points=[u64(1, 2, 3, 4)[::2], u64(0, 1)])
-    with pytest.raises(ValueError, match="holds 3 points"):
-        handle.read_subset(ranges, points=[u64(0, 1), u64(0, 1, 2)])
-    with pytest.raises(ValueError, match="both positions and points"):
+    # Each check of `selection_points` (src/array.rs), by its error type and
+    # message, in the order the checks run.
+    for points in ([u64(0)], [u64(0), u64(0), u64(0)]):
+        with pytest.raises(IndexError, match=rf"^expected 2 point arrays, got {len(points)}$"):
+            handle.read_subset(ranges, points=points)
+    with pytest.raises(ValueError, match=r"^dimension 0 has both positions and points$"):
         handle.read_subset(ranges, points=[u64(0, 1), u64(0, 1)], positions=[u64(0, 3), None])
-    with pytest.raises(IndexError, match="point arrays"):
-        handle.read_subset(ranges, points=[u64(0)])
-    for points in (np.array([1, 5]), [1, 5], np.array([1, 5], dtype=">u8")):
+    with pytest.raises(ValueError, match=r"^points\[0\] must be a contiguous array$"):
+        handle.read_subset(ranges, points=[u64(1, 2, 3, 4)[::2], u64(0, 1)])
+    for points, message in (
+        ([u64(0, 21), u64(0, 1)], r"^points\[0\] reach 21, past dim size 21$"),
+        ([u64(0, 1), u64(0, 31)], r"^points\[1\] reach 31, past dim size 31$"),
+    ):
+        with pytest.raises(IndexError, match=message):
+            handle.read_subset(ranges, points=points)
+    with pytest.raises(ValueError, match=r"^points\[1\] holds 3 points, points\[0\] 2$"):
+        handle.read_subset(ranges, points=[u64(0, 1), u64(0, 1, 2)])
+    # Not a 1-D `uint64` array: refused by PyO3 when it takes the argument.
+    for points in (
+        np.array([1, 5]),
+        [1, 5],
+        np.array([1, 5], dtype=">u8"),
+        np.array([[1], [5]], dtype=np.uint64),
+    ):
         with pytest.raises(TypeError):
             handle.read_subset(ranges, points=[points, u64(0, 1)])
 

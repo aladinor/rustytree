@@ -3069,7 +3069,7 @@ mod tests {
 
         use super::super::{
             AxisSelection, Pick, Points, Source, copy_stepped, read_axes, read_points_output,
-            read_stepped_selection, stepped_axes, with_cells,
+            read_stepped_selection, stepped_axes,
         };
 
         type Counted = PerformanceMetricsStorageAdapter<AsyncMemoryStore>;
@@ -3364,22 +3364,39 @@ mod tests {
         }
 
         /// The values of `array(shape, ..)` that `points` and, along each
-        /// other axis, `axes` select: one row per point, in order.
+        /// other axis, `axes` select: one row per point, in order, each row
+        /// the other axes' positions in row-major order. Built element by
+        /// element, with none of the helpers the read uses to order them.
         fn expected_points(shape: &[u64], axes: &[AxisSelection], points: &Points) -> Vec<i32> {
-            let others: Vec<Vec<u64>> = (0..shape.len())
+            let others: Vec<(usize, Vec<u64>)> = (0..shape.len())
                 .filter(|axis| !points.axes.contains(axis))
-                .map(|axis| axes[axis].positions().collect())
+                .map(|axis| (axis, axes[axis].positions().collect()))
                 .collect();
-            let cells: Vec<Vec<u64>> = (0..points.coords.first().map_or(0, |c| c.len()))
-                .map(|j| points.coords.iter().map(|coords| coords[j]).collect())
-                .collect();
-            with_cells(&points.axes, &cells, others)
-                .into_iter()
-                .map(|p| {
-                    let index = p.iter().zip(shape).fold(0, |flat, (&p, &n)| flat * n + p);
-                    i32::try_from(index).expect("small")
-                })
-                .collect()
+            let row: usize = others
+                .iter()
+                .map(|(_, positions)| positions.len())
+                .product();
+            let count = points.coords.first().map_or(0, |coords| coords.len());
+            let mut values = Vec::new();
+            for point in 0..count {
+                for mut flat in 0..row {
+                    let mut index = vec![0; shape.len()];
+                    // The other axes, last fastest.
+                    for (axis, positions) in others.iter().rev() {
+                        index[*axis] = positions[flat % positions.len()];
+                        flat /= positions.len();
+                    }
+                    for (axis, coords) in points.axes.iter().zip(&points.coords) {
+                        index[*axis] = coords[point];
+                    }
+                    let linear = index
+                        .iter()
+                        .zip(shape)
+                        .fold(0, |linear, (&p, &n)| linear * n + p);
+                    values.push(i32::try_from(linear).expect("small"));
+                }
+            }
+            values
         }
 
         /// Points on a rectilinear chunk grid (#176), whose chunks along an

@@ -57,7 +57,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   dimension, indexers of two or more dimensions, or the positions of a 2-D
   mask (`np.nonzero`), now reads only the chunks, and of a sharded array
   only the inner chunks, that hold a point, as zarr-python's `vindex` does,
-  and allocates only the points ([#202], #176). Since [#185] xarray read
+  and allocates an output of the points alone ([#202], #176). Since [#185] xarray read
   such a key as the outer selection of the positions it names along each
   dimension (every combination of them) and picked the points from it in
   memory. `RustyBackendArray.__getitem__` now reads a `VectorizedIndexer`
@@ -99,16 +99,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   in 63-67 ms instead of 390-398 ms, at 127-138 MB of peak memory instead of
   259 MB (`engine="zarr"`: 385-396 ms, 445-447 MB; much of it is xarray's
   own key, three `int64` arrays of the result's shape). Points that touch
-  every chunk read the same chunks as before, in less time and memory:
-  10,000 random points on the 2000 x 2000 array in 8.4-8.6 ms against
-  10.8-11.1 ms, at 7.2-7.7 MB against 22-23 MB. Of a sharded array, points
+  every chunk read the same chunks as before, in no more time and with less
+  memory: 10,000 random points on the 2000 x 2000 array in 8.4-8.6 ms
+  against 10.8-11.1 ms, at 7.2-7.7 MB against 22-23 MB; on the sharded 3-D
+  array, in 32.6-33.6 ms against 31.7-33.5 ms, at 83 MB against 86 MB. Of a sharded array, points
   spread over many inner chunks now make more, smaller requests than the
   whole shards read before, as zarr-python does: 100 random points on the
   2000 x 2000 array in 500 x 500 shards from 16 requests (9.0 MB) to 32
   (7.0 MB), still in 2.3-2.5 ms against 7.5-8.8 ms; 100 random points on
   the 3-D array from 8 requests (31.2 MB) to 18 (26.8 MB). 10,000 random
-  points on the unsharded 3-D array peak at 27-31 MB, down from 87-89 MB
-  but above `engine="zarr"`'s 15-18 MB. Slices, stepped slices, outer lists
+  points on the 3-D array peak above `engine="zarr"`: at 27-31 MB unsharded,
+  down from 87-89 MB, against 15-18 MB; at 82.6-82.7 MB sharded, where every
+  shard is read whole, down from 86 MB, against 68-71 MB. Slices, stepped slices, outer lists
   and 1-D masks send the same requests as before, with times and peak
   memory within the run-to-run spread.
 - A literal `group=` open (`include_ancestor_coords=True`, the default)

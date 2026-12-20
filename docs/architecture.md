@@ -971,7 +971,7 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   keys are left out (`docs/usage.md`, *Encoding*);
   `test_ordinary_codecs_are_described` fails if that happens for an
   ordinary codec setup.
-- `read_subset(ranges, steps=None, *, positions=None)` where `ranges =
+- `read_subset(ranges, steps=None, *, positions=None, points=None)` where `ranges =
   list[tuple[int, int]]` (one `(start, stop)` per dim, exclusive stop),
   `steps`, when given, is one positive step per dim, and `positions`, when
   given, is one entry per dim: `None`, or a contiguous 1-D `uint64` NumPy
@@ -982,6 +982,7 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   (`src/shards.rs`): `Stepped { start, stop, step }`, or `Positions` for a
   dim with positions. Runs
   `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &axes))`
+  (with `points`, `read_points_output`, below)
   with the GIL released via `Python::detach`; with every dim a step-1 range
   that is `read_selection`. Returns a 1-D NumPy array of the matching
   primitive type, holding the selected elements only: every combination of
@@ -993,14 +994,16 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   each dim `d` with an array, and those dims are read pointwise (NumPy's
   `vindex`). Each is borrowed and copied once into an `Arc<[u64]>` (a
   `Points`). A wrong number of entries or a position past the dim raises
-  `IndexError`; a non-contiguous array, arrays of unequal lengths, or a dim
+  `IndexError`; an array that is not 1-D `uint64` raises `TypeError`; a
+  non-contiguous array, arrays of unequal lengths, or a dim
   with both `positions` and `points` raise `ValueError`, before any chunk
   is read. The other dims keep their range, step or positions. The result
   is `n` rows, in the order of the points, each the outer selection of the
   other dims. `read_points_output` reads it: a `PointSelection` sorts the
-  points by the chunk that holds them (a stable sort of `(chunk key,
-  inner-chunk key, index)`; a chunk's points are then found by binary
-  search), fetches every combination of a chunk holding a point and the
+  points by the chunk that holds them (a sort of the triples `(chunk key,
+  inner-chunk key, index)`, which the index makes all distinct, so their
+  order is fixed and the points of a chunk keep the caller's order; a
+  chunk's points are then found by binary search), fetches every combination of a chunk holding a point and the
   chunks the other dims select, concurrently with the same limits as
   `read_selection`, and copies each point's row into its place in the
   output (`Part::rows`). Of a sharded array, a shard is read whole when
