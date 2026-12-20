@@ -122,19 +122,74 @@ def test_existing_control_character_name_is_a_clear_error(
     tmp_path: Path, kind: str, consolidated: bool
 ) -> None:
     """`object_store`'s local store cannot address a name holding an ASCII
-    control character. When such a node exists, the open must fail and name
-    it; it must neither report the node as missing (`KeyError`) nor return a
-    smaller tree."""
+    control character. When such a node exists, reading it must fail and
+    name it; the open must neither report the node as missing (`KeyError`)
+    nor return a smaller tree. With consolidated metadata the open reads no
+    node's own metadata (#199): it opens the tree `engine="zarr"` opens, and
+    the read of the node's chunks fails with `ValueError` at load. These
+    layouts give the node no dimension coordinate of its own (its `x` is
+    the root's): one it has is read at open, and fails there
+    (`test_a_control_character_dimension_coordinate_fails_at_open`)."""
     tree, group = _layout(kind, "a\tb")
     path = _write_plain(tmp_path / "store.zarr", tree, consolidated)
-    assert sorted(xr.open_datatree(path, engine="zarr").groups) == sorted(
-        xr.DataTree.from_dict(tree).groups
-    )
+    expected = xr.open_datatree(path, engine="zarr")
+    assert sorted(expected.groups) == sorted(xr.DataTree.from_dict(tree).groups)
 
+    if consolidated:
+        actual = xr.open_datatree(str(path), engine="rustytree")
+        assert sorted(actual.groups) == sorted(expected.groups)
+        with pytest.raises(ValueError, match="a\tb"):
+            actual.load()
+        one = xr.open_dataset(str(path), engine="rustytree", group=group)
+        assert sorted(one.variables) == sorted(
+            xr.open_dataset(path, engine="zarr", group=group).variables
+        )
+        with pytest.raises(ValueError, match="a\tb"):
+            one.load()
+        return
     with pytest.raises(RuntimeError, match="a\tb"):
         xr.open_datatree(str(path), engine="rustytree")
     with pytest.raises(RuntimeError, match="a\tb"):
         xr.open_dataset(str(path), engine="rustytree", group=group)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a tab")
+@pytest.mark.parametrize("consolidated", [True, False], ids=["consolidated", "unconsolidated"])
+@pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy_indexes"])
+@pytest.mark.parametrize("where", ["group", "coordinate"])
+def test_a_control_character_dimension_coordinate_fails_at_open(
+    tmp_path: Path, where: str, lazy_indexes: bool, consolidated: bool
+) -> None:
+    """A dimension coordinate the local store cannot address: one of a group
+    whose name holds a tab, or one whose own name does. `engine="zarr"`
+    opens it. With consolidated metadata (#199) the tree comes from the map,
+    and the open's pre-fetch of the coordinate fails with the read's
+    `ValueError`; with `lazy_indexes=True` nothing is read at open, and the
+    load fails. Without it, listing the node's parent fails the open with
+    `RuntimeError`."""
+    data = xr.Dataset({"t": ("y", np.arange(3.0))}, coords={"y": [10, 20, 30]})
+    if where == "group":
+        tree = {"/": xr.Dataset(), "/a\tb": data}
+    else:
+        tree = {"/": xr.Dataset(), "/ok": data.rename(y="a\tb")}
+    path = _write_plain(tmp_path / "store.zarr", tree, consolidated)
+    expected = xr.open_datatree(path, engine="zarr").load()
+    assert sorted(expected.groups) == sorted(xr.DataTree.from_dict(tree).groups)
+
+    def open_() -> xr.DataTree:
+        return xr.open_datatree(str(path), engine="rustytree", lazy_indexes=lazy_indexes)
+
+    if not consolidated:
+        with pytest.raises(RuntimeError, match="a\tb"):
+            open_()
+    elif lazy_indexes:
+        tree_ = open_()
+        assert sorted(tree_.groups) == sorted(expected.groups)
+        with pytest.raises(ValueError, match="a\tb"):
+            tree_.load()
+    else:
+        with pytest.raises(ValueError, match="a\tb"):
+            open_()
 
 
 @pytest.mark.parametrize("consolidated", [True, False], ids=["consolidated", "unconsolidated"])

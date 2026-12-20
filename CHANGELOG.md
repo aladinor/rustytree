@@ -204,6 +204,144 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   alternated: on local disk 10.2 to 8.3 ms (41 nodes) and 68.0 to 58.0 ms
   (291 nodes); on the S3 stand-in with 5 ms added to each request 186 to
   108 ms and 367 to 275 ms.
+- **A plain Zarr v3 store with consolidated metadata opens from that
+  metadata alone, as with `engine="zarr"`, and a map older than the store
+  now opens as it was written** ([#207], #199). An open reads the root's
+  `zarr.json` and builds every group and array below the group it opens
+  from the consolidated metadata there, with no listing and no other
+  metadata read; before, it read every node's own `zarr.json` and listed
+  every group below the root. On the S3 stand-in of the test suite, a tree
+  open of a store of 10 groups of 3 arrays (41 nodes) sends 1 request
+  instead of 51 (zarr-python reads 1 `zarr.json`), one of 79 groups and
+  238 arrays 2 instead of 396 (its root's `zarr.json` and the one
+  coordinate chunk it pre-fetches). Measured on release builds (`maturin
+  build --release` of the commit before, `maturin develop --release` of
+  this change) on a 12-thread Intel i7-9750H laptop, the median of 9 fresh
+  processes of the second open in each, before and after alternated: on
+  local disk 8.5 to 7.1 ms (41 nodes) and 60.6 to 53.4 ms (317 nodes); on
+  the S3 stand-in with 5 ms added to each request 54.8 to 21.1 ms and 244.0
+  to 72.9 ms, and for an `open_datatree(group=...)` one level deep 52.6 to
+  24.2 ms and 172.5 to 43.9 ms. Stores without consolidated metadata open
+  as before (the same requests; on the S3 stand-in 109.5 / 109.7 ms and
+  289.9 / 289.9 ms for an open of the root).
+  A default `open_datatree(group=...)`, which opens the group's subtree
+  and then each ancestor to merge their variables (#200), reads the root's
+  `zarr.json` once for all of them, and on a consolidated store takes every
+  walk's nodes from that one read: 1 metadata request for a group 1, 2 or
+  3 deep instead of 24, 23 and 22 (on a store without consolidated metadata
+  the requests are unchanged: 27, 26 and 25). The walk of a subtree taken
+  from consolidated metadata is a loop, and the map is kept in an arena,
+  so a map naming a chain of thousands of groups opens on any thread.
+  Behaviour changes, each as `engine="zarr"` behaves unless said:
+  - **Consolidated metadata older than the store is trusted.** The tree is
+    the map's. Before, the walk used the root's map only to name the
+    root's direct children, read each of them from the store, and listed
+    every group below them. So a group added below the first level after
+    consolidation was in the tree and is no longer (a new `/g1/new`); a
+    group added at the first level (`/g3`) was already left out of the
+    tree, and an `open_dataset(group="/g3")` that opened it now raises
+    `KeyError: group /g3 is not in the consolidated metadata of /; pass
+    consolidated=False to read the store`. A removed group made the open
+    fail (with `/g2` deleted, `KeyError: not found: group /g2 not found in
+    store`); it now opens from the map, its values the fill value. A
+    removed array is still in the tree, its values the fill value. Shapes,
+    dimension names, attributes and data types are the map's (a data type
+    changed in the store makes the read of the array fail, with
+    `ValueError` here and in `engine="zarr"`). `consolidated=False` reads
+    the store instead.
+  - An open of a group below the root that does not merge ancestors
+    (`open_dataset(group=)`, `open_groups(group=)`,
+    `open_datatree(group=, include_ancestor_coords=False)`) reads the
+    root's `zarr.json` first: one request more than before on a store
+    without consolidated metadata at the root (`consolidated=False` leaves
+    it out). A root that is missing, does not parse, is not a Zarr v3 group
+    or that the credentials may not read (HTTP 403 or 401, a local file the
+    process may not open) is taken as having no map, and these opens
+    succeed as before, as does one whose map zarrs cannot read (it is
+    ignored, as zarrs ignores it); any other error reading the root (a
+    server error after the store's retries, an HTTP 400) now fails them
+    with `RuntimeError: failed to read the consolidated metadata of /: ...`
+    (a deliberate difference: going on would open the store's tree where
+    the map may name another).
+  - **A `group=` open of a consolidated store reads and parses the root's
+    whole `zarr.json`**, however small the group, as zarr-python does: its
+    time and memory grow with the store's map. It builds only the nodes it
+    needs (the group's subtree and its ancestors' children; every other
+    entry is parsed as JSON and skipped, never read as metadata) and lets
+    the map go before anything is decoded. Measured on release builds on a
+    12-thread Intel i7-9750H laptop, local disk, the median of 3 fresh
+    processes of the second open in each: for a store of 2,000 groups of
+    10 arrays (a root `zarr.json` of 8.9 MB), `open_dataset(group="/g1")`
+    takes 0.028 s and peaks at 127 MiB (the interpreter alone 81 MiB),
+    against 0.0014 s and 110 MiB before (which read the group's own
+    `zarr.json`) and 2.9 s and 195 MiB with `engine="zarr"`;
+    `open_groups(group=)` and `open_datatree(group=)` with or without the
+    ancestors' coordinates likewise (0.028 to 0.031 s, 127 to 128 MiB; the
+    default `open_datatree(group=)` took 0.48 s and 420 MiB before, as it
+    listed the root). On a store of 317 nodes 0.0013 s instead of
+    0.0007 s. An open of the root of the 2,000-group store takes 2.71 s
+    and 529 MiB, against 3.00 s and 575 MiB before. `consolidated=False`
+    reads the group from the store instead. An entry of the map outside
+    what the open needs is not checked: one zarrs could not read no longer
+    makes the open ignore the map.
+  - **A key of the map holding a name no node can have** (an empty name,
+    `.` or `..`, as in `g/..`, `g//w` or `../w`) fails only the opens that
+    take the children of the group it names a child of (the group named by
+    its names before the first such one: `/g` for `g/..` and `g/../w`, the
+    root for `..`), with zarrs's error: ``RuntimeError: failed to list arrays
+    in /g: invalid node path invalid node name `..` in 'g/..'`` (an
+    `open_dataset`) or `failed to list child groups in /g: ...` (a tree or
+    groups open of `/g` or a group above it). It is never read as a path.
+    An open of any other group opens, and the default
+    `open_datatree(group=)` of a group below it leaves the key out of the
+    ancestors it merges. Before, the opens of the root and every default
+    `open_datatree(group=)` (whose ancestor walk read the root's map)
+    failed with that error, and the other opens of a group below the root
+    read the group from the store. So `open_dataset(group="/g")`,
+    `open_groups(group="/g")` and `open_datatree(group="/g",
+    include_ancestor_coords=False)`, which opened, now raise, as with
+    `engine="zarr"` (which refuses the opens of that group for `g/..`,
+    every open of the store for `g/../w`, its map not parsing, and opens
+    `g/` with a child named ""); and a default `open_datatree(group=)` of
+    any group the key does not reach, which raised, now opens.
+  - A default `open_datatree(group=)` now walks each ancestor it merges
+    before it decodes the subtree, on any store, consolidated or not: when
+    both an ancestor and the subtree are broken, the error raised can be
+    the ancestor's walk error where it was the subtree's decode error.
+    Every open that succeeded still succeeds with the same result.
+  - `consolidated=False` is now passed to the walk: it reads neither the
+    root's consolidated metadata nor that of the group opened. On a
+    consolidated store it lists the root where the walk named its children
+    from the map, so it sends more requests than before: an
+    `open_dataset()` of the root 6 metadata requests instead of 3, a tree
+    open 28 instead of 27, a default `group=` open 3 deep 25 instead of 22;
+    zarr-python reads 5, 45 and 13 `zarr.json` for the first two and the
+    last without its ancestors. `consolidated=True` still raises
+    `NotImplementedError`, now with a message that names the default and
+    `consolidated=False`.
+  - A store whose root has none but a group has (consolidated with
+    `zarr.consolidate_metadata(path=...)`) takes that group's arrays from
+    it, and the groups below it are those it names, each read from the
+    store; an open of that group takes its whole subtree from it.
+  - A node whose name holds an ASCII control character, which the local
+    and S3 stores cannot address, is now taken from consolidated metadata
+    as with `engine="zarr"`, where the open raised `RuntimeError`. When the
+    node is or holds a dimension coordinate of its own, its pre-fetch fails
+    the open with `ValueError` naming the key (with `lazy_indexes=True`,
+    the load does); otherwise the open succeeds and the load raises
+    `ValueError`. `engine="zarr"` opens and loads it.
+  - A node whose name holds a backslash, in a consolidated store
+    (#183): a full open is now `engine="zarr"`'s, including a group that
+    only the map holds; it raised `KeyError`.
+  - A node taken from consolidated metadata is refused as before when its
+    open would refuse it (Zarr v2 metadata, a field marked
+    `must_understand`, an unknown codec or data type), with the same error;
+    a node the metadata describes correctly but whose own `zarr.json` is
+    broken or missing no longer fails the open, as with `engine="zarr"`.
+    An entry of Zarr v2 array metadata in the consolidated metadata of a
+    Zarr v3 `zarr.json` raises the Zarr v2 `NotImplementedError` naming
+    the array, where it raised `RuntimeError` (`engine="zarr"` raises
+    `AttributeError`).
 - A read of several shards that is not exactly a set of whole shards, of an
   array whose only codec is `sharding_indexed` (a whole shard plus a slot of
   the next, every inner chunk of two shards cut by a stepped or listed
@@ -2536,4 +2674,5 @@ below.
 [#201]: https://github.com/aladinor/rustytree/pull/201
 [#202]: https://github.com/aladinor/rustytree/pull/202
 [#205]: https://github.com/aladinor/rustytree/pull/205
+[#207]: https://github.com/aladinor/rustytree/pull/207
 [#208]: https://github.com/aladinor/rustytree/pull/208

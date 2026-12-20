@@ -361,9 +361,11 @@ def _build_rust_kwargs(
     storage_options: dict[str, Any] | None,
     max_concurrency: int | None,
     recursive: bool | None = None,
+    consolidated: bool | None = None,
     glob: str | None = None,
     eager_coords: bool | None = None,
     drop_variables: list[Any] | None = None,
+    root: Any = None,
 ) -> dict[str, Any]:
     """Forward only the kwargs the user actually set, so the Rust side
     sees its own defaults (e.g. `max_concurrency=32`, `recursive=true`)
@@ -374,7 +376,16 @@ def _build_rust_kwargs(
 
     ``drop_variables`` is the list `_drop_variables_list` makes of xarray's
     ``drop_variables``: names the Rust walk never pre-fetches (xarray drops
-    them from every group, so their values would be fetched for nothing)."""
+    them from every group, so their values would be fetched for nothing).
+
+    ``consolidated`` is forwarded only as ``False`` (xarray's opt-out of
+    consolidated metadata); ``None`` is the Rust default, which uses it as
+    zarr-python does, and ``True`` was refused before (`_check_zarr_v3_only`).
+
+    ``root`` is the private ``_RootRead`` of one `open_datatree` call, which
+    its Rust walks share so that the store's root ``zarr.json`` is read
+    once in the call, and every walk takes its nodes from the same
+    consolidated metadata (#199)."""
     kwargs: dict[str, Any] = {}
     if group is not None:
         kwargs["group"] = group
@@ -386,6 +397,8 @@ def _build_rust_kwargs(
         kwargs["max_concurrency"] = max_concurrency
     if recursive is not None:
         kwargs["recursive"] = recursive
+    if consolidated is False:
+        kwargs["consolidated"] = False
     if glob is not None:
         kwargs["glob"] = glob
     if eager_coords is not None:
@@ -395,6 +408,8 @@ def _build_rust_kwargs(
         kwargs["drop_variables"] = sorted(
             {name for name in drop_variables if isinstance(name, str)}
         )
+    if root is not None:
+        kwargs["_root"] = root
     return kwargs
 
 
@@ -436,28 +451,23 @@ def _validate_group_filter(group: str | None, group_filter: str | None) -> None:
 
 
 def _check_zarr_v3_only(zarr_format: int | None, consolidated: bool | None) -> None:
-    """Reject xarray kwargs that would imply Zarr v2 mode.
+    """Reject the values of xarray's ``zarr_format`` and ``consolidated``
+    that rustytree does not accept.
 
-    rustytree currently only supports Zarr v3 (which icechunk uses
-    natively). The two kwargs xarray's stock ``engine="zarr"`` accepts
-    that imply v2 mode are:
-
-      - ``zarr_format=2``: explicit Zarr v2 store. Reject.
-      - ``consolidated=True``: read a ``.zmetadata`` consolidated index.
-        That index format is the v2 consolidated-metadata convention
-        (and the way it's commonly used today). icechunk's snapshot
-        plays the same role for icechunk repos, and v3 stores walk the
-        hierarchy directly via ``zarr.json``, so we reject this kwarg
-        and direct the user at ``engine="zarr"`` for v2 stores.
-
-    ``zarr_format=3`` / ``None`` and ``consolidated=False`` / ``None``
-    pass through silently — those are the v3 path. A store that holds
-    Zarr v2 metadata is detected by the Rust walk and refused with the
-    same ``NotImplementedError`` wording, naming the offending path.
+    - ``zarr_format``: ``None`` and ``3`` pass; any other value (``2``, a
+      Zarr v2 store) is refused: rustytree reads Zarr v3 only. A store that
+      holds Zarr v2 metadata is detected by the Rust walk and refused with
+      the same ``NotImplementedError`` wording, naming the offending path.
+    - ``consolidated``: ``None`` (the kwarg omitted) uses a plain Zarr v3
+      store's consolidated metadata, inline in its ``zarr.json``, as
+      zarr-python uses it (#199); ``False`` opts out and reads the store,
+      as with ``engine="zarr"``. ``True``, which ``engine="zarr"`` takes to
+      require consolidated metadata, is not accepted: whether to accept it
+      is an open decision (#199), and omitting the kwarg already uses the
+      metadata when the store has some.
     """
-    # `zarr_format` is checked before `consolidated`: when both v2-implying
-    # kwargs are passed together, the user sees the more specific
-    # "Zarr v3 only" message first.
+    # `zarr_format` is checked before `consolidated`: when both kwargs are
+    # refused together, the user sees the "Zarr v3 only" message first.
     if zarr_format is not None and zarr_format != 3:
         raise NotImplementedError(
             f"rustytree currently supports Zarr v3 only; got "
@@ -466,12 +476,10 @@ def _check_zarr_v3_only(zarr_format: int | None, consolidated: bool | None) -> N
         )
     if consolidated is True:
         raise NotImplementedError(
-            "rustytree does not support consolidated metadata "
-            "(`consolidated=True`); that's the Zarr v2 convention and "
-            "rustytree currently supports Zarr v3 only. icechunk's "
-            "snapshot plays the same role for icechunk repos. Use "
-            "`engine='zarr'` if you need consolidated v2 metadata, or "
-            "pass `consolidated=False` (or omit the kwarg) for Zarr v3."
+            "rustytree does not accept `consolidated=True`. Omit the kwarg to "
+            "use a Zarr v3 store's consolidated metadata (the default, as "
+            "zarr-python uses it), or pass `consolidated=False` to read the "
+            "store instead."
         )
 
 
@@ -1134,12 +1142,14 @@ def _walk_groups(
     zarr_format: int | None,
     consolidated: bool | None,
     lazy_indexes: bool,
+    root: Any = None,
 ) -> _GroupWalk:
     """The part of a tree open (``open_datatree``, ``open_groups_as_dict``)
     before any group is decoded: the keyword checks, the Rust walk of
     ``group``'s subtree, the ``group_filter`` glob, and the ``KeyError`` of a
     missing ``group`` (on a plain store the Rust walk raises it with its own
-    message; otherwise it is raised here and names ``opener``)."""
+    message; otherwise it is raised here and names ``opener``). ``root`` is
+    passed on to the Rust walk (`_build_rust_kwargs`)."""
     _check_zarr_v3_only(zarr_format, consolidated)
     _validate_group_filter(group, group_filter)
     _warn_use_cftime_keyword(decode_times, use_cftime)
@@ -1171,9 +1181,11 @@ def _walk_groups(
             branch=branch,
             storage_options=storage_options_arg,
             max_concurrency=max_concurrency,
+            consolidated=consolidated,
             glob=group_filter,
             eager_coords=False if lazy_indexes else None,
             drop_variables=drop_variables,
+            root=root,
         ),
     )
 
@@ -1281,6 +1293,11 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         include_ancestor_coords: bool = True,
         lazy_indexes: bool = False,
     ) -> DataTree:
+        from rustytree._rustytree import _RootRead
+
+        # One read of the store's root group for every walk of this open:
+        # the subtree's, then each ancestor's (#199).
+        root = _RootRead()
         source, group, tree, drop_variables = _walk_groups(
             "open_datatree",
             filename_or_obj,
@@ -1295,6 +1312,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             zarr_format=zarr_format,
             consolidated=consolidated,
             lazy_indexes=lazy_indexes,
+            root=root,
         )
 
         # `group_filter` results stay rooted at "/" — matched paths may
@@ -1304,6 +1322,32 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         # already implies no filter — no need to re-test it here.)
         is_literal_subtree = bool(group) and group != ROOT
         merge_ancestors = include_ancestor_coords and is_literal_subtree
+        # Each ancestor's walk (`_merge_ancestors` below), now: they take
+        # their nodes from the root's map the subtree's walk read, which is
+        # let go before anything is decoded. `PurePosixPath.parents` is
+        # closest-first. `source` is reused so each ancestor walk skips the
+        # icechunk session re-encode in `_to_rust_source`.
+        ancestor_nodes = (
+            [
+                self._walk_unindexed(
+                    source,
+                    group=str(ancestor),
+                    group_filter=None,
+                    drop_variables=drop_variables,
+                    branch=branch,
+                    storage_options=storage_options,
+                    max_concurrency=max_concurrency,
+                    zarr_format=zarr_format,
+                    consolidated=consolidated,
+                    lazy_coords=lazy_indexes,
+                    root=root,
+                )
+                for ancestor in PurePosixPath(group).parents
+            ]
+            if merge_ancestors
+            else []
+        )
+        del root
         groups = _group_datasets(
             tree,
             mask_and_scale=mask_and_scale,
@@ -1333,28 +1377,18 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             # the ancestor's. The ancestors still skip the coordinate
             # pre-fetch (`lazy_coords`), and the merged root gets its lazy
             # indexes after the merge.
-            # `source` is reused so each ancestor open skips the
-            # icechunk session re-encode in `_to_rust_source`.
             ancestor_dses = [
-                self._open_unindexed_dataset(
-                    source,
-                    group=str(ancestor),
-                    group_filter=None,
-                    drop_variables=drop_variables,
-                    branch=branch,
-                    storage_options=storage_options,
-                    max_concurrency=max_concurrency,
+                _node_to_dataset(
+                    node,
                     mask_and_scale=mask_and_scale,
                     decode_times=decode_times,
                     concat_characters=concat_characters,
                     decode_coords=decode_coords,
+                    drop_variables=dropped,
                     use_cftime=use_cftime,
                     decode_timedelta=decode_timedelta,
-                    zarr_format=zarr_format,
-                    consolidated=consolidated,
-                    lazy_coords=lazy_indexes,
                 )
-                for ancestor in PurePosixPath(group).parents
+                for node, dropped in ancestor_nodes
             ]
             close = groups[ROOT]._close
             groups[ROOT] = _merge_ancestors(groups[ROOT], ancestor_dses)
@@ -1497,6 +1531,47 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         but attaches no `LazyIndex`, so `open_datatree` can merge an
         ancestor's Dataset un-indexed, as on a default open, and attach the
         indexes after the merge."""
+        node, drop_variables = self._walk_unindexed(
+            filename_or_obj,
+            drop_variables=drop_variables,
+            group=group,
+            group_filter=group_filter,
+            branch=branch,
+            storage_options=storage_options,
+            max_concurrency=max_concurrency,
+            zarr_format=zarr_format,
+            consolidated=consolidated,
+            lazy_coords=lazy_coords,
+        )
+        return _node_to_dataset(
+            node,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+        )
+
+    def _walk_unindexed(
+        self,
+        filename_or_obj: Any,
+        *,
+        drop_variables: str | Iterable[str] | None,
+        group: str | None,
+        group_filter: str | None,
+        branch: str | None,
+        storage_options: dict[str, Any] | None,
+        max_concurrency: int | None,
+        zarr_format: int | None,
+        consolidated: bool | None,
+        lazy_coords: bool,
+        root: Any = None,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """The Rust walk of `_open_unindexed_dataset`: the group's node, not
+        yet decoded, and the normalised ``drop_variables``. ``root`` is the
+        open's private ``_RootRead`` (`_build_rust_kwargs`)."""
         _check_zarr_v3_only(zarr_format, consolidated)
         _validate_group_filter(group, group_filter)
         drop_variables = _drop_variables_list(drop_variables)
@@ -1534,8 +1609,10 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
                 storage_options=storage_options_arg,
                 max_concurrency=max_concurrency,
                 recursive=False,
+                consolidated=consolidated,
                 eager_coords=False if lazy_coords else None,
                 drop_variables=drop_variables,
+                root=root,
             ),
         )
 
@@ -1544,16 +1621,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         target_path = group if (group and group != ROOT) else ROOT
         if target_path not in tree:
             raise KeyError(f"rustytree.open_dataset: group {target_path!r} not found in store")
-        return _node_to_dataset(
-            tree[target_path],
-            mask_and_scale=mask_and_scale,
-            decode_times=decode_times,
-            concat_characters=concat_characters,
-            decode_coords=decode_coords,
-            drop_variables=drop_variables,
-            use_cftime=use_cftime,
-            decode_timedelta=decode_timedelta,
-        )
+        return tree[target_path], drop_variables
 
     @classmethod
     def guess_can_open(cls, filename_or_obj: Any) -> bool:

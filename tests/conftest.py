@@ -391,7 +391,9 @@ class S3Stub(ThreadingHTTPServer):
     the result, so a key that was encoded twice on the way is not found.
     ``requests`` holds the raw request lines; ``reads``, each object request
     with its range; ``errors``, each request it could not serve (the `s3`
-    fixture fails the test on any). An error is answered with a 400 rather
+    fixture fails the test on any). ``refused`` maps a key to the HTTP status
+    its requests are answered with instead (a 403 for a key the credentials
+    may not read). An error is answered with a 400 rather
     than raised in the server thread, which would drop the connection and
     leave the client retrying.
     """
@@ -404,6 +406,7 @@ class S3Stub(ThreadingHTTPServer):
         self.requests: list[str] = []
         self.reads: list[S3Read] = []
         self.errors: list[str] = []
+        self.refused: dict[str, int] = {}
 
     def put_tree(self, directory: Path, prefix: str) -> None:
         """Upload every file under `directory` with its relative path as the
@@ -445,6 +448,10 @@ class _S3Handler(BaseHTTPRequestHandler):
             return self._list(urllib.parse.parse_qs(raw_query), body)
         requested = self.headers.get("Range")
         self.server.reads.append(S3Read(self.command, key, requested))
+        if key in self.server.refused:
+            return self._reply(
+                self.server.refused[key], b"<Error><Code>Refused</Code></Error>", body
+            )
         data = self.server.objects.get(key)
         if data is None:
             return self._reply(404, b"<Error><Code>NoSuchKey</Code></Error>", body)
