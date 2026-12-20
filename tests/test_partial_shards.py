@@ -38,7 +38,15 @@ import pytest
 import xarray as xr
 import zarr
 import zarr.storage._local
-from conftest import S3_BUCKET, S3Stub, handle_of, measurement_env, s3_options
+from conftest import (
+    S3_BUCKET,
+    S3Stub,
+    assert_same_array,
+    handle_of,
+    measurement_env,
+    s3_options,
+    write_store,
+)
 from zarr.abc.store import RangeByteRequest, SuffixByteRequest
 
 #: `t` is 24 long in shards of 12, so there are two shards along it; every
@@ -138,25 +146,15 @@ def _write_layout(root: zarr.Group) -> None:
     plain[...] = rng.normal(size=(T, Y, X)).astype("float32")
 
 
-def _icechunk_repo(path: Path) -> icechunk.Repository:
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
-    _write_layout(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("sharded")
-    return repo
-
-
 @pytest.fixture(scope="module")
 def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Any, Any]]:
     """Each store as ``(what rustytree opens, what engine="zarr" opens)``."""
     base = tmp_path_factory.mktemp("partial_shards")
-    vanilla = base / "store.zarr"
-    _write_layout(zarr.create_group(store=str(vanilla), zarr_format=3))
-    repo = _icechunk_repo(base / "repo")
-    session = repo.readonly_session("main").store
+    vanilla = write_store("vanilla", base, _write_layout)
+    repo, session = write_store("icechunk", base, _write_layout)
     return {
-        "vanilla": (str(vanilla), str(vanilla)),
-        "icechunk-path": (str(base / "repo"), session),
+        "vanilla": vanilla,
+        "icechunk-path": (repo, session),
         "icechunk-session": (session, session),
     }
 
@@ -228,13 +226,7 @@ def test_reads_match_engine_zarr_byte_for_byte(stores: dict, kind: str) -> None:
     for name, selection in CASES:
         got = actual[name].isel(selection).values
         want = expected[name].isel(selection).values
-        what = f"{kind}: {name}[{selection}]"
-        assert got.dtype == want.dtype, what
-        assert got.shape == want.shape, what
-        if got.dtype.kind in "OT":
-            assert got.tolist() == want.tolist(), what
-        else:
-            assert got.tobytes() == want.tobytes(), what
+        assert_same_array(got, want, f"{kind}: {name}[{selection}]")
 
 
 # ---- Requests -------------------------------------------------------------

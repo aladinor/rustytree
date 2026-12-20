@@ -325,6 +325,26 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   the group no longer fetches their coordinates. `open_groups` no longer
   filters the walk's groups itself (#172 added that filter for the
   uncommitted groups).
+- The peak-memory tests measure their reads with zarrs's rayon pool pinned
+  to 4 decode threads ([#205], #196). Only the one-chunk reads of [#192]
+  and the pointwise reads of [#202] did; a read whose decode runs on that
+  pool, such as a shard's inner chunks, grows about 0.3 MiB per thread, so
+  the others depended on the host's CPU count wherever their reads reach it.
+  On a 12-CPU laptop the pin moves none of their figures (their reads
+  decode on rustytree's own runtime, which still follows the CPU count, up
+  to 16 threads), so it guards hosts with many cores and later changes. The
+  child script, the `clear_refs` reset and the subprocess call around it are
+  one helper in `tests/conftest.py` (`peak_read_growth`, over
+  `peak_child_growth`) instead of a copy in each of five modules; the
+  vanilla and icechunk store builder (`write_store`) and the byte-for-byte
+  comparison (`assert_same_array`) are shared too. No bound changed and no
+  assertion was dropped. The old child of `test_stepped_reads.py` built a
+  dense boolean mask from a 16 MB float64 array and freed it before every
+  one of its reads, which raises glibc's dynamic mmap threshold; its
+  stepped and list reads now measure from a clean child (3 to 6 MiB, as
+  before), while the mask read keeps that prelude: its 16 MiB bound was
+  measured in that state, and from a clean child the same read grows 19 to
+  23 MiB (#206). Test-only.
 
 ## [0.7.0] - 2026-12-19
 
@@ -2515,4 +2535,5 @@ below.
 [#198]: https://github.com/aladinor/rustytree/pull/198
 [#201]: https://github.com/aladinor/rustytree/pull/201
 [#202]: https://github.com/aladinor/rustytree/pull/202
+[#205]: https://github.com/aladinor/rustytree/pull/205
 [#208]: https://github.com/aladinor/rustytree/pull/208

@@ -22,12 +22,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import icechunk
 import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import measurement_env, vars_by_name
+from conftest import (
+    measurement_env,
+    needs_proc_clear_refs,
+    peak_read_growth,
+    vars_by_name,
+    write_store,
+)
 from xarray.core import indexing
 from zarr.codecs import BytesCodec
 
@@ -99,24 +104,9 @@ def _write_layout(root: zarr.Group) -> None:
 KINDS = ["vanilla", "icechunk"]
 
 
-def _build(kind: str, tmp_path: Path, write: Any) -> tuple[Any, Any]:
-    """Write a store of ``kind``; return what rustytree opens and what
-    ``engine="zarr"`` opens."""
-    if kind == "vanilla":
-        path = tmp_path / "store.zarr"
-        write(zarr.create_group(store=str(path), zarr_format=3))
-        return str(path), str(path)
-    path = tmp_path / "repo"
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
-    write(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("pointwise")
-    return str(path), repo.readonly_session("main").store
-
-
 @pytest.fixture(scope="module", params=KINDS)
 def stores(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
-    return _build(request.param, tmp_path_factory.mktemp(request.param), _write_layout)
+    return write_store(request.param, tmp_path_factory.mktemp(request.param), _write_layout)
 
 
 def P(values: Any, dims: Any = "p") -> xr.DataArray:  # noqa: N802
@@ -490,7 +480,7 @@ def test_points_fetch_no_chunk_without_one(tmp_path: Path) -> None:
 def test_pickled_array_reads_points_in_another_process(tmp_path: Path) -> None:
     """A variable on an icechunk session, pickled and read in a new process,
     reads points as it does here."""
-    _, session_store = _build("icechunk", tmp_path, _write_layout)
+    _, session_store = write_store("icechunk", tmp_path, _write_layout)
     ds = xr.open_dataset(session_store, engine="rustytree", cache=False)
     selection = {"t": P([0, 11, 5, 2]), "v": P([9, 0, 4, 0]), "w": slice(2, 8)}
     want = ds["cube"].isel(selection).values
@@ -508,29 +498,6 @@ def test_pickled_array_reads_points_in_another_process(tmp_path: Path) -> None:
     np.testing.assert_array_equal(np.load(out), want)
 
 
-# Peak memory of one pointwise read, measured in a fresh interpreter as in
-# `test_stepped_reads.py`: writing 5 to /proc/self/clear_refs resets the
-# peak-RSS mark (VmHWM). Prints the growth and the result size, in MB.
-_PEAK_SCRIPT = """
-import sys
-import numpy as np
-import xarray as xr
-
-def status_kb(field):
-    with open("/proc/self/status") as f:
-        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
-
-ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False)
-rng = np.random.default_rng(0)
-points = {d: xr.DataArray(rng.integers(0, 4000, 4000), dims="p") for d in ("y", "x")}
-var = ds["v"].isel(points)
-with open("/proc/self/clear_refs", "w") as f:
-    f.write("5")
-before = status_kb("VmRSS")
-values = var.values
-print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
-"""
-
 #: Peak-memory growth allowed for the read below: 4,000 random points of a
 #: 4,000 x 4,000 float32 array in chunks of 100 x 100. The outer selection
 #: of their rows and columns, as read before #176, holds about 2,500 x
@@ -547,22 +514,16 @@ def _write_plane(root: zarr.Group) -> None:
     v[...] = np.repeat(np.repeat(np.arange(1600, dtype="float32").reshape(40, 40), 100, 0), 100, 1)
 
 
-@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@needs_proc_clear_refs
 @pytest.mark.parametrize("kind", KINDS)
 def test_pointwise_read_memory_follows_the_points(tmp_path: Path, kind: str) -> None:
     """Peak memory of a pointwise read is the result, the points and the
     chunks in flight, not the outer selection of the points' rows and
-    columns. The decode threads are pinned (`RAYON_NUM_THREADS`), so the
-    chunks in flight do not depend on the CPU count."""
-    source, _ = _build(kind, tmp_path, _write_plane)
-    result = subprocess.run(
-        [sys.executable, "-c", _PEAK_SCRIPT, source],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**measurement_env(), "RAYON_NUM_THREADS": "4"},
-    )
-    growth_mb, result_mb = map(float, result.stdout.split())
+    columns."""
+    source, _ = write_store(kind, tmp_path, _write_plane)
+    rng = np.random.default_rng(0)
+    points = {d: xr.DataArray(rng.integers(0, 4000, 4000), dims="p") for d in ("y", "x")}
+    growth_mb, result_mb = peak_read_growth(source, "v", points)
     assert result_mb == pytest.approx(4000 * 4 / 2**20)
     assert growth_mb < _PEAK_LIMIT_MB, (
         f"a pointwise read of {result_mb:.3f} MB grew peak RSS by {growth_mb:.0f} MB"

@@ -20,8 +20,6 @@ transpose and crc32c.
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -29,7 +27,13 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import measurement_env, vars_by_name, write_icechunk
+from conftest import (
+    assert_same_array,
+    needs_proc_clear_refs,
+    peak_read_growth,
+    vars_by_name,
+    write_store,
+)
 from zarr.codecs import (
     BloscCodec,
     BytesCodec,
@@ -178,33 +182,9 @@ def _write_layout(root: zarr.Group) -> None:
             arr[region] = values[region]
 
 
-def _build(kind: str, tmp_path: Path) -> tuple[Any, Any]:
-    """Write the layout to a store of ``kind``; return what rustytree opens
-    and what ``engine="zarr"`` opens."""
-    if kind == "vanilla":
-        path = tmp_path / "store.zarr"
-        _write_layout(zarr.create_group(store=str(path), zarr_format=3))
-        return str(path), str(path)
-    path = tmp_path / "repo"
-    store = write_icechunk(
-        path, lambda store: _write_layout(zarr.create_group(store=store, zarr_format=3))
-    )
-    return str(path), store
-
-
 @pytest.fixture(scope="module", params=["vanilla", "icechunk"])
 def stores(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
-    return _build(request.param, tmp_path_factory.mktemp(request.param))
-
-
-def _same(actual: np.ndarray, expected: np.ndarray, what: str) -> None:
-    assert actual.shape == expected.shape, what
-    assert actual.dtype == expected.dtype, what
-    if expected.dtype.kind in "OT":
-        assert actual.tolist() == expected.tolist(), what
-    else:
-        # Bytes, so NaN payloads and signed zeros count too.
-        assert actual.tobytes() == expected.tobytes(), what
+    return write_store(request.param, tmp_path_factory.mktemp(request.param), _write_layout)
 
 
 @pytest.mark.parametrize("decode", [False, True], ids=["raw", "decoded"])
@@ -220,7 +200,7 @@ def test_one_chunk_reads_match_zarr_engine(stores: tuple, name: str, decode: boo
     }
     reference = xr.open_dataset(zarr_store, engine="zarr", consolidated=False, **opts)[name]
     actual = xr.open_dataset(source, engine="rustytree", cache=False, **opts)[name]
-    _same(actual.values, reference.values, f"{name}[...]")
+    assert_same_array(actual.values, reference.values, f"{name}[...]")
     if name == "sharded":
         keys = SHARD_KEYS
     elif ARRAYS[name].shape == SHAPE:
@@ -229,7 +209,7 @@ def test_one_chunk_reads_match_zarr_engine(stores: tuple, name: str, decode: boo
         keys = {}  # the whole array is its one chunk
     for label, key in keys.items():
         sel = dict(zip(reference.dims, key, strict=True))
-        _same(actual.isel(sel).values, reference.isel(sel).values, f"{name}[{label}]")
+        assert_same_array(actual.isel(sel).values, reference.isel(sel).values, f"{name}[{label}]")
 
 
 def _handles(source: str) -> dict[str, Any]:
@@ -297,26 +277,6 @@ def test_bool_and_strings_keep_their_conversion(stores: tuple, name: str) -> Non
         assert not _viewed(flat), (name, label)
 
 
-#: Peak RSS of one read in a fresh interpreter: growth over the read, and the
-#: result's size, in MiB.
-_PEAK_SCRIPT = """
-import sys
-import xarray as xr
-
-def status_kb(field):
-    with open("/proc/self/status") as f:
-        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
-
-ds = xr.open_dataset(sys.argv[1], engine="rustytree", cache=False, mask_and_scale=False)
-var = ds["big"].isel(t=slice(0, 1))
-with open("/proc/self/clear_refs", "w") as f:
-    f.write("5")
-before = status_kb("VmRSS")
-values = var.values
-print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
-"""
-
-
 def _write_large_layout(root: zarr.Group, layout: str) -> None:
     """Two 32 MiB `float32` chunks (or shards of 256 KiB inner chunks) of
     whole numbers that are mostly 0, which zstd compresses well, so what a
@@ -337,7 +297,7 @@ def _write_large_layout(root: zarr.Group, layout: str) -> None:
     arr[...] = np.round(rng.standard_normal((2, 2048, 4096), dtype=np.float32) / 2)
 
 
-@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@needs_proc_clear_refs
 @pytest.mark.parametrize("layout", ["chunk", "shard"])
 @pytest.mark.parametrize("kind", ["vanilla", "icechunk"])
 def test_one_chunk_read_memory_follows_the_result(tmp_path: Path, kind: str, layout: str) -> None:
@@ -347,33 +307,13 @@ def test_one_chunk_read_memory_follows_the_result(tmp_path: Path, kind: str, lay
 
     A shard's inner chunks are decoded on zarrs's rayon pool, one thread per
     logical CPU unless `RAYON_NUM_THREADS` says otherwise, and each thread
-    adds its own allocator arena and inner chunk to the peak; so the child
-    runs with 4 threads, and the bound holds for that count. Measured with
-    4 threads on a 12-CPU laptop: 37 to 43 MiB here (icechunk and shards
-    hold a little more), against 64 to 70 MiB before.
-
-    The child gets `measurement_env()`, without allocator settings, so one
-    left in this process cannot hide growth.
+    adds its own allocator arena and inner chunk to the peak; the bound holds
+    for the 4 threads `peak_read_growth` pins. Measured with 4 threads on a
+    12-CPU laptop: 37 to 43 MiB here (icechunk and shards hold a little
+    more), against 64 to 70 MiB before.
     """
-    if kind == "vanilla":
-        source = str(tmp_path / "store.zarr")
-        _write_large_layout(zarr.create_group(store=source, zarr_format=3), layout)
-    else:
-        source = str(tmp_path / "repo")
-        write_icechunk(
-            Path(source),
-            lambda store: _write_large_layout(
-                zarr.create_group(store=store, zarr_format=3), layout
-            ),
-        )
-    result = subprocess.run(
-        [sys.executable, "-c", _PEAK_SCRIPT, source],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**measurement_env(), "RAYON_NUM_THREADS": "4"},
-    )
-    growth_mb, result_mb = map(float, result.stdout.split())
+    source, _ = write_store(kind, tmp_path, lambda root: _write_large_layout(root, layout))
+    growth_mb, result_mb = peak_read_growth(source, "big", {"t": slice(0, 1)}, mask_and_scale=False)
     assert result_mb == 32.0
     assert growth_mb < 1.6 * result_mb, (
         f"reading one whole {result_mb:.0f} MiB {layout} grew peak RSS by {growth_mb:.0f} MiB"
@@ -384,7 +324,7 @@ def test_a_failing_chunk_fails_a_one_chunk_read(tmp_path: Path) -> None:
     """A whole chunk that cannot be decoded fails the read with its error,
     and nothing partial is returned; the next read of a good chunk still
     works."""
-    source, _ = _build("vanilla", tmp_path)
+    source, _ = write_store("vanilla", tmp_path, _write_layout)
     (Path(source) / "float32" / "c" / "2" / "0").write_bytes(b"not a zstd frame")
     ds = xr.open_dataset(source, engine="rustytree", cache=False, mask_and_scale=False)
     with pytest.raises(ValueError, match="zarrs read failed"):
