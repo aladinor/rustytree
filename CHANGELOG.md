@@ -218,10 +218,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   build --release` of the commit before, `maturin develop --release` of
   this change) on a 12-thread Intel i7-9750H laptop, the median of 9 fresh
   processes of the second open in each, before and after alternated: on
-  local disk 8.3 to 7.2 ms (41 nodes) and 64.0 to 56.7 ms (317 nodes); on
-  the S3 stand-in with 5 ms added to each request 54.3 to 21.4 ms and 221.2
-  to 74.9 ms. Stores without consolidated metadata open as before (the same
-  requests for an open of the root, 8.4 / 8.3 ms and 109.0 / 109.1 ms).
+  local disk 8.5 to 7.1 ms (41 nodes) and 60.6 to 53.4 ms (317 nodes); on
+  the S3 stand-in with 5 ms added to each request 54.8 to 21.1 ms and 244.0
+  to 72.9 ms, and for an `open_datatree(group=...)` one level deep 52.6 to
+  24.2 ms and 172.5 to 43.9 ms. Stores without consolidated metadata open
+  as before (the same requests; on the S3 stand-in 109.5 / 109.7 ms and
+  289.9 / 289.9 ms for an open of the root).
   A default `open_datatree(group=...)`, which opens the group's subtree
   and then each ancestor to merge their variables (#200), reads the root's
   `zarr.json` once for all of them, and on a consolidated store takes every
