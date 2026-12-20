@@ -1,10 +1,11 @@
 """A read of exactly one whole chunk, or one whole shard, decodes it once (#179).
 
 zarrs's own one-chunk read decodes the chunk and then converts the decoded
-bytes into a typed `Vec`, a second buffer the size of the result. rustytree
-now returns the buffer the codecs decoded into and hands it to NumPy as it
-is, as it already did for a read of several whole chunks. The values must
-not change: every read here is compared, byte for byte, with what
+bytes into a typed `Vec`, a second buffer the size of the result. For an
+integer or float dtype, rustytree now returns the buffer the codecs decoded
+into and hands it to NumPy as it is, as it already did for a read of several
+whole chunks; `bool` and strings, fixed-width or variable-length, keep their
+conversion. The values must not change: every read here is compared, byte for byte, with what
 ``engine="zarr"`` returns for the same store and selection, on a local Zarr
 v3 store and a local icechunk repository.
 
@@ -24,12 +25,11 @@ import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import icechunk
 import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import measurement_env
+from conftest import measurement_env, vars_by_name, write_icechunk
 from zarr.codecs import (
     BloscCodec,
     BytesCodec,
@@ -186,11 +186,10 @@ def _build(kind: str, tmp_path: Path) -> tuple[Any, Any]:
         _write_layout(zarr.create_group(store=str(path), zarr_format=3))
         return str(path), str(path)
     path = tmp_path / "repo"
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
-    _write_layout(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("one chunk reads")
-    return str(path), repo.readonly_session("main").store
+    store = write_icechunk(
+        path, lambda store: _write_layout(zarr.create_group(store=store, zarr_format=3))
+    )
+    return str(path), store
 
 
 @pytest.fixture(scope="module", params=["vanilla", "icechunk"])
@@ -234,7 +233,7 @@ def test_one_chunk_reads_match_zarr_engine(stores: tuple, name: str, decode: boo
 
 
 def _handles(source: str) -> dict[str, Any]:
-    return {var["name"]: var["handle"] for var in open_datatree(source)["/"]["vars"]}
+    return {name: var["handle"] for name, var in vars_by_name(open_datatree(source)).items()}
 
 
 def _viewed(flat: np.ndarray) -> bool:
@@ -266,9 +265,8 @@ def test_one_whole_chunk_is_handed_over_without_a_copy(stores: tuple, name: str)
 
 
 def test_one_whole_shard_is_handed_over_without_a_copy(stores: tuple) -> None:
-    """The same for a whole shard; `bool`, whose bytes are checked to be 0
-    or 1 while they are converted, and a variable-length dtype keep their
-    conversion; a 0-D array is one whole chunk."""
+    """The same for a whole shard, and for a 0-D array, which is one whole
+    chunk."""
     source, _ = stores
     handles = _handles(source)
     shard = handles["sharded"].read_subset([(0, 4), (0, 5)])
@@ -276,12 +274,27 @@ def test_one_whole_shard_is_handed_over_without_a_copy(stores: tuple) -> None:
     expected[2] = np.nan
     assert shard.tobytes() == expected.tobytes()
     assert _viewed(shard)
-    flags = handles["bool"].read_subset([(4, 6), (0, 5)])
-    assert flags.tolist() == _values("bool", ARRAYS["bool"])[4:6].ravel().tolist()
-    assert not _viewed(flags)
     scalar = handles["scalar"].read_subset([])
     assert scalar.tobytes() == _values("scalar", ARRAYS["scalar"]).tobytes()
     assert _viewed(scalar)
+
+
+@pytest.mark.parametrize("name", ["bool", "utf32", "strings"])
+def test_bool_and_strings_keep_their_conversion(stores: tuple, name: str) -> None:
+    """`bool`, whose bytes are checked to be 0 or 1 while they are converted,
+    and strings, fixed-width (`<U`) or variable-length, which become Python
+    `str` objects, are still converted: a read of one whole chunk returns the
+    right values and is not a view of the decoded bytes."""
+    source, _ = stores
+    spec = ARRAYS[name]
+    handle = _handles(source)[name]
+    expected_all = _values(name, spec)
+    expected_all[2:4] = spec.fill
+    for label, key in KEYS.items():
+        ranges = [k.indices(n)[:2] for k, n in zip(key, spec.shape, strict=True)]
+        flat = handle.read_subset(ranges)
+        assert flat.tolist() == expected_all[key].ravel().tolist(), (name, label)
+        assert not _viewed(flat), (name, label)
 
 
 #: Peak RSS of one read in a fresh interpreter: growth over the read, and the
@@ -330,9 +343,14 @@ def _write_large_layout(root: zarr.Group, layout: str) -> None:
 def test_one_chunk_read_memory_follows_the_result(tmp_path: Path, kind: str, layout: str) -> None:
     """A read of one whole 32 MiB chunk (or shard) holds the result and the
     encoded chunk, not the decoded chunk and a converted copy of it at once
-    (about twice the result before #179). Measured on a 12-CPU laptop: 37 to
-    46 MiB here (icechunk and shards hold a little more), against 64 to 73
-    MiB before.
+    (about twice the result before #179).
+
+    A shard's inner chunks are decoded on zarrs's rayon pool, one thread per
+    logical CPU unless `RAYON_NUM_THREADS` says otherwise, and each thread
+    adds its own allocator arena and inner chunk to the peak; so the child
+    runs with 4 threads, and the bound holds for that count. Measured with
+    4 threads on a 12-CPU laptop: 37 to 43 MiB here (icechunk and shards
+    hold a little more), against 64 to 70 MiB before.
 
     The child gets `measurement_env()`, without allocator settings, so one
     left in this process cannot hide growth.
@@ -342,16 +360,18 @@ def test_one_chunk_read_memory_follows_the_result(tmp_path: Path, kind: str, lay
         _write_large_layout(zarr.create_group(store=source, zarr_format=3), layout)
     else:
         source = str(tmp_path / "repo")
-        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(source))
-        session = repo.writable_session("main")
-        _write_large_layout(zarr.create_group(store=session.store, zarr_format=3), layout)
-        session.commit("big")
+        write_icechunk(
+            Path(source),
+            lambda store: _write_large_layout(
+                zarr.create_group(store=store, zarr_format=3), layout
+            ),
+        )
     result = subprocess.run(
         [sys.executable, "-c", _PEAK_SCRIPT, source],
         capture_output=True,
         text=True,
         check=True,
-        env=measurement_env(),
+        env={**measurement_env(), "RAYON_NUM_THREADS": "4"},
     )
     growth_mb, result_mb = map(float, result.stdout.split())
     assert result_mb == 32.0

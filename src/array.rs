@@ -268,7 +268,9 @@ fn selection_axes(
 ///   shape), each chunk is decoded straight into its part of a buffer the
 ///   size of the selection: by zarrs itself for one chunk or a
 ///   variable-length dtype (for one chunk of a fixed-size dtype, that buffer
-///   is the output, [`read_chunk_bytes`]), and in runtime tasks otherwise
+///   is the output, [`read_chunk_bytes`], handed to `NumPy` as it is for an
+///   integer or float dtype and converted for `bool` and `<U` strings), and
+///   in runtime tasks otherwise
 ///   ([`read_whole_chunks`]).
 /// - Otherwise the selection is assembled chunk by chunk
 ///   ([`read_selection_by_chunk`]): each touched chunk is fetched whole, and
@@ -317,7 +319,8 @@ where
 /// [`read_selection`], returning the bytes as they were decoded when the read
 /// decoded whole chunks of a fixed-size dtype into a byte buffer
 /// ([`read_chunk_bytes`], [`read_whole_chunks`]), so that `read_subset` can
-/// hand them to `NumPy` without converting them.
+/// hand them to `NumPy` without converting them (for an integer or float
+/// dtype; `bool` and `<U` strings are converted from them).
 async fn read_selection_output<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: Option<&Arc<Shards>>,
