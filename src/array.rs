@@ -2746,7 +2746,7 @@ mod tests {
         use super::{decode_batch, decodes_by_inner_chunk, in_batches};
         use crate::shards::MIN_INNER_CHUNK_BYTES;
         use std::convert::Infallible;
-        use std::num::{NonZeroU64, NonZeroUsize};
+        use std::num::NonZeroU64;
         let shape = |dims: &[u64]| -> Vec<NonZeroU64> {
             dims.iter()
                 .map(|&n| NonZeroU64::new(n).expect("nonzero"))
@@ -2795,14 +2795,26 @@ mod tests {
             assert_eq!(last.len(), count - batch * full.len(), "{count}");
             assert!(batches.concat().into_iter().eq(0..count), "{count}");
         }
+    }
+
+    /// `in_batches` keeps the items' order, makes every batch full but the
+    /// last, and returns the first error, whichever batch it falls in.
+    #[test]
+    fn in_batches_keeps_order_and_returns_the_first_error() {
+        use super::in_batches;
+        use std::convert::Infallible;
+        use std::num::NonZeroUsize;
         let three = NonZeroUsize::new(3).expect("3");
         assert_eq!(
             in_batches((1..=7).map(Ok::<_, Infallible>), three).expect("no error"),
             vec![vec![1, 2, 3], vec![4, 5, 6], vec![7]]
         );
-        // The first error, whichever batch it falls in.
         assert_eq!(
-            in_batches([Ok(1), Ok(2), Ok(3), Ok(4), Err("e")], three),
+            in_batches(std::iter::empty::<Result<u8, Infallible>>(), three).expect("no error"),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(
+            in_batches([Ok(1), Ok(2), Ok(3), Ok(4), Err("e"), Err("f")], three),
             Err("e")
         );
     }

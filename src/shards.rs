@@ -1622,6 +1622,10 @@ mod reads {
     /// whole by zarrs (the threshold every read uses) and by inner chunk.
     const BOTH_DECODES: [usize; 2] = [MIN_INNER_CHUNK_BYTES, 0];
 
+    // The arrays here (`int32` inner chunks of 2 x 2 at most) stay under the
+    // threshold, so that its first entry really is zarrs's whole decode.
+    const _: () = assert!(2 * 2 * size_of::<i32>() < MIN_INNER_CHUNK_BYTES);
+
     fn sorted(mut requests: Vec<Request>) -> Vec<Request> {
         requests.sort_by(|a, b| {
             (&a.key, format!("{:?}", a.ranges)).cmp(&(&b.key, format!("{:?}", b.ranges)))
