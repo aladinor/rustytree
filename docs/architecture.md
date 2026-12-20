@@ -357,7 +357,19 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   73 MiB before (release builds, 12-CPU laptop, a fresh process per read,
   three runs each; `tests/test_one_chunk_reads.py`). A shard's inner
   chunks decode on zarrs's rayon pool, one thread per logical CPU, and
-  each thread adds a little to that peak (about 0.3 MiB here).
+  each thread adds a little to that peak (about 0.3 MiB here). A read of
+  several shards never holds a decoded shard (#193): a shard whose inner
+  chunks it all touches is decoded inner chunk by inner chunk, and a chunk
+  that lies wholly inside a by-chunk read is copied into the output from
+  its decoded buffer, not gathered into a new one first. The parts of one
+  shard still come back together, so such a read can hold, besides its
+  output, about one shard's worth of selected elements. On icechunk, a
+  chunk or shard stored in more than 12 MiB is held twice while it is
+  fetched: icechunk splits the request (its `ideal_concurrent_request_size`,
+  12 MiB by default) and collects every part before copying them into one
+  buffer (icechunk 2.5.0; measured with icechunk-python alone, 31.8 MiB of
+  growth for a 16 MiB uncompressed chunk, 16.4 MiB with the request left
+  whole; #194).
 - A read of one chunk, and a whole-chunk read of a variable-length dtype
   (vlen `string`), run on the calling thread as before. `max_concurrency`
   bounds group discovery and how many eager coordinate pre-fetches run at
@@ -1119,7 +1131,16 @@ dropping it.
   *Sharded arrays* (#160). An array whose only codec is `sharding_indexed`
   is read shard by shard, as zarr-python 3.4 reads it (`src/shards.rs`). A
   shard whose inner chunks the selection all touches (it need not cover
-  them whole) is read whole with one request, as any other chunk. Of any
+  them whole) is read whole with one request, as any other chunk. When the
+  read touches other shards too (a whole shard plus a slot of the next, or
+  every inner chunk of two shards cut by a stepped or listed selection or by
+  points), the shard's index is taken from the fetched bytes and each inner
+  chunk is decoded on the decode runtime, as the inner chunks of a partial
+  read are (`read_whole_shard`, #193); zarrs is not asked to decode the
+  shard whole, which made a buffer the size of the shard, converted it into
+  a second and gathered the selected elements into a third. When it is the
+  read's only shard, zarrs decodes it whole on the calling thread, as
+  before. Of any
   other shard the read fetches the shard index (a suffix range of the
   index's size, or a range from the start when `index_location` is
   `start`) and then only the inner chunks holding a selected position,

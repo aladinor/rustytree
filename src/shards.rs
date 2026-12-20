@@ -6,7 +6,10 @@
 //! ranges of the inner chunks it touches, as zarr-python 3.4 does
 //! (`ShardingCodec._load_partial_shard_maybe`). A read that touches every
 //! inner chunk of a shard still fetches the shard whole, with one request,
-//! as zarr-python does (`_is_total_shard`) and as rustytree did before.
+//! as zarr-python does (`_is_total_shard`) and as rustytree did before; a
+//! read of several shards then takes the index from those bytes
+//! ([`Shards::index_in`]) and decodes the inner chunks one by one, as it
+//! decodes the inner chunks of a partial read (#193).
 //!
 //! - [`Shards`] holds what a partial read of one array needs: the inner
 //!   chunk shape and codecs, the index layout, and the indexes read so far.
@@ -396,17 +399,40 @@ impl Shards {
         else {
             return Ok(None);
         };
-        // `decode_index` takes the index from the start or the end of the
-        // bytes it is given, by the index location; these bytes are the
-        // index alone, so either way it takes all of them.
+        // These bytes are the index alone, so `decode_index` takes all of
+        // them, wherever the index lies.
+        self.decode_index(&bytes, &chunks_per_shard).map(Some)
+    }
+
+    /// The index of the shard at `shard_indices`, decoded from `shard`, the
+    /// whole shard's bytes (#193). Not kept: a read that fetches a shard
+    /// whole reads no index of its own.
+    pub(crate) fn index_in(
+        &self,
+        array: &Array<dyn AsyncReadableListableStorageTraits>,
+        shard_indices: &[u64],
+        shard: &[u8],
+    ) -> Result<ShardIndex, ArrayError> {
+        let chunks_per_shard = self.chunks_per_shard(&array.chunk_shape(shard_indices)?)?;
+        self.decode_index(shard, &chunks_per_shard)
+    }
+
+    /// Decode the index of a shard of `chunks_per_shard` inner chunks from
+    /// `bytes`. zarrs's `decode_index` takes it from the start or the end of
+    /// `bytes`, by the index location, as zarrs's own shard decode does.
+    fn decode_index(
+        &self,
+        bytes: &[u8],
+        chunks_per_shard: &[NonZeroU64],
+    ) -> Result<ShardIndex, ArrayError> {
         let entries =
             self.layout
                 .codec
-                .decode_index(&bytes, &chunks_per_shard, &CodecOptions::default())?;
-        Ok(Some(ShardIndex {
+                .decode_index(bytes, chunks_per_shard, &CodecOptions::default())?;
+        Ok(ShardIndex {
             entries,
             chunks_per_shard: chunks_per_shard.iter().map(|n| n.get()).collect(),
-        }))
+        })
     }
 }
 
@@ -520,6 +546,17 @@ impl ShardIndex {
             ))));
         }
         Ok(Some((offset, length)))
+    }
+
+    /// Every inner chunk of the shard, by its indices within the shard, in
+    /// row-major order.
+    pub(crate) fn inner_chunks(&self) -> impl Iterator<Item = Vec<u64>> + use<> {
+        row_major(
+            self.chunks_per_shard
+                .iter()
+                .map(|&count| (0..count).collect())
+                .collect(),
+        )
     }
 
     /// The bytes this index holds in memory.
@@ -1677,6 +1714,114 @@ mod reads {
                 "{location}"
             );
         }
+    }
+
+    /// A read of several shards that touches every inner chunk of some of
+    /// them (#193): each such shard is still fetched whole, with one request
+    /// and no index request, as zarr-python fetches it, whatever the
+    /// selection (a range, a list of positions, points), and its values come
+    /// out right however its index is stored and its inner chunks encoded,
+    /// its unwritten inner chunk (1, 0) included. The shards it touches only
+    /// in part are read by range, and the unwritten shard 2 as the fill
+    /// value.
+    #[test]
+    fn a_read_through_whole_shards_fetches_them_whole() {
+        let whole = |shard: u64| Request {
+            key: format!("a/c/{shard}/0"),
+            ranges: None,
+        };
+        for codecs in [RAW, ZSTD, TRANSPOSED] {
+            for location in ["end", "start"] {
+                let what = format!("{location} {codecs}");
+                let (store, array) = recorded(location, codecs);
+                // Shard 0 whole and the first inner chunk row of shard 1.
+                let (s1, e1) = span(&array, &[[4, 0], [4, 1]]);
+                assert_eq!(
+                    read(&store, &array, None, &[(0, 10), (0, 4)], &[1, 1]),
+                    sorted(vec![whole(0), index(1, location), range(1, s1, e1)]),
+                    "{what}"
+                );
+                // Every inner chunk of shards 0 and 1 touched, none covered.
+                assert_eq!(
+                    read(&store, &array, None, &[(1, 15), (1, 3)], &[1, 1]),
+                    sorted(vec![whole(0), whole(1)]),
+                    "{what}"
+                );
+                // Shard 1 whole, the unwritten shard 2 (found missing) and
+                // the first inner chunk row of the ragged shard 3.
+                let (s3, e3) = span(&array, &[[12, 0], [12, 1]]);
+                assert_eq!(
+                    read(&store, &array, None, &[(8, 26), (0, 4)], &[1, 1]),
+                    sorted(vec![
+                        whole(1),
+                        whole(2),
+                        index(3, location),
+                        range(3, s3, e3)
+                    ]),
+                    "{what}"
+                );
+                // A row in every inner chunk row of shard 0, one in shard 1.
+                let (s1, e1) = span(&array, &[[5, 0], [5, 1]]);
+                assert_eq!(
+                    read_listed(&store, &array, &[0, 3, 4, 7, 10], &[0, 1, 2, 3]),
+                    sorted(vec![whole(0), index(1, location), range(1, s1, e1)]),
+                    "{what}"
+                );
+                // A point in every inner chunk of shard 1, one in shard 0.
+                let (s0, e0) = span(&array, &[[0, 1]]);
+                assert_eq!(
+                    read_points(
+                        &store,
+                        &array,
+                        &[8, 9, 10, 11, 12, 13, 14, 15, 1],
+                        &[0, 3, 1, 2, 0, 3, 1, 2, 3]
+                    ),
+                    sorted(vec![whole(1), index(0, location), range(0, s0, e0)]),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// A shard read whole by a read of several shards whose index puts an
+    /// inner chunk past the shard's end fails the read with zarrs's own
+    /// message, as zarrs's decode of the whole shard fails it, and does not
+    /// panic.
+    #[test]
+    fn an_index_past_the_shard_fails_the_read() {
+        // The index without its checksum, so that it can be edited.
+        let metadata: ArrayMetadata = serde_json::from_str(&format!(
+            r#"{{"zarr_format": 3, "node_type": "array", "shape": [28, 4],
+                "data_type": "int32",
+                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [8, 4]}}}},
+                "chunk_key_encoding": {{"name": "default"}},
+                "fill_value": {FILL},
+                "codecs": [{{"name": "sharding_indexed", "configuration": {{
+                    "chunk_shape": [2, 2],
+                    "codecs": {RAW},
+                    "index_codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
+                    "index_location": "end"}}}}]}}"#
+        ))
+        .expect("valid array metadata");
+        let (store, array) = recorded_with(metadata);
+        let key = StoreKey::new("a/c/0/0").expect("valid key");
+        crate::runtime::handle().block_on(async {
+            let shard = store.inner.get(&key).await.expect("get").expect("written");
+            let mut shard = shard.to_vec();
+            // The first index entry, inner chunk (0, 0): its offset, at the
+            // shard's end.
+            let at = shard.len() - 8 * 16;
+            let end = u64::try_from(shard.len()).expect("small");
+            shard[at..at + 8].copy_from_slice(&end.to_le_bytes());
+            store.inner.set(&key, shard.into()).await.expect("set");
+        });
+        let err = crate::runtime::handle()
+            .block_on(read_selection::<i32>(&array, &[(0, 10), (0, 4)]))
+            .expect_err("an inner chunk past the shard's end");
+        assert!(
+            err.to_string().contains("references out-of-bounds bytes"),
+            "{err}"
+        );
     }
 
     /// Read the points at `rows[j], columns[j]` (#176), check each value,
