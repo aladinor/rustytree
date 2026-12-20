@@ -2236,9 +2236,11 @@ mod tests {
     /// root's or the root's entry for the group, takes every node from it
     /// and reads only the root's `zarr.json`, as zarr-python does: here no
     /// other node has metadata in the store, and `/g/a` is named only by a
-    /// flat key (its group's entry holds an empty map). The glob still
-    /// prunes; a group the map does not hold is not found; one it names as
-    /// an array is opened, failing as before.
+    /// flat key (its group's entry holds an empty map). The nodes come in
+    /// pre-order, siblings by name (`/g/h` and its child before `/g/i`), as
+    /// a walk of the store gives them. The glob still prunes; a group the
+    /// map does not hold is not found; one it names as an array is opened,
+    /// failing as before.
     #[test]
     fn a_consolidated_start_reads_only_the_root_zarr_json() {
         crate::runtime::handle().block_on(async {
@@ -2253,6 +2255,8 @@ mod tests {
                         ("g/a", array.clone()),
                         ("g/h", group_json()),
                         ("g/h/c", array.clone()),
+                        ("g/h/k", group_json()),
+                        ("g/i", group_json()),
                         ("__r", group_json()),
                         ("__r/__v", array.clone()),
                     ]),
@@ -2271,10 +2275,27 @@ mod tests {
                         ("/__r", &["__v"]),
                         ("/g", &["a"]),
                         ("/g/h", &["c"]),
+                        ("/g/h/k", &[]),
+                        ("/g/i", &[]),
                     ]),
                 ),
-                ("/g", true, None, tree(&[("/g", &["a"]), ("/g/h", &["c"])])),
-                ("/g/h", true, None, tree(&[("/g/h", &["c"])])),
+                (
+                    "/g",
+                    true,
+                    None,
+                    tree(&[
+                        ("/g", &["a"]),
+                        ("/g/h", &["c"]),
+                        ("/g/h/k", &[]),
+                        ("/g/i", &[]),
+                    ]),
+                ),
+                (
+                    "/g/h",
+                    true,
+                    None,
+                    tree(&[("/g/h", &["c"]), ("/g/h/k", &[])]),
+                ),
                 ("/g", false, None, tree(&[("/g", &["a"])])),
                 ("/", false, None, tree(&[("/", &["x"])])),
                 (
