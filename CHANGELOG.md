@@ -79,6 +79,28 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   that holds it, even when that group's variable is left out. Layouts
   without such a clash open as on 0.7.0, a non-index coordinate named like
   a dimension included.
+- A read of exactly one whole chunk, or one whole shard, of a numeric or
+  fixed-width string dtype no longer copies the decoded chunk ([#NNN],
+  #179). It went through zarrs's own read, which decodes the chunk and then
+  converts the decoded bytes into a typed `Vec`, a second buffer the size
+  of the result; now the buffer the codecs decode into is handed to NumPy
+  as it is, as a read of several whole chunks already was. The request is
+  the same (one per chunk), the decode still runs on the calling thread,
+  and values are unchanged (`bool` and variable-length strings keep their
+  conversion). Measured on release builds of this change and of the
+  commit before it on a 12-thread Intel i7-9750H laptop shared with other
+  jobs (load average 5 to 6), from a local-disk plain store, each figure
+  the range over three runs of the median of 15 reads, each read after a
+  fresh open in one process; peak memory the growth of peak RSS over one
+  read in a fresh process: one 32 MiB zstd-compressed `float32` chunk
+  63.5-63.9 ms to 49.3-51.4 ms (zarr-python 54.4-60.7), uncompressed
+  27.1-30.3 to 14.5-15.2 (19.2-26.9); one 16 MiB shard of 64 inner chunks
+  9.7-12.6 to 4.2-5.4 (16.3-20.7); one 32 MiB shard 33.0-36.2 to 20.4-21.7
+  (31.7-48.9), still slower than reading 63 of its 64 inner chunks by range
+  (13.5-16.2), partly because glibc maps its two 32 MiB buffers (the
+  shard as fetched and the result) afresh on every read; peak memory of a
+  32 MiB chunk or shard 64-73 MiB to 37-46 MiB. A partial read that covers
+  a whole shard is unchanged.
 
 ### Fixed
 
@@ -2276,4 +2298,5 @@ below.
 [#184]: https://github.com/aladinor/rustytree/pull/184
 [#185]: https://github.com/aladinor/rustytree/pull/185
 [#189]: https://github.com/aladinor/rustytree/pull/189
+[#NNN]: https://github.com/aladinor/rustytree/pull/NNN
 [#195]: https://github.com/aladinor/rustytree/pull/195

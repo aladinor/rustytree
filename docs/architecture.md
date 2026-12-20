@@ -321,7 +321,12 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   the number of decoders (one per logical CPU, at most 16), not with the
   size of the read: about 1 MB per decoder for that cut, so about 19 MB at
   the cap (extrapolated from the 12-CPU runs, not measured on a larger
-  host).
+  host). A read of exactly one whole chunk or shard holds its output and
+  the encoded chunk, not a second, converted copy (#179): reading one 32 MiB
+  chunk, or one shard of 256 KiB inner chunks, of compressible `float32`
+  from a local store grew peak RSS by 37 to 46 MiB, against 64 to 73 MiB
+  before (release builds, 12-CPU laptop, a fresh process per read, three
+  runs each; `tests/test_one_chunk_reads.py`).
 - A read of one chunk, and a whole-chunk read of a variable-length dtype
   (vlen `string`), run on the calling thread as before. `max_concurrency`
   bounds group discovery and how many eager coordinate pre-fetches run at
@@ -993,8 +998,15 @@ calls (to populate `VarMeta`); the handle keeps the resulting
   task has let go of them), or the fill value for a chunk that was never
   written; `read_subset` hands those bytes to NumPy as a view of the
   array's dtype, without a copy (a `bool` array goes through zarrs's
-  conversion, which checks every byte is 0 or 1). For one chunk, or a
-  variable-length dtype, zarrs's own read runs on the calling thread.
+  conversion, which checks every byte is 0 or 1). For exactly one whole
+  chunk (or one whole shard) of a fixed-size dtype, zarrs's own read runs
+  on the calling thread and is asked for its decoded bytes (`ArrayBytes`),
+  which it hands over as they are, and NumPy gets them the same way
+  (`read_chunk_bytes`, #179). Asked for a typed `Vec`, zarrs copies them
+  into it; decoding into the output as `read_whole_chunks` does would
+  decompress into a temporary and copy that. Either way that is a second
+  buffer the size of the result. For a variable-length dtype, zarrs's own
+  read runs on the calling thread.
   Otherwise (a selection that cuts through a chunk, or reaches a ragged
   edge, where the last chunk runs past the array) the output, the size of
   the selection, starts out holding the fill value; the chunks are fetched

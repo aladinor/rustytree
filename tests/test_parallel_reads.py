@@ -196,9 +196,9 @@ def test_reads_match_zarr_engine_byte_for_byte(stores: tuple, name: str) -> None
 def test_handle_reads_match_numpy(stores: tuple) -> None:
     """The same selections through `read_subset` directly, against the
     written values, so a read is checked below xarray's indexing too: bytes,
-    dtype and shape. A read of several whole chunks hands NumPy the decoded
-    bytes as a view (its base is the `uint8` buffer); every other read
-    returns an array that owns a typed buffer."""
+    dtype and shape. A read of whole chunks (one or several) hands NumPy the
+    decoded bytes as a view (its base is the `uint8` buffer); every other
+    read returns an array that owns a typed buffer."""
     source, _ = stores
     handles = {var["name"]: var["handle"] for var in open_datatree(source)["/"]["vars"]}
     for name in ("float32", "int16_big", "sharded", "uint8"):
@@ -222,10 +222,11 @@ def test_handle_reads_match_numpy(stores: tuple) -> None:
             assert flat.dtype == expected.dtype, what
             assert flat.shape == (expected.size,), what
             assert flat.tobytes() == np.ascontiguousarray(expected).tobytes(), what
-            # Several whole chunks (stored objects: shards for `sharded`, whose
-            # shard is two chunks long along the first axis).
+            # Whole chunks (stored objects: shards for `sharded`, whose shard
+            # is two chunks long along the first axis, so only `whole_chunks`
+            # covers whole shards).
             zero_copy = label == "whole_chunks" or (
-                label == "two_whole_chunks" and "shards" not in spec.extra
+                label in ("two_whole_chunks", "one_chunk") and "shards" not in spec.extra
             )
             viewed = isinstance(flat.base, np.ndarray) and flat.base.dtype == np.uint8
             assert viewed == zero_copy, what

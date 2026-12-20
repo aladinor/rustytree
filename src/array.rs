@@ -267,7 +267,8 @@ fn selection_axes(
 ///   for whole-chunk reads of an array whose shape is a multiple of its chunk
 ///   shape), each chunk is decoded straight into its part of a buffer the
 ///   size of the selection: by zarrs itself for one chunk or a
-///   variable-length dtype, and in runtime tasks otherwise
+///   variable-length dtype (for one chunk of a fixed-size dtype, that buffer
+///   is the output, [`read_chunk_bytes`]), and in runtime tasks otherwise
 ///   ([`read_whole_chunks`]).
 /// - Otherwise the selection is assembled chunk by chunk
 ///   ([`read_selection_by_chunk`]): each touched chunk is fetched whole, and
@@ -314,8 +315,9 @@ where
 }
 
 /// [`read_selection`], returning the bytes as they were decoded when the read
-/// decoded whole chunks into a byte buffer ([`read_whole_chunks`]), so that
-/// `read_subset` can hand them to `NumPy` without converting them.
+/// decoded whole chunks of a fixed-size dtype into a byte buffer
+/// ([`read_chunk_bytes`], [`read_whole_chunks`]), so that `read_subset` can
+/// hand them to `NumPy` without converting them.
 async fn read_selection_output<E>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: Option<&Arc<Shards>>,
@@ -335,11 +337,14 @@ where
         .ok_or_else(|| ArrayError::InvalidArraySubset(request.clone(), array.shape().to_vec()))?;
     if array.chunks_subset(&chunks)? == request {
         let data_type = array.data_type();
-        if chunks.num_elements() > 1
-            && !data_type.is_optional()
+        if !data_type.is_optional()
             && let Some(element_size) = data_type.fixed_size()
         {
-            let bytes = read_whole_chunks(array, &request, &chunks, element_size).await?;
+            let bytes = if chunks.num_elements() == 1 {
+                read_chunk_bytes(array, &request).await?
+            } else {
+                read_whole_chunks(array, &request, &chunks, element_size).await?
+            };
             return Ok(ReadOutput::Bytes(bytes));
         }
         return Ok(ReadOutput::Elements(
@@ -351,9 +356,28 @@ where
     ))
 }
 
+/// Read `request`, which is exactly one whole chunk (or shard) of an array
+/// with a fixed-size, non-optional dtype: the bytes its codecs decoded,
+/// row-major and native-endian, or the fill value for a chunk that was never
+/// written.
+///
+/// zarrs's own one-chunk read, asked for its decoded `ArrayBytes`, which it
+/// hands over as they are, instead of a `Vec<E>`, which it would fill with a
+/// copy of them, a second buffer the size of the result (#179).
+async fn read_chunk_bytes(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    request: &ArraySubset,
+) -> Result<Vec<u8>, ArrayError> {
+    let bytes = array
+        .async_retrieve_array_subset::<ArrayBytes<'static>>(request)
+        .await?;
+    Ok(bytes.into_fixed().map_err(CodecError::from)?.into_owned())
+}
+
 /// What a read produced: the selected elements, or, when whole chunks were
-/// decoded straight into a byte buffer ([`read_whole_chunks`]), their bytes
-/// (row-major, native-endian, as zarrs decodes them).
+/// decoded straight into a byte buffer ([`read_whole_chunks`],
+/// [`read_chunk_bytes`]), their bytes (row-major, native-endian, as zarrs
+/// decodes them).
 pub(crate) enum ReadOutput<E> {
     Elements(Vec<E>),
     Bytes(Vec<u8>),
@@ -2070,7 +2094,9 @@ mod tests {
             AsyncWritableStorageTraits, StoreKey,
         };
 
-        use super::super::{read_selection, read_stepped_selection};
+        use super::super::{
+            ReadOutput, read_selection, read_selection_output, read_stepped_selection,
+        };
         use crate::test_support::unique_temp_dir;
 
         const SHAPE: [usize; 2] = [7, 5];
@@ -2253,6 +2279,45 @@ mod tests {
                     assert_eq!(actual, [] as [f64; 0], "{empty:?}");
                     assert_eq!(store.reads(), 0, "{empty:?} must not reach the store");
                 }
+            });
+        }
+
+        /// A read of exactly one whole chunk returns the bytes its codecs
+        /// decoded (the fill value for an unwritten chunk), with no
+        /// conversion into a `Vec<f64>` (#179). A read of all of a ragged
+        /// edge chunk that lies inside the array covers only part of the
+        /// chunk's shape, so it is not a whole-chunk read and is assembled
+        /// element by element as before.
+        #[test]
+        fn one_whole_chunk_comes_back_as_its_decoded_bytes() {
+            crate::runtime::handle().block_on(async {
+                let store = Arc::new(AsyncMemoryStore::new());
+                populate(store.clone()).await;
+                let array = open(store).await;
+                // The written chunk (0, 0) and the unwritten chunk (1, 1).
+                for selection in [[(0, 3), (0, 2)], [(3, 6), (2, 4)]] {
+                    let output = read_selection_output::<f64>(&array, None, &selection)
+                        .await
+                        .expect("read");
+                    let ReadOutput::Bytes(bytes) = output else {
+                        panic!("{selection:?}: not returned as decoded bytes");
+                    };
+                    let expected: Vec<u8> = expected(selection)
+                        .iter()
+                        .flat_map(|value| value.to_ne_bytes())
+                        .collect();
+                    assert_eq!(bytes, expected, "{selection:?}");
+                }
+                // The written ragged corner chunk (2, 2): one row and one
+                // column of its 3 x 2.
+                let corner = [(6, 7), (4, 5)];
+                let output = read_selection_output::<f64>(&array, None, &corner)
+                    .await
+                    .expect("read");
+                let ReadOutput::Elements(elements) = output else {
+                    panic!("a ragged edge chunk was read as a whole chunk");
+                };
+                assert_same(&elements, &expected(corner), "ragged corner");
             });
         }
 
