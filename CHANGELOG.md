@@ -257,11 +257,47 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     it out). A root that is missing, does not parse, is not a Zarr v3 group
     or that the credentials may not read (HTTP 403 or 401, a local file the
     process may not open) is taken as having no map, and these opens
-    succeed as before; any other error reading the root (a server error
-    after the store's retries, an HTTP 400) now fails them with
-    `RuntimeError: failed to read the consolidated metadata of /: ...`
+    succeed as before, as does one whose map zarrs cannot read (it is
+    ignored, as zarrs ignores it); any other error reading the root (a
+    server error after the store's retries, an HTTP 400) now fails them
+    with `RuntimeError: failed to read the consolidated metadata of /: ...`
     (a deliberate difference: going on would open the store's tree where
     the map may name another).
+  - **A `group=` open of a consolidated store reads and parses the root's
+    whole `zarr.json`**, however small the group, as zarr-python does: its
+    time and memory grow with the store's map. It builds only the nodes it
+    needs (the group's subtree and its ancestors' children; every other
+    entry is parsed as JSON and skipped, never read as metadata) and lets
+    the map go before anything is decoded. For a store of 2,000 groups of
+    10 arrays (a root `zarr.json` of 8.9 MB), the second
+    `open_dataset(group="/g1")` in a fresh process takes 0.028 s and peaks
+    at 128 MiB (the interpreter alone 81 MiB), against 0.0014 s and
+    110 MiB before (which read the group's own `zarr.json`) and 2.9 s and
+    195 MiB with `engine="zarr"`; `open_groups(group=)` and
+    `open_datatree(group=)` with or without the ancestors' coordinates
+    likewise (0.029 to 0.030 s, 128 MiB; the default `open_datatree(group=)`
+    took 0.48 s and 420 MiB before, as it listed the root). On a store of
+    317 nodes 0.0014 s instead of 0.0007 s. An open of the root is as
+    before this change (2.6 s, 530 MiB for that store). `consolidated=False`
+    reads the group from the store instead. An entry of the map outside
+    what the open needs is not checked: one zarrs could not read no longer
+    makes the open ignore the map.
+  - **A key of the map holding a name no node can have** (an empty name,
+    `.` or `..`, as in `g/..`, `g//w` or `../w`) fails only the opens that
+    take the children of the group it names a child of (the group named by
+    its names before the first such one: `/g` for `g/..` and `g/../w`, the
+    root for `..`), with zarrs's error: ``RuntimeError: failed to list arrays
+    in /g: invalid node path invalid node name `..` in 'g/..'`` (an
+    `open_dataset`) or `failed to list child groups in /g: ...` (a tree or
+    groups open of `/g` or a group above it). It is never read as a path.
+    An open of any other group opens, and the default
+    `open_datatree(group=)` of a group below it leaves the key out of the
+    ancestors it merges. Before, an open of the root failed with that error
+    and an open of a group below the root read the group from the store;
+    so an `open_dataset(group="/g")` or a tree open of `/g` that opened now
+    raises, as with `engine="zarr"`, which refuses the opens of that group
+    for `g/..` and every open of the store for `g/../w` (its map does not
+    parse), and opens `g/` with a child named "".
   - `consolidated=False` is now passed to the walk: it reads neither the
     root's consolidated metadata nor that of the group opened. On a
     consolidated store it lists the root where the walk named its children

@@ -181,10 +181,34 @@ omitted:
   more than before #199. A root that is missing, does not parse, is not a
   Zarr v3 group, or that the credentials may not read (HTTP 403 or 401, a
   local file the process may not open) has no map to use, and the group is
-  read from the store as before; any other error reading it (a server
-  error after the store's retries, any other refusal) fails the open with
-  `RuntimeError: failed to read the consolidated metadata of /: ...`, where
-  the walk before #199, which did not read the root, opened the group.
+  read from the store as before, as is one whose map zarrs cannot read;
+  any other error reading it (a server error after the store's retries,
+  any other refusal) fails the open with `RuntimeError: failed to read the
+  consolidated metadata of /: ...`, where the walk before #199, which did
+  not read the root, opened the group.
+- **A `group=` open of a consolidated store reads and parses the root's
+  whole `zarr.json`**, as zarr-python does, however small the group: its
+  time and memory grow with the store's map. Only the nodes the open needs
+  are built (the group's subtree and its ancestors' children; every other
+  entry is parsed as JSON and skipped), and the map is let go before
+  anything is decoded. For a store of 2,000 groups of 10 arrays (a root
+  `zarr.json` of 8.9 MB), `open_dataset(group="/g1")` takes 0.028 s and
+  peaks at 128 MiB in a fresh interpreter of 81 MiB (0.0014 s and 110 MiB
+  before #199, which read the group's own `zarr.json`; 2.9 s and 195 MiB
+  with `engine="zarr"`). Pass `consolidated=False` to read the group from
+  the store instead. An entry the open does not need is not checked, so
+  one zarrs could not read does not make the open ignore the map.
+- A key of the map holding a name no node can have (empty, `.` or `..`:
+  `g/..`, `g//w`, `../w`) is never read as a path. It fails, with zarrs's
+  error (``RuntimeError: failed to list arrays in /g: invalid node path
+  invalid node name `..` in 'g/..'``), only the opens that take the
+  children of the group it names a child of: its names before the first
+  such one (`/g` for `g/..` and `g/../w`, the root for `..`), by an
+  `open_dataset` of that group or a tree or groups open of it or of a group
+  above it. Every other open succeeds; the ancestors a default
+  `open_datatree(group=)` merges leave the key out. `engine="zarr"`
+  refuses the opens of that group for `g/..`, every open of the store for
+  `g/../w`, and opens `g/` with a child named "".
 - A store whose root has no consolidated metadata but a group has
   (`zarr.consolidate_metadata(path, path="g")`) is read node by node, as
   before, except that the group takes its arrays from its map, its child
@@ -1075,6 +1099,7 @@ a remote cluster.
 | `group=` literal path not present in the store | `KeyError` |
 | `group=` literal path not in the consolidated metadata of a store whose root has some (`consolidated` omitted) | `KeyError: group /g is not in the consolidated metadata of /; pass consolidated=False to read the store` |
 | A root `zarr.json` the store fails to serve for another reason than a missing key or a refused permission, on an open of a group below the root (`consolidated` omitted) | `RuntimeError: failed to read the consolidated metadata of /: ...` |
+| A key of the root's consolidated metadata holding an empty, `.` or `..` name (`g/..`), on an open that takes the children of the group it names a child of (`open_dataset(group="/g")`, a tree or groups open of `/g` or above; `consolidated` omitted) | ``RuntimeError: failed to list arrays in /g: invalid node path invalid node name `..` in 'g/..'`` (`child groups` for a tree or groups open); other opens succeed |
 | `s3://bucket/prefix` with no Zarr group at `prefix` (or at `group=` below it) | `KeyError` naming the missing object, `s3://bucket/prefix/zarr.json` |
 | `s3://` URL whose prefix an object key path cannot hold (`a//b`, a `.` or `..` segment, an ASCII control character) | `ValueError` |
 | `group=` with a `.` or `..` segment in `open_dataset`, or a `..` segment in `open_datatree` (as with `engine="zarr"`) | `ValueError` |

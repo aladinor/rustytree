@@ -181,7 +181,20 @@ holds the two pieces the walk uses instead:
   `consolidated_subtree`) and nothing else is read or listed; a `group=`
   the root's map does not hold is `RustytreeError::NotInConsolidated` (a
   `KeyError` that `store::name_s3_not_found` does not rewrite), and one it
-  names as an array is opened, failing as before. `node_location::Consolidated`
+  names as an array is opened, failing as before. The read of the root
+  for a `group=` keeps only the part of the map the open's walks need
+  (`node_location::Cover`: the children of each group from the root down
+  to the group, and every node of the group's subtree for a walk of it);
+  `covered_root` parses the document with a `serde` visitor that skips
+  every other entry as JSON (`IgnoredAny`), never as metadata, and the
+  kept map is nested from the owned value. A later walk of the same open
+  that the cover does not hold reads the root again for itself. A key of
+  the map holding a name no node can have (empty, `.`, `..`) is never a
+  node: it is kept at the group it names a child of, its names before the
+  first such one, and refused with zarrs's error by a walk that takes that
+  group's children (`Consolidated::refused`), as zarr-python refuses the
+  opens of that group; an ancestor's walk within the open of a group below
+  it leaves it out. `node_location::Consolidated`
   keeps the map in an arena (`Vec` of nodes, each child an index): one
   `zarr.json` can name a chain of groups thousands deep, and neither the
   build of the map, its lookup (`find`), its drop, nor the walk of a
@@ -458,7 +471,10 @@ RustytreeBackendEntrypoint.open_datatree           [python/rustytree/backend.py]
    ▼  (one PyO3 call, GIL released around `Python::detach` + block_on)
 _rustytree.open_datatree(source, *, group, branch, storage_options,
                          max_concurrency, recursive, glob, eager_coords,
-                         drop_variables)
+                         drop_variables, consolidated, _root)
+   │  • _root: the open's private _RootRead (open_datatree only), its
+   │    RootCell shared by the open's walks; bound to the store of its
+   │    first walk (ValueError for another), not picklable
    │
    ▼  Rust: runtime.block_on(...)
 1. Build WalkSource:
@@ -467,13 +483,18 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
      • local path → auto-detect icechunk vs vanilla
      • s3:// URL  → vanilla S3 (icechunk-on-S3 requires a Session)
 2. walk::walk_recursive(source, root, max_concurrency, recursive,
-                         consolidated, glob, eager_coords, drop_variables)
+                         consolidated, &RootCell, glob, eager_coords,
+                         drop_variables)
      • Icechunk: snapshot walk via Session::list_nodes (fetches the
        snapshot on a new session; in memory on a cached one)
        (one parse per group from `user_data`)
      • Vanilla: start (root's zarr.json first for a group= below the
-       root); below a start group with consolidated metadata every node
-       is built from it, nothing else read; otherwise discover_groups
+       root, read once per open through the RootCell; its map parsed as
+       JSON whole, but only the entries the walk's Cover needs built:
+       the group's subtree and its ancestors' children); below a start
+       group with consolidated metadata every node is built from it,
+       nothing else read; a map key no node can have refuses the walks
+       that take its group's children alone; otherwise discover_groups
        (recursive Box::pin + try_join_all), gated on a 32-permit
        semaphore, then each group's arrays built from the metadata the
        listing read (each zarr.json read once)
@@ -493,7 +514,9 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
    ▼  Back in Python (RustytreeBackendEntrypoint)
 5. If glob → _filter_by_glob(tree, pattern) — PurePosixPath.match
    plus auto-include ancestors
-6. If literal `group=` not in tree → KeyError
+6. If literal `group=` not in tree → KeyError; open_datatree then walks
+   each ancestor it merges (step 8) and drops its _RootRead, so the
+   root's map is let go before anything is decoded
 7. _group_datasets: for each (path, node):
      • _RustyDataStore(node, plans) — AbstractDataStore shim
      • one group: StoreBackendEntrypoint.open_dataset(store, ...)
