@@ -80,7 +80,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   without such a clash open as on 0.7.0, a non-index coordinate named like
   a dimension included.
 - A read of exactly one whole chunk, or one whole shard, of a numeric or
-  fixed-width string dtype no longer copies the decoded chunk ([#NNN],
+  fixed-width string dtype no longer copies the decoded chunk ([#192],
   #179). It went through zarrs's own read, which decodes the chunk and then
   converts the decoded bytes into a typed `Vec`, a second buffer the size
   of the result; now the buffer the codecs decode into is handed to NumPy
@@ -2298,5 +2298,5 @@ below.
 [#184]: https://github.com/aladinor/rustytree/pull/184
 [#185]: https://github.com/aladinor/rustytree/pull/185
 [#189]: https://github.com/aladinor/rustytree/pull/189
-[#NNN]: https://github.com/aladinor/rustytree/pull/NNN
+[#192]: https://github.com/aladinor/rustytree/pull/192
 [#195]: https://github.com/aladinor/rustytree/pull/195
