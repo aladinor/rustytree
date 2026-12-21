@@ -134,19 +134,18 @@ def test_each_zarr_json_is_read_once(
         reads = _rustytree_reads(s3, "store.zarr", xr.open_datatree, **kwargs)
         assert reads, kwargs
         assert max(reads.values()) == 1, (kwargs, reads)
-    # A `group=` open with its ancestors' variables opens each ancestor on
-    # its own (#200), and the root's `zarr.json` once between them (#199).
-    # With consolidated metadata every walk takes its nodes from that one
-    # read. Without it, the root's open lists the root, which reads the
-    # `zarr.json` of each of its children again, the group's included.
+    # A `group=` open with its ancestors' variables walks the group and its
+    # ancestors in one call (#200), and reads the root's `zarr.json` once
+    # (#199). With consolidated metadata every node comes from that one
+    # read. Without it, each `zarr.json` is read once: before #200 the
+    # root's listing read the group's again.
     reads = _rustytree_reads(s3, "store.zarr", xr.open_datatree, group=group)
     if consolidated:
         assert reads == Counter({"zarr.json": 1}), reads
     else:
-        twice = {key for key, n in reads.items() if n > 1}
-        assert max(reads.values()) <= 2, reads
+        assert max(reads.values()) == 1, reads
         assert reads["zarr.json"] == 1, reads
-        assert twice == {f"{group.lstrip('/')}/zarr.json"}, reads
+        assert f"{group.lstrip('/')}/zarr.json" in reads, reads
 
 
 def test_the_issue_layout_reads_each_node_once(s3: S3Stub, tmp_path: Path) -> None:

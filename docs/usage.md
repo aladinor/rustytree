@@ -167,13 +167,18 @@ omitted:
   raises `KeyError: group /g3 is not in the consolidated metadata of /;
   pass consolidated=False to read the store`.
 - An `open_datatree(group=...)` that merges its ancestors' variables (the
-  default, see above) opens the group's subtree, then each ancestor, and
-  reads the root's `zarr.json` once for all of them: on a consolidated
-  store every one comes from that read (one metadata request at any depth,
-  where the walk before #199 sent 24, 23 and 22 for a group 1, 2 and 3
-  deep in the 9-group store of `test_a_group_open_reads_the_root_once`);
-  on a store without consolidated metadata it sends the requests it sent
-  before #199.
+  default, see above) walks the group's subtree and each ancestor in one
+  call, and reads the root's `zarr.json` once for all of them: on a
+  consolidated store every one comes from that read (one metadata request
+  at any depth, where the walk before #199 sent 24, 23 and 22 for a group
+  1, 2 and 3 deep in the 9-group store of
+  `test_a_group_open_reads_the_root_once`). On a store without
+  consolidated metadata it reads each `zarr.json` once: the root's, each
+  child's of each ancestor (a sibling's too, as only its metadata tells a
+  group from an array, but nothing below a sibling), and each node's of
+  the subtree. That is 26, 24 and 22 metadata requests in that store,
+  where it sent 27, 26 and 25 before #200, reading the group's
+  `zarr.json` and each ancestor's below the root twice.
 - Any other open of a group below the root of a store without
   consolidated metadata at its root (`open_dataset(group=)`,
   `open_groups(group=)`, `open_datatree(group=, include_ancestor_coords=False)`)
@@ -241,8 +246,9 @@ omitted:
   before #199. On a consolidated store it sends more than before, when the
   walk named the root's children from the map instead of listing the root: an
   `open_dataset()` of the root 6 metadata requests instead of 3 (5 reads
-  and a listing), an `open_datatree()` 28 instead of 27 and an
-  `open_datatree(group="/a/b/c")` 25 instead of 22 in the store above;
+  and a listing) and an `open_datatree()` 28 instead of 27 (an
+  `open_datatree(group="/a/b/c")` sends 22, as before: 25 between #199 and
+  #200, in the store above);
   zarr-python reads 5, 45 and 13 `zarr.json` for the same opens with
   `consolidated=False` (the last without the ancestors rustytree merges).
 - `consolidated=True` raises `NotImplementedError` (see [Errors](#errors)):
@@ -1178,8 +1184,8 @@ span, and cached; changing it later in the same process has no effect.
 A line that cannot be written (stderr closed or a broken pipe) is
 dropped and never fails the open. When the variable is unset nothing
 is printed and opens behave as before. An `open_datatree(group=...)` subtree
-open also opens each ancestor group (unless `include_ancestor_coords=False`),
-and each of those prints its own spans. `benchmarks/open_store.py` times repeated opens of a
+open walks each ancestor group in the same call (unless
+`include_ancestor_coords=False`), so it prints one set of spans. `benchmarks/open_store.py` times repeated opens of a
 store on S3; see `benchmarks/README.md`.
 
 ### Logging Icechunk requests (`RUSTYTREE_LOG`)
