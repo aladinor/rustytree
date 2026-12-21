@@ -342,6 +342,43 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     Zarr v3 `zarr.json` raises the Zarr v2 `NotImplementedError` naming
     the array, where it raised `RuntimeError` (`engine="zarr"` raises
     `AttributeError`).
+- A read by a boolean mask or a list of positions holds about half the
+  memory it did, and is faster ([#NN], #206). An outer key (`isel` by a
+  mask or a list, alone or beside slices) now goes from
+  `RustyBackendArray.__getitem__` straight to `_raw_indexing_method`, which
+  reads every outer key itself (any order, repeats, negative positions,
+  any step), instead of through xarray's `explicit_indexing_adapter`: the
+  adapter copied each array of positions to make it non-negative
+  (`np.where`) and took its differences to see whether it was sorted, 17
+  bytes per position at its peak, while the read itself then held the Rust
+  copy of the positions (8 bytes each) and the result. Evenly spaced
+  positions are also recognised without taking their differences whole: a
+  step of 1 from the ends alone (a mask of everything, or of one block),
+  a longer step a block of 65,536 differences at a time. Basic keys
+  (integers and slices, dask's chunk reads) still go through the adapter.
+  Values are unchanged; one error is not: an empty slice with a negative
+  step beside an array, such as `isel(y=[0, 2], x=slice(2, 5, -1))`, now
+  reads as empty, as NumPy reads it, where the adapter raised
+  `IndexError: range object index out of range` (as `engine="zarr"`
+  still does; the same slice alone still raises). Measured on release builds
+  (`maturin develop --release` of this change and of `main`) on a
+  12-thread Intel i7-9750H laptop, from local-disk stores (plain Zarr v3
+  and icechunk), of 2,000,000 `int8` in chunks of 100,000; peak memory the
+  growth of peak RSS over the read in a fresh process with the selection
+  loaded from a file, 5 runs each; read time the median of 21 warm reads,
+  3 processes of each build alternated. Half of it by a random mask
+  (999,589 positions): 12.7 to 14.1 MiB of peak memory instead of 19.4 to
+  22.5 MiB, and 2.4 to 2.8 ms instead of 7.5 to 8.9 ms; the same positions
+  as a list: 12.2 to 14.1 MiB instead of 20.5 to 22.4 MiB; 90% of it:
+  20.3 to 21.5 MiB instead of 35.2 to 36.6 MiB, 4.0 to 4.4 ms instead of
+  13.0 to 13.6 ms; all of it (read as a range): 3.7 to 5.0 MiB instead of
+  33.5 to 34.5 MiB, 1.2 to 1.4 ms instead of 12.7 to 13.9 ms; a stepped
+  slice and a sparse mask (0.1%) as before. `engine="zarr"` grows 14.2 to
+  15.1 MiB on the half mask. `test_stepped_read_memory_follows_the_selection`
+  now measures the mask read from a clean child, through `peak_read_growth`
+  like its other cases, with a bound from what the read holds (9 bytes per
+  position, plus 8 MiB for a first read); it gained a mask of everything
+  and one of every other element.
 
 ### Fixed
 

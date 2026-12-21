@@ -1307,8 +1307,15 @@ indexing protocol to the handle:
 - Advertises `IndexingSupport.OUTER` (#162): per axis a slice, a scalar
   int, or a 1-D integer array of positions, the axes combined as outer
   (orthogonal) indexing. xarray turns a boolean mask into its positions
-  before the backend. A vectorized (pointwise) key does not go through
-  `explicit_indexing_adapter`, which would read the outer selection of the
+  before the backend. Only a basic key (ints and slices) goes through
+  `explicit_indexing_adapter`. An outer key (`OuterIndexer`) goes to
+  `_raw_indexing_method` as it is (#206), which reads every outer key
+  itself: the adapter would first copy each array of positions to make it
+  non-negative (`np.where`) and take its differences to see whether it is
+  sorted, 17 bytes per position at its peak, more than the read of a
+  boolean mask's positions then holds (see the memory of a read of
+  positions, below). A vectorized (pointwise) key does not go through
+  the adapter either, which would read the outer selection of the
   distinct positions along each axis and pick the points from it in
   memory: `__getitem__` hands a `VectorizedIndexer` to
   `_vectorized_indexing_method` (#176), below. With
@@ -1327,26 +1334,44 @@ indexing protocol to the handle:
 - An array key is checked as NumPy checks one (`IndexError` for a position
   outside the axis, negative positions counted from the end) and reduced to
   its distinct positions, ascending (`np.unique(..., return_inverse=True)`
-  when it is not ascending already; xarray sorts its keys, but they may
-  repeat). One position, or evenly spaced ones, are read as a range with a
-  step, through the stepped path above; any other list is passed as
-  `positions`, the `uint64` view of the array, with no Python object per
-  position: a boolean mask can name millions. For a key already ascending,
-  as xarray's are, the check is one comparison pass, the bounds and the
-  even spacing are read off its ends in O(1), and the spacing is checked
-  element by element only when the ends allow it.
+  when it is not ascending already; a boolean mask's positions ascend, a
+  list may come in any order and repeat). One position, or evenly spaced
+  ones, are read as a range with a step, through the stepped path above;
+  any other list is passed as `positions`, the `uint64` view of the array,
+  with no Python object per position: a boolean mask can name millions.
+  For a key already ascending, the check is one comparison pass, the
+  bounds and the even spacing are read off its ends in O(1), and the
+  spacing is checked gap by gap only when the ends allow it and the step
+  is longer than 1 (`n` strictly increasing integers that span `n - 1` are
+  consecutive), a block of 65,536 gaps at a time (#206).
   The key's order and repeats are restored with `np.take`
   along the axis, a copy the size of the result, only when they differ
   from the distinct ascending positions.
   This is the normalisation layer for the contract above: `slice.indices()`
   clamps the endpoints, and a reversed slice (`v[5:3]`) is folded to
   an empty range here rather than reaching Rust.
+- Memory of a read of positions (#206), measured from a fresh process
+  on a release build. xarray holds the positions of a boolean mask as an
+  `int64` array (8 bytes each) from the `isel` on, before any read. A read
+  of an uneven list then adds, at its peak, the copy of the positions in
+  the Rust `AxisSelection::Positions` (8 bytes each, held through the read:
+  the chunk tasks run on the decode threads without the GIL, so they cannot
+  borrow NumPy's array without `unsafe`) and the result (its itemsize per
+  position); before it, the check that the positions ascend takes 1 byte
+  each and is freed before Rust is entered. An evenly spaced list is read
+  as a step: the result, and that check. A first read in a fresh process
+  also starts its decode threads, a few MiB whatever it selects. For half
+  of 2,000,000 `int8` (999,589 positions, chunks of 100,000) that is 12.2 to
+  14.1 MiB; through the adapter, before #206, it was 19.4 to 22.6 MiB.
+  `tests/test_stepped_reads.py::test_stepped_read_memory_follows_the_selection`
+  bounds it.
 - Slices can arrive with any step: `explicit_indexing_adapter` passes
   a `BasicIndexer`'s slices through with their step
   (`isel(t=slice(None, None, 2))`, `thin`, and dask's fused chunk reads
-  on a `chunks={}` open). xarray's `_decompose_slice` normally rewrites
-  a negative step first into a positive-step slice plus an in-memory
-  reversal, which is why a step of -1 already arrived as step 1. For a
+  on a `chunks={}` open), and an `OuterIndexer`'s arrive as xarray made
+  them. For a basic key, xarray's `_decompose_slice` rewrites a negative
+  step first into a positive-step slice plus an in-memory reversal, which
+  is why a step of -1 arrives as step 1 there. For a
   step other than 1, `_raw_indexing_method` passes the range from the
   lowest to the highest selected position with the step's magnitude, so
   `read_subset` reads only the selected positions and fetches only the
