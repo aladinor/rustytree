@@ -49,9 +49,9 @@ pub(crate) const READ_CONCURRENCY: usize = 32;
 ///
 /// When the calling thread copies more slowly than the decode threads decode,
 /// the values waiting here and in the tasks are what a read holds besides its
-/// output and the fetched shards ([`Decoder::most_parts_waiting`]). Chosen by
-/// measurement (#212): with 1, 2 or 4 a 64 MiB shard of zstd inner chunks
-/// peaked alike and lower than with 16, at the same read time.
+/// output and the fetched shards ([`Decoder::most_parts_waiting`]). On a #212
+/// experiment build, 1, 2 and 4 gave a 64 MiB shard of zstd inner chunks the
+/// same peak and 16 a higher one, at the same read time.
 const PARTS_IN_FLIGHT: usize = 4;
 
 /// Where a chunk task of [`run_chunk_tasks`] sends what it reads, as it reads

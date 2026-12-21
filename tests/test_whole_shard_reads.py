@@ -364,8 +364,9 @@ def test_a_whole_shard_is_copied_out_as_it_is_decoded(tmp_path: Path) -> None:
     of a shard's parts collected before any was copied (#208), it held the
     decoded shard's 64 MiB of parts on top of the output being filled from
     them. Measured with `RAYON_NUM_THREADS=4` on a 12-CPU laptop, release
-    builds, three runs each: 83 to 87 MiB here, against 143.5 to 143.6 with
-    the parts collected and 133 to 134 before #208, when zarrs decoded the
+    builds, five runs each: 82.7 to 89.8 MiB here (#212 at `5215646`),
+    against 143.9 to 144.6 with the parts collected (`main` at `2cc76dd`)
+    and 133.6 to 134.0 before #208 (`0d2c91d`), when zarrs decoded the
     shard whole. The bound, 112 MiB, is the output and the encoded shard
     with about 30 MiB to spare.
 
