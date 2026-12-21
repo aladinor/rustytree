@@ -453,6 +453,39 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   request and collects every part before joining them; icechunk-python
   alone shows the same growth (31.8 MiB for a 16 MiB chunk, 16.4 MiB with
   `ideal_concurrent_request_size` raised past it).
+- An array whose `rectilinear` (or zarrs `rectangular`) chunk grid gives a
+  dimension by edges or run-length runs that are regular in effect (all of
+  one size but a last one no larger, such as `[[1, 10000000]]` or
+  `[[4, 2], 2]`) is no longer listed chunk by chunk at open ([#221], #218).
+  The walk read such a dimension's runs one chunk at a time and handed a
+  list of every chunk's size to Python, which `_compact_chunk_sizes`
+  collapsed back to one int. `walk::grid_chunk_sizes` now clips the
+  declared runs to the shape run by run (`clipped_runs`), applies xarray's
+  `_compact_chunk_sizes` rule to them (`regular_size`) and hands over the
+  first size alone where it holds, as for a dimension declared uniform; a
+  dimension that is not regular in effect is still listed whole, as it is
+  reported. `encoding["chunks"]`, `["preferred_chunks"]`, `["shards"]` and
+  the dask chunks are unchanged: they equal `engine="zarr"`'s for 9 more
+  run-length layouts in `tests/test_chunk_grids.py` on plain, consolidated
+  and icechunk stores, and an exhaustive unit test checks the rule against
+  the chunk-by-chunk listing and xarray's rule for every declaration of up
+  to three runs of sizes and counts 1 to 3 on every extent. Measured on
+  release builds (`maturin develop --release` of this change and of
+  `main` at 6bbb91d) on a 12-thread Intel i7-9750H laptop with other jobs
+  running, local disk, a fresh process per open, three runs each, peak RSS:
+  one run of 1e7 chunks of 1 (`[[1, 10000000]]`) opens in 199 to 208 ms
+  with a 339 MB peak, against 423 to 463 ms and 491 to 492 MB before; the
+  same dimension declared uniform (`[1]`) takes 130 to 136 ms and 110 MB on
+  both builds. A dimension that is not regular in effect
+  (`[2, [1, 10000000]]`) is unchanged (405 to 420 ms against 417 to 440 ms,
+  492 MB on both). Timed step by step in Rust, the work this removes was the
+  per-chunk list (37 ms, 77 MB), its conversion to a Python list (50 to
+  63 ms, 76 MB) and Python's compaction of it (124 to 139 ms, 152 MB at
+  its peak); the new reading of the runs takes no measurable time. The
+  rest of the difference is zarrs's own: zarrs 0.23 lists a run-length
+  dimension's chunks with their offsets when it builds the array (72 to
+  92 ms, a 231 MB peak and 155 MB kept for 1e7 chunks), so an open of such
+  a run still grows with its number of chunks, outside rustytree.
 
 ### Fixed
 
@@ -550,11 +583,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   by its edges, the one size along a dimension declared uniform (a
   `rectilinear` dimension given by one int, every dimension of zarrs's
   `zarrs.regular_bounded`), so such a dimension costs the same whatever its
-  number of chunks. A dimension given by its edges costs time and memory at
-  open in proportion to its number of chunks, even where they are regular
-  in effect: a release build opens a `[[1, 10000000]]` run-length dimension
-  in 311 to 340 ms with a 492 MB peak, against 85 to 87 ms and 338 MB
-  before this fix (`engine="zarr"`: 10.1 s, 703 MB). A
+  number of chunks. A dimension given by its edges is listed chunk by chunk
+  where its chunks are not regular in effect; where they are, it is
+  reported by one size without a list since [#221] (#218), and costs at
+  open only what zarrs takes to build the grid. A
   `zarrs.regular_bounded` array with a dimension of length 0 now opens,
   that dimension reported as `(0,)`; the open raised a `ValueError` before.
   `_zarr_codec_encoding` parses such an array's codecs over a regular
@@ -2756,3 +2788,4 @@ below.
 [#213]: https://github.com/aladinor/rustytree/pull/213
 [#214]: https://github.com/aladinor/rustytree/pull/214
 [#215]: https://github.com/aladinor/rustytree/pull/215
+[#221]: https://github.com/aladinor/rustytree/pull/221
