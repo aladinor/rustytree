@@ -93,6 +93,13 @@ def _zarr_codec_encoding(codec_metadata: str) -> dict[str, Any] | None:
     the inner chunk shape, is added. No store is read: the array sits on an
     empty in-memory store.
 
+    A chunk grid that is not ``regular`` (a ``rectilinear`` one) is replaced
+    by `_placeholder_grid` first, so that the keys depend neither on the grid
+    nor on the caller's zarr config (zarr-python parses a ``rectilinear``
+    grid only under ``zarr.config.set({"array.rectilinear_chunks": True})``
+    and has no ``shards`` for one, #204). ``shards`` is then the
+    placeholder's; `_RustyDataStore.get_variables` replaces it.
+
     The only use of zarr-python classes outside its public API is here. None
     when zarr-python is not importable, and when the parse or a property
     raises one of the errors an unknown codec (``UnknownCodecError`` is a
@@ -112,6 +119,8 @@ def _zarr_codec_encoding(codec_metadata: str) -> dict[str, Any] | None:
         return None
     document = json.loads(codec_metadata)
     try:
+        if document["chunk_grid"]["name"] != "regular":
+            document = _placeholder_grid(document)
         metadata = ArrayV3Metadata.from_dict(document)
         array = Array(AsyncArray(metadata=metadata, store_path=StorePath(MemoryStore())))
         encoding: dict[str, Any] = {
@@ -126,6 +135,48 @@ def _zarr_codec_encoding(codec_metadata: str) -> dict[str, Any] | None:
     except (AttributeError, KeyError, NotImplementedError, TypeError, ValueError):
         return None
     return encoding
+
+
+def _placeholder_grid(document: dict[str, Any]) -> dict[str, Any]:
+    """``document`` with a zero shape and a ``regular`` chunk grid that every
+    codec accepts, in place of its own: the inner chunk shape of its sharding
+    codec if it has one (a shard of that shape holds one inner chunk), else 1
+    along every dimension, as `codec_metadata_json` in the Rust core does
+    for a ``regular`` grid."""
+    ndim = len(document["shape"])
+    chunk_shape = next(
+        (
+            codec["configuration"]["chunk_shape"]
+            for codec in document["codecs"]
+            if codec["name"] == "sharding_indexed"
+        ),
+        [1] * ndim,
+    )
+    return {
+        **document,
+        "shape": [0] * ndim,
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk_shape}},
+    }
+
+
+def _compact_chunk_sizes(
+    sizes: Iterable[Iterable[int]],
+) -> tuple[int | tuple[int, ...], ...]:
+    """The chunk sizes along each dimension as ``engine="zarr"`` reports
+    them: one ``int`` where they describe a regular grid (all equal but a
+    last one no larger, ``(4, 4, 2)`` is ``4``), else a tuple of the sizes,
+    and ``(0,)`` for a dimension of length 0. Mirrors xarray's
+    ``_compact_chunk_sizes`` (``xarray/backends/zarr.py``), a private
+    function, so it is not imported."""
+    compacted: list[int | tuple[int, ...]] = []
+    for dim_sizes in map(tuple, sizes):
+        if not dim_sizes:
+            compacted.append((0,))
+        elif len(set(dim_sizes[:-1])) <= 1 and dim_sizes[-1] <= dim_sizes[0]:
+            compacted.append(dim_sizes[0])
+        else:
+            compacted.append(dim_sizes)
+    return tuple(compacted)
 
 
 def _codec_encoding(codec_metadata: str | None) -> dict[str, Any] | None:
@@ -944,7 +995,11 @@ class _RustyDataStore(AbstractDataStore):
                         read_dtype=setup.read_dtype,
                     )
                 )
-            chunks = tuple(handle.chunks)
+            # The stored chunks (shards): a `regular` grid's chunk shape, or
+            # the chunk sizes of any other grid, as `engine="zarr"` gives
+            # them (#204).
+            sizes = var.get("chunk_sizes")
+            chunks = tuple(handle.chunks) if sizes is None else _compact_chunk_sizes(sizes)
             if setup.fill is not _NO_FILL:
                 attrs["_FillValue"] = setup.fill
             encoding: dict[str, Any] = {
@@ -960,6 +1015,9 @@ class _RustyDataStore(AbstractDataStore):
                 encoding["dtype"] = setup.dtype
             if setup.codecs is not None:
                 encoding.update(setup.codecs)
+                if sizes is not None and encoding["shards"] is not None:
+                    # Described over a placeholder grid (`_zarr_codec_encoding`).
+                    encoding["shards"] = chunks
             # The public constructor: `fastpath=True` is used only in the
             # plan code, which checks it at import (`_decode_plan`).
             out[var["name"]] = Variable(dims, data, attrs, encoding)

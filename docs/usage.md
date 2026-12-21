@@ -507,6 +507,23 @@ shards (for a Zarr v2 store, see *Writing* below):
   shape as `chunks`. `preferred_chunks` stays the shard shape, so
   `chunks={}` gives one dask chunk per shard, as before, and as
   `engine="zarr"` does.
+- For an array whose chunk grid is not regular (a `rectilinear` grid,
+  whose chunks along a dimension have different sizes), `chunks`,
+  `preferred_chunks` and `shards` give per dimension an `int` where the
+  chunks are regular in effect (all of one size but a last one no larger,
+  such as `[4, 4, 2]`) and the tuple of the chunk sizes where they are not
+  (`(4, 3, 1, 1, 1)`), as `engine="zarr"` does, so `chunks={}` gives one
+  dask chunk per stored chunk (shard) (#204). Earlier releases gave the
+  first chunk's shape, as if the grid were regular. xarray cannot write a
+  rectilinear grid yet: `to_zarr` of such a variable raises xarray's
+  `TypeError`, as from `engine="zarr"`. To write it with a regular grid,
+  drop its `chunks` (and `shards`) from `encoding` and, if it was opened
+  with dask chunks (`chunks={}` gives the stored, uneven ones), rechunk it
+  to chunks of one size but a last one no larger first, such as
+  `ds.chunk({"t": 4})`: xarray's `ValueError` "Zarr requires uniform chunk
+  sizes except for final chunk" says so too. The codec keys are given for these arrays
+  whatever the zarr config; `engine="zarr"` opens them only under
+  `zarr.config.set({"array.rectilinear_chunks": True})`.
 
 The five keys come from zarr-python, which rustytree imports at the first
 open that has an array (an open already imports it when `icechunk` is

@@ -78,6 +78,13 @@ pub(crate) struct VarMeta {
     /// metadata, which the walk refuses anyway): such a variable is set up
     /// on its own and its group is decoded by xarray.
     pub sig: Option<String>,
+    /// For an array whose chunk grid is not `regular` (a `rectilinear`
+    /// one), the chunk sizes along each axis, as `walk::grid_chunk_sizes`
+    /// gives them (each chunk's size where the sizes vary, the one size
+    /// where they are declared uniform); `None` for a `regular` grid, whose
+    /// chunk shape the handle's `chunks` gives. The Python side reports the
+    /// grid in `encoding` from it (#204).
+    pub chunk_sizes: Option<Vec<Vec<u64>>>,
 }
 
 impl VarMeta {

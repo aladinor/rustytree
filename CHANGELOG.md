@@ -525,6 +525,41 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   before), while the mask read keeps that prelude: its 16 MiB bound was
   measured in that state, and from a clean child the same read grows 19 to
   23 MiB (#206). Test-only.
+- An array with a `rectilinear` chunk grid (chunks of different sizes
+  along a dimension, such as `[4, 3, 1, 1, 1]`) is reported as
+  `engine="zarr"` reports it ([#213], #204). Its values were read correctly,
+  but the open reported the grid as regular, with every chunk the size of
+  the first: `encoding["chunks"]` and `["preferred_chunks"]` held chunk
+  `(0, 0, ...)`'s shape, so `chunks={}` cut dask chunks of that size across
+  the stored chunks (one per row for `[1, 5, 4]`), and `to_zarr` of the
+  opened data silently wrote a regular grid. For a rectilinear shard grid
+  `shards` and the codec keys (`compressors`, `filters`, `serializer`,
+  `fill_value`) were missing and `chunks` held the first shard's shape; for
+  any rectilinear grid the codec keys were missing unless
+  `zarr.config.set({"array.rectilinear_chunks": True})` was active during
+  the open. Now `chunks`, `preferred_chunks` and `shards` give per dimension
+  an `int` where the chunks are regular in effect (`[4, 4, 2]` is `4`, as
+  before) and the tuple of the chunk sizes, clipped to the shape, where
+  they are not; a sharded array's `chunks` is its inner chunk shape;
+  `chunks={}` gives one dask chunk per stored chunk (shard), as with
+  `engine="zarr"`, and `to_zarr` raises xarray's `TypeError` for a
+  rectilinear grid, as from `engine="zarr"`. The codec keys are given
+  whatever the grid and the zarr config. The walk takes the chunk sizes of
+  a non-`regular` grid from its configuration (`walk::grid_chunk_sizes`,
+  the var dict's `chunk_sizes`): each chunk's size along a dimension given
+  by its edges, the one size along a dimension declared uniform (a
+  `rectilinear` dimension given by one int, every dimension of zarrs's
+  `zarrs.regular_bounded`), so such a dimension costs the same whatever its
+  number of chunks. A dimension given by its edges costs time and memory at
+  open in proportion to its number of chunks, even where they are regular
+  in effect: a release build opens a `[[1, 10000000]]` run-length dimension
+  in 311 to 340 ms with a 492 MB peak, against 85 to 87 ms and 338 MB
+  before this fix (`engine="zarr"`: 10.1 s, 703 MB). A
+  `zarrs.regular_bounded` array with a dimension of length 0 now opens,
+  that dimension reported as `(0,)`; the open raised a `ValueError` before.
+  `_zarr_codec_encoding` parses such an array's codecs over a regular
+  placeholder grid. Regular grids are reported, opened and
+  read as before, with the same requests.
 
 ## [0.7.0] - 2026-12-19
 
@@ -2718,5 +2753,6 @@ below.
 [#205]: https://github.com/aladinor/rustytree/pull/205
 [#207]: https://github.com/aladinor/rustytree/pull/207
 [#208]: https://github.com/aladinor/rustytree/pull/208
+[#213]: https://github.com/aladinor/rustytree/pull/213
 [#214]: https://github.com/aladinor/rustytree/pull/214
 [#215]: https://github.com/aladinor/rustytree/pull/215
