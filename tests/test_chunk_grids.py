@@ -537,3 +537,227 @@ def test_regular_bounded_with_an_empty_dimension_opens(tmp_path: Path) -> None:
     clipped = tree["clipped"]["v"]
     assert clipped.encoding["chunks"] == (4, 3)
     np.testing.assert_array_equal(clipped.values, np.zeros((10, 3), dtype=DTYPE))
+
+
+# ---- A grid zarrs would list too many chunks of (#219) -------------------
+#
+# zarrs lists every chunk an axis given by edges declares, run-length runs
+# expanded, whatever the array's shape, when it opens the array. A run of
+# 2**40 chunks made that allocation fail and the process abort, with no
+# Python exception; rustytree now refuses such a grid with `ValueError`
+# before zarrs builds it. Each open runs in a child process with a timeout
+# and a cap on its address space, so that without the check it dies (a
+# non-zero exit) instead of taking this process or the machine with it.
+
+#: A run of 2**40 chunks of one element, on an axis of 10 (#219).
+HUGE_RUN = _rectilinear([[[1, 2**40]]])
+
+#: The most chunks rustytree lets zarrs list for one array, along all its
+#: axes together (`MAX_LISTED_CHUNKS` in `src/walk.rs`).
+MAX_LISTED_CHUNKS = 2**25
+
+#: The address space a child may use. An open of a small store reserves
+#: well under it, and without the check zarrs's list of 2**40 chunks (16 TiB)
+#: cannot fit in it, whatever the machine.
+_CHILD_ADDRESS_SPACE = 8 * 2**30
+
+#: Seconds a child may run.
+_CHILD_TIMEOUT = 120
+
+#: Run in a child process by `_refused_in_child`: opens the store at
+#: ``argv[1]`` with the opener ``argv[2]`` (`open_dataset` of the group
+#: ``argv[3]``), and exits 0 having caught `ValueError`
+#: (printing its message), or 3 having opened the store. Any other error is
+#: a traceback and exit 1; a crash is a negative exit (a signal).
+_OPEN_CHILD = """
+import sys
+
+import xarray as xr
+
+path, opener, group = sys.argv[1:4]
+if path.endswith("repo"):
+    import icechunk
+
+    storage = icechunk.local_filesystem_storage(path)
+    path = icechunk.Repository.open(storage).readonly_session("main").store
+try:
+    if opener == "open_datatree":
+        xr.open_datatree(path, engine="rustytree")
+    elif opener == "open_dataset":
+        xr.open_dataset(path, group=group, engine="rustytree")
+    elif opener == "open_groups":
+        xr.open_groups(path, engine="rustytree")
+    else:
+        raise AssertionError(opener)
+except ValueError as err:
+    print(err)
+    sys.exit(0)
+sys.exit(3)
+"""
+
+
+#: Prepended to the code of each child: caps its address space first, in the
+#: child itself (a `preexec_fn` is not safe in a parent with threads).
+_CAP_ADDRESS_SPACE = f"""
+import resource
+
+resource.setrlimit(resource.RLIMIT_AS, ({_CHILD_ADDRESS_SPACE}, {_CHILD_ADDRESS_SPACE}))
+"""
+
+
+def _run_child(code: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run ``code`` in a fresh interpreter with ``args``, `measurement_env`,
+    a capped address space and a timeout."""
+    return subprocess.run(
+        [sys.executable, "-c", _CAP_ADDRESS_SPACE + code, *args],
+        capture_output=True,
+        text=True,
+        env=measurement_env(),
+        timeout=_CHILD_TIMEOUT,
+    )
+
+
+def _refused_in_child(code: str, *args: str) -> str:
+    """The message of the `ValueError` the child caught; fails if the child
+    opened the store, raised anything else or died."""
+    result = _run_child(code, *args)
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    return result.stdout
+
+
+def _write_store_with(kind: str, path: Path, name: str, shape: list[int], grid: dict) -> str:
+    """A store of ``kind`` (`KINDS`) holding the array ``<name>/v`` on
+    ``grid``, written as its ``zarr.json`` alone (zarr-python would list a
+    huge grid's chunks itself to consolidate it, so consolidated metadata is
+    written by hand). Returns what rustytree opens."""
+
+    def write(root: zarr.Group) -> None:
+        _put_document(root, name, shape, grid)
+
+    source, _ = write_store("icechunk" if kind == "icechunk" else "vanilla", path, write)
+    if kind == "consolidated":
+        _consolidate_by_hand(Path(source))
+    return source
+
+
+def _consolidate_by_hand(store: Path) -> None:
+    """Write the consolidated metadata of the plain store at ``store`` into
+    its root ``zarr.json``: every node's document, by its path."""
+    nodes = {
+        str(doc.parent.relative_to(store)): json.loads(doc.read_text())
+        for doc in store.rglob("zarr.json")
+        if doc.parent != store
+    }
+    root = json.loads((store / "zarr.json").read_text())
+    root["consolidated_metadata"] = {"kind": "inline", "must_understand": False, "metadata": nodes}
+    (store / "zarr.json").write_text(json.dumps(root))
+
+
+@pytest.mark.parametrize("opener", ["open_datatree", "open_dataset", "open_groups"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_grid_zarrs_would_list_too_many_chunks_of_raises(
+    tmp_path: Path, kind: str, opener: str
+) -> None:
+    """The issue's grid, a run of 2**40 chunks: every opener raises
+    `ValueError` naming the array, the axis and the count, on every kind of
+    store, where the process aborted before (#219)."""
+    source = _write_store_with(kind, tmp_path, "huge", [10], HUGE_RUN)
+    message = _refused_in_child(_OPEN_CHILD, source, opener, "huge")
+    assert "array /huge/v: its rectilinear chunk grid declares 1099511627776 chunks" in message
+    assert "along axis 0" in message
+    assert f"{MAX_LISTED_CHUNKS} chunks" in message
+
+
+@pytest.mark.parametrize(
+    ("shape", "chunk_shapes", "axis", "count"),
+    [
+        # One more chunk than the bound, on an axis that needs ten.
+        ([10], [[[1, MAX_LISTED_CHUNKS], 1]], 0, MAX_LISTED_CHUNKS + 1),
+        # Two axes that together go over it.
+        ([10, 10], [[[1, 2**24]], [[1, 2**24], 1]], 1, 2**24 + 1),
+        # Counts that add up past 2**64 along an axis.
+        ([10], [[[1, 2**64 - 1], [1, 2**64 - 1]]], 0, 2**65 - 2),
+    ],
+    ids=["one_over", "two_axes", "past_u64"],
+)
+def test_a_grid_over_the_bound_raises(
+    tmp_path: Path, shape: list[int], chunk_shapes: list, axis: int, count: int
+) -> None:
+    source = _write_store_with("vanilla", tmp_path, "over", shape, _rectilinear(chunk_shapes))
+    message = _refused_in_child(_OPEN_CHILD, source, "open_datatree", "over")
+    assert f"declares {count} chunks along axis {axis}" in message
+
+
+def test_a_grid_whose_chunks_end_past_u64_max_raises(tmp_path: Path) -> None:
+    """zarrs adds the declared sizes into `u64` offsets, which wrap past
+    2**64 - 1 in a release build, leaving its grid's offsets out of order,
+    and panic in a debug one: such a grid is refused."""
+    grid = _rectilinear([[[2**63, 2]]])
+    source = _write_store_with("vanilla", tmp_path, "far", [10], grid)
+    message = _refused_in_child(_OPEN_CHILD, source, "open_datatree", "far")
+    assert "declares chunks along axis 0 that end past 18446744073709551615" in message
+
+
+#: Run in a child process: opens the icechunk repository at ``argv[1]``,
+#: pickles the handle of ``/ok/v``, points the pickle at ``/g/huge/v``
+#: instead (as a pickle made by hand could) and loads it, which reopens the
+#: array there; exits as `_OPEN_CHILD` does.
+_REOPEN_CHILD = """
+import sys
+
+import icechunk
+import msgpack
+import xarray as xr
+
+from rustytree._array import RustyBackendArray
+
+storage = icechunk.local_filesystem_storage(sys.argv[1])
+store = icechunk.Repository.open(storage).readonly_session("main").store
+data = xr.open_dataset(store, group="ok", engine="rustytree")["v"].variable._data
+while not isinstance(data, RustyBackendArray):
+    data = data.array
+reconstructor, (state,) = data._handle.__reduce__()
+spec, path = msgpack.unpackb(state)
+assert path == "/ok/v", path
+try:
+    reconstructor(msgpack.packb([spec, "/g/huge/v"]))
+except ValueError as err:
+    print(err)
+    sys.exit(0)
+sys.exit(3)
+"""
+
+
+def test_reopening_a_pickled_handle_refuses_the_grid_too(tmp_path: Path) -> None:
+    """The reopen of a pickled array handle (a `dask.distributed` worker)
+    reads the array's metadata itself: it refuses the grid as the open does,
+    instead of letting zarrs build it."""
+    pytest.importorskip("msgpack")
+
+    def write(root: zarr.Group) -> None:
+        _put_document(root.create_group("g"), "huge", [10], HUGE_RUN)
+        _put_document(root, "ok", [10], _rectilinear([[4, 6]]))
+
+    source, _ = write_store("icechunk", tmp_path, write)
+    message = _refused_in_child(_REOPEN_CHILD, source)
+    assert "array /g/huge/v: its rectilinear chunk grid declares 1099511627776 chunks" in message
+
+
+#: The chunks along the axis of `test_a_big_grid_under_the_bound_opens_as_before`.
+BIG_RUN = 2**22
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_big_grid_under_the_bound_opens_as_before(tmp_path: Path, kind: str) -> None:
+    """A run of 2**22 chunks, a large grid well under the bound, still opens,
+    with the chunks `engine="zarr"` reports."""
+    grid = _rectilinear([[[3, BIG_RUN]]])
+    source = _write_store_with(kind, tmp_path, "big", [3 * BIG_RUN - 1], grid)
+    got = xr.open_dataset(source, group="big", engine="rustytree")["v"]
+    assert got.encoding["chunks"] == (3,)
+    assert got.encoding["preferred_chunks"] == {"big_0": 3}
+    if kind == "vanilla":
+        with zarr.config.set(RECTILINEAR):
+            expected = xr.open_dataset(source, group="big", engine="zarr", consolidated=False)
+        assert got.encoding["chunks"] == expected["v"].encoding["chunks"]
+        assert got.encoding["preferred_chunks"] == expected["v"].encoding["preferred_chunks"]
