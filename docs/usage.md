@@ -246,8 +246,9 @@ omitted:
   before #199. On a consolidated store it sends more than before, when the
   walk named the root's children from the map instead of listing the root: an
   `open_dataset()` of the root 6 metadata requests instead of 3 (5 reads
-  and a listing), an `open_datatree()` 28 instead of 27 and an
-  `open_datatree(group="/a/b/c")` 25 instead of 22 in the store above;
+  and a listing) and an `open_datatree()` 28 instead of 27 (an
+  `open_datatree(group="/a/b/c")` sends 22, as before: 25 between #199 and
+  #200, in the store above);
   zarr-python reads 5, 45 and 13 `zarr.json` for the same opens with
   `consolidated=False` (the last without the ancestors rustytree merges).
 - `consolidated=True` raises `NotImplementedError` (see [Errors](#errors)):

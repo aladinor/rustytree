@@ -357,8 +357,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   group 1, 2 and 3 deep in a 9-group store takes 26, 24 and 22 metadata
   requests instead of 27, 26 and 25 (with `consolidated=False` on a
   consolidated store likewise); a consolidated store still takes 1. An
-  open that fails sends the requests it sent before: a group not found,
-  or an array, fails before any ancestor is listed. On an icechunk
+  open that fails sends no request it did not send before: a group not
+  found, or an array, fails before any ancestor is listed, with the same
+  requests, and an ancestor that fails does so with the duplicate reads
+  below it left out. On an icechunk
   repository opened by its path, the open builds the session once
   instead of once per walk (the group's and each ancestor's): 6 file
   opens under the repository instead of 12, 18 and 24 for a group 1, 2

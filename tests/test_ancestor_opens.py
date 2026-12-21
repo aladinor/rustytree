@@ -5,9 +5,10 @@ each of the group's ancestors (`include_ancestor_coords=True`). Before #200
 it opened each ancestor with a Rust walk of its own (`recursive=False`),
 whose listing of the ancestor read the `zarr.json` of every child of it
 again: the group's, and every ancestor's below the root. It now makes one
-Rust call (the private `_ancestors=True`), which lists each ancestor once,
-from the root down, and builds the next group on the path from the metadata
-that listing read.
+Rust call (the private `_ancestors=True`), which makes the walks the open
+made before #200, in the same order: the group's subtree, then each
+ancestor alone, closest first. Each ancestor's listing takes the group the
+walk before it opened as already read.
 
 On a store without consolidated metadata the open therefore reads each
 `zarr.json` once: the root's, each child's of each ancestor (siblings
