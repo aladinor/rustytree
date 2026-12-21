@@ -17,13 +17,16 @@ reference there is nothing to compare with.
 A grid declared uniform along a dimension (a ``rectilinear`` dimension
 given by one int, every dimension of zarrs's ``zarrs.regular_bounded``) is
 reported by its chunk size without listing its chunks, so a dimension of
-2**40 chunks opens as fast as a short one.
+2**40 chunks opens as fast as a short one. So is a dimension given by runs
+that are regular in effect (#218), as far as zarrs allows: zarrs lists the
+chunks of a run itself when it opens the array.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import tracemalloc
 import warnings
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -122,6 +125,18 @@ def _write_grids(root: zarr.Group) -> None:
     _put_document(root, "chunk_past_end", [10], _rectilinear([[4, 6, 3]]))
     _put_document(root, "empty", [0], _rectilinear([[4]]))
     _put_document(root, "rectilinear_0d", [], _rectilinear([]))
+    # Run-length spellings regular in effect (#218): reported by one int,
+    # which Rust hands over without listing the chunks.
+    _put_document(root, "run_regular", [10, 4], _rectilinear([[[2, 5]], [[2, 2]]]))
+    _put_document(root, "run_clipped", [10], _rectilinear([[[3, 4]]]))
+    _put_document(root, "run_past_end", [5], _rectilinear([[[2, 10]]]))
+    _put_document(root, "runs_of_one_size", [10], _rectilinear([[[2, 2], 2, [2, 2]]]))
+    _put_document(root, "run_then_smaller", [10], _rectilinear([[[4, 2], 1, 1]]))
+    _put_document(root, "run_single_chunk", [10], _rectilinear([[[20, 1]]]))
+    _put_document(root, "run_empty", [0], _rectilinear([[[4, 3]]]))
+    # Runs that are not regular in effect: listed chunk by chunk.
+    _put_document(root, "run_then_larger", [11], _rectilinear([[[2, 3], 5]]))
+    _put_document(root, "runs_smaller_inside", [10], _rectilinear([[[3, 2], 1, [3, 1]]]))
     if not isinstance(root.store, icechunk.IcechunkStore):
         # icechunk 2.5 refuses to store a grid with a bare-int dimension.
         _put_document(root, "bare_int", [10], _rectilinear([4]))
@@ -150,6 +165,15 @@ LAYOUTS = (
     "chunk_past_end",
     "empty",
     "rectilinear_0d",
+    "run_regular",
+    "run_clipped",
+    "run_past_end",
+    "runs_of_one_size",
+    "run_then_smaller",
+    "run_single_chunk",
+    "run_empty",
+    "run_then_larger",
+    "runs_smaller_inside",
 )
 
 #: The groups `_write_grids` writes on a plain store only: a `rectilinear`
@@ -262,6 +286,15 @@ def test_reported_grids(stores: dict[str, Store]) -> None:
     assert got["empty"].encoding["chunks"] == ((0,),)
     assert got["rectilinear_0d"].encoding["chunks"] == ()
     assert got["rectilinear_0d"].encoding["preferred_chunks"] == {}
+    assert got["run_regular"].encoding["chunks"] == (2, 2)
+    assert got["run_clipped"].encoding["chunks"] == (3,)
+    assert got["run_past_end"].encoding["chunks"] == (2,)
+    assert got["runs_of_one_size"].encoding["chunks"] == (2,)
+    assert got["run_then_smaller"].encoding["chunks"] == ((4, 4, 1, 1),)
+    assert got["run_single_chunk"].encoding["chunks"] == (10,)
+    assert got["run_empty"].encoding["chunks"] == ((0,),)
+    assert got["run_then_larger"].encoding["chunks"] == ((2, 2, 2, 5),)
+    assert got["runs_smaller_inside"].encoding["chunks"] == ((3, 3, 1, 3),)
 
 
 @pytest.mark.parametrize(
@@ -414,6 +447,55 @@ def test_a_grid_uniform_by_declaration_is_not_listed(
     assert encoding["chunks"] == expected
     assert encoding["preferred_chunks"] == {"huge_0": expected[0]}
     assert encoding["shards"] is None
+
+
+#: The chunks of the run-length dimension `test_a_dimension_regular_in_effect_is_not_listed`
+#: opens: as a list, 8 MiB of pointers each time Python held it.
+MANY_CHUNKS = 2**20
+
+
+def _python_peak(path: Path, group: str) -> int:
+    """The peak of what Python allocates (`tracemalloc`) while it opens
+    ``group``'s variable and reads its encoding."""
+    tracemalloc.start()
+    try:
+        ds = xr.open_dataset(str(path), group=group, engine="rustytree")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert ds["v"].encoding["chunks"] == (100,)
+    return peak
+
+
+@pytest.mark.parametrize(
+    ("chunk_shapes", "extent"),
+    [
+        ([[[100, MANY_CHUNKS]]], 100 * MANY_CHUNKS),
+        ([[[100, MANY_CHUNKS - 1], 50]], 100 * MANY_CHUNKS - 50),
+        ([[[100, MANY_CHUNKS // 2], [100, MANY_CHUNKS // 2]]], 100 * MANY_CHUNKS),
+    ],
+    ids=["one_run", "last_smaller", "two_runs"],
+)
+def test_a_dimension_regular_in_effect_is_not_listed(
+    tmp_path: Path, chunk_shapes: list, extent: int
+) -> None:
+    """A dimension of 2**20 chunks given by runs of one size (#218) crosses
+    into Python as that one size: opening it allocates no more in Python
+    than opening the same dimension on a ``regular`` grid, where a list of
+    its chunks would take 8 MiB. (zarrs builds a list of its own for such a
+    dimension when it opens the array, outside Python and outside our
+    control; the Rust side of the bound is pinned by the unit test
+    ``an_axis_regular_in_effect_is_not_listed_however_many_chunks_it_has``.)"""
+    path = tmp_path / "runs.zarr"
+    root = zarr.open_group(str(path), mode="w", zarr_format=3)
+    regular_grid = {"name": "regular", "configuration": {"chunk_shape": [100]}}
+    _put_document(root, "regular", [extent], regular_grid)
+    _put_document(root, "runs", [extent], _rectilinear(chunk_shapes))
+    for group in ("regular", "runs"):  # imports and each codec setup's cache
+        _python_peak(path, group)
+    regular = _python_peak(path, "regular")
+    runs = _python_peak(path, "runs")
+    assert runs < regular + 2**20, (runs, regular)
 
 
 def test_regular_bounded_with_an_empty_dimension_opens(tmp_path: Path) -> None:
