@@ -41,7 +41,7 @@ use crate::chunk_tasks::{Decoder, OutputBytes, READ_CONCURRENCY, run_chunk_tasks
 use crate::dtype_dispatch::for_each_supported_dtype;
 use crate::shards::{
     AxisSelection, RANGE_CONCURRENCY, ShardIndex, Shards, coalesce, decode_checked,
-    decode_into_checked, row_major, with_cells,
+    decode_into_checked, out_of_bounds, row_major, with_cells,
 };
 use crate::store::{ReopenSpec, StoreContents};
 
@@ -451,18 +451,13 @@ async fn read_chunk_bytes(
         .await
         .map_err(ArrayError::StorageError)?;
     let bytes = match encoded {
-        Some(encoded) => {
-            let bytes = decode_checked(
-                &array.codecs(),
-                Cow::Owned(encoded.into()),
-                &shape,
-                data_type,
-                fill_value,
-                &CodecOptions::default(),
-            )?;
-            bytes.validate(shape.num_elements_u64(), data_type)?;
-            bytes
-        }
+        Some(encoded) => decode_checked(
+            array,
+            &array.codecs(),
+            Cow::Owned(encoded.into()),
+            &shape,
+            &CodecOptions::default(),
+        )?,
         None => ArrayBytes::new_fill_value(data_type, shape.num_elements_u64(), fill_value)
             .map_err(CodecError::from)?,
     };
@@ -701,11 +696,10 @@ fn decode_chunk_into(
 ) -> Result<(), ArrayError> {
     match encoded {
         Some(encoded) => decode_into_checked(
+            array,
             &array.codecs(),
             Cow::Owned(encoded.into()),
             &array.chunk_shape(indices)?,
-            array.data_type(),
-            array.fill_value(),
             target,
             options,
         ),
@@ -748,15 +742,7 @@ fn decode_elements<E>(
 where
     Vec<E>: FromArrayBytes,
 {
-    let bytes = decode_checked(
-        codecs,
-        encoded,
-        shape,
-        array.data_type(),
-        array.fill_value(),
-        options,
-    )?;
-    bytes.validate(shape.num_elements_u64(), array.data_type())?;
+    let bytes = decode_checked(array, codecs, encoded, shape, options)?;
     let shape: Vec<u64> = shape.iter().map(|n| n.get()).collect();
     Vec::<E>::from_array_bytes(bytes.into_owned(), &shape, array.data_type())
 }
@@ -2184,12 +2170,7 @@ where
             .and_then(|(start, length)| start.checked_add(length).map(|end| start..end))
             .filter(|range| range.end <= bytes.len())
             .map(|range| (subset, bytes.slice(range)))
-            .ok_or_else(|| {
-                ArrayError::CodecError(CodecError::Other(
-                    "The shard index references out-of-bounds bytes. The chunk may be corrupted."
-                        .to_owned(),
-                ))
-            })
+            .ok_or_else(out_of_bounds)
     });
     let chunk_reads = in_batches(encoded, batch)?.into_iter().map(|members| {
         let array = Arc::clone(array);
@@ -2765,7 +2746,7 @@ pub(crate) fn zarrs_dtype_zarr_name(dtype: &DataType) -> String {
 }
 
 /// The codec name zarr-python and zarrs give the sharding codec.
-const SHARDING_CODEC: &str = "sharding_indexed";
+pub(crate) const SHARDING_CODEC: &str = "sharding_indexed";
 
 /// The part of an array's metadata that decides its codec keys in xarray's
 /// `encoding` (`compressors`, `filters`, `serializer`, `shards`,

@@ -15,9 +15,15 @@ a shard to zarrs's whole decode now checks it too, and fails with the
   or points (``fetch_chunks_into`` with one chunk);
 - any read of an array with a codec around ``sharding_indexed`` (a
   compressor after it, a transpose before it), whose shards are never read
-  in part. The compressor is decoded first to reach the index, once.
+  in part. The compressor is decoded first to reach the index, once;
+- a shard of shards (nested sharding), whose inner shards zarrs decodes
+  whole within a shard decoded whole: the index of each is checked too.
 
-Healthy arrays with a codec around ``sharding_indexed`` read the bytes
+A read decoded inner chunk by inner chunk (#208) fails with zarrs's message
+for an entry past the end and with rustytree's own ("the shard index gives
+inner chunk [0, 0] an invalid byte range") for a wrapping one.
+
+Healthy arrays of every layout read the bytes
 ``engine="zarr"`` reads, on a local Zarr v3 store and a local icechunk
 repository.
 """
@@ -49,6 +55,14 @@ LAYOUTS: dict[str, tuple[str, list, list, list, str]] = {
     "strings": ("string", [VLenUTF8Codec()], [], [], "end"),
     "zstd_around": ("int32", [BytesCodec()], [], [ZstdCodec(level=1)], "end"),
     "transposed": ("int32", [BytesCodec()], [TransposeCodec(order=(1, 0))], [], "end"),
+    # Each inner chunk of (2, 2) a shard of its own, of inner chunks of (1, 1).
+    "nested": (
+        "int32",
+        [ShardingCodec(chunk_shape=(1, 1), codecs=[BytesCodec()], index_codecs=[BytesCodec()])],
+        [],
+        [],
+        "end",
+    ),
 }
 
 #: label: the read, as `isel` arguments; each touches every inner chunk of
@@ -106,8 +120,9 @@ def _write(root: zarr.Group, name: str) -> zarr.Array:
 
 def _corrupt(path: Path, name: str) -> None:
     """Give the first index entry of shard (0, 0) of array ``name`` an
-    offset whose sum with its length wraps ``u64``. A compressor around the
-    sharding codec is decoded, and the shard encoded again, around the edit."""
+    offset whose sum with its length wraps ``u64``; of a shard of shards,
+    that of its inner shard (0, 0). A compressor around the sharding codec is
+    decoded, and the shard encoded again, around the edit."""
     *_, compressors, location = LAYOUTS[name]
     shard = path / name / "c" / "0" / "0"
     data = shard.read_bytes()
@@ -116,6 +131,11 @@ def _corrupt(path: Path, name: str) -> None:
     edited = bytearray(data)
     # The index holds 4 x 2 inner chunks of two little-endian u64.
     at = 0 if location == "start" else len(edited) - 8 * 16
+    if name == "nested":
+        # Inner shard (0, 0), by the shard's index; its own index, at its
+        # end, holds 2 x 2 inner chunks.
+        offset, length = struct.unpack_from("<QQ", edited, at)
+        at = offset + length - 4 * 16
     edited[at : at + 8] = struct.pack("<Q", 2**64 - 2)
     data = bytes(edited)
     if compressors:
@@ -144,10 +164,10 @@ def corrupt(tmp_path_factory: pytest.TempPathFactory) -> xr.Dataset:
 def test_a_wrapping_index_entry_fails_a_whole_shard_read(
     corrupt: xr.Dataset, name: str, read: str
 ) -> None:
-    """Every read that decodes shard (0, 0) whole raises a ValueError with
-    zarrs's message, not a PanicException (#210). Before, only a read of
-    several shards that is not a set of whole shards, of an array whose
-    only codec is ``sharding_indexed``, did (#208)."""
+    """Every read that decodes shard (0, 0) whole raises a ValueError, not
+    a PanicException (#210). Before, only a read of several shards that is
+    not a set of whole shards, of an array whose only codec is
+    ``sharding_indexed`` and whose inner chunks are not shards, did (#208)."""
     variable = corrupt[name]
     sel = {f"{name}_{dim}": value for dim, value in READS[read].items()}
     with pytest.raises(ValueError, match=ERROR):

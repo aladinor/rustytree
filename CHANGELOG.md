@@ -562,23 +562,33 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   placeholder grid. Regular grids are reported, opened and
   read as before, with the same requests.
 - A shard read whole whose index has an entry whose end wraps `u64` now
-  fails every read with `ValueError` (`zarrs read failed: ... The shard
-  index references out-of-bounds bytes`), where zarrs 0.23.14 panicked and
-  Python got `pyo3_runtime.PanicException` ([#222], #210). [#208] checked
-  the index in a read of several shards that is not exactly a set of whole
-  shards; every other read still handed the shard to zarrs's whole decode
-  unchecked: a read of one shard, whether it covers it exactly or not (a
-  slice, a stepped slice, points), a read of exactly whole shards, of a
-  fixed-size or a variable-length dtype, and any read of an array with a
-  codec around `sharding_indexed` (a compressor after it, a transpose
-  before it). Every whole decode of a chunk now goes through
+  fails every read with `ValueError`, where zarrs 0.23.14 panicked and
+  Python got `pyo3_runtime.PanicException` ([#222], #210). A shard zarrs
+  decodes whole fails with zarrs's own message (`zarrs read failed: ...
+  The shard index references out-of-bounds bytes. The chunk may be
+  corrupted.`); one decoded inner chunk by inner chunk ([#208]) fails with
+  rustytree's (`zarrs read failed: rustytree: the shard index gives inner
+  chunk [0, 0] an invalid byte range`). [#208] checked the index in a read
+  of several shards that is not exactly a set of whole shards; every other
+  read still handed the shard to zarrs's whole decode unchecked: a read of
+  one shard, whether it covers it exactly or not (a slice, a stepped slice,
+  points), a read of exactly whole shards, of a fixed-size or a
+  variable-length dtype, any read of an array with a codec around
+  `sharding_indexed` (a compressor after it, a transpose before it), and
+  any shard of shards (nested sharding), whose inner shards zarrs decodes
+  whole within it. Every whole decode of a chunk now goes through
   `decode_checked` or `decode_into_checked` (`src/shards.rs`): when the
   array-to-bytes codec is `sharding_indexed`, they decode the index from
   the fetched bytes and check that every inner chunk it lists lies inside
   the shard, with zarrs's own error, before zarrs decodes the shard. A
   compressor after the sharding codec is decoded first, once, and zarrs
   gets the rest of the chain; the index of a transposed shard is that of
-  the transposed shape. A read of exactly whole shards of a variable-length
+  the transposed shape. When the array's metadata nests a sharding codec in
+  another's inner codecs, every inner shard a shard's index lists as
+  written has its own index checked too, to the depth the codecs nest,
+  with any transpose or compressor around it (such a compressor is then
+  decoded twice); an array without nested sharding does no more than
+  before. A read of exactly whole shards of a variable-length
   dtype, which zarrs's own read served, is now made by rustytree in the
   same way (on the calling thread, with zarrs's number of chunks in
   flight), and each shard's elements are moved into the output instead of

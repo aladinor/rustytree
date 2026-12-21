@@ -1306,7 +1306,14 @@ absent and the handle's `chunks` gives the chunk (shard) shape, as before.
   `sharding_indexed`. With a compressor after the sharding codec, they
   decode the compressor first to reach the index and hand zarrs the rest
   of the chain, so nothing is decoded twice; with a transpose before it,
-  the index is that of the transposed shard. The check decodes the index
+  the index is that of the transposed shard. For a shard of shards (the
+  array's metadata lists `sharding_indexed` among a sharding codec's inner
+  codecs; asked only once a shard's own index has passed), every inner
+  shard the index lists as written has its index checked the same way,
+  recursively, with the inner codecs rebuilt from the codec's configuration
+  (zarrs keeps them private) once a shard; a compressor around an inner
+  shard is then decoded here and again by zarrs. An array without nested
+  sharding does no more than this. The check decodes the index
   once more (zarrs decodes it again) and sends no request; it costs time
   and memory in proportion to the index (16 bytes an inner chunk): about
   2 ms and 1.1 to 1.5 MiB of peak for a shard of 131,072 inner chunks;
