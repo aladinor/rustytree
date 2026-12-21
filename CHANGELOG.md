@@ -343,7 +343,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     the array, where it raised `RuntimeError` (`engine="zarr"` raises
     `AttributeError`).
 - A read by a boolean mask or a list of positions holds about half the
-  memory it did, and is faster ([#NN], #206). An outer key (`isel` by a
+  memory it did, and is faster ([#215], #206). An outer key (`isel` by a
   mask or a list, alone or beside slices) now goes from
   `RustyBackendArray.__getitem__` straight to `_raw_indexing_method`, which
   reads every outer key itself (any order, repeats, negative positions,
@@ -2646,3 +2646,4 @@ below.
 [#202]: https://github.com/aladinor/rustytree/pull/202
 [#205]: https://github.com/aladinor/rustytree/pull/205
 [#207]: https://github.com/aladinor/rustytree/pull/207
+[#215]: https://github.com/aladinor/rustytree/pull/215
