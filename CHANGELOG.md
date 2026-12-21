@@ -401,10 +401,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   and dropped before zarrs decodes the shard. So in a read this change
   covers, a shard read whole whose index has an entry whose end wraps `u64`
   raises `ValueError` where zarrs panicked, whether its inner chunks are
-  decoded one by one or by zarrs. Every other read still hands such a shard
-  to zarrs unchecked and still panics (#210): any read that touches only
-  one shard, whether it covers it exactly or not; a read of exactly whole
-  shards; and any read of an array with a codec around `sharding_indexed`.
+  decoded one by one or by zarrs. Every other read still handed such a
+  shard to zarrs unchecked and panicked, until [#222] (#210, under Fixed):
+  any read that touches only one shard, whether it covers it exactly or
+  not; a read of exactly whole shards; and any read of an array with a
+  codec around `sharding_indexed`.
   A chunk that lies wholly inside a by-chunk
   read is no longer gathered into a copy before it is written to the
   output. Values and requests are unchanged. Measured on release builds
@@ -618,6 +619,57 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `_zarr_codec_encoding` parses such an array's codecs over a regular
   placeholder grid. Regular grids are reported, opened and
   read as before, with the same requests.
+- A shard read whole whose index has an entry whose end wraps `u64` now
+  fails every read with `ValueError`, where zarrs 0.23.14 panicked and
+  Python got `pyo3_runtime.PanicException` ([#222], #210). A shard zarrs
+  decodes whole fails with zarrs's own message (`zarrs read failed: ...
+  The shard index references out-of-bounds bytes. The chunk may be
+  corrupted.`); one decoded inner chunk by inner chunk ([#208]) fails with
+  rustytree's (`zarrs read failed: rustytree: the shard index gives inner
+  chunk [0, 0] an invalid byte range`). [#208] checked the index in a read
+  of several shards that is not exactly a set of whole shards; every other
+  read still handed the shard to zarrs's whole decode unchecked: a read of
+  one shard, whether it covers it exactly or not (a slice, a stepped slice,
+  points), a read of exactly whole shards, of a fixed-size or a
+  variable-length dtype, any read of an array with a codec around
+  `sharding_indexed` (a compressor after it, a transpose before it), and
+  any shard of shards (nested sharding), whose inner shards zarrs decodes
+  whole within it. Every whole decode of a chunk now goes through
+  `decode_checked` or `decode_into_checked` (`src/shards.rs`): when the
+  array-to-bytes codec is `sharding_indexed`, they decode the index from
+  the fetched bytes and check that every inner chunk it lists lies inside
+  the shard, with zarrs's own error, before zarrs decodes the shard. A
+  compressor after the sharding codec is decoded first, once, and zarrs
+  gets the rest of the chain; the index of a transposed shard is that of
+  the transposed shape. When the array's metadata nests a sharding codec in
+  another's inner codecs, every inner shard a shard's index lists as
+  written has its own index checked too, to the depth the codecs nest,
+  with any transpose or compressor around it (such a compressor is then
+  decoded twice); an array without nested sharding does no more than
+  before. A read of exactly whole shards of a variable-length
+  dtype, which zarrs's own read served, is now made by rustytree in the
+  same way (on the calling thread, with zarrs's number of chunks in
+  flight), and each shard's elements are moved into the output instead of
+  cloned. Values are unchanged (checked against `engine="zarr"` on vanilla
+  zarr and icechunk stores), and each read still sends one `get` per shard.
+  The check decodes the index once more (zarrs decodes it again). Measured
+  on release builds (`maturin develop --release` of this change and of the
+  commit before it, each in its own environment) on a 12-thread Intel
+  i7-9750H laptop, from a local-disk store and a local icechunk
+  repository, each figure the median (and range) of four interleaved runs
+  of the median of 15 reads in a fresh process, peak memory the growth of
+  peak RSS over one read in a fresh process: one 32 MiB zstd shard read
+  exactly in 16.5 (15.3-17.7) against 15.8 (11.4-16.6) ms on local disk
+  and 18.9 against 18.0 ms on icechunk, peak 41.1 against 40.8 MiB; one
+  512 KiB shard in 0.52 (0.41-0.57) against 0.41 (0.39-0.47) ms on local
+  disk and 0.76 against 0.75 ms on icechunk. The cost grows with the
+  index: a shard of 131,072 one-byte inner chunks (a 2 MiB index) read
+  exactly took 19.6 against 17.3 ms uncompressed and 26.6 against 24.9 ms
+  with zstd, and peaked 1.1 to 1.5 MiB higher; exactly one shard of 16,384
+  strings peaked 3.9 against 3.4 MiB, in the same time. Exactly two shards
+  of strings: 7.3 against 7.8 ms. A read of one shard that touches every
+  inner chunk without covering it is still decoded whole by zarrs on the
+  calling thread (#210).
 
 ## [0.7.0] - 2026-12-19
 
@@ -2815,4 +2867,5 @@ below.
 [#214]: https://github.com/aladinor/rustytree/pull/214
 [#215]: https://github.com/aladinor/rustytree/pull/215
 [#221]: https://github.com/aladinor/rustytree/pull/221
+[#222]: https://github.com/aladinor/rustytree/pull/222
 [#223]: https://github.com/aladinor/rustytree/pull/223

@@ -202,8 +202,10 @@ def _points(positions: list[int]) -> xr.DataArray:
 
 
 #: Selections by (rows, columns). Each touches every inner chunk of at least
-#: one shard without being a set of whole shards, except the last, which is
-#: two whole shards (a guard on the whole-chunk path).
+#: one shard without being a set of whole shards, except the last two, which
+#: are whole shards (guards on the whole-chunk path): two of them, and shard
+#: 1 alone, which the arrays with gaps never wrote (#210: a read of exactly
+#: one such shard of strings is the fill value).
 SELECTIONS: dict[str, tuple[Any, Any]] = {
     # Shard 0 whole and a row of shard 1.
     "shard_and_a_row": (slice(0, 5), slice(None)),
@@ -221,6 +223,7 @@ SELECTIONS: dict[str, tuple[Any, Any]] = {
     # Points, one in every inner chunk of shard 0, and one in shard 1.
     "points": (_points([0, 0, 1, 1, 2, 2, 3, 3, 5]), _points([0, 5, 1, 4, 2, 3, 0, 5, 4])),
     "two_whole_shards": (slice(0, 8), slice(None)),
+    "one_whole_shard": (slice(4, 8), slice(None)),
 }
 
 
@@ -440,8 +443,8 @@ def test_a_shard_index_past_u64_fails_a_read_of_several_shards(
     zarrs, which would panic on it, so the index is checked first, with
     zarrs's message) and large ones (decoded by inner chunk) (#208). Before
     #208 both cases raised a PanicException, as zarrs decoded either shard
-    whole. A read of exactly whole shards still goes to zarrs unchecked and
-    panics (#210)."""
+    whole. Every other read that decodes a shard whole is pinned in
+    ``tests/test_corrupt_shard_index.py`` (#210)."""
     import struct
 
     from zarr.codecs import ShardingCodec

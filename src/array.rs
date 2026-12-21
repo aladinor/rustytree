@@ -29,9 +29,9 @@ use zarrs::array::concurrency::concurrency_chunks_and_codec;
 use zarrs::array::iterators::ContiguousLinearisedIndices;
 use zarrs::array::{
     Array, ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArrayBytesRaw,
-    ArrayCodecTraits, ArrayError, ArrayMetadata, ArrayMetadataV3, ArraySubset,
-    ArrayToBytesCodecTraits, ChunkShapeTraits, CodecChain, CodecError, CodecOptions, DataType,
-    FromArrayBytes, IndexerError, copy_fill_value_into, data_type,
+    ArrayCodecTraits, ArrayError, ArrayMetadata, ArrayMetadataV3, ArrayShardedExt, ArraySubset,
+    ChunkShapeTraits, CodecChain, CodecError, CodecOptions, DataType, FromArrayBytes, IndexerError,
+    copy_fill_value_into, data_type,
 };
 use zarrs::metadata::v3::MetadataV3;
 use zarrs::plugin::ExtensionName;
@@ -43,7 +43,8 @@ use crate::chunk_tasks::{
 };
 use crate::dtype_dispatch::for_each_supported_dtype;
 use crate::shards::{
-    AxisSelection, RANGE_CONCURRENCY, ShardIndex, Shards, coalesce, row_major, with_cells,
+    AxisSelection, RANGE_CONCURRENCY, ShardIndex, Shards, coalesce, decode_checked,
+    decode_into_checked, out_of_bounds, row_major, with_cells,
 };
 use crate::store::{ReopenSpec, StoreContents};
 
@@ -413,11 +414,16 @@ where
             && let Some(element_size) = data_type.fixed_size()
         {
             let bytes = if chunks.num_elements() == 1 {
-                read_chunk_bytes(array, &request).await?
+                read_chunk_bytes(array, chunks.start()).await?
             } else {
                 read_whole_chunks(array, &request, &chunks, element_size).await?
             };
             return Ok(ReadOutput::Bytes(bytes));
+        }
+        if array.is_sharded() {
+            return Ok(ReadOutput::Elements(
+                read_whole_vlen_chunks(array, &request, &chunks).await?,
+            ));
         }
         return Ok(ReadOutput::Elements(
             array.async_retrieve_array_subset(&request).await?,
@@ -428,22 +434,108 @@ where
     ))
 }
 
-/// Read `request`, which is exactly one whole chunk (or shard) of an array
-/// with a fixed-size, non-optional dtype: the bytes its codecs decoded,
-/// row-major and native-endian, or the fill value for a chunk that was never
-/// written.
+/// Read the chunk (or shard) at `indices` whole, of an array with a
+/// fixed-size, non-optional dtype: the bytes its codecs decoded, row-major
+/// and native-endian, or the fill value for a chunk that was never written.
 ///
-/// zarrs's own one-chunk read, asked for its decoded `ArrayBytes`, which it
-/// hands over as they are, instead of a `Vec<E>`, which it would fill with a
-/// copy of them, a second buffer the size of the result (#179).
+/// zarrs's own one-chunk read (`async_retrieve_chunk_opt`), its decoded
+/// `ArrayBytes` kept as they are, instead of a `Vec<E>`, which zarrs would
+/// fill with a copy of them, a second buffer the size of the result (#179).
+/// Its fetch and decode are made here so that a shard's index is checked
+/// first ([`decode_checked`], #210).
 async fn read_chunk_bytes(
     array: &Array<dyn AsyncReadableListableStorageTraits>,
-    request: &ArraySubset,
+    indices: &[u64],
 ) -> Result<Vec<u8>, ArrayError> {
-    let bytes = array
-        .async_retrieve_array_subset::<ArrayBytes<'static>>(request)
-        .await?;
+    let shape = array.chunk_shape(indices)?;
+    let (data_type, fill_value) = (array.data_type(), array.fill_value());
+    let encoded = array
+        .async_retrieve_encoded_chunk(indices)
+        .await
+        .map_err(ArrayError::StorageError)?;
+    let bytes = match encoded {
+        Some(encoded) => decode_checked(
+            array,
+            &array.codecs(),
+            Cow::Owned(encoded.into()),
+            &shape,
+            &CodecOptions::default(),
+        )?,
+        None => ArrayBytes::new_fill_value(data_type, shape.num_elements_u64(), fill_value)
+            .map_err(CodecError::from)?,
+    };
     Ok(bytes.into_fixed().map_err(CodecError::from)?.into_owned())
+}
+
+/// Read `request`, which `chunks` cover exactly, of a sharded array of a
+/// variable-length dtype, as zarrs's own read (`async_retrieve_array_subset`)
+/// reads it: on the calling thread, with zarrs's number of chunks in flight
+/// at once, each fetched whole and decoded there; here each is decoded
+/// through [`decode_chunk`], so that its index is checked before zarrs
+/// decodes the shard (#210). A chunk that was never written keeps the fill
+/// value.
+async fn read_whole_vlen_chunks<E>(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    request: &ArraySubset,
+    chunks: &ArraySubset,
+) -> Result<Vec<E>, ArrayError>
+where
+    E: Clone,
+    Vec<E>: FromArrayBytes,
+{
+    let (chunk_limit, options) = split_concurrency(
+        array,
+        &array.codecs(),
+        &array.chunk_shape(chunks.start())?,
+        CodecOptions::default().concurrent_target(),
+        chunks.num_elements_usize(),
+    )?;
+    let options = &options;
+    let fill = fill_element::<E>(array)?;
+    if chunks.num_elements() == 1 {
+        // The chunk is the request: its elements are the output.
+        return Ok(retrieve_chunk_if_exists(array, chunks.start(), options)
+            .await?
+            .unwrap_or_else(|| vec![fill; request.num_elements_usize()]));
+    }
+    let mut out = vec![fill; request.num_elements_usize()];
+    let mut decoded = futures::stream::iter(chunks.indices())
+        .map(|indices| async move {
+            let chunk = retrieve_chunk_if_exists::<E>(array, &indices, options).await?;
+            Ok::<_, ArrayError>((indices, chunk))
+        })
+        .buffered(chunk_limit);
+    while let Some((indices, chunk)) = decoded.try_next().await? {
+        if let Some(mut chunk) = chunk {
+            move_overlap(
+                &array.chunk_subset(&indices)?,
+                &mut chunk,
+                request,
+                &mut out,
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+/// The chunk at `indices`, fetched whole and decoded as a `Vec`, or `None`
+/// for a chunk that was never written: zarrs's
+/// `async_retrieve_chunk_if_exists_opt`, with a shard's index checked before
+/// zarrs decodes the shard ([`decode_chunk`], #210).
+async fn retrieve_chunk_if_exists<E>(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+    indices: &[u64],
+    options: &CodecOptions,
+) -> Result<Option<Vec<E>>, ArrayError>
+where
+    Vec<E>: FromArrayBytes,
+{
+    array
+        .async_retrieve_encoded_chunk(indices)
+        .await
+        .map_err(ArrayError::StorageError)?
+        .map(|encoded| decode_chunk::<E>(array, indices, encoded, options))
+        .transpose()
 }
 
 /// What a read produced: the selected elements, or, when whole chunks were
@@ -595,7 +687,8 @@ fn split_concurrency(
 
 /// Decode the chunk at `indices`, fetched as `encoded` (`None`: never
 /// written), into `target`, which must hold exactly the chunk's elements.
-/// zarrs's own whole-chunk decode into a target, which it keeps private.
+/// zarrs's own whole-chunk decode into a target, which it keeps private,
+/// with a shard's index checked first ([`decode_into_checked`], #210).
 fn decode_chunk_into(
     array: &Array<dyn AsyncReadableListableStorageTraits>,
     indices: &[u64],
@@ -604,21 +697,22 @@ fn decode_chunk_into(
     options: &CodecOptions,
 ) -> Result<(), ArrayError> {
     match encoded {
-        Some(encoded) => array.codecs().decode_into(
+        Some(encoded) => decode_into_checked(
+            array,
+            &array.codecs(),
             Cow::Owned(encoded.into()),
             &array.chunk_shape(indices)?,
-            array.data_type(),
-            array.fill_value(),
             target,
             options,
         ),
-        None => copy_fill_value_into(array.data_type(), array.fill_value(), target),
+        None => copy_fill_value_into(array.data_type(), array.fill_value(), target)
+            .map_err(ArrayError::CodecError),
     }
-    .map_err(ArrayError::CodecError)
 }
 
 /// Decode the chunk at `indices`, fetched as `encoded`, as a `Vec`: zarrs's
-/// `async_retrieve_chunk_if_exists_opt` after its fetch.
+/// `async_retrieve_chunk_if_exists_opt` after its fetch, with a shard's
+/// index checked first ([`decode_checked`], #210).
 fn decode_chunk<E>(
     array: &Array<dyn AsyncReadableListableStorageTraits>,
     indices: &[u64],
@@ -639,6 +733,7 @@ where
 
 /// Decode `encoded`, `shape` elements of `array`'s dtype encoded with
 /// `codecs`, as a `Vec`: a chunk of `array`, or an inner chunk of a shard.
+/// A shard's index is checked first ([`decode_checked`], #210).
 fn decode_elements<E>(
     array: &Array<dyn AsyncReadableListableStorageTraits>,
     codecs: &CodecChain,
@@ -649,16 +744,7 @@ fn decode_elements<E>(
 where
     Vec<E>: FromArrayBytes,
 {
-    let bytes = codecs
-        .decode(
-            encoded,
-            shape,
-            array.data_type(),
-            array.fill_value(),
-            options,
-        )
-        .map_err(ArrayError::CodecError)?;
-    bytes.validate(shape.num_elements_u64(), array.data_type())?;
+    let bytes = decode_checked(array, codecs, encoded, shape, options)?;
     let shape: Vec<u64> = shape.iter().map(|n| n.get()).collect();
     Vec::<E>::from_array_bytes(bytes.into_owned(), &shape, array.data_type())
 }
@@ -1818,10 +1904,7 @@ where
             for part in parts {
                 part.copy_to(out_subset, out)?;
             }
-        } else if let Some(chunk) = array
-            .async_retrieve_chunk_if_exists_opt::<Vec<E>>(indices, &options)
-            .await?
-        {
+        } else if let Some(chunk) = retrieve_chunk_if_exists::<E>(array, indices, &options).await? {
             selection.copy_into(&array.chunk_subset(indices)?, &chunk, out)?;
         }
     }
@@ -1922,11 +2005,11 @@ where
 /// shard is never held whole (#193). A shard of smaller inner chunks is
 /// decoded whole by zarrs on the decode runtime, as before #193; there, in
 /// the same decode task, its index is first decoded and checked to hold only
-/// byte ranges inside the shard (zarrs's decode panics on one whose end
-/// overflows `u64`), and dropped before zarrs decodes the shard, so no
-/// decoded index is held while the task waits for a decode slot or while
-/// zarrs decodes. A shard that was never written, and an inner chunk the
-/// index lists as never written, keep the fill value.
+/// byte ranges inside the shard ([`decode_checked`]: zarrs's decode panics on
+/// one whose end overflows `u64`), and dropped before zarrs decodes the
+/// shard, so no decoded index is held while the task waits for a decode slot
+/// or while zarrs decodes. A shard that was never written, and an inner chunk
+/// the index lists as never written, keep the fill value.
 ///
 /// The batches go to `parts` one by one as each is decoded, or all together
 /// once the last is, as [`streams_batches`] decides (#212). Either way the
@@ -1954,18 +2037,13 @@ where
     };
     if !decodes_by_inner_chunk::<E>(shards.inner_shape(), shards.min_inner_chunk_bytes()) {
         let array = Arc::clone(array);
-        let shards = Arc::clone(shards);
         let indices = shard_indices.to_vec();
         let selection = Arc::clone(selection);
         let options = Arc::clone(options);
         let part = decoder
             .decode(move || {
-                // zarrs panics on an index entry whose end wraps `u64`. The
-                // index is a temporary, dropped before zarrs decodes the
-                // shard (and its index again).
-                shards
-                    .index_in(&array, &indices, &bytes)?
-                    .check_within(bytes.len())?;
+                // `decode_chunk` checks the index before zarrs decodes the
+                // shard (#210).
                 let shard = decode_chunk::<E>(&array, &indices, bytes, &options)?;
                 selection.owned_part(&array.chunk_subset(&indices)?, shard)
             })
@@ -2119,12 +2197,7 @@ fn inner_chunk_batches(
             .and_then(|(start, length)| start.checked_add(length).map(|end| start..end))
             .filter(|range| range.end <= bytes.len())
             .map(|range| (subset, bytes.slice(range)))
-            .ok_or_else(|| {
-                ArrayError::CodecError(CodecError::Other(
-                    "The shard index references out-of-bounds bytes. The chunk may be corrupted."
-                        .to_owned(),
-                ))
-            })
+            .ok_or_else(out_of_bounds)
     });
     in_batches(encoded, batch)
 }
@@ -2248,6 +2321,33 @@ fn copy_overlap<E: Clone>(
     request: &ArraySubset,
     out: &mut [E],
 ) -> Result<(), ArrayError> {
+    for_each_overlap_run(chunk_subset, request, |s, d, run| {
+        out[d..d + run].clone_from_slice(&chunk[s..s + run]);
+    })
+}
+
+/// [`copy_overlap`] of a chunk that is not needed afterwards: its elements
+/// are moved into `out`, which gets `chunk`'s elements in exchange, rather
+/// than cloned (for a `String`, no allocation per element).
+fn move_overlap<E>(
+    chunk_subset: &ArraySubset,
+    chunk: &mut [E],
+    request: &ArraySubset,
+    out: &mut [E],
+) -> Result<(), ArrayError> {
+    for_each_overlap_run(chunk_subset, request, |s, d, run| {
+        out[d..d + run].swap_with_slice(&mut chunk[s..s + run]);
+    })
+}
+
+/// Call `run_at(s, d, run)` for every run of `run` elements of the overlap
+/// of `chunk_subset` (a chunk, row-major) and `request` (the output,
+/// row-major): its start `s` in the chunk and `d` in the output.
+fn for_each_overlap_run(
+    chunk_subset: &ArraySubset,
+    request: &ArraySubset,
+    mut run_at: impl FnMut(usize, usize, usize),
+) -> Result<(), ArrayError> {
     let overlap = chunk_subset.overlap(request)?;
     if overlap.is_empty() {
         return Ok(());
@@ -2264,7 +2364,7 @@ fn copy_overlap<E: Clone>(
         .contiguous_elements_usize()
         .min(dst.contiguous_elements_usize());
     for (s, d) in run_starts(&src, run).zip(run_starts(&dst, run)) {
-        out[d..d + run].clone_from_slice(&chunk[s..s + run]);
+        run_at(s, d, run);
     }
     Ok(())
 }
@@ -2696,7 +2796,7 @@ pub(crate) fn zarrs_dtype_zarr_name(dtype: &DataType) -> String {
 }
 
 /// The codec name zarr-python and zarrs give the sharding codec.
-const SHARDING_CODEC: &str = "sharding_indexed";
+pub(crate) const SHARDING_CODEC: &str = "sharding_indexed";
 
 /// The part of an array's metadata that decides its codec keys in xarray's
 /// `encoding` (`compressors`, `filters`, `serializer`, `shards`,
