@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import json
 import os
-import pickle
 import re
 import shutil
 import subprocess
@@ -39,7 +38,7 @@ import pytest
 import xarray as xr
 import zarr
 from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, measurement_env, s3_options, sent_requests
+from conftest import S3Stub, measurement_env, s3_options, sent_requests, write_icechunk
 from zarr.storage import LocalStore
 
 # ---- Stores -----------------------------------------------------------------
@@ -504,17 +503,19 @@ def _chain() -> dict[str, xr.Dataset]:
 
 
 #: The metadata requests (`zarr.json` reads and listings) of a default
-#: `open_datatree(group=...)`, which opens the group's subtree, then each of
-#: its ancestors (#200), by the group and whether the store's root holds
-#: consolidated metadata. The open reads the root's `zarr.json` once for
-#: all of its walks (#199): on a consolidated store every walk takes its
-#: nodes from that one read; on a store without consolidated metadata the
-#: requests are those of 9b12aad (before #199). On a consolidated store
-#: 9b12aad sent 24, 23 and 22 (measured with its build).
+#: `open_datatree(group=...)`, which walks the group's subtree and each of
+#: its ancestors in one call (#200), by the group and whether the store's
+#: root holds consolidated metadata. The open reads the root's `zarr.json`
+#: once (#199): on a consolidated store every node comes from that one read;
+#: on a store without consolidated metadata each `zarr.json` is read once
+#: (`tests/test_ancestor_opens.py`). Before #200 the latter sent 27, 26 and
+#: 25, reading the group's `zarr.json` and each ancestor's below the root
+#: twice. On a consolidated store 9b12aad (before #199) sent 24, 23 and 22
+#: (measured with its build).
 GROUP_OPEN_REQUESTS = {
-    ("/a", False): 27,
-    ("/a/b", False): 26,
-    ("/a/b/c", False): 25,
+    ("/a", False): 26,
+    ("/a/b", False): 24,
+    ("/a/b/c", False): 22,
     ("/a", True): 1,
     ("/a/b", True): 1,
     ("/a/b/c", True): 1,
@@ -527,12 +528,13 @@ def test_a_group_open_reads_the_root_once(
     s3: S3Stub, tmp_path: Path, group: str, consolidated: bool
 ) -> None:
     """A default `open_datatree(group=...)` reads the root's `zarr.json`
-    once, however many walks it makes, and sends the metadata requests of
-    `GROUP_OPEN_REQUESTS`."""
+    once, and every other `zarr.json` at most once (#200), and sends the
+    metadata requests of `GROUP_OPEN_REQUESTS`."""
     path = _write(tmp_path / "store.zarr", _chain(), consolidated)
     s3.put_tree(path, "store.zarr")
     sent = _metadata(_rustytree_requests(s3, "store.zarr", xr.open_datatree, group=group))
     assert sent["get zarr.json"] == 1, sent
+    assert max(n for request, n in sent.items() if request.startswith("get")) == 1, sent
     assert sent.total() == GROUP_OPEN_REQUESTS[group, consolidated], sent
 
 
@@ -703,83 +705,70 @@ def test_a_key_no_node_can_have_fails_only_the_opens_of_its_group(
 # ---- The root read of one open ---------------------------------------------------
 
 
-def test_a_root_read_belongs_to_one_store(s3: S3Stub, tmp_path: Path) -> None:
-    """The root read one `open_datatree` shares between its walks is bound
-    to the store of its first walk: a walk of another store (another path,
-    other options, another branch) is a `ValueError` that shows no option,
-    and the read cannot be pickled (#199)."""
-    from rustytree._rustytree import _RootRead
-    from rustytree._rustytree import open_datatree as rust_open
-
-    path = _write(tmp_path / "store.zarr", _tree(), True)
-    other = _write(tmp_path / "other.zarr", _tree(), True)
-    s3.put_tree(path, "store.zarr")
-    url = f"s3://{BUCKET}/store.zarr"
-    secret = "secret-for-the-test"
-    options = {**s3_options(s3), "access_key_id": "key-id", "secret_access_key": secret}
-    read = _RootRead()
-    rust_open(url, group="/g1", recursive=False, storage_options=options, _root=read)
-    rust_open(url, group="/", recursive=False, storage_options=options, _root=read)
-    for args, kwargs in [
-        ((str(path),), {}),
-        ((url,), {"storage_options": {**options, "secret_access_key": "another"}}),
-        ((url,), {"storage_options": options, "branch": "other"}),
-    ]:
-        with pytest.raises(ValueError, match="two different stores") as raised:
-            rust_open(*args, group="/g1", recursive=False, _root=read, **kwargs)
-        for shown in (secret, "another", BUCKET):
-            assert shown not in str(raised.value)
-    assert secret not in repr(read)
-    local = _RootRead()
-    rust_open(str(path), group="/g1", recursive=False, _root=local)
-    with pytest.raises(ValueError, match="two different stores"):
-        rust_open(str(other), group="/g1", recursive=False, _root=local)
-    with pytest.raises(TypeError, match="cannot be pickled"):
-        pickle.dumps(read)
-
-
+@pytest.mark.parametrize("kind", ["plain", "consolidated", "icechunk_path", "icechunk_store"])
 @pytest.mark.parametrize("include_ancestor_coords", [True, False])
 def test_the_root_read_is_let_go_before_decoding(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, include_ancestor_coords: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str, include_ancestor_coords: bool
 ) -> None:
-    """An `open_datatree(group=...)` holds the root read its walks share
-    (`_RootRead`, with the part of the map they took) only while it walks:
-    no reference to it is left when its groups are decoded, the ancestors'
-    included (#199)."""
+    """An `open_datatree(group=...)` holds the root read of its walk (the
+    part of the map it took) only while it walks: it makes one Rust call,
+    whose root read is its own, and decodes no group, the ancestors'
+    included, before that call has returned (#199). Before #200 the open
+    made one more call per ancestor it merged (each building an icechunk
+    session again from a repository path), whose walks shared a
+    `_RootRead` the open let go itself."""
     import rustytree._rustytree as native
     from rustytree import backend
 
-    made: list[Any] = []
-    real = native._RootRead
+    def write(store: Any) -> None:
+        xr.DataTree.from_dict(_tree()).to_zarr(
+            store, zarr_format=3, consolidated=kind == "consolidated"
+        )
 
-    def make() -> Any:
-        made.append(real())
-        return made[-1]
+    if kind.startswith("icechunk"):
+        session_store = write_icechunk(tmp_path / "repo", write)
+        source: Any = str(tmp_path / "repo") if kind == "icechunk_path" else session_store
+    else:
+        write(str(tmp_path / "store.zarr"))
+        source = str(tmp_path / "store.zarr")
 
-    held: list[int] = []
-    group_datasets = backend._group_datasets
-    node_to_dataset = backend._node_to_dataset
+    calls: list[dict[str, Any]] = []
+    real = native.open_datatree
+
+    def walk(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return real(*args, **kwargs)
+
+    decoded_after: list[int] = []
 
     def counted(function: Callable[..., Any]) -> Callable[..., Any]:
         def run(*args: Any, **kwargs: Any) -> Any:
-            # References: `made` and getrefcount's own argument.
-            held.append(sys.getrefcount(made[0]) - 2)
+            decoded_after.append(len(calls))
             return function(*args, **kwargs)
 
         return run
 
-    monkeypatch.setattr(native, "_RootRead", make)
-    monkeypatch.setattr(backend, "_group_datasets", counted(group_datasets))
-    monkeypatch.setattr(backend, "_node_to_dataset", counted(node_to_dataset))
-    path = _write(tmp_path / "store.zarr", _tree(), True)
+    decoded: list[str] = []
+    group_datasets = backend._group_datasets
+
+    def tree_decode(tree: dict[str, Any], **kwargs: Any) -> Any:
+        decoded.extend(tree)
+        return group_datasets(tree, **kwargs)
+
+    monkeypatch.setattr(native, "open_datatree", walk)
+    monkeypatch.setattr(backend, "_group_datasets", counted(tree_decode))
+    monkeypatch.setattr(backend, "_node_to_dataset", counted(backend._node_to_dataset))
     xr.open_datatree(
-        str(path),
+        source,
         engine="rustytree",
         group="/g1/h",
         include_ancestor_coords=include_ancestor_coords,
     )
-    assert len(made) == 1
-    assert held and set(held) == {0}, held
+    assert len(calls) == 1, calls
+    assert calls[0].get("_ancestors", False) is include_ancestor_coords
+    assert decoded_after and set(decoded_after) == {1}, decoded_after
+    # The tree decodes the subtree's groups alone, each ancestor once.
+    assert decoded == ["/g1/h"], decoded
 
 
 # ---- What a group= open of a large map costs -----------------------------------
