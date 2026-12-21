@@ -33,7 +33,7 @@ import pytest
 import xarray as xr
 import zarr
 from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, s3_options, write_icechunk
+from conftest import S3Stub, s3_options, sent_requests, write_icechunk
 from test_backend_entrypoint import (
     _CLASH_LAYOUTS,
     _NEAREST_LAYOUTS,
@@ -118,6 +118,60 @@ def test_a_dropped_ancestor_variable_stays_out(tmp_path: Path) -> None:
         )
         assert "x" not in dt.dataset.variables, lazy
         assert "v0" in dt.dataset.variables, lazy
+
+
+def _wide(path: Path, siblings: int) -> Path:
+    """A root with an array `x` and `siblings` groups `g0`, `g1`, ..., each
+    with an array `v` and a child group `h` with an array `w`."""
+    root = zarr.open_group(str(path), mode="w", zarr_format=3)
+    root.create_array("x", shape=(3,), dtype="f8", dimension_names=["x"])[:] = 0.0
+    for i in range(siblings):
+        group = root.create_group(f"g{i}")
+        group.create_array("v", shape=(3,), dtype="f8", dimension_names=["x"])[:] = 1.0
+        h = group.create_group("h")
+        h.create_array("w", shape=(3,), dtype="f8", dimension_names=["x"])[:] = 2.0
+    return path
+
+
+#: A failing default `group=` open of `_wide` on the S3 stand-in, by the
+#: group: the key removed from the store, if any, the error and the group
+#: it names, and the requests the open sends, as before #200 (main 029be46).
+#: A walk that lists every ancestor before the group's walk can fail sends,
+#: on a root of 200 groups, 205, 208, 207, 210, 207, 209 and 210.
+FAILING_OPENS = {
+    "/nope": (None, KeyError, "/nope", 3),
+    "/g1/nope": (None, KeyError, "/g1/nope", 3),
+    "/nope/x": (None, KeyError, "/nope/x", 3),
+    "/g1/h/nope": (None, KeyError, "/g1/h/nope", 3),
+    "/g1/v": (None, RuntimeError, "/g1/v", 2),
+    "/g1/h/w": (None, RuntimeError, "/g1/h/w", 2),
+    # The parent is missing: the group's walk opens, the parent's fails.
+    "/g1/h": ("g1/zarr.json", KeyError, "/g1", 6),
+}
+
+
+@pytest.mark.parametrize("group", list(FAILING_OPENS))
+def test_a_failing_group_open_costs_what_it_did(s3: S3Stub, tmp_path: Path, group: str) -> None:
+    """A default `group=` open that fails (a group not found, an array, a
+    parent not found) sends the requests it sent before #200, however many
+    groups each ancestor holds: it fails where the walk of the group, or
+    of the ancestor, failed, before any other ancestor is listed."""
+    removed, error, named, requests = FAILING_OPENS[group]
+    for siblings in (2, 30):
+        path = _wide(tmp_path / f"wide{siblings}.zarr", siblings)
+        if removed:
+            (path / removed).unlink()
+        s3.put_tree(path, path.name)
+        s3.requests.clear()
+        with pytest.raises(error, match=f"group {named} "):
+            xr.open_datatree(
+                f"s3://{BUCKET}/{path.name}",
+                engine="rustytree",
+                group=group,
+                storage_options=s3_options(s3),
+            )
+        sent = sent_requests(s3, path.name)
+        assert sent.total() == requests, (siblings, sent)
 
 
 # ---- The ancestors' nodes -------------------------------------------------------

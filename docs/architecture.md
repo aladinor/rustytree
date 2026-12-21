@@ -144,7 +144,7 @@ holds the two pieces the walk uses instead:
   `tests/test_s3_plain_store.py`; one with them sends, name for name, the
   requests of the same tree with ordinary names. The icechunk walk lists from
   the snapshot and does not use it.
-- The vanilla walk (`walk_via_zarrs`) reads each node's `zarr.json` once
+- The vanilla walk (`walk_with_ancestors`) reads each node's `zarr.json` once
   per open (#177). It opens the root group (`Group::async_open`), then
   lists every group it visits once (`discover_groups`, under the
   `max_concurrency` semaphore) and keeps the metadata the listing read: a
@@ -175,17 +175,15 @@ holds the two pieces the walk uses instead:
   the first walk that needs the root reads it, and a walk that starts at
   the root builds it from that read (`group_from_metadata`), so the root's
   `zarr.json` is read once per open and every walk takes its nodes from
-  the same map. That call lists each ancestor once, from the root down
-  (`recursive=false`: its arrays, and its children read to tell groups
-  from arrays), and builds the next group on the path from the metadata
-  its parent's listing read (`Origin::Start { listed }`), so on a store
-  without consolidated metadata each `zarr.json` is read once (before
-  #200 every ancestor was a walk of its own, a Python call each, and its
-  listing read the group's `zarr.json` and each ancestor's below the root
-  again). The subtree is walked after the ancestors and its errors come
-  first, then each ancestor's, closest first, as the separate walks
-  raised them; an ancestor its parent's listing did not yield is opened
-  on its own, failing as it did. On icechunk (`walk_icechunk_with_ancestors`)
+  the same map. That call makes the walks the open made before #200, a
+  Python call each, in the same order: the subtree, then each ancestor
+  alone (`recursive=false`: its arrays, and its children read to tell
+  groups from arrays), closest first, each failing where it failed, with
+  the same requests. One read is left out: each walk keeps the metadata of
+  the group it started at (`read_start`), and the next ancestor's listing
+  takes that child as read (`Earlier.known`, `listed_child_nodes`), where
+  it read it again; so on a store without consolidated metadata each
+  `zarr.json` is read once. On icechunk (`walk_icechunk_with_ancestors`)
   the call takes the ancestors from the session it already holds, where
   a repository path built a session per walk. When the start group
   has consolidated metadata, its own or the root's entry for it, every
@@ -514,9 +512,9 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
        skips their listings; icechunk: skips
        Array::new_with_metadata)
      • recursive=False short-circuits to a single NodeData
-     • ancestors: each ancestor listed once from the root down, the
-       next group built from its parent's listing, then the subtree;
-       nodes returned subtree first, then ancestors closest first
+     • ancestors: the subtree, then each ancestor alone, closest
+       first, its listing taking the group the walk before read as
+       read; nodes returned in that order
 3. eager_phase: parallel try_join_all over 1-D self-named coords
      (gated on the same semaphore), numeric and vlen string, only when
      eager_coords is true and within their element caps; never a

@@ -4,7 +4,7 @@
 //!   - [`walk_recursive`] is the public dispatcher. For icechunk inputs
 //!     it routes to [`walk_icechunk_session_snapshot`] (the in-memory
 //!     snapshot fast-path); for vanilla Zarr v3 it routes to the
-//!     generic [`walk_via_zarrs`], which lists each group and builds every
+//!     generic [`walk_with_ancestors`], which lists each group and builds every
 //!     node from the metadata its parent's listing read (#177), or, below
 //!     a start group with consolidated metadata, from that metadata alone
 //!     (#199). With `recursive=false` it visits the one group. With
@@ -41,8 +41,8 @@ use crate::error::{Result, RustytreeError};
 use crate::glob::GlobPredicate;
 use crate::node::{EagerElements, NodeData, VarMeta};
 use crate::node_location::{
-    At, Children, Consolidated, Cover, MAP_ROOT, Root, child_nodes, child_path, listed_child_nodes,
-    locate, read_root,
+    At, Children, Consolidated, Cover, KnownChild, MAP_ROOT, Root, child_nodes, child_path,
+    listed_child_nodes, locate, read_root,
 };
 use crate::store::WalkSource;
 
@@ -206,6 +206,12 @@ fn group_from_metadata(
     Ok(group)
 }
 
+/// The suffix of a walk's group-open errors ([`map_group_open_err`]): a
+/// `recursive` walk's (`" during walk"`), or none for `recursive=false`.
+fn walk_ctx(recursive: bool) -> &'static str {
+    if recursive { " during walk" } else { "" }
+}
+
 /// A group opened by the vanilla walk.
 type VanillaGroup = Group<dyn AsyncReadableListableStorageTraits>;
 
@@ -225,6 +231,16 @@ type RootCell = tokio::sync::OnceCell<Root>;
 /// A node of consolidated metadata: the map, shared, and the node in it.
 type InMap = (Arc<Consolidated>, At);
 
+/// What the earlier walks of a [`walk_with_ancestors`] read of the group a
+/// walk starts at (#200): the group itself (`opened`), and a child group of
+/// it (`known`, the group the walk before started at), which its listing
+/// takes as read.
+#[derive(Default)]
+struct Earlier {
+    opened: Option<VanillaGroup>,
+    known: Option<KnownChild>,
+}
+
 /// Where the vanilla walk takes a group's metadata from, and so its
 /// children's: the rules of zarr-python's open, which xarray's
 /// `engine="zarr"` makes of the group it starts at (#199).
@@ -239,15 +255,11 @@ type InMap = (Arc<Consolidated>, At);
 /// (xarray's `_iter_zarr_groups` walks the groups that metadata built),
 /// each read from the store.
 enum Origin {
-    /// The group the walk starts at, read from the store, or built from the
-    /// metadata its parent's listing read (`listed`), with no second read:
-    /// the parent is an ancestor [`walk_with_ancestors`] visited (#200).
-    /// With `trust`, its consolidated metadata, if it has some, gives its
-    /// whole subtree; else it is listed (xarray's `consolidated=False`).
-    Start {
-        trust: bool,
-        listed: Option<GroupMetadata>,
-    },
+    /// The group the walk starts at, read from the store, unless an earlier
+    /// walk `read` it. With `trust`, its consolidated metadata, if it has
+    /// some, gives its whole subtree; else it is listed (xarray's
+    /// `consolidated=False`).
+    Start { trust: bool, read: Box<Earlier> },
     /// Named by the consolidated metadata of an ancestor the walk read from
     /// the store (`names`, the group's node there): read from the store
     /// too, or built from the metadata its parent's listing read (`listed`),
@@ -263,20 +275,6 @@ enum Origin {
     /// Its node in the consolidated metadata of the group the walk starts at
     /// (or the root's): it and every node below it are taken from there.
     Consolidated(InMap),
-}
-
-impl Origin {
-    /// This origin, a start group taking `listed` as its metadata if it is
-    /// to be read from the store and its parent's listing read it.
-    fn listed(self, listed: Option<GroupMetadata>) -> Self {
-        match self {
-            Self::Start {
-                trust,
-                listed: None,
-            } => Self::Start { trust, listed },
-            origin => origin,
-        }
-    }
 }
 
 /// How the walk starts at the group at `path`: as zarr-python's open does.
@@ -300,7 +298,7 @@ async fn start(
     let relative = path.trim_matches('/');
     let read_store = Origin::Start {
         trust,
-        listed: None,
+        read: Box::default(),
     };
     if !trust || relative.is_empty() {
         return Ok(read_store);
@@ -392,7 +390,7 @@ fn from_map(
     recursive: bool,
     lenient: bool,
 ) -> Result<(ListedGroup, Vec<(String, At)>)> {
-    let ctx = if recursive { " during walk" } else { "" };
+    let ctx = walk_ctx(recursive);
     let Some(NodeMetadata::Group(metadata)) = map.metadata(at) else {
         return Err(RustytreeError::Other(format!(
             "consolidated metadata names {path} as a group and holds no group there"
@@ -529,7 +527,7 @@ fn named(
 /// parent's listing (`Listed`) and has no consolidated metadata of its own,
 /// or its own is not to be used (`consolidated=False`). The root group, when
 /// an earlier walk of the same call read it ([`RootCell`]), is built from
-/// that read; a start group its parent's listing read, from that metadata.
+/// that read; a start group whose metadata was read already, from it.
 ///
 /// `recursive` picks the error texts of the walk (`" during walk"`, "child
 /// groups") or of `recursive=false` (none, "arrays"), as before #199.
@@ -540,7 +538,7 @@ async fn visit(
     recursive: bool,
     root: &RootCell,
 ) -> Result<(ListedGroup, Vec<(String, Origin)>)> {
-    let ctx = if recursive { " during walk" } else { "" };
+    let ctx = walk_ctx(recursive);
     let listing_err = |err: NodeCreateError| children_err(&path, recursive, err);
     // An ancestor's walk within an open of a group below it takes its
     // arrays only, and leaves out a key of the map it cannot use.
@@ -550,8 +548,8 @@ async fn visit(
             let (listed, groups) = from_map(store, path, &map, at, recursive, lenient)?;
             return Ok((listed, consolidated(&map, groups)));
         }
-        Origin::Start { trust, listed } => {
-            let read = match root.get() {
+        Origin::Start { trust, mut read } => {
+            let cached = match root.get() {
                 Some(Root {
                     group: Some(metadata),
                     map,
@@ -561,18 +559,18 @@ async fn visit(
                 }
                 _ => None,
             };
-            let (group, children) = if let Some((metadata, map)) = read {
+            let (group, children) = if let Some((metadata, map)) = cached {
                 // The root, as an earlier walk of the open read it.
                 let group = group_from_metadata(store, &path, metadata, ctx)?;
                 (group, map.filter(|_| trust).map(Children::Consolidated))
             } else {
-                let group = match listed {
-                    Some(metadata) => group_from_metadata(store, &path, metadata, ctx)?,
+                let group = match read.opened.take() {
+                    Some(group) => group,
                     None => open_group(store, &path, ctx).await?,
                 };
                 let children = if trust {
                     Some(
-                        child_nodes(store, &path, &group)
+                        child_nodes(store, &path, &group, read.known.take())
                             .await
                             .map_err(listing_err)?,
                     )
@@ -593,7 +591,7 @@ async fn visit(
                 // xarray's `consolidated=False` drops the start group's own
                 // consolidated metadata, and only that group's.
                 None => Children::Listed(
-                    listed_child_nodes(store, &path)
+                    listed_child_nodes(store, &path, read.known.take())
                         .await
                         .map_err(listing_err)?,
                 ),
@@ -602,7 +600,7 @@ async fn visit(
         }
         Origin::Listed(metadata) => {
             let group = group_from_metadata(store, &path, metadata, ctx)?;
-            let children = child_nodes(store, &path, &group)
+            let children = child_nodes(store, &path, &group, None)
                 .await
                 .map_err(listing_err)?;
             (group, children, None)
@@ -612,7 +610,7 @@ async fn visit(
                 Some(metadata) => group_from_metadata(store, &path, metadata, ctx)?,
                 None => open_group(store, &path, ctx).await?,
             };
-            let children = child_nodes(store, &path, &group)
+            let children = child_nodes(store, &path, &group, None)
                 .await
                 .map_err(listing_err)?;
             (group, children, Some(names))
@@ -760,30 +758,17 @@ pub(crate) async fn walk_recursive(
             .await?
         }
         WalkSource::Vanilla(store) => {
-            let root = RootCell::default();
-            if ancestors {
-                walk_with_ancestors(
-                    &store,
-                    root_path,
-                    &semaphore,
-                    recursive,
-                    consolidated,
-                    glob,
-                    &root,
-                )
-                .await?
-            } else {
-                walk_via_zarrs(
-                    &store,
-                    root_path,
-                    &semaphore,
-                    recursive,
-                    consolidated,
-                    glob,
-                    &root,
-                )
-                .await?
-            }
+            walk_with_ancestors(
+                &store,
+                root_path,
+                &semaphore,
+                recursive,
+                consolidated,
+                ancestors,
+                glob,
+                &RootCell::default(),
+            )
+            .await?
         }
     };
     crate::runtime::timing("walk (metadata)", walk_start);
@@ -825,83 +810,82 @@ pub(crate) async fn walk_recursive(
 /// v2 metadata, which raises [`RustytreeError::ZarrV2`] before any chunk is
 /// read. The checks inspect metadata zarrs has already read, so a v3 store
 /// costs no extra request.
-async fn walk_via_zarrs(
-    store: &AsyncReadableListableStorage,
-    root_path: &str,
-    semaphore: &Arc<Semaphore>,
-    recursive: bool,
-    consolidated: bool,
-    glob: Option<&GlobPredicate>,
-    root: &RootCell,
-) -> Result<Vec<NodeData>> {
-    let origin = start(store, root_path, consolidated, recursive, root).await?;
-    walk_from(store, root_path, origin, semaphore, recursive, glob, root).await
-}
-
-/// [`walk_via_zarrs`] of the group at `root_path` and of each of its
-/// ancestors, for its arrays, in one call (#200): what an
-/// `open_datatree(group=...)` that merges its ancestors' variables
-/// (`include_ancestor_coords`) opens. The group's nodes come first, then
-/// each ancestor's, closest first, each as a walk of it alone gives it (an
-/// ancestor's as a `recursive=false` walk).
 ///
-/// On a store without consolidated metadata each ancestor is listed, from
-/// the root down, and its listing reads the metadata of each of its
-/// children: the next group on the path is built from that read instead of
-/// being read again ([`Origin::Start`]), so each `zarr.json` is read once.
-/// The siblings of each group on the path are read too: a listing tells a
-/// group from an array only by its metadata, and the ancestors' arrays are
-/// what the merge needs. With the root's consolidated metadata every node
-/// comes from the root's `zarr.json` ([`start`]); a group with
-/// consolidated metadata of its own gives its arrays, and the next group on
-/// the path is read from the store, as its own walk reads it.
+/// With `ancestors`, each ancestor of `root_path` is walked too, for its
+/// arrays, closest first, as a `recursive=false` walk of it gives them, in
+/// one call (#200): what an `open_datatree(group=...)` that merges its
+/// ancestors' variables (`include_ancestor_coords`) opens. These are the
+/// walks that open made before #200, one call each, in the same order, so
+/// it fails where they failed, with the same error and requests: the
+/// group's walk first, then each ancestor's.
 ///
-/// The walk fails as the walks it replaces did, one after the other: the
-/// group's walk first, then each ancestor's, closest first. Each ancestor
-/// is visited before the group's subtree, but its error is reported only
-/// when the subtree's walk succeeds. A group its parent's listing did not
-/// read as a group (the listing failed, or holds an array or nothing
-/// there) is read from the store, as its own walk did, for the same error.
+/// One read is left out: on a store without consolidated metadata, an
+/// ancestor's listing reads the metadata of each of its children, and the
+/// child on the path to `root_path` is the group the walk before read
+/// ([`read_start`]): its listing takes it as read ([`Earlier`]). So each
+/// `zarr.json` is read once. The siblings of each group on the path are
+/// read: a listing tells a group from an array only by its metadata, and
+/// the ancestors' arrays are what the merge needs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a walk's options and the root read it shares (`walk_recursive`)"
+)]
 async fn walk_with_ancestors(
     store: &AsyncReadableListableStorage,
     root_path: &str,
     semaphore: &Arc<Semaphore>,
     recursive: bool,
     consolidated: bool,
+    ancestors: bool,
     glob: Option<&GlobPredicate>,
     root: &RootCell,
 ) -> Result<Vec<NodeData>> {
-    // The group's start first: the cover of its root read holds the
-    // ancestors' walks.
-    let origin = start(store, root_path, consolidated, recursive, root).await?;
-    let group = normalize_path(root_path);
-    let paths = ancestors_of(&group);
-    let nexts = paths
-        .iter()
-        .skip(1)
-        .map(String::as_str)
-        .chain([group.as_str()]);
-    let mut ancestors = Vec::new();
-    // The metadata of the next group on the path, if its parent's listing
-    // read it as a group; a failed visit leaves none.
-    let mut listed = None;
-    for (ancestor, next) in paths.iter().zip(nexts) {
-        let walked = match visit_ancestor(store, ancestor, listed.take(), consolidated, root).await
-        {
-            Ok((visited, children)) => {
-                listed = listed_group(children, next);
-                visited.into_node(store)
-            }
-            Err(err) => Err(err),
-        };
-        ancestors.push(walked);
-    }
-    let origin = origin.listed(listed);
+    let paths = if ancestors {
+        ancestors_of(root_path)
+    } else {
+        Vec::new()
+    };
+    let mut origin = start(store, root_path, consolidated, recursive, root).await?;
+    let mut below = if paths.is_empty() {
+        None
+    } else {
+        read_start(store, root_path, &mut origin, None, recursive).await?
+    };
     let mut nodes = walk_from(store, root_path, origin, semaphore, recursive, glob, root).await?;
-    for ancestor in ancestors.into_iter().rev() {
-        nodes.push(ancestor?);
+    for ancestor in paths.into_iter().rev() {
+        let mut origin = start(store, &ancestor, consolidated, false, root).await?;
+        below = read_start(store, &ancestor, &mut origin, below, false).await?;
+        nodes.extend(walk_from(store, &ancestor, origin, semaphore, false, None, root).await?);
     }
     Ok(nodes)
+}
+
+/// Ready the walk from the group at `path` that `origin` starts
+/// ([`walk_with_ancestors`]): its listing is to take `known`, the group the
+/// walk before started at, as read; the group itself is opened now, with
+/// the request and error its visit would have made (see [`visit`]), and
+/// returned as the known child of the next walk's listing. The root is left
+/// to its visit, which builds it from the [`RootCell`] read: nothing lists
+/// it. A group taken from consolidated metadata is not listed: nothing is
+/// read and `known` is dropped.
+async fn read_start(
+    store: &AsyncReadableListableStorage,
+    path: &str,
+    origin: &mut Origin,
+    known: Option<KnownChild>,
+    recursive: bool,
+) -> Result<Option<KnownChild>> {
+    let Origin::Start { read, .. } = origin else {
+        return Ok(None);
+    };
+    read.known = known;
+    if path == "/" {
+        return Ok(None);
+    }
+    let group = open_group(store, path, walk_ctx(recursive)).await?;
+    let metadata = group.metadata().clone();
+    read.opened = Some(group);
+    Ok(Some((normalize_path(path), metadata)))
 }
 
 /// Each ancestor of the group at the absolute path `path`, from the root
@@ -914,22 +898,6 @@ fn ancestors_of(path: &str) -> Vec<String> {
         ancestors.push(std::mem::replace(&mut group, child));
     }
     ancestors
-}
-
-/// The visit of the ancestor at `path` of a [`walk_with_ancestors`], as a
-/// `recursive=false` walk of it visits it: built from `listed`, the
-/// metadata its parent's listing read, if any.
-async fn visit_ancestor(
-    store: &AsyncReadableListableStorage,
-    path: &str,
-    listed: Option<GroupMetadata>,
-    consolidated: bool,
-    root: &RootCell,
-) -> Result<(ListedGroup, Vec<(String, Origin)>)> {
-    let origin = start(store, path, consolidated, false, root)
-        .await?
-        .listed(listed);
-    visit(store, path.to_string(), origin, false, root).await
 }
 
 /// The group whose walk failed with `err` in a [`walk_recursive`] of
@@ -947,18 +915,7 @@ pub(crate) fn failed_walk(err: &RustytreeError, root_path: &str, ancestors: bool
     missing.unwrap_or_else(|| root_path.to_string())
 }
 
-/// The metadata a listing read for the group at `path`, if `children` (a
-/// visit's child groups) holds it as one.
-fn listed_group(children: Vec<(String, Origin)>, path: &str) -> Option<GroupMetadata> {
-    children
-        .into_iter()
-        .find_map(|(child, origin)| match origin {
-            Origin::Listed(metadata) if child == path => Some(metadata),
-            _ => None,
-        })
-}
-
-/// The walk of [`walk_via_zarrs`] from the group at `root_path`, once
+/// The walk of [`walk_with_ancestors`] from the group at `root_path`, once
 /// [`start`] has found where to take it from (`origin`).
 async fn walk_from(
     store: &AsyncReadableListableStorage,
@@ -1704,7 +1661,7 @@ mod tests {
         RootCell, ancestors_of, eager_phase, failed_walk, group_is_array_message,
         group_not_found_message, in_subtree, map_group_open_err, normalize_path, parent_of,
         should_eager_fetch, var_signature, walk_icechunk_session_snapshot,
-        walk_icechunk_with_ancestors, walk_recursive, walk_via_zarrs, walk_with_ancestors,
+        walk_icechunk_with_ancestors, walk_recursive, walk_with_ancestors,
     };
     use crate::array::zarrs_dtype_to_numpy_str;
     use crate::error::RustytreeError;
@@ -2376,6 +2333,29 @@ mod tests {
         store
     }
 
+    /// [`walk_with_ancestors`] of the group at `root_path` alone.
+    async fn walk_via_zarrs(
+        store: &AsyncReadableListableStorage,
+        root_path: &str,
+        semaphore: &Arc<Semaphore>,
+        recursive: bool,
+        consolidated: bool,
+        glob: Option<&GlobPredicate>,
+        root: &RootCell,
+    ) -> crate::error::Result<Vec<NodeData>> {
+        walk_with_ancestors(
+            store,
+            root_path,
+            semaphore,
+            recursive,
+            consolidated,
+            false,
+            glob,
+            root,
+        )
+        .await
+    }
+
     /// [`walk_via_zarrs`] as one walk of its own open (a [`RootCell`] of
     /// its own).
     async fn walk_fresh(
@@ -2399,13 +2379,21 @@ mod tests {
         .await
     }
 
+    /// Each call a store recorded, with how many times it was made.
+    fn counted(calls: &[String]) -> BTreeMap<&str, usize> {
+        let mut counted = BTreeMap::new();
+        for call in calls {
+            *counted.entry(call.as_str()).or_insert(0) += 1;
+        }
+        counted
+    }
+
     /// The keys a walk read (`get`), each with how many times.
     fn reads(calls: &[String]) -> BTreeMap<&str, usize> {
-        let mut reads = BTreeMap::new();
-        for key in calls.iter().filter_map(|call| call.strip_prefix("get ")) {
-            *reads.entry(key).or_insert(0) += 1;
-        }
-        reads
+        counted(calls)
+            .into_iter()
+            .filter_map(|(call, n)| call.strip_prefix("get ").map(|key| (key, n)))
+            .collect()
     }
 
     /// #177: the walk of a plain store reads each node's metadata once:
@@ -3423,8 +3411,9 @@ mod tests {
     /// the walks it replaces gave, one after the other: the same nodes, or
     /// the same error (the subtree's first, then each ancestor's, closest
     /// first), on every case of [`ancestor_cases`], at every depth, with
-    /// and without consolidated metadata. When it opens, it reads each
-    /// `zarr.json` once and no more of them than those walks did.
+    /// and without consolidated metadata. It sends no request those walks
+    /// did not, failing or not (so a failing open costs what it did); when
+    /// it opens, it reads each `zarr.json` once.
     #[test]
     fn a_walk_with_ancestors_is_the_walks_it_replaces() {
         crate::runtime::handle().block_on(async {
@@ -3442,19 +3431,24 @@ mod tests {
                             .await
                             .map(|nodes| described(&nodes))
                             .map_err(|err| format!("{err:?}"));
-                        let read_before = reads(&recording.take()).len();
+                        let before_calls = recording.take();
+                        let calls_before = counted(&before_calls);
                         let root = RootCell::default();
-                        let after =
-                            walk_with_ancestors(&store, path, &semaphore, true, trust, None, &root)
-                                .await
-                                .map(|nodes| described(&nodes))
-                                .map_err(|err| format!("{err:?}"));
+                        let after = walk_with_ancestors(
+                            &store, path, &semaphore, true, trust, true, None, &root,
+                        )
+                        .await
+                        .map(|nodes| described(&nodes))
+                        .map_err(|err| format!("{err:?}"));
                         let calls = recording.take();
                         assert_eq!(after, before, "{case}");
+                        for (call, n) in counted(&calls) {
+                            let was = calls_before.get(call).copied().unwrap_or(0);
+                            assert!(n <= was, "{case}: {call} {n} > {was}: {calls:?}");
+                        }
                         if after.is_ok() {
                             let reads = reads(&calls);
                             assert!(reads.values().all(|&n| n == 1), "{case}: {calls:?}");
-                            assert!(reads.len() <= read_before, "{case}: {calls:?}");
                         }
                     }
                 }
@@ -3480,7 +3474,7 @@ mod tests {
             for trust in [true, false] {
                 let root = RootCell::default();
                 let nodes =
-                    walk_with_ancestors(&store, "/g/h", &semaphore, true, trust, None, &root)
+                    walk_with_ancestors(&store, "/g/h", &semaphore, true, trust, true, None, &root)
                         .await
                         .expect("walk");
                 assert_eq!(
@@ -3525,6 +3519,40 @@ mod tests {
                     .filter_map(|(key, n)| (n > 1).then_some(key))
                     .collect();
                 assert_eq!(twice, ["g/h/zarr.json", "g/zarr.json"], "trust={trust}");
+            }
+        });
+    }
+
+    /// #200: `walk_recursive` walks the ancestors of a group below the
+    /// root only when asked, after the group's subtree, closest first.
+    #[test]
+    fn walk_recursive_walks_the_ancestors_when_asked() {
+        crate::runtime::handle().block_on(async {
+            let recording = Recording::new();
+            for (key, value) in &ancestor_store() {
+                recording.put(key, value).await;
+            }
+            for ancestors in [false, true] {
+                let nodes = walk_recursive(
+                    WalkSource::Vanilla(recording.clone()),
+                    "/g/h",
+                    None,
+                    true,
+                    true,
+                    ancestors,
+                    None,
+                    false,
+                    &no_drops(),
+                )
+                .await
+                .expect("walk");
+                let paths: Vec<&str> = nodes.iter().map(|node| node.path.as_str()).collect();
+                let expected: &[&str] = if ancestors {
+                    &["/g/h", "/g/h/k", "/g", "/"]
+                } else {
+                    &["/g/h", "/g/h/k"]
+                };
+                assert_eq!(paths, expected, "ancestors={ancestors}");
             }
         });
     }

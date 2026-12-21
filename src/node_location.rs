@@ -222,13 +222,15 @@ pub(crate) enum Children {
 /// `Group::async_children(false)` finds them, with the same requests: the
 /// group's consolidated metadata when zarrs's policy uses it (no request),
 /// otherwise [`listed_child_nodes`]. `group` is the group opened at `path`
-/// (through [`locate`]), for its consolidated metadata.
+/// (through [`locate`]), for its consolidated metadata. `known` is a child
+/// group already read, which a listing takes as read ([`listed_child_nodes`]).
 ///
 /// Unlike zarrs, a name starting with `__` is kept (see the module docs).
 pub(crate) async fn child_nodes<TStorage: ?Sized>(
     store: &AsyncReadableListableStorage,
     path: &str,
     group: &Group<TStorage>,
+    known: Option<KnownChild>,
 ) -> Result<Children, NodeCreateError> {
     if let Some(consolidated) = Consolidated::of(group.metadata())? {
         return Ok(Children::Consolidated(Arc::new(consolidated)));
@@ -239,8 +241,16 @@ pub(crate) async fn child_nodes<TStorage: ?Sized>(
             "Consolidated metadata required but missing on group {path}"
         )));
     }
-    listed_child_nodes(store, path).await.map(Children::Listed)
+    listed_child_nodes(store, path, known)
+        .await
+        .map(Children::Listed)
 }
+
+/// A child group already read, by its path: a listing of its parent takes
+/// its metadata from here instead of reading it again (#200). The walk that
+/// passes one (an ancestor's, `recursive=false`) keeps only the group's
+/// arrays: the metadata tells the listing the child is a group.
+pub(crate) type KnownChild = (String, GroupMetadata);
 
 /// A key of consolidated metadata as a path relative to its group, a leading
 /// `/` tolerated (as zarrs's `expand_consolidated_metadata` does); `None`
@@ -590,11 +600,13 @@ impl Consolidated {
 /// consolidated metadata the group holds: zarrs's `async_get_child_nodes`
 /// without its `__` filter, with the same requests: one `list_dir` of the
 /// group and, one child after the other, its metadata read as zarrs reads it
-/// (`zarr.json`, then the Zarr v2 keys). A listed prefix with no metadata is
-/// skipped. Each child comes with its path, sorted by path.
+/// (`zarr.json`, then the Zarr v2 keys), but for the `known` child, read
+/// already. A listed prefix with no metadata is skipped. Each child comes
+/// with its path, sorted by path.
 pub(crate) async fn listed_child_nodes(
     store: &AsyncReadableListableStorage,
     path: &str,
+    mut known: Option<KnownChild>,
 ) -> Result<Vec<(String, NodeMetadata)>, NodeCreateError> {
     let listed = store.list_dir(&node_prefix(path)?).await?;
     let mut children = Vec::new();
@@ -606,6 +618,10 @@ pub(crate) async fn listed_child_nodes(
         // listing on one it refuses; here only a `__` name is let through.
         if !names.split('/').all(well_formed) {
             return Err(StorageError::Other(format!("invalid node path {child}")).into());
+        }
+        if let Some((_, metadata)) = known.take_if(|(path, _)| *path == child) {
+            children.push((child, NodeMetadata::Group(metadata)));
+            continue;
         }
         match node_metadata(store, prefix, &child).await {
             Ok(metadata) => children.push((child, metadata)),
@@ -1168,7 +1184,9 @@ mod tests {
             .expect("open group");
         recording.take();
         let native = direct(
-            child_nodes(&store, path, &group).await.expect("children"),
+            child_nodes(&store, path, &group, None)
+                .await
+                .expect("children"),
             path,
         );
         let native_calls = recording.take();
@@ -1270,7 +1288,7 @@ mod tests {
             for (recording, path) in [(consolidated, "/"), (listed, "/g")] {
                 let store: AsyncReadableListableStorage = recording.clone();
                 let group = Group::async_open(store.clone(), path).await.expect("open");
-                let native = match child_nodes(&store, path, &group).await {
+                let native = match child_nodes(&store, path, &group, None).await {
                     Ok(Children::Consolidated(map)) => {
                         map.refused(map.find("g").expect("g")).expect_err("refused")
                     }
@@ -1308,12 +1326,16 @@ mod tests {
             ] {
                 let (group_store, at) = locate(&store, path);
                 let group = Group::async_open(group_store, at).await.expect("open");
-                let children = child_nodes(&store, path, &group).await.expect("children");
+                let children = child_nodes(&store, path, &group, None)
+                    .await
+                    .expect("children");
                 assert_eq!(paths(&direct(children, path).0), expected, "{path}");
             }
             // `/__x` and `/c/__x` are different nodes, each with its own metadata.
             let group = Group::async_open(store.clone(), "/c").await.expect("open");
-            let children = child_nodes(&store, "/c", &group).await.expect("children");
+            let children = child_nodes(&store, "/c", &group, None)
+                .await
+                .expect("children");
             let (children, _) = direct(children, "/c");
             let NodeMetadata::Array(ArrayMetadata::V3(nested)) = &children[0].1 else {
                 panic!("an array: {:?}", children[0]);
@@ -1341,7 +1363,9 @@ mod tests {
                 .await;
             let store: AsyncReadableListableStorage = consolidated.clone();
             let root = Group::async_open(store.clone(), "/").await.expect("open");
-            let children = child_nodes(&store, "/", &root).await.expect("children");
+            let children = child_nodes(&store, "/", &root, None)
+                .await
+                .expect("children");
             assert_eq!(paths(&direct(children, "/").0), ["/__g", "/__x", "/c"]);
             assert!(root.async_children(false).await.is_err());
         });
@@ -1944,7 +1968,7 @@ mod tests {
             recording.put("__g/.zgroup", r#"{"zarr_format": 2}"#).await;
             let store: AsyncReadableListableStorage = recording.clone();
             let root = Group::async_open(store.clone(), "/").await.expect("open");
-            let children = child_nodes(&store, "/", &root).await.expect("children");
+            let children = child_nodes(&store, "/", &root, None).await.expect("children");
             let (children, _) = direct(children, "/");
             assert_eq!(paths(&children), ["/__a", "/__g"]);
             assert!(matches!(
@@ -1959,7 +1983,7 @@ mod tests {
             recording
                 .put("__b/zarr.json", r#"{"zarr_format": 2, "node_type": "group"}"#)
                 .await;
-            let err = child_nodes(&store, "/", &root).await.expect_err("mismatch");
+            let err = child_nodes(&store, "/", &root, None).await.expect_err("mismatch");
             assert!(
                 matches!(err, NodeCreateError::MetadataVersionMismatch),
                 "{err}"

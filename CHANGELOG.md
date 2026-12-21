@@ -196,8 +196,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   154 (zarr-python reads 92 `zarr.json`), one of 291 nodes 371 instead of
   1,109; with consolidated metadata 51 instead of 132 and 370 instead of
   1,091 (zarr-python reads 1, #199). `open_dataset(group=)` reads each array
-  once instead of twice. A `group=` tree open still reads the group's own
-  `zarr.json` twice when it adds its ancestors' variables (#200). Measured
+  once instead of twice. A `group=` tree open that adds its ancestors'
+  variables reads each `zarr.json` once since [#214]. Measured
   on release builds (`maturin build --release` of the commit before,
   `maturin develop --release` of this change) on a 12-thread Intel i7-9750H laptop, the median of 9
   fresh processes of the second open in each, before and after
@@ -229,7 +229,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `zarr.json` once for all of them, and on a consolidated store takes every
   walk's nodes from that one read: 1 metadata request for a group 1, 2 or
   3 deep instead of 24, 23 and 22 (on a store without consolidated metadata
-  the requests are unchanged: 27, 26 and 25). The walk of a subtree taken
+  the requests were unchanged, 27, 26 and 25: 26, 24 and 22 since [#214]).
+  The walk of a subtree taken
   from consolidated metadata is a loop, and the map is kept in an arena,
   so a map naming a chain of thousands of groups opens on any thread.
   Behaviour changes, each as `engine="zarr"` behaves unless said:
@@ -314,7 +315,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     consolidated store it lists the root where the walk named its children
     from the map, so it sends more requests than before: an
     `open_dataset()` of the root 6 metadata requests instead of 3, a tree
-    open 28 instead of 27, a default `group=` open 3 deep 25 instead of 22;
+    open 28 instead of 27, a default `group=` open 3 deep 25 instead of 22
+    (22 since [#214]);
     zarr-python reads 5, 45 and 13 `zarr.json` for the first two and the
     last without its ancestors. `consolidated=True` still raises
     `NotImplementedError`, now with a message that names the default and
@@ -344,29 +346,30 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     `AttributeError`).
 - A default `open_datatree(group=...)`, which merges the variables of the
   group's ancestors onto its root, now walks the group and every ancestor
-  in one Rust call, which lists each ancestor once, from the root down,
-  and builds the next group on the path from the metadata that listing
-  read ([#214], #200). Before, each ancestor was a walk of its own, whose
-  listing read the `zarr.json` of the group and of each ancestor below
-  the root again. On a store without consolidated metadata each
-  `zarr.json` is now read once: the root's, each child's of each ancestor
+  in one Rust call, and reads each `zarr.json` once ([#214], #200). The
+  walks are those the open made before, one call each, in the same order:
+  the group's subtree, then each ancestor alone, closest first. Before,
+  each ancestor's listing read again the `zarr.json` of the group on the
+  path below it, which that group's own walk had read; it now takes it
+  from that read. Each ancestor's listing still reads its other children
   (siblings too, since only its metadata tells a group from an array, but
-  nothing below a sibling), and each node's of the subtree. A group 1, 2
-  and 3 deep in a 9-group store takes 26, 24 and 22 metadata requests
-  instead of 27, 26 and 25 (with `consolidated=False` on a consolidated
-  store likewise); a consolidated store still takes 1. On an icechunk
-  repository opened by its path, the open builds the session once instead
-  of once per ancestor: 6 files read instead of 12, 18 and 24 for a group
-  1, 2 and 3 deep (a `Session` or `session.store` was already shared, and
-  reads 2). The opened tree is unchanged, and so is every error: the
-  subtree's error comes first, then each ancestor's, closest first, then
-  the `KeyError` of an ancestor not found, with the same type and message
-  (on S3, naming the missing ancestor's key). An open that fails can send
-  more requests before its error than before, as the ancestors are listed
-  before the group's walk fails. The private `_RootRead` and
-  the `_root` keyword of `_rustytree.open_datatree`, which shared the
-  root's read between the separate walks (#199), are gone; the private
-  `_ancestors` keyword takes their place.
+  nothing below a sibling). On a store without consolidated metadata a
+  group 1, 2 and 3 deep in a 9-group store takes 26, 24 and 22 metadata
+  requests instead of 27, 26 and 25 (with `consolidated=False` on a
+  consolidated store likewise); a consolidated store still takes 1. An
+  open that fails sends the requests it sent before: a group not found,
+  or an array, fails before any ancestor is listed. On an icechunk
+  repository opened by its path, the open builds the session once
+  instead of once per walk (the group's and each ancestor's): 6 file
+  opens under the repository instead of 12, 18 and 24 for a group 1, 2
+  and 3 deep (counted with strace `openat`; a `Session` or `session.store`
+  was already shared). The opened tree is unchanged, and so is every
+  error: the subtree's error comes first, then each ancestor's, closest
+  first, then the `KeyError` of an ancestor not found, with the same type
+  and message (on S3, naming the missing ancestor's key). The private
+  `_RootRead` and the `_root` keyword of `_rustytree.open_datatree`, which
+  shared the root's read between the separate walks (#199), are gone; the
+  private `_ancestors` keyword takes their place.
 
 ### Fixed
 
