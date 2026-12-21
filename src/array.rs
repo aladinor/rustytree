@@ -18,7 +18,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, OnceLock};
 
 use futures::stream::FuturesUnordered;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyIndexError, PyNotImplementedError, PyValueError};
@@ -1999,10 +1999,11 @@ where
                 let batches = inner_chunk_batches(&bytes, members, NonZeroUsize::MIN)?;
                 // Freed with the last inner chunk decoded, as in a whole shard.
                 drop(bytes);
-                decode_inner_chunks(array, shards, batches, selection, decoder, options)
-                    .try_concat()
+                let batch_reads =
+                    decode_inner_chunks(array, shards, batches, selection, decoder, options);
+                futures::future::try_join_all(batch_reads)
                     .await
-                    .map(Some)
+                    .map(|per_batch| Some(per_batch.into_iter().flatten().collect::<Vec<_>>()))
             }
         })
         .buffer_unordered(RANGE_CONCURRENCY)
@@ -2091,11 +2092,17 @@ where
     // is freed once its last inner chunk is decoded, not when this read of it
     // ends.
     drop(bytes);
-    let batches = decode_inner_chunks(array, shards, batches, selection, decoder, &options);
+    let batch_reads = decode_inner_chunks(array, shards, batches, selection, decoder, &options);
     if streams {
-        batches.try_for_each(|batch| parts.send(batch)).await
+        // In the order the batches finish.
+        batch_reads
+            .collect::<FuturesUnordered<_>>()
+            .try_for_each(|batch| parts.send(batch))
+            .await
     } else {
-        parts.send(batches.try_concat().await?).await
+        // In order, as #208 collected them.
+        let all = futures::future::try_join_all(batch_reads).await?;
+        parts.send(all.into_iter().flatten().collect()).await
     }
 }
 
@@ -2238,9 +2245,9 @@ fn inner_chunk_batches(
 }
 
 /// Decode `batches` of inner chunks ([`inner_chunk_batches`]) on the decode
-/// runtime, a batch one inner chunk after the other in each decode task: a
-/// stream of what `selection` takes from each inner chunk of a batch, one
-/// item per batch, in the order the batches finish. Each inner chunk is
+/// runtime, a batch one inner chunk after the other in each decode task: one
+/// future per batch, in order, of what `selection` takes from each of its
+/// inner chunks. Each inner chunk is
 /// dropped once its part is made, so a task holds one decoded inner chunk at
 /// a time, and the fetched bytes go with the last slice of them decoded.
 fn decode_inner_chunks<E, S>(
@@ -2250,36 +2257,33 @@ fn decode_inner_chunks<E, S>(
     selection: &Arc<S>,
     decoder: &Decoder,
     options: &Arc<CodecOptions>,
-) -> impl Stream<Item = Result<Vec<Part<E>>, ArrayError>>
+) -> impl Iterator<Item = impl Future<Output = Result<Vec<Part<E>>, ArrayError>>>
 where
     E: Clone + Send + 'static,
     Vec<E>: FromArrayBytes,
     S: ChunkSelection<E>,
 {
-    batches
-        .into_iter()
-        .map(|members| {
-            let array = Arc::clone(array);
-            let shards = Arc::clone(shards);
-            let options = Arc::clone(options);
-            let selection = Arc::clone(selection);
-            decoder.decode(move || {
-                members
-                    .into_iter()
-                    .map(|(subset, encoded)| {
-                        let chunk = decode_elements::<E>(
-                            &array,
-                            shards.inner_codecs(),
-                            shards.inner_shape(),
-                            Cow::Borrowed(&encoded),
-                            &options,
-                        )?;
-                        selection.owned_part(&subset, chunk)
-                    })
-                    .collect::<Result<Vec<_>, ArrayError>>()
-            })
+    batches.into_iter().map(|members| {
+        let array = Arc::clone(array);
+        let shards = Arc::clone(shards);
+        let options = Arc::clone(options);
+        let selection = Arc::clone(selection);
+        decoder.decode(move || {
+            members
+                .into_iter()
+                .map(|(subset, encoded)| {
+                    let chunk = decode_elements::<E>(
+                        &array,
+                        shards.inner_codecs(),
+                        shards.inner_shape(),
+                        Cow::Borrowed(&encoded),
+                        &options,
+                    )?;
+                    selection.owned_part(&subset, chunk)
+                })
+                .collect::<Result<Vec<_>, ArrayError>>()
         })
-        .collect::<FuturesUnordered<_>>()
+    })
 }
 
 /// `items` in order, in batches of `batch`, the last one shorter when
