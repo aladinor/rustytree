@@ -22,16 +22,15 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 from xml.sax.saxutils import escape
 
 import icechunk
 import numpy as np
 import pytest
+import xarray as xr
 import zarr
-
-if TYPE_CHECKING:
-    import xarray as xr
+from zarr.storage import LocalStore
 
 # ---- KTWX opt-in smoke repo ----------------------------------------
 #
@@ -559,6 +558,72 @@ def sent_requests(server: S3Stub, prefix: str) -> Counter[str]:
         else:
             sent[f"get {urllib.parse.unquote(path).removeprefix(f'/{S3_BUCKET}/{prefix}/')}"] += 1
     return sent
+
+
+def rustytree_requests(
+    server: S3Stub, prefix: str, open_: Callable[..., Any], **kwargs: Any
+) -> Counter[str]:
+    """The requests (`sent_requests`) of one ``open_`` with
+    ``engine="rustytree"`` of the store at `prefix` on `server`; ``kwargs``
+    go to the open."""
+    server.requests.clear()
+    open_(
+        f"s3://{S3_BUCKET}/{prefix}",
+        engine="rustytree",
+        storage_options=s3_options(server),
+        **kwargs,
+    )
+    return sent_requests(server, prefix)
+
+
+def zarr_python_gets(path: Path, open_: Callable[..., Any], **kwargs: Any) -> Counter[str]:
+    """Every key one ``open_`` with ``engine="zarr"`` of the local store at
+    `path` read, with how many times each; ``kwargs`` go to the open.
+
+    The open goes through a `LocalStore` that counts each `get` and
+    `get_sync`, the two methods zarr-python reads a whole key with.
+    """
+    reads: Counter[str] = Counter()
+
+    class Counting(LocalStore):
+        async def get(self, key: str, *args: Any, **kw: Any) -> Any:
+            reads[key] += 1
+            return await super().get(key, *args, **kw)
+
+        def get_sync(self, key: str, *args: Any, **kw: Any) -> Any:
+            reads[key] += 1
+            return super().get_sync(key, *args, **kw)
+
+    open_(Counting(path, read_only=True), engine="zarr", **kwargs)
+    return reads
+
+
+def group_dataset(n: int, title: str, first: int = 0) -> xr.Dataset:
+    """A group's dataset: a dimension coordinate ``x`` of 4 (pre-fetched at
+    open), the attribute ``title``, and `n` data variables along it,
+    ``v<i>`` holding ``arange(4.0) * (i + first)``."""
+    return xr.Dataset(
+        {f"v{i}": ("x", np.arange(4.0) * (i + first)) for i in range(n)},
+        coords={"x": np.arange(4)},
+        attrs={"title": title},
+    )
+
+
+def deep_tree(first: int = 0) -> dict[str, xr.Dataset]:
+    """A tree of 15 groups three levels below the root, names with `__`
+    included (``a0``, ``a1``, ``__a2``, each with ``b0`` and ``__b1``, each
+    with ``c0``), for `xr.DataTree.from_dict`.
+
+    Each group is a `group_dataset` (`first` goes to each) of 3 variables in
+    each ``a*``, 2 in each ``b*``, 1 in the root and each ``c0``.
+    """
+    tree = {"/": group_dataset(1, "root", first)}
+    for a in ("a0", "a1", "__a2"):
+        tree[f"/{a}"] = group_dataset(3, a, first)
+        for b in ("b0", "__b1"):
+            tree[f"/{a}/{b}"] = group_dataset(2, b, first)
+            tree[f"/{a}/{b}/c0"] = group_dataset(1, "c0", first)
+    return tree
 
 
 def _write_tiny_layout(root: zarr.Group) -> None:

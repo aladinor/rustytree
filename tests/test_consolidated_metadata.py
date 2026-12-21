@@ -38,18 +38,27 @@ import pytest
 import xarray as xr
 import zarr
 from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, measurement_env, s3_options, sent_requests, write_icechunk
-from zarr.storage import LocalStore
+from conftest import (
+    S3Stub,
+    deep_tree,
+    group_dataset,
+    measurement_env,
+    rustytree_requests,
+    s3_options,
+    write_icechunk,
+    zarr_python_gets,
+)
 
 # ---- Stores -----------------------------------------------------------------
 
 
+#: The first variable of each group of this module's stores holds
+#: `arange(4.0)`, not zeros (`group_dataset`).
+_FIRST = 1
+
+
 def _ds(n: int, title: str) -> xr.Dataset:
-    return xr.Dataset(
-        {f"v{i}": ("x", np.arange(4.0) * (i + 1)) for i in range(n)},
-        coords={"x": np.arange(4)},
-        attrs={"title": title},
-    )
+    return group_dataset(n, title, _FIRST)
 
 
 def _tree() -> dict[str, xr.Dataset]:
@@ -57,14 +66,7 @@ def _tree() -> dict[str, xr.Dataset]:
 
 
 def _deep() -> dict[str, xr.Dataset]:
-    """15 groups below the root, three deep, names with `__` included."""
-    tree = {"/": _ds(1, "root")}
-    for a in ("a0", "a1", "__a2"):
-        tree[f"/{a}"] = _ds(3, a)
-        for b in ("b0", "__b1"):
-            tree[f"/{a}/{b}"] = _ds(2, b)
-            tree[f"/{a}/{b}/c0"] = _ds(1, "c0")
-    return tree
+    return deep_tree(_FIRST)
 
 
 def _write(path: Path, tree: dict[str, xr.Dataset], consolidated: bool) -> Path:
@@ -262,31 +264,6 @@ def test_a_stale_map_opens_as_written(tmp_path: Path, kind: str) -> None:
 # ---- Requests ---------------------------------------------------------------
 
 
-def _rustytree_requests(
-    s3: S3Stub, prefix: str, open_: Callable[..., Any], **kwargs: Any
-) -> Counter[str]:
-    s3.requests.clear()
-    open_(f"s3://{BUCKET}/{prefix}", engine="rustytree", storage_options=s3_options(s3), **kwargs)
-    return sent_requests(s3, prefix)
-
-
-def _zarr_python_gets(path: Path, open_: Callable[..., Any], **kwargs: Any) -> Counter[str]:
-    """Every key `engine="zarr"` read for the same open, with how many times."""
-    reads: Counter[str] = Counter()
-
-    class Counting(LocalStore):
-        async def get(self, key: str, *args: Any, **kw: Any) -> Any:
-            reads[key] += 1
-            return await super().get(key, *args, **kw)
-
-        def get_sync(self, key: str, *args: Any, **kw: Any) -> Any:
-            reads[key] += 1
-            return super().get_sync(key, *args, **kw)
-
-    open_(Counting(path, read_only=True), engine="zarr", **kwargs)
-    return reads
-
-
 def _metadata(requests: Counter[str]) -> Counter[str]:
     """The metadata requests: listings and `zarr.json` reads."""
     return Counter(
@@ -335,11 +312,11 @@ def test_an_open_reads_the_root_zarr_json_alone(
     for consolidated in (True, False):
         path = _write(tmp_path / f"{consolidated}.zarr", make(), consolidated)
         s3.put_tree(path, path.name)
-        sent[consolidated] = _rustytree_requests(s3, path.name, open_, **kwargs, **own)
+        sent[consolidated] = rustytree_requests(s3, path.name, open_, **kwargs, **own)
     chunks = sent[False] - _metadata(sent[False])
     assert sent[True] == Counter({"get zarr.json": 1}) + chunks, sent[True]
     if reference is not None:
-        zarr_python = _zarr_python_gets(tmp_path / "True.zarr", open_, **kwargs, **reference)
+        zarr_python = zarr_python_gets(tmp_path / "True.zarr", open_, **kwargs, **reference)
         assert zarr_python["zarr.json"] == 1
         assert sent[True].total() <= zarr_python.total(), (sent[True], zarr_python)
 
@@ -357,12 +334,10 @@ def test_consolidated_false_reads_the_store(s3: S3Stub, tmp_path: Path, open_nam
     paths = {c: _write(tmp_path / f"{c}.zarr", _tree(), c) for c in (True, False)}
     for path in paths.values():
         s3.put_tree(path, path.name)
-    opted_out = _rustytree_requests(
-        s3, paths[True].name, open_, **kwargs, **own, consolidated=False
-    )
-    plain = _rustytree_requests(s3, paths[False].name, open_, **kwargs, **own, consolidated=False)
+    opted_out = rustytree_requests(s3, paths[True].name, open_, **kwargs, **own, consolidated=False)
+    plain = rustytree_requests(s3, paths[False].name, open_, **kwargs, **own, consolidated=False)
     assert opted_out == plain
-    default = _rustytree_requests(s3, paths[False].name, open_, **kwargs, **own)
+    default = rustytree_requests(s3, paths[False].name, open_, **kwargs, **own)
     root_first = Counter({"get zarr.json": 1}) if "group" in kwargs else Counter()
     assert default == plain + root_first
 
@@ -374,7 +349,7 @@ def test_a_subgroup_map_gives_its_arrays(s3: S3Stub, tmp_path: Path) -> None:
     does; an open of `/g1` itself takes its whole subtree from it."""
     path = _store(tmp_path, "c_subgroup")
     s3.put_tree(path, "store.zarr")
-    sent = _rustytree_requests(s3, "store.zarr", xr.open_datatree)
+    sent = rustytree_requests(s3, "store.zarr", xr.open_datatree)
     assert _metadata(sent) == Counter(
         {
             "get zarr.json": 1,
@@ -391,7 +366,7 @@ def test_a_subgroup_map_gives_its_arrays(s3: S3Stub, tmp_path: Path) -> None:
             "get g2/v1/zarr.json": 1,
         }
     ), sent
-    sent = _rustytree_requests(
+    sent = rustytree_requests(
         s3, "store.zarr", xr.open_datatree, group="/g1", include_ancestor_coords=False
     )
     assert _metadata(sent) == Counter({"get zarr.json": 1, "get g1/zarr.json": 1}), sent
@@ -532,7 +507,7 @@ def test_a_group_open_reads_the_root_once(
     metadata requests of `GROUP_OPEN_REQUESTS`."""
     path = _write(tmp_path / "store.zarr", _chain(), consolidated)
     s3.put_tree(path, "store.zarr")
-    sent = _metadata(_rustytree_requests(s3, "store.zarr", xr.open_datatree, group=group))
+    sent = _metadata(rustytree_requests(s3, "store.zarr", xr.open_datatree, group=group))
     assert sent["get zarr.json"] == 1, sent
     assert max(n for request, n in sent.items() if request.startswith("get")) == 1, sent
     assert sent.total() == GROUP_OPEN_REQUESTS[group, consolidated], sent

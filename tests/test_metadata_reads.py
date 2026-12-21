@@ -25,9 +25,7 @@ from typing import Any
 import numpy as np
 import pytest
 import xarray as xr
-from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, s3_options, sent_requests
-from zarr.storage import LocalStore
+from conftest import S3Stub, deep_tree, rustytree_requests, zarr_python_gets
 
 
 def _flat() -> dict[str, xr.Dataset]:
@@ -38,60 +36,31 @@ def _flat() -> dict[str, xr.Dataset]:
     return tree
 
 
-def _deep() -> dict[str, xr.Dataset]:
-    """Three levels below the root, each group with a dimension coordinate
-    (pre-fetched at open) and data variables, names with `__` included."""
-
-    def ds(n: int, title: str) -> xr.Dataset:
-        return xr.Dataset(
-            {f"v{i}": ("x", np.arange(4.0) * i) for i in range(n)},
-            coords={"x": np.arange(4)},
-            attrs={"title": title},
-        )
-
-    tree = {"/": ds(1, "root")}
-    for a in ("a0", "a1", "__a2"):
-        tree[f"/{a}"] = ds(3, a)
-        for b in ("b0", "__b1"):
-            tree[f"/{a}/{b}"] = ds(2, b)
-            tree[f"/{a}/{b}/c0"] = ds(1, "c0")
-    return tree
+LAYOUTS = {"flat": (_flat, "/g3"), "deep": (deep_tree, "/__a2")}
 
 
-LAYOUTS = {"flat": (_flat, "/g3"), "deep": (_deep, "/__a2")}
+def _is_zarr_json(key: str) -> bool:
+    return key.rpartition("/")[2] == "zarr.json"
 
 
-def _rustytree_reads(s3: S3Stub, prefix: str, open_: Callable[..., Any], **kwargs: Any) -> Counter:
+def _rustytree_reads(
+    s3: S3Stub, prefix: str, open_: Callable[..., Any], **kwargs: Any
+) -> Counter[str]:
     """The `zarr.json` keys (relative to the store) one open fetched from
     the S3 stand-in, with how many times each."""
-    s3.requests.clear()
-    open_(f"s3://{BUCKET}/{prefix}", engine="rustytree", storage_options=s3_options(s3), **kwargs)
     reads: Counter[str] = Counter()
-    for request, n in sent_requests(s3, prefix).items():
+    for request, n in rustytree_requests(s3, prefix, open_, **kwargs).items():
         verb, _, key = request.partition(" ")
-        if verb == "get" and key.rpartition("/")[2] == "zarr.json":
+        if verb == "get" and _is_zarr_json(key):
             reads[key] = n
     return reads
 
 
-def _zarr_python_reads(path: Path, open_: Callable[..., Any], **kwargs: Any) -> Counter:
+def _zarr_python_reads(path: Path, open_: Callable[..., Any], **kwargs: Any) -> Counter[str]:
     """The `zarr.json` keys `engine="zarr"` read for the same open, with how
     many times each."""
-    reads: Counter[str] = Counter()
-
-    class Counting(LocalStore):
-        async def get(self, key: str, *args: Any, **kw: Any) -> Any:
-            if key.rpartition("/")[2] == "zarr.json":
-                reads[key] += 1
-            return await super().get(key, *args, **kw)
-
-        def get_sync(self, key: str, *args: Any, **kw: Any) -> Any:
-            if key.rpartition("/")[2] == "zarr.json":
-                reads[key] += 1
-            return super().get_sync(key, *args, **kw)
-
-    open_(Counting(path, read_only=True), engine="zarr", **kwargs)
-    return reads
+    gets = zarr_python_gets(path, open_, **kwargs)
+    return Counter({key: n for key, n in gets.items() if _is_zarr_json(key)})
 
 
 #: The opens `engine="zarr"` has a counterpart of: the opener, the

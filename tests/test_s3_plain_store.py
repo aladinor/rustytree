@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 import xarray as xr
 from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, s3_options, sent_requests
+from conftest import S3Stub, rustytree_requests, s3_options
 
 #: One name per class of character: some `object_store` leaves alone, the
 #: rest it percent-encodes. `%41` and `%C3%A9` are literal names, not
@@ -197,13 +197,8 @@ def _open_requests(s3: S3Stub, prefix: str, **kwargs: object) -> Counter[str]:
     """The requests of one `open_datatree` (or `open_dataset`, with
     `group=`) of the store at `prefix`: `get <key>` and `list <prefix>`, keys
     and prefixes relative to the store, with how many times each was sent."""
-    s3.requests.clear()
-    url = f"s3://{BUCKET}/{prefix}"
-    if "group" in kwargs:
-        xr.open_dataset(url, engine="rustytree", storage_options=s3_options(s3), **kwargs)
-    else:
-        xr.open_datatree(url, engine="rustytree", storage_options=s3_options(s3), **kwargs)
-    return sent_requests(s3, prefix)
+    open_ = xr.open_dataset if "group" in kwargs else xr.open_datatree
+    return rustytree_requests(s3, prefix, open_, **kwargs)
 
 
 def _small(var: str = "t") -> xr.Dataset:
