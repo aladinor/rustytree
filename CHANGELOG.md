@@ -346,7 +346,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   group's ancestors onto its root, now walks the group and every ancestor
   in one Rust call, which lists each ancestor once, from the root down,
   and builds the next group on the path from the metadata that listing
-  read ([#213], #200). Before, each ancestor was a walk of its own, whose
+  read ([#214], #200). Before, each ancestor was a walk of its own, whose
   listing read the `zarr.json` of the group and of each ancestor below
   the root again. On a store without consolidated metadata each
   `zarr.json` is now read once: the root's, each child's of each ancestor
@@ -2631,4 +2631,4 @@ below.
 [#202]: https://github.com/aladinor/rustytree/pull/202
 [#205]: https://github.com/aladinor/rustytree/pull/205
 [#207]: https://github.com/aladinor/rustytree/pull/207
-[#213]: https://github.com/aladinor/rustytree/pull/213
+[#214]: https://github.com/aladinor/rustytree/pull/214
