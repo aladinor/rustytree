@@ -1131,6 +1131,26 @@ the zarrs step was timed in Rust on the same build.
 `chunks` is then the inner chunk shape. For a `regular` grid the key is
 absent and the handle's `chunks` gives the chunk (shard) shape, as before.
 
+Before zarrs builds an array, its chunk grid is checked
+(`walk::check_chunk_grid`, #219). zarrs lists every chunk that a
+`rectilinear` or `rectangular` axis given by edges declares, run-length runs
+expanded, whatever the array's shape (zarrs 0.23.14,
+`RectilinearChunkGrid::new`, `RectangularChunkGrid::new`): a run of 2**40
+chunks made that allocation fail and the process abort, with no Python
+exception. A grid zarrs would list more than 2**25 (33,554,432) chunks of,
+along all its axes together (`walk::MAX_LISTED_CHUNKS`), or whose chunks
+along an axis end past 2**64 - 1, where zarrs's chunk offsets wrap, is
+refused with `ValueError` (`RustytreeError::ChunkGrid`): the first names
+the array, the axis and the count, the second the array and the axis. The
+check reads the declaration run by run, with no work per chunk, and leaves
+the grids zarrs builds without a list (`regular`, `zarrs.regular_bounded`,
+an axis given by one size) alone. It
+runs wherever rustytree hands an array's metadata to zarrs: the plain walk
+(`walk::array_from_metadata`, from a listing or consolidated metadata), the
+icechunk walk (`walk::build_var_meta_from_snapshot`) and the reopen of a
+pickled handle (`walk::open_array`, which reads `zarr.json` as zarrs's
+`Array::async_open` does, for `array::reopen_handle`).
+
 `ZarrsArrayHandle` exposes:
 
 - `shape`, `dtype` (canonical NumPy string), `chunks`. A vlen `string`

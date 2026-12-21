@@ -27,16 +27,19 @@ use icechunk::format::snapshot::NodeData as IceNodeData;
 use icechunk::session::Session;
 use tokio::sync::{RwLock, Semaphore};
 use zarrs::array::chunk_grid::{
-    ChunkEdgeLengths, RectangularChunkGridConfiguration,
-    RectangularChunkGridDimensionConfiguration, RectilinearChunkGridConfiguration,
-    RegularBoundedChunkGridConfiguration, RunLengthElement,
+    ChunkEdgeLengths, RectangularChunkGrid, RectangularChunkGridConfiguration,
+    RectangularChunkGridDimensionConfiguration, RectilinearChunkGrid,
+    RectilinearChunkGridConfiguration, RegularBoundedChunkGridConfiguration, RunLengthElement,
 };
 use zarrs::array::{
-    AdditionalFieldUnsupportedError, Array, ArrayCreateError, ArrayError, ArrayMetadata, data_type,
+    AdditionalFieldUnsupportedError, Array, ArrayCreateError, ArrayError, ArrayMetadata,
+    ArrayMetadataV3, data_type,
 };
+use zarrs::config::MetadataRetrieveVersion;
 use zarrs::group::{Group, GroupCreateError, GroupMetadata};
 use zarrs::metadata::v3::AdditionalFieldsV3;
-use zarrs::node::{NodeCreateError, NodeMetadata, NodePath};
+use zarrs::node::{NodeCreateError, NodeMetadata, NodePath, meta_key_v3};
+use zarrs::plugin::ExtensionAliasesV3;
 use zarrs_storage::{AsyncReadableListableStorage, AsyncReadableListableStorageTraits};
 
 use crate::array::{
@@ -49,7 +52,7 @@ use crate::glob::GlobPredicate;
 use crate::node::{EagerElements, NodeData, VarMeta};
 use crate::node_location::{
     At, Children, Consolidated, Cover, KnownChild, MAP_ROOT, Root, child_nodes, child_path,
-    listed_child_nodes, locate, read_root,
+    listed_child_nodes, locate, parsed, read_root,
 };
 use crate::store::WalkSource;
 
@@ -1245,6 +1248,7 @@ fn build_var_meta_from_snapshot(
             "icechunk: failed to parse array zarr.json at {array_path}: {err}"
         ))
     })?;
+    refuse_chunk_grid(&metadata, array_path)?;
 
     let (array_store, at) = locate(store, array_path);
     let array = Array::new_with_metadata(array_store, at, metadata).map_err(|err| {
@@ -1373,12 +1377,53 @@ fn array_from_metadata(
     metadata: ArrayMetadata,
 ) -> Result<VarMeta> {
     let (array_store, at) = locate(store, &array_path);
-    let array = NodePath::new(at)
+    NodePath::new(at)
         .map_err(ArrayCreateError::from)
         .and_then(|_| validate_array_metadata(&metadata))
-        .and_then(|()| Array::new_with_metadata(array_store, at, metadata))
+        .map_err(|err| array_open_err(&array_path, &err))?;
+    refuse_chunk_grid(&metadata, &array_path)?;
+    let array = Array::new_with_metadata(array_store, at, metadata)
         .map_err(|err| array_open_err(&array_path, &err))?;
     var_meta_of(array_path, array)
+}
+
+/// [`check_chunk_grid`] of the array at `path` (its absolute path in the
+/// store), as the error the open raises.
+fn refuse_chunk_grid(metadata: &ArrayMetadata, path: &str) -> Result<()> {
+    check_chunk_grid(metadata).map_err(|refusal| RustytreeError::ChunkGrid {
+        path: path.to_string(),
+        refusal,
+    })
+}
+
+/// Open the array at `path` of `store` as zarrs's `Array::async_open` does,
+/// with its chunk grid checked ([`check_chunk_grid`]) before zarrs builds
+/// it: `zarr.json` read and parsed as zarrs reads it, its `must_understand`
+/// fields checked, then the array built. Without `zarr.json`, zarrs opens
+/// the array from Zarr v2 metadata alone, whose chunk grid is regular. A
+/// failure of zarrs's is returned as `on_error` makes it; a refused grid as
+/// [`RustytreeError::ChunkGrid`] naming `path`.
+///
+/// `store` and `at` are what [`locate`] gives for `path`.
+pub(crate) async fn open_array(
+    store: AsyncReadableListableStorage,
+    at: &str,
+    path: &str,
+    on_error: impl Fn(ArrayCreateError) -> RustytreeError,
+) -> Result<Array<dyn AsyncReadableListableStorageTraits>> {
+    let key = meta_key_v3(&NodePath::new(at).map_err(|err| on_error(err.into()))?);
+    let Some(metadata) = parsed::<ArrayMetadataV3>(&store, key)
+        .await
+        .map_err(|err| on_error(err.into()))?
+    else {
+        return Array::async_open_opt(store, at, &MetadataRetrieveVersion::V2)
+            .await
+            .map_err(on_error);
+    };
+    let metadata = ArrayMetadata::V3(metadata);
+    validate_array_metadata(&metadata).map_err(&on_error)?;
+    refuse_chunk_grid(&metadata, path)?;
+    Array::new_with_metadata(store, at, metadata).map_err(on_error)
 }
 
 /// The error of an array the vanilla walk could not open.
@@ -1560,6 +1605,158 @@ fn regular_size(clipped: &[(u64, u64)]) -> Option<u64> {
     let (&(last, _), init) = clipped.split_last()?;
     let first = init.first().map_or(last, |&(size, _)| size);
     (init.iter().all(|&(size, _)| size == first) && last <= first).then_some(first)
+}
+
+/// The most chunks zarrs may list to build the chunk grid of one array,
+/// along all its axes together: 2**25, 33,554,432 (#219).
+///
+/// zarrs builds a `rectilinear` or `rectangular` axis given by edges as a
+/// list of every declared chunk (16 bytes each, after an 8-byte one per
+/// chunk of a `rectilinear` axis while it expands the runs), whatever the
+/// array's shape: a run of 2**40 chunks makes the allocation fail and the
+/// process abort. A run of this many chunks of 1 opens in 0.37 to 0.38 s
+/// with an 877 MB peak RSS, about 0.8 GB above the interpreter's own,
+/// nearly all of it zarrs's list, on an array of shape `[10]` or
+/// `[33554432]` alike. `engine="zarr"` (zarr-python, which also lists every
+/// declared chunk) takes 24 to 26 s and 1.67 GB on `[10]`, and on
+/// `[33554432]` is killed under a 2 GB cap (it opens it with 6 GB, in 36
+/// to 38 s at 2.14 GB); it is killed under 2 GB on a run of 2**26 on
+/// `[10]` too. Those are `open_datatree` in a fresh process under a
+/// `systemd-run` memory cap without swap, three runs each, release build
+/// (`.so` md5 `dd3dec72f0f37934679d338e1501bf44`), 12-thread Intel
+/// i7-9750H, local disk. The largest grids known to be in use have about
+/// 1e7 chunks along an axis (#221), under a third of the bound.
+const MAX_LISTED_CHUNKS: u128 = 1 << 25;
+
+/// Why the chunk grid of an array is refused before zarrs builds it
+/// ([`check_chunk_grid`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GridRefusal {
+    /// zarrs would list more than [`MAX_LISTED_CHUNKS`] chunks: `count`
+    /// along `axis`, `total` along the axes up to it.
+    TooManyChunks {
+        grid: &'static str,
+        axis: usize,
+        count: u128,
+        total: u128,
+    },
+    /// The chunks declared along `axis` end past `u64::MAX`, where zarrs's
+    /// chunk offsets wrap (or panic, in a debug build).
+    EndsPastU64 { grid: &'static str, axis: usize },
+}
+
+impl std::fmt::Display for GridRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::TooManyChunks {
+                grid,
+                axis,
+                count,
+                total,
+            } => {
+                write!(
+                    f,
+                    "its {grid} chunk grid declares {count} chunks along axis {axis}"
+                )?;
+                if total != count {
+                    write!(f, " and {total} along axes 0 to {axis}")?;
+                }
+                write!(
+                    f,
+                    ", more than the {MAX_LISTED_CHUNKS} chunks rustytree lets zarrs list for \
+                     one array (zarrs lists every declared chunk when it opens the array)"
+                )
+            }
+            Self::EndsPastU64 { grid, axis } => write!(
+                f,
+                "its {grid} chunk grid declares chunks along axis {axis} that end past {}, the \
+                 largest offset zarrs can hold",
+                u64::MAX
+            ),
+        }
+    }
+}
+
+/// Refuse the chunk grid of `metadata` where zarrs could not build it
+/// safely (#219), before it does: zarrs lists every chunk an axis given by
+/// edges declares, run-length runs expanded, whatever the array's shape
+/// (zarrs 0.23.14, `RectilinearChunkGrid::new` and
+/// `RectangularChunkGrid::new`). A grid is refused if that list would hold
+/// more than [`MAX_LISTED_CHUNKS`] chunks along its axes together, or if the
+/// chunks declared along an axis end past `u64::MAX`.
+///
+/// Grids of the names zarrs builds those two from, aliases included; an
+/// axis given by one size, and every other grid, are built without a list.
+/// A configuration that does not parse passes, for zarrs to report as it
+/// does. The check takes as long as the declaration has runs, with nothing
+/// per declared chunk. Zarr v2 metadata has a regular grid.
+pub(crate) fn check_chunk_grid(metadata: &ArrayMetadata) -> std::result::Result<(), GridRefusal> {
+    let ArrayMetadata::V3(metadata) = metadata else {
+        return Ok(());
+    };
+    let grid = &metadata.chunk_grid;
+    let name = grid.name();
+    if RectilinearChunkGrid::matches_name_v3(name) {
+        let Ok(config) = grid.to_typed_configuration::<RectilinearChunkGridConfiguration>() else {
+            return Ok(());
+        };
+        let RectilinearChunkGridConfiguration::Inline { chunk_shapes } = config;
+        listed_chunks(
+            "rectilinear",
+            chunk_shapes.iter().map(|axis| match axis {
+                ChunkEdgeLengths::Scalar(_) => None,
+                ChunkEdgeLengths::Varying(runs) => Some(runs.iter().map(declared_run)),
+            }),
+        )
+    } else if RectangularChunkGrid::matches_name_v3(name) {
+        let Ok(config) = grid.to_typed_configuration::<RectangularChunkGridConfiguration>() else {
+            return Ok(());
+        };
+        listed_chunks(
+            "rectangular",
+            config.chunk_shape.iter().map(|axis| match axis {
+                RectangularChunkGridDimensionConfiguration::Fixed(_) => None,
+                RectangularChunkGridDimensionConfiguration::Varying(edges) => {
+                    Some(edges.iter().copied().map(edge_run))
+                }
+            }),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// [`check_chunk_grid`] of a `grid` whose axes zarrs lists as `axes` give
+/// them: the runs of an axis zarrs lists the chunks of, `None` for one it
+/// does not. No sum can overflow: counts add up in a `u128` (it would take
+/// 2**64 runs), and an axis's end is checked as it grows.
+fn listed_chunks<R: IntoIterator<Item = Run>>(
+    grid: &'static str,
+    axes: impl IntoIterator<Item = Option<R>>,
+) -> std::result::Result<(), GridRefusal> {
+    let mut total: u128 = 0;
+    for (axis, runs) in axes.into_iter().enumerate() {
+        let Some(runs) = runs else { continue };
+        let mut count: u128 = 0;
+        let mut end = Some(0u64);
+        for (size, chunks) in runs {
+            count += u128::from(chunks.get());
+            end = end.and_then(|end| end.checked_add(size.get().checked_mul(chunks.get())?));
+        }
+        total += count;
+        if total > MAX_LISTED_CHUNKS {
+            return Err(GridRefusal::TooManyChunks {
+                grid,
+                axis,
+                count,
+                total,
+            });
+        }
+        if end.is_none() {
+            return Err(GridRefusal::EndsPastU64 { grid, axis });
+        }
+    }
+    Ok(())
 }
 
 /// Project an array's metadata into a `VarMeta`. The array is kept alive
@@ -1847,10 +2044,11 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        RootCell, Run, ancestors_of, axis_chunk_sizes, eager_phase, edge_run, failed_walk,
-        grid_chunk_sizes, group_is_array_message, group_not_found_message, in_subtree,
-        listed_chunk_sizes, map_group_open_err, normalize_path, parent_of, should_eager_fetch,
-        uniform, var_signature, walk_icechunk_session_snapshot, walk_icechunk_with_ancestors,
+        GridRefusal, MAX_LISTED_CHUNKS, RootCell, Run, ancestors_of, axis_chunk_sizes,
+        check_chunk_grid, eager_phase, edge_run, failed_walk, grid_chunk_sizes,
+        group_is_array_message, group_not_found_message, in_subtree, listed_chunk_sizes,
+        map_group_open_err, normalize_path, open_array, parent_of, should_eager_fetch, uniform,
+        var_signature, walk_icechunk_session_snapshot, walk_icechunk_with_ancestors,
         walk_recursive, walk_with_ancestors,
     };
     use crate::array::zarrs_dtype_to_numpy_str;
@@ -1865,7 +2063,7 @@ mod tests {
     use icechunk::storage::new_local_filesystem_storage;
     use tokio::sync::RwLock;
     use tokio::sync::Semaphore;
-    use zarrs::array::{Array, ArrayMetadata};
+    use zarrs::array::{Array, ArrayCreateError, ArrayMetadata};
     use zarrs::group::{Group, GroupCreateError};
     use zarrs_icechunk::AsyncIcechunkStore;
     use zarrs_object_store::AsyncObjectStore;
@@ -2193,14 +2391,18 @@ mod tests {
     /// in-memory store.
     fn array_on(shape: &[u64], chunk_grid: &str) -> Array<dyn AsyncReadableListableStorageTraits> {
         let store: AsyncReadableListableStorage = Arc::new(AsyncObjectStore::new(InMemory::new()));
-        let metadata: ArrayMetadata = serde_json::from_str(&format!(
+        Array::new_with_metadata(store, "/v", metadata_on(shape, chunk_grid)).expect("array builds")
+    }
+
+    /// The metadata of an int32 array of `shape` on `chunk_grid` (JSON).
+    fn metadata_on(shape: &[u64], chunk_grid: &str) -> ArrayMetadata {
+        serde_json::from_str(&format!(
             r#"{{"zarr_format": 3, "node_type": "array", "shape": {shape:?},
                 "data_type": "int32", "chunk_grid": {chunk_grid},
                 "chunk_key_encoding": {{"name": "default"}}, "fill_value": 0,
                 "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}"#
         ))
-        .expect("valid array metadata");
-        Array::new_with_metadata(store, "/v", metadata).expect("array builds")
+        .expect("valid array metadata")
     }
 
     /// The `grid_chunk_sizes` of an array of `shape` on `chunk_grid` (JSON).
@@ -2217,13 +2419,7 @@ mod tests {
     #[test]
     fn rectilinear_grids_list_each_chunk_clipped_to_the_shape() {
         let rectilinear = |shape: &[u64], chunk_shapes: &str| {
-            chunk_sizes_on(
-                shape,
-                &format!(
-                    r#"{{"name": "rectilinear", "configuration": {{"kind": "inline",
-                        "chunk_shapes": {chunk_shapes}}}}}"#
-                ),
-            )
+            chunk_sizes_on(shape, &rectilinear_grid(chunk_shapes))
         };
         let plain = rectilinear(&[10, 4], "[[4, 3, 1, 1, 1], [4]]");
         assert_eq!(plain, Some(vec![vec![4, 3, 1, 1, 1], vec![4]]));
@@ -2427,13 +2623,7 @@ mod tests {
     #[test]
     fn listed_chunk_sizes_list_every_chunk_clipped_to_the_shape() {
         let listed = |shape: &[u64], chunk_shapes: &str| {
-            let array = array_on(
-                shape,
-                &format!(
-                    r#"{{"name": "rectilinear", "configuration": {{"kind": "inline",
-                        "chunk_shapes": {chunk_shapes}}}}}"#
-                ),
-            );
+            let array = array_on(shape, &rectilinear_grid(chunk_shapes));
             listed_chunk_sizes(&array).expect("the grid lists its chunks")
         };
         assert_eq!(
@@ -2445,6 +2635,202 @@ mod tests {
         assert_eq!(listed(&[3], "[5]"), vec![vec![3]]);
         assert_eq!(listed(&[0], "[4]"), vec![Vec::<u64>::new()]);
         assert_eq!(listed(&[], "[]"), Vec::<Vec<u64>>::new());
+    }
+
+    /// The JSON of an inline `rectilinear` grid of `chunk_shapes` (JSON).
+    fn rectilinear_grid(chunk_shapes: &str) -> String {
+        format!(
+            r#"{{"name": "rectilinear", "configuration": {{"kind": "inline",
+                "chunk_shapes": {chunk_shapes}}}}}"#
+        )
+    }
+
+    /// The `check_chunk_grid` of an int32 array of `shape` on a
+    /// `rectilinear` grid of `chunk_shapes` (JSON).
+    fn check_rectilinear(shape: &[u64], chunk_shapes: &str) -> Result<(), GridRefusal> {
+        check_chunk_grid(&metadata_on(shape, &rectilinear_grid(chunk_shapes)))
+    }
+
+    /// The `check_chunk_grid` of an int32 array of `shape` on a
+    /// `rectangular` grid of `chunk_shape` (JSON).
+    fn check_rectangular(shape: &[u64], chunk_shape: &str) -> Result<(), GridRefusal> {
+        check_chunk_grid(&metadata_on(
+            shape,
+            &format!(
+                r#"{{"name": "rectangular", "configuration": {{"chunk_shape": {chunk_shape}}}}}"#
+            ),
+        ))
+    }
+
+    fn too_many(grid: &'static str, axis: usize, count: u128, total: u128) -> GridRefusal {
+        GridRefusal::TooManyChunks {
+            grid,
+            axis,
+            count,
+            total,
+        }
+    }
+
+    /// #219: zarrs lists every chunk an axis given by edges declares, runs
+    /// expanded, whatever the shape. A grid it would list more than
+    /// `MAX_LISTED_CHUNKS` chunks of, along all axes together, is refused
+    /// before zarrs builds it; one of exactly that many passes. An axis given
+    /// by one size is not listed, so it never counts.
+    #[test]
+    fn a_grid_zarrs_would_list_too_many_chunks_of_is_refused() {
+        let max = MAX_LISTED_CHUNKS;
+        let half = max / 2;
+        // The issue's grid, and the same declared to match the shape.
+        assert_eq!(
+            check_rectilinear(&[10], "[[[1, 1099511627776]]]"),
+            Err(too_many("rectilinear", 0, 1 << 40, 1 << 40))
+        );
+        assert_eq!(
+            check_rectilinear(&[1 << 40], "[[[1, 1099511627776]]]"),
+            Err(too_many("rectilinear", 0, 1 << 40, 1 << 40))
+        );
+        assert_eq!(check_rectilinear(&[10], &format!("[[[1, {max}]]]")), Ok(()));
+        assert_eq!(
+            check_rectilinear(&[10], &format!("[[[1, {max}], 2]]")),
+            Err(too_many("rectilinear", 0, max + 1, max + 1))
+        );
+        // Runs and edges add up along an axis, and axes add up.
+        assert_eq!(
+            check_rectilinear(&[10], &format!("[[[1, {half}], 3, [2, {}]]]", half - 1)),
+            Ok(())
+        );
+        assert_eq!(
+            check_rectilinear(&[10, 10], &format!("[[[1, {half}]], [[1, {half}]]]")),
+            Ok(())
+        );
+        assert_eq!(
+            check_rectilinear(&[10, 10], &format!("[[[1, {half}]], [[1, {half}], 1]]")),
+            Err(too_many("rectilinear", 1, half + 1, max + 1))
+        );
+        // Axes given by one size: no list, whatever the shape.
+        assert_eq!(
+            check_rectilinear(&[u64::MAX, u64::MAX], &format!("[1, [[1, {max}]]]")),
+            Ok(())
+        );
+        assert_eq!(check_rectangular(&[u64::MAX, 7], "[1, [3, 4]]"), Ok(()));
+        // Counts past `u64::MAX` along an axis are counted exactly.
+        let u64_max = u128::from(u64::MAX);
+        assert_eq!(
+            check_rectilinear(&[10], &format!("[[[1, {u64_max}], [1, {u64_max}], 1]]")),
+            Err(too_many("rectilinear", 0, 2 * u64_max + 1, 2 * u64_max + 1))
+        );
+    }
+
+    /// zarrs adds the sizes of an axis's declared chunks into `u64`
+    /// offsets, which wrap past `u64::MAX` in a release build, leaving its
+    /// grid's offsets out of order, and panic in a debug one. A grid
+    /// whose chunks along an axis end past it is refused; one that ends at
+    /// it passes. The check's own sums do not overflow.
+    #[test]
+    fn a_grid_whose_chunks_end_past_u64_max_is_refused() {
+        let past = |grid, axis| Err(GridRefusal::EndsPastU64 { grid, axis });
+        let max = u64::MAX;
+        let half = 1u64 << 63;
+        assert_eq!(check_rectilinear(&[10], &format!("[[{max}]]")), Ok(()));
+        assert_eq!(
+            check_rectilinear(&[10], &format!("[[{half}, {}]]", half - 1)),
+            Ok(())
+        );
+        assert_eq!(
+            check_rectilinear(&[10], &format!("[[{max}, 1]]")),
+            past("rectilinear", 0)
+        );
+        assert_eq!(
+            check_rectilinear(&[10], &format!("[[[{half}, 2]]]")),
+            past("rectilinear", 0)
+        );
+        // The product of a run's size and count overflows.
+        assert_eq!(
+            check_rectilinear(&[10], "[[[4611686018427387904, 4]]]"),
+            past("rectilinear", 0)
+        );
+        assert_eq!(
+            check_rectilinear(&[10, 10], &format!("[[1], [[{max}, 1], [{max}, 1]]]")),
+            past("rectilinear", 1)
+        );
+        assert_eq!(
+            check_rectangular(&[10, 10], &format!("[5, [{max}, 1]]")),
+            past("rectangular", 1)
+        );
+        // An axis given by one size has no end of its own.
+        assert_eq!(check_rectilinear(&[10], &format!("[{max}]")), Ok(()));
+        assert_eq!(check_rectangular(&[10], &format!("[{max}]")), Ok(()));
+        // Too many chunks is reported first.
+        assert_eq!(
+            check_rectilinear(&[10], &format!("[[[{half}, 1099511627776]]]")),
+            Err(too_many("rectilinear", 0, 1 << 40, 1 << 40))
+        );
+    }
+
+    /// Grids zarrs builds without a list pass whatever their shape, as do a
+    /// configuration zarrs refuses itself (it reports it as before) and
+    /// Zarr v2 metadata. Every grid the walk's own tests build passes.
+    #[test]
+    fn grids_zarrs_builds_without_a_list_pass() {
+        let huge = [u64::MAX, u64::MAX];
+        for grid in [
+            r#"{"name": "regular", "configuration": {"chunk_shape": [1, 1]}}"#,
+            r#"{"name": "zarrs.regular_bounded", "configuration": {"chunk_shape": [1, 1]}}"#,
+            r#"{"name": "rectilinear", "configuration": {"kind": "other", "chunk_shapes": []}}"#,
+            r#"{"name": "rectangular", "configuration": {"chunk_shape": "no"}}"#,
+            r#"{"name": "no-such-grid", "configuration": {}}"#,
+        ] {
+            assert_eq!(
+                check_chunk_grid(&metadata_on(&huge, grid)),
+                Ok(()),
+                "{grid}"
+            );
+        }
+        let v2: ArrayMetadata = serde_json::from_str(
+            r#"{"zarr_format": 2, "shape": [18446744073709551615], "chunks": [1],
+                "dtype": "<i4", "compressor": null, "fill_value": 0, "order": "C",
+                "filters": null}"#,
+        )
+        .expect("v2 metadata");
+        assert_eq!(check_chunk_grid(&v2), Ok(()));
+        assert_eq!(
+            check_rectilinear(&[10, 4], "[[[2, 3], 1, [1, 3]], [[2, 2]]]"),
+            Ok(())
+        );
+        assert_eq!(check_rectilinear(&[0], "[[4]]"), Ok(()));
+        assert_eq!(check_rectilinear(&[], "[]"), Ok(()));
+        assert_eq!(check_rectangular(&[10, 4], "[[4, 3, 3], 4]"), Ok(()));
+    }
+
+    /// The error names the grid, the axis and its count, and the count along
+    /// the axes up to it when other axes add to it.
+    #[test]
+    fn a_refused_grid_says_why() {
+        let err = RustytreeError::ChunkGrid {
+            path: "/g/v".into(),
+            refusal: too_many("rectilinear", 0, 1 << 40, 1 << 40),
+        };
+        assert_eq!(
+            err.to_string(),
+            "array /g/v: its rectilinear chunk grid declares 1099511627776 chunks along axis 0, \
+             more than the 33554432 chunks rustytree lets zarrs list for one array (zarrs lists \
+             every declared chunk when it opens the array)"
+        );
+        assert_eq!(
+            too_many("rectilinear", 2, 20, 33_554_433).to_string(),
+            "its rectilinear chunk grid declares 20 chunks along axis 2 and 33554433 along axes \
+             0 to 2, more than the 33554432 chunks rustytree lets zarrs list for one array \
+             (zarrs lists every declared chunk when it opens the array)"
+        );
+        assert_eq!(
+            GridRefusal::EndsPastU64 {
+                grid: "rectangular",
+                axis: 1
+            }
+            .to_string(),
+            "its rectangular chunk grid declares chunks along axis 1 that end past \
+             18446744073709551615, the largest offset zarrs can hold"
+        );
     }
 
     #[test]
@@ -3609,6 +3995,142 @@ mod tests {
                     .expect("walk");
                 assert_eq!(walked(&nodes), tree(&[("/", &[]), ("/g", &["a"])]));
             }
+        });
+    }
+
+    /// The `zarr.json` of an int32 array of shape `[10]` whose `rectilinear`
+    /// grid declares a run of 2**40 chunks, which zarrs would list (#219).
+    fn huge_run_json() -> serde_json::Value {
+        let grid = rectilinear_grid("[[[1, 1099511627776]]]");
+        serde_json::to_value(metadata_on(&[10], &grid)).expect("array metadata")
+    }
+
+    /// The error a walk or open gave is the refused grid of the array at
+    /// `path`.
+    fn assert_refused(err: &RustytreeError, path: &str) {
+        assert!(
+            matches!(err, RustytreeError::ChunkGrid { path: at, .. } if at == path),
+            "{err}"
+        );
+    }
+
+    /// #219: an array whose grid zarrs would list too many chunks of fails
+    /// the walk with the refusal, before zarrs builds it, from a listing or
+    /// from consolidated metadata, recursive or not.
+    #[test]
+    fn a_walk_refuses_a_grid_zarrs_would_list_too_many_chunks_of() {
+        crate::runtime::handle().block_on(async {
+            let semaphore = Arc::new(Semaphore::new(2));
+            let listing = Recording::new();
+            listing.put("zarr.json", GROUP_ZARR_JSON).await;
+            listing.put("g/zarr.json", GROUP_ZARR_JSON).await;
+            listing
+                .put("g/a/zarr.json", &huge_run_json().to_string())
+                .await;
+            let group: serde_json::Value = serde_json::from_str(GROUP_ZARR_JSON).expect("group");
+            let consolidated = Recording::new();
+            consolidated
+                .put(
+                    "zarr.json",
+                    &consolidated_root(&[("g", group), ("g/a", huge_run_json())]),
+                )
+                .await;
+            for (store, trust) in [(listing, false), (consolidated, true)] {
+                let store: AsyncReadableListableStorage = store;
+                for (root, recursive) in [("/", true), ("/g", true), ("/g", false)] {
+                    let err = walk_fresh(&store, root, &semaphore, recursive, trust, None)
+                        .await
+                        .err()
+                        .expect("a refused grid");
+                    assert_refused(&err, "/g/a");
+                }
+            }
+        });
+    }
+
+    /// #219, on an icechunk repository: the walk of a session refuses the
+    /// grid as the plain walk does.
+    #[test]
+    fn an_icechunk_walk_refuses_a_grid_zarrs_would_list_too_many_chunks_of() {
+        let dir = unique_temp_dir("walk-huge-run");
+        crate::runtime::handle().block_on(async {
+            let storage = new_local_filesystem_storage(&dir)
+                .await
+                .expect("create local storage");
+            let repo = Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            let store = AsyncIcechunkStore::new(
+                repo.writable_session("main")
+                    .await
+                    .expect("writable session"),
+            );
+            put_icechunk_nodes(&store, &["/", "/g"], &[]).await;
+            store
+                .set(
+                    &zarr_json_key("/g/a"),
+                    huge_run_json().to_string().into_bytes().into(),
+                )
+                .await
+                .expect("store the array");
+            let session = store.session();
+            for (root, recursive) in [("/", true), ("/g", false)] {
+                let err = walk_session(&session, root, recursive)
+                    .await
+                    .expect_err("a refused grid");
+                assert_refused(&err, "/g/a");
+            }
+        });
+    }
+
+    /// `open_array`, the open of a pickled array handle, opens an array as
+    /// zarrs's `Array::async_open` does, with the same requests, the same
+    /// metadata and the same errors, and refuses a grid zarrs would list
+    /// too many chunks of before zarrs builds it.
+    #[test]
+    fn open_array_opens_as_zarrs_does_and_refuses_a_huge_grid() {
+        let on_error = |err: ArrayCreateError| RustytreeError::Other(err.to_string());
+        crate::runtime::handle().block_on(async {
+            let mut must_understand = array_json();
+            must_understand["ext"] = serde_json::json!({"must_understand": true});
+            let v2 = r#"{"zarr_format": 2, "shape": [3], "chunks": [3], "dtype": "<f8",
+                "compressor": null, "fill_value": 0, "order": "C", "filters": null}"#;
+            let cases: [(&str, String); 6] = [
+                ("a/zarr.json", array_json().to_string()),
+                ("a/zarr.json", must_understand.to_string()),
+                ("a/zarr.json", "{not json".to_string()),
+                ("a/zarr.json", GROUP_ZARR_JSON.to_string()),
+                ("a/.zarray", v2.to_string()),
+                ("b/zarr.json", array_json().to_string()),
+            ];
+            for (key, value) in cases {
+                let store = Recording::new();
+                store.put(key, &value).await;
+                let readable: AsyncReadableListableStorage = store.clone();
+                let opened = |array: Array<dyn AsyncReadableListableStorageTraits>| {
+                    serde_json::to_value(array.metadata()).expect("metadata")
+                };
+                let zarrs = Array::async_open(readable.clone(), "/a")
+                    .await
+                    .map(opened)
+                    .map_err(|err| err.to_string());
+                let zarrs_calls = store.take();
+                let ours = open_array(readable, "/a", "/a", on_error)
+                    .await
+                    .map(opened)
+                    .map_err(|err| err.to_string());
+                assert_eq!(ours, zarrs, "{key} {value}");
+                assert_eq!(store.take(), zarrs_calls, "{key} {value}");
+            }
+            let store = Recording::new();
+            store.put("a/zarr.json", &huge_run_json().to_string()).await;
+            let store: AsyncReadableListableStorage = store;
+            let err = open_array(store, "/a", "/a", on_error)
+                .await
+                .err()
+                .expect("a refused grid");
+            assert_refused(&err, "/a");
         });
     }
 
