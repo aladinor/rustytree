@@ -7,7 +7,7 @@
 //! The `From<RustytreeError> for PyErr` impl maps:
 //!   - I/O failures   -> `OSError`
 //!   - missing keys, and groups missing from consolidated metadata -> `KeyError`
-//!   - bad input      -> `ValueError`
+//!   - bad input, and a chunk grid refused before zarrs builds it -> `ValueError`
 //!   - Zarr v2 metadata found in the store -> `NotImplementedError`
 //!   - everything else (catch-all upstream errors) -> `RuntimeError`
 //!
@@ -49,6 +49,16 @@ pub(crate) enum RustytreeError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    /// An array whose chunk grid is refused before zarrs builds it (#219):
+    /// zarrs would list more chunks than it may, or chunk offsets past
+    /// `u64::MAX` ([`crate::walk::check_chunk_grid`]). `path` is the array's
+    /// absolute path in the store.
+    #[error("array {path}: {refusal}")]
+    ChunkGrid {
+        path: String,
+        refusal: crate::walk::GridRefusal,
+    },
+
     /// Failure round-tripping an icechunk `Session` through its msgpack
     /// `as_bytes()` / `from_bytes()` API. Surfaces from
     /// `icechunk_store::store_from_session_bytes` when the user hands us
@@ -88,14 +98,15 @@ impl From<RustytreeError> for PyErr {
             RustytreeError::NotFound(_) | RustytreeError::NotInConsolidated(_) => {
                 PyKeyError::new_err(msg)
             }
-            // `InvalidInput` (caller-supplied kwargs) and
-            // `IcechunkSession` (caller-supplied bytes blob) both
-            // surface as `ValueError` — identical body intentional;
+            // `InvalidInput` (caller-supplied kwargs),
+            // `IcechunkSession` (caller-supplied bytes blob) and
+            // `ChunkGrid` (a refused chunk grid in the store's metadata,
+            // #219) all surface as `ValueError` — identical body intentional;
             // grouped to silence clippy::match_same_arms while keeping
             // the variants explicit at the call site.
-            RustytreeError::InvalidInput(_) | RustytreeError::IcechunkSession(_) => {
-                PyValueError::new_err(msg)
-            }
+            RustytreeError::InvalidInput(_)
+            | RustytreeError::IcechunkSession(_)
+            | RustytreeError::ChunkGrid { .. } => PyValueError::new_err(msg),
             RustytreeError::ZarrV2 { .. } => PyNotImplementedError::new_err(msg),
             RustytreeError::Other(_) => PyRuntimeError::new_err(msg),
         }

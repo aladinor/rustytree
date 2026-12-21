@@ -2662,11 +2662,12 @@ pub(crate) fn reopen_handle(
         let source = crate::store::build_store_from_spec(&spec)?;
         let contents = source.contents();
         let (store, at) = crate::node_location::locate(&source.into_store(), path);
-        let array = Array::async_open(store, at).await.map_err(|err| {
+        let array = crate::walk::open_array(store, at, path, |err| {
             crate::error::RustytreeError::Other(format!(
                 "rustytree: failed to reopen array {path:?} on worker: {err}"
             ))
-        })?;
+        })
+        .await?;
         Ok::<_, crate::error::RustytreeError>((Arc::new(array), contents))
     })?;
     Ok(ZarrsArrayHandle::new(
