@@ -974,7 +974,7 @@ async fn v2_metadata<T: DeserializeOwned>(
 
 /// The JSON value at `key` parsed as a `T`, if there is one; a value that
 /// does not parse is invalid metadata at `key`.
-async fn parsed<T: DeserializeOwned>(
+pub(crate) async fn parsed<T: DeserializeOwned>(
     store: &AsyncReadableListableStorage,
     key: StoreKey,
 ) -> Result<Option<T>, StorageError> {

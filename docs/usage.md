@@ -523,7 +523,9 @@ shards (for a Zarr v2 store, see *Writing* below):
   `ds.chunk({"t": 4})`: xarray's `ValueError` "Zarr requires uniform chunk
   sizes except for final chunk" says so too. The codec keys are given for these arrays
   whatever the zarr config; `engine="zarr"` opens them only under
-  `zarr.config.set({"array.rectilinear_chunks": True})`.
+  `zarr.config.set({"array.rectilinear_chunks": True})`. A grid that
+  declares more than 33,554,432 chunks along its axes together is refused
+  with `ValueError` (see [Errors](#errors), #219).
 
 The five keys come from zarr-python, which rustytree imports at the first
 open that has an array (an open already imports it when `icechunk` is
@@ -1136,6 +1138,7 @@ a remote cluster.
 | `zarr_format=2` (any value other than 3) | `NotImplementedError` (rustytree reads Zarr v3 only) |
 | `consolidated=True` | `NotImplementedError`: omit the keyword to use a store's consolidated metadata, or pass `consolidated=False` to read the store |
 | Zarr v2 metadata (`.zgroup` / `.zarray`) reached by the walk | `NotImplementedError` naming the path |
+| An array whose `rectilinear` (or zarrs's `rectangular`) chunk grid declares more than 33,554,432 (2**25) chunks along its axes together, counting each chunk a run-length run declares, also past the array's shape; or chunks along an axis that end past 2**64 - 1 (#219) | `ValueError` at open naming the array, the axis and the count, such as `array /g/v: its rectilinear chunk grid declares 1099511627776 chunks along axis 0, more than the 33554432 chunks rustytree lets zarrs list for one array ...`. zarrs lists every declared chunk when it opens an array, and such a grid made the process abort; `engine="zarr"` lists them too and raises `MemoryError` on the largest |
 | `s3://` URL with malformed `storage_options` (unknown key) | `ValueError` |
 | `bytes` input that's not a valid icechunk session blob | `ValueError` |
 | Local or `s3://` plain Zarr store holding a group or array whose name has an ASCII control character (tab, newline, ...), without consolidated metadata at the root (or with `consolidated=False`) | `RuntimeError` at open, naming the name (a `group=` name that does not exist is a `KeyError`, as above) |

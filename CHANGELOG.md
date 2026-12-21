@@ -489,6 +489,31 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- Opening a store whose array declares a huge chunk grid no longer kills
+  the process ([#224], #219). zarrs lists every chunk that a `rectilinear`
+  (or zarrs's `rectangular`) axis given by edges declares, run-length runs
+  expanded and chunks past the array's end included, when it opens the
+  array. A `zarr.json` declaring a run of 2**40 chunks
+  (`"chunk_shapes": [[[1, 1099511627776]]]`) made that allocation fail and
+  the interpreter abort with no Python exception, from `open_datatree`,
+  `open_dataset` and `open_groups`, on plain, consolidated and icechunk
+  stores; runs of 2**28 to 2**31 chunks were killed for memory in a 2 GB
+  container first, and one of 2**62 raised `PanicException`. Before zarrs
+  builds an array, rustytree now refuses with `ValueError` a grid it would
+  list more than 33,554,432 (2**25) chunks of along all its axes together,
+  naming the array, the axis and the count, and a grid whose chunks along
+  an axis end past 2**64 - 1, where zarrs's chunk offsets wrap. The walk of
+  a plain store (from a listing or consolidated metadata), the walk of an
+  icechunk session and the reopen of a pickled array handle all check it.
+  `engine="zarr"` lists every declared chunk too: it raises `MemoryError`
+  from 2**33 chunks on, and an open of 2**25 takes it 41 s and 2.1 GB,
+  against 0.4 s and 0.9 GB here. Grids under the bound open as before,
+  with the same chunks and at the same cost: on release builds of this
+  change and of the commit before it, opens of a store of 200 regular
+  arrays (0.17 s, 111 MB), of a run of 1e7 chunks (0.21 to 0.25 s, 337 MB)
+  and of 1e7 chunks not regular in effect (0.42 to 0.55 s, 490 MB) did not
+  change (12-thread Intel i7-9750H laptop, local disk, five fresh processes
+  per build, alternating, peak RSS).
 - A literal `group=` open no longer fails where 0.7.0 raised ([#189], [#195], #181):
   with `ValueError: dimension 't' already exists as a scalar variable` when
   a scalar `t` (of the group or of a closer ancestor) meets an ancestor's
@@ -2789,3 +2814,4 @@ below.
 [#214]: https://github.com/aladinor/rustytree/pull/214
 [#215]: https://github.com/aladinor/rustytree/pull/215
 [#221]: https://github.com/aladinor/rustytree/pull/221
+[#224]: https://github.com/aladinor/rustytree/pull/224
