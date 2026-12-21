@@ -433,11 +433,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `chunks={}` gives one dask chunk per stored chunk (shard), as with
   `engine="zarr"`, and `to_zarr` raises xarray's `TypeError` for a
   rectilinear grid, as from `engine="zarr"`. The codec keys are given
-  whatever the grid and the zarr config. The walk lists the chunk sizes of
-  a non-`regular` grid (`walk::grid_chunk_sizes`, the var dict's
-  `chunk_sizes`); `_zarr_codec_encoding` parses such an array's codecs over
-  a regular placeholder grid. Regular grids are reported, opened and read
-  as before, with the same requests.
+  whatever the grid and the zarr config. The walk takes the chunk sizes of
+  a non-`regular` grid from its configuration (`walk::grid_chunk_sizes`,
+  the var dict's `chunk_sizes`): each chunk's size along a dimension given
+  by its edges, the one size along a dimension declared uniform (a
+  `rectilinear` dimension given by one int, every dimension of zarrs's
+  `zarrs.regular_bounded`), so such a dimension costs the same whatever its
+  number of chunks. A `zarrs.regular_bounded` array with a dimension of
+  length 0 now opens, that dimension reported as `(0,)`; the open raised a
+  `ValueError` before. `_zarr_codec_encoding` parses such an array's codecs
+  over a regular placeholder grid. Regular grids are reported, opened and
+  read as before, with the same requests.
 
 ## [0.7.0] - 2026-12-19
 

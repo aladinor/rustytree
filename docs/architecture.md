@@ -1061,7 +1061,12 @@ A var dict of an array whose chunk grid is not `regular` (a `rectilinear`
 one) also carries `chunk_sizes` (#204): per dimension, the size of each
 chunk, clipped to the array's shape, without a chunk that starts past its
 end, as zarr-python's `Array.write_chunk_sizes` gives them
-(`walk::grid_chunk_sizes`, made in the walk with the rest of `VarMeta`).
+(`walk::grid_chunk_sizes`, made in the walk with the rest of `VarMeta`
+from the grid's configuration). A dimension declared uniform (a
+`rectilinear` scalar, every dimension of `zarrs.regular_bounded`) gets only
+its chunk size, clipped to the shape (none if the dimension is empty),
+which compacts to the same value: listing its chunks would cost one entry
+per chunk, and a dimension of 2**40 chunks of 1 is a valid grid.
 `_RustyDataStore.get_variables` reports them as `engine="zarr"` does
 (`_compact_chunk_sizes`, a copy of xarray's): `chunks` and
 `preferred_chunks` from them, and `shards` too for a sharded array, whose
