@@ -16,6 +16,7 @@ the same data, on a local Zarr v3 store and a local icechunk repository.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -25,7 +26,6 @@ import xarray as xr
 import zarr
 from conftest import (
     needs_proc_clear_refs,
-    peak_child_growth,
     peak_read_growth,
     vars_by_name,
     write_store,
@@ -33,7 +33,7 @@ from conftest import (
 
 from xarray.core import indexing
 
-from rustytree._array import RustyBackendArray
+from rustytree._array import _SPACING_BLOCK, RustyBackendArray, _sorted_positions
 from rustytree._rustytree import open_datatree
 
 
@@ -433,6 +433,67 @@ def test_raw_indexing_matches_numpy(stores: tuple) -> None:
             np.testing.assert_array_equal(actual, expected, err_msg=f"{name}[{key}]")
 
 
+def test_outer_keys_reach_the_raw_method_whole(
+    stores: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An outer key goes to `_raw_indexing_method` as xarray made it, not
+    through `explicit_indexing_adapter`, which would copy its arrays and take
+    their differences first (#206): the positions of a boolean mask arrive
+    as xarray's own array. A slice beside them keeps its step, a negative
+    one included, and an empty negative-step slice reads as empty, as NumPy
+    reads it (the adapter's `_decompose_slice` raised `IndexError` on it)."""
+    source, zarr_store = stores
+    values = xr.open_dataset(zarr_store, engine="zarr", consolidated=False)["one_2d"].values
+    actual = xr.open_dataset(source, engine="rustytree", cache=False)["one_2d"]
+    seen: list[tuple[Any, ...]] = []
+    raw = RustyBackendArray._raw_indexing_method
+
+    def recording(self: RustyBackendArray, key: tuple[Any, ...]) -> np.ndarray:
+        seen.append(key)
+        return raw(self, key)
+
+    monkeypatch.setattr(RustyBackendArray, "_raw_indexing_method", recording)
+    mask = np.arange(23) % 3 != 1
+    for sel, expected in (
+        ({"one_2d_0": mask, "one_2d_1": slice(None, None, -2)}, values[mask][:, ::-2]),
+        ({"one_2d_0": mask, "one_2d_1": slice(2, -6, -1)}, values[mask][:, 2:-6:-1]),
+        ({"one_2d_0": [5, 1, 5], "one_2d_1": slice(9, 2, -3)}, values[[5, 1, 5]][:, 9:2:-3]),
+    ):
+        got = actual.isel(sel).values
+        np.testing.assert_array_equal(got, expected, err_msg=f"{sel}", strict=True)
+    assert len(seen) == 3
+    np.testing.assert_array_equal(seen[0][0], np.flatnonzero(mask))
+    # The adapter would have handed over a positive step and reversed after.
+    assert all(isinstance(key[1], slice) and key[1].step < 0 for key in seen), seen
+
+
+def test_even_spacing_is_checked_across_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Positions are read as a step only when every gap between them is
+    that step. A step of 1 is read off the ends (`n` strictly increasing
+    integers spanning `n - 1` are consecutive), and a longer one is checked
+    a block of gaps at a time (#206), the gap across each block boundary
+    included."""
+    n = 2 * _SPACING_BLOCK + 10
+    even = np.arange(n, dtype=np.int64) * 2
+    assert _sorted_positions(even, 0, 2 * n)[2] == 2
+    # Uneven across the first block boundary (a gap of 3), caught in the
+    # first block, which takes in the gap across that boundary.
+    uneven = even.copy()
+    uneven[_SPACING_BLOCK : 2 * _SPACING_BLOCK] += 1
+    assert _sorted_positions(uneven, 0, 2 * n)[2] is None
+    # Even through the first two blocks and uneven only inside the third
+    # (gaps of 3, then 1), its span kept: every block is checked.
+    late = even.copy()
+    late[2 * _SPACING_BLOCK + 5] += 1
+    assert _sorted_positions(late, 0, 2 * n)[2] is None
+    assert _sorted_positions(np.array([0, 1, 3, 4]), 0, n)[2] is None
+    assert _sorted_positions(np.array([4, 3, 1, 0]), 0, n)[2] is None
+    assert _sorted_positions(np.array([0, 2, 3, 5]), 0, n)[2] is None
+    # A step of 1 is read off the ends: no pass over the gaps.
+    monkeypatch.setattr(np, "diff", lambda *args, **kwargs: pytest.fail("np.diff called"))
+    assert _sorted_positions(np.arange(5, n), 0, n)[2] == 1
+
+
 def _gap_store(tmp_path: Path, selected: Any) -> tuple[xr.Dataset, np.ndarray]:
     """A 40 x 3 array, one chunk per row, every chunk outside `selected`
     corrupt so that fetching one fails; the open dataset and the values."""
@@ -502,46 +563,59 @@ _SCAN_READS: dict[str, dict[str, Any]] = {
     "list": {"t": [*range(0, 950, 50), 999]},
 }
 
-# The mask read keeps its own prelude (#196, #206): its child builds the
-# mask, a dense boolean mask of about half of `flat`, itself, from a 16 MB
-# float64 array that is freed before the read. That raises glibc's dynamic
-# mmap threshold, so the read's temporaries come from the heap and are
-# reused, and its bound below was measured in that state: 5 to 6 MiB. With
-# the mask built in the parent and sent to `peak_read_growth`, the same read
-# grows 19 to 23 MiB on a 12-CPU laptop, over the bound (#206). The source
-# path comes on stdin.
-_MASK_PRELUDE = """
-import sys
-import numpy as np
-import xarray as xr
-
-ds = xr.open_dataset(sys.stdin.read(), engine="rustytree", cache=False)
-var = ds["flat"].isel(n=np.random.default_rng(0).random(2_000_000) < 0.5)
-"""
-
-#: Peak-memory growth allowed for the reads below. The stepped read and the
-#: list read 1.25 MiB (20 scans) of a covering range of 59.4 MiB (951 scans
-#: of 128 x 128 float32) and 62.5 MiB (1,000 scans); the mask reads about
-#: 0.95 MiB, one int8 in two, of 2,000,000, by about 1,000,000 positions.
-#: Measured on release builds: the stepped read 4 to 6 MiB; the list 4 to
-#: 6 MiB, and about 65 MiB read as its covering range, as before #162; the
-#: mask 5 to 6 MiB (as before #162), and 74 to 93 MiB when its positions
-#: went to Rust as a Python list (#185, review round 1). Each of those was
-#: measured in a child that had built and freed the mask's 16 MB float64
-#: array before the reset, the stepped and list reads included; since #196
-#: those two measure from a clean child (3 to 6 MiB), and only the mask keeps
-#: that prelude (#206).
+#: Peak-memory growth allowed for the scan reads below. The stepped read and
+#: the list read 1.25 MiB (20 scans) of a covering range of 59.4 MiB (951
+#: scans of 128 x 128 float32) and 62.5 MiB (1,000 scans). Measured on
+#: release builds: the stepped read 4 to 6 MiB; the list 4 to 6 MiB, and
+#: about 65 MiB read as its covering range, as before #162. Since #196 both
+#: measure from a clean child (3 to 6 MiB).
 _PEAK_LIMIT_MB = 16
+
+#: The length of `flat`, the int8 array the mask reads of the memory test
+#: select from: long enough that a mask of half of it, about 2,000,000
+#: positions, holds 15 MiB more with one more 8-byte copy of them, well
+#: past the few MiB by which a first read's fixed cost varies between
+#: builds and runs.
+_FLAT_LENGTH = 4_000_000
+
+#: The mask reads of the memory test: a dense uneven mask of about half of
+#: `flat`, read as its positions; every element, read as one range; and
+#: every other one, read as a step. Each with the bytes per selected
+#: position its read holds at its peak (#206), measured from a clean child.
+#: The positions, xarray's `int64` array, exist before the read. An uneven
+#: list holds the copy of them the Rust read keeps (8 bytes each: its chunk
+#: tasks run on other threads, so they cannot borrow NumPy's array) and the
+#: result (1 byte each). A step holds the result, and before the read the
+#: check that the positions ascend (1 byte each, freed before the result is
+#: allocated). What a read held before #206 is in docs/architecture.md (the
+#: memory of a read of positions).
+_MASK_READS: dict[str, tuple[Callable[[], np.ndarray], int]] = {
+    "mask": (lambda: np.random.default_rng(0).random(_FLAT_LENGTH) < 0.5, 9),
+    "full mask": (lambda: np.ones(_FLAT_LENGTH, dtype=bool), 2),
+    "alternate mask": (lambda: np.arange(_FLAT_LENGTH) % 2 == 0, 2),
+}
+
+#: What a first read adds to peak memory in a fresh process, whatever it
+#: selects: its decode threads, the chunks in flight and the allocator's
+#: slack. A mask read's bound is its bytes per position plus this. From a
+#: clean child, 3 runs of each case on a 12-CPU laptop, the growth less
+#: those bytes per position was at most 6.3 MiB on release builds and 9.4
+#: on debug builds (both the uneven mask). Past a bound, on both builds:
+#: one more copy of the uneven mask's positions held through the read (37
+#: to 42 MiB against its bound of 30.2), or the alternate mask's
+#: differences taken whole (20 to 26 MiB against 16.8).
+_FIRST_READ_MB = 13
 
 
 def _write_scans(root: zarr.Group) -> None:
     """1,000 scans of 128 x 128 float32, one chunk each, and `flat`,
-    2,000,000 int8 in chunks of 100,000. Each scan is constant, so the store
-    is small on disk while every chunk still decodes to its full 64 KiB."""
+    `_FLAT_LENGTH` int8 in chunks of 100,000. Each scan is constant, so the
+    store is small on disk while every chunk still decodes to its full
+    64 KiB."""
     flat = root.create_array(
-        "flat", shape=(2_000_000,), chunks=(100_000,), dtype="int8", dimension_names=("n",)
+        "flat", shape=(_FLAT_LENGTH,), chunks=(100_000,), dtype="int8", dimension_names=("n",)
     )
-    flat[:] = (np.arange(2_000_000) % 100).astype("int8")
+    flat[:] = (np.arange(_FLAT_LENGTH) % 100).astype("int8")
     scans = root.create_array(
         "scans",
         shape=(1000, 128, 128),
@@ -555,7 +629,7 @@ def _write_scans(root: zarr.Group) -> None:
 
 
 @needs_proc_clear_refs
-@pytest.mark.parametrize("selection", ["stepped", "list", "mask"])
+@pytest.mark.parametrize("selection", [*_SCAN_READS, *_MASK_READS])
 @pytest.mark.parametrize("kind", KINDS)
 def test_stepped_read_memory_follows_the_selection(
     tmp_path: Path, kind: str, selection: str
@@ -563,15 +637,20 @@ def test_stepped_read_memory_follows_the_selection(
     """Peak memory of a stepped read, or of a read of a list of positions
     (#162), is the result plus the chunks in flight, not the covering range
     from the first to the last selected scan; and a dense mask's million
-    positions cost a few bytes each, not a Python object each."""
+    positions cost a few bytes each, not a Python object each, nor xarray's
+    copies of them (#206)."""
     source, _ = write_store(kind, tmp_path, _write_scans)
-    if selection == "mask":
-        growth_mb, result_mb = peak_child_growth(_MASK_PRELUDE, source.encode())
-        selected = int((np.random.default_rng(0).random(2_000_000) < 0.5).sum())
-        assert result_mb == pytest.approx(selected / 2**20)
+    if selection in _MASK_READS:
+        build, bytes_per_position = _MASK_READS[selection]
+        mask = build()
+        positions = int(np.count_nonzero(mask))
+        growth_mb, result_mb = peak_read_growth(source, "flat", {"n": mask})
+        assert result_mb == pytest.approx(positions / 2**20)
+        limit_mb = bytes_per_position * positions / 2**20 + _FIRST_READ_MB
     else:
         growth_mb, result_mb = peak_read_growth(source, "scans", _SCAN_READS[selection])
         assert result_mb == pytest.approx(1.25)
-    assert growth_mb < _PEAK_LIMIT_MB, (
+        limit_mb = _PEAK_LIMIT_MB
+    assert growth_mb < limit_mb, (
         f"a read of {result_mb:.2f} MB ({selection}) grew peak RSS by {growth_mb:.0f} MB"
     )
