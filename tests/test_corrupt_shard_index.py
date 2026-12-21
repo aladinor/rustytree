@@ -17,7 +17,10 @@ a shard to zarrs's whole decode now checks it too, and fails with the
   compressor after it, a transpose before it), whose shards are never read
   in part. The compressor is decoded first to reach the index, once;
 - a shard of shards (nested sharding), whose inner shards zarrs decodes
-  whole within a shard decoded whole: the index of each is checked too.
+  whole within a shard decoded whole: the index of each is checked too, to
+  the depth the shards nest, past a transpose before an inner sharding codec
+  and a compressor after it, wherever its index lies and whether or not it
+  has a checksum.
 
 A read decoded inner chunk by inner chunk (#208) fails with zarrs's message
 for an entry past the end and with rustytree's own ("the shard index gives
@@ -30,6 +33,7 @@ repository.
 
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import Path
 from typing import Any
@@ -40,28 +44,78 @@ import pytest
 import xarray as xr
 import zarr
 from conftest import assert_same_array, write_store
-from zarr.codecs import BytesCodec, ShardingCodec, TransposeCodec, VLenUTF8Codec, ZstdCodec
+from zarr.codecs import (
+    BytesCodec,
+    Crc32cCodec,
+    ShardingCodec,
+    TransposeCodec,
+    VLenUTF8Codec,
+    ZstdCodec,
+)
+
+try:
+    from google_crc32c import value as crc32c
+except ImportError:  # zarr before 3.1 computes it with the crc32c package
+    from crc32c import crc32c
 
 #: The error each corrupt index gives: zarrs's own, as #208 raises it.
 ERROR = "zarrs read failed: .*(out-of-bounds bytes|invalid byte range)"
 
-#: name: (dtype, inner codecs, filters, compressors, index location). Every
-#: array is (16, 4) in shards of (8, 4) and inner chunks of (2, 2): eight
-#: inner chunks a shard, too small to be decoded one by one, so zarrs decodes
-#: a shard whole wherever the read takes it all.
-LAYOUTS: dict[str, tuple[str, list, list, list, str]] = {
-    "sharded": ("int32", [BytesCodec()], [], [], "end"),
-    "index_at_start": ("int32", [BytesCodec()], [], [], "start"),
-    "strings": ("string", [VLenUTF8Codec()], [], [], "end"),
-    "zstd_around": ("int32", [BytesCodec()], [], [ZstdCodec(level=1)], "end"),
-    "transposed": ("int32", [BytesCodec()], [TransposeCodec(order=(1, 0))], [], "end"),
-    # Each inner chunk of (2, 2) a shard of its own, of inner chunks of (1, 1).
-    "nested": (
+
+def _sharding(
+    chunk_shape: tuple[int, ...],
+    codecs: list,
+    index_location: str = "end",
+    checksum: bool = False,
+) -> ShardingCodec:
+    """A sharding codec whose index is editable: without a checksum unless
+    ``checksum``, which ``_edit`` computes again."""
+    index_codecs = [BytesCodec(), Crc32cCodec()] if checksum else [BytesCodec()]
+    return ShardingCodec(
+        chunk_shape=chunk_shape,
+        codecs=codecs,
+        index_codecs=index_codecs,
+        index_location=index_location,
+    )
+
+
+#: Inner shards of (2, 2), each of inner chunks of (1, 1).
+_INNER = _sharding((1, 1), [BytesCodec()])
+
+#: name: (dtype, serializer, filters, compressors). Every array is (16, 4)
+#: in shards of (8, 4), mostly of inner chunks of (2, 2): a few inner chunks
+#: a shard, too few to be decoded one by one, so zarrs decodes a shard whole
+#: wherever the read takes it all.
+LAYOUTS: dict[str, tuple[str, ShardingCodec, list, list]] = {
+    "sharded": ("int32", _sharding((2, 2), [BytesCodec()]), [], []),
+    "index_at_start": ("int32", _sharding((2, 2), [BytesCodec()], "start"), [], []),
+    "strings": ("string", _sharding((2, 2), [VLenUTF8Codec()]), [], []),
+    "zstd_around": ("int32", _sharding((2, 2), [BytesCodec()]), [], [ZstdCodec(level=1)]),
+    "transposed": ("int32", _sharding((2, 2), [BytesCodec()]), [TransposeCodec(order=(1, 0))], []),
+    # Shards of shards (nested sharding): each inner chunk a shard of its own.
+    "nested": ("int32", _sharding((2, 2), [_INNER]), [], []),
+    # Three levels: two inner shards of (4, 4), of four of (2, 2), of (1, 1).
+    "nested_three_deep": ("int32", _sharding((4, 4), [_sharding((2, 2), [_INNER])]), [], []),
+    "nested_zstd": ("int32", _sharding((2, 2), [_INNER, ZstdCodec(level=1)]), [], []),
+    # Inner shards of (2, 4), transposed to (4, 2), of inner chunks of
+    # (4, 1), which do not divide the shard untransposed.
+    "nested_transposed": (
         "int32",
-        [ShardingCodec(chunk_shape=(1, 1), codecs=[BytesCodec()], index_codecs=[BytesCodec()])],
+        _sharding((2, 4), [TransposeCodec(order=(1, 0)), _sharding((4, 1), [BytesCodec()])]),
         [],
         [],
-        "end",
+    ),
+    "nested_index_at_start": (
+        "int32",
+        _sharding((2, 2), [_sharding((1, 1), [BytesCodec()], "start")]),
+        [],
+        [],
+    ),
+    "nested_checksums": (
+        "int32",
+        _sharding((2, 2), [_sharding((1, 1), [BytesCodec()], checksum=True)], checksum=True),
+        [],
+        [],
     ),
 }
 
@@ -96,7 +150,7 @@ def _values(dtype: str) -> np.ndarray:
 
 
 def _write(root: zarr.Group, name: str) -> zarr.Array:
-    dtype, codecs, filters, compressors, location = LAYOUTS[name]
+    dtype, serializer, filters, compressors = LAYOUTS[name]
     arr = root.create_array(
         name,
         shape=(16, 4),
@@ -106,38 +160,67 @@ def _write(root: zarr.Group, name: str) -> zarr.Array:
         dimension_names=(f"{name}_r", f"{name}_c"),
         filters=filters,
         compressors=compressors,
-        serializer=ShardingCodec(
-            chunk_shape=(2, 2),
-            codecs=codecs,
-            # No checksum, so that the index can be edited.
-            index_codecs=[BytesCodec()],
-            index_location=location,
-        ),
+        serializer=serializer,
     )
     arr[...] = _values(dtype)
     return arr
 
 
+def _transposed(shape: tuple[int, ...], codecs: list) -> tuple[int, ...]:
+    """``shape`` as the transposes among ``codecs`` give it to the codec
+    after them."""
+    for codec in codecs:
+        if isinstance(codec, TransposeCodec):
+            shape = tuple(shape[axis] for axis in codec.order)
+    return shape
+
+
+def _edit(data: bytes, sharding: ShardingCodec, shape: tuple[int, ...]) -> bytes:
+    """Give the first index entry of ``data``, a shard of ``shape`` encoded
+    with ``sharding``, an offset whose sum with its length wraps ``u64``; of
+    a shard of shards, edit its first inner shard so instead, to the deepest,
+    the edited inner shard appended and the entry pointed at it. An index's
+    checksum is computed again."""
+    entries = math.prod(n // inner for n, inner in zip(shape, sharding.chunk_shape, strict=True))
+    checksum = any(isinstance(codec, Crc32cCodec) for codec in sharding.index_codecs)
+    # Each entry two little-endian u64, then a u32 checksum.
+    size = 16 * entries + 4 * checksum
+    at_start = sharding.index_location == "start"
+    index = bytearray(data[:size] if at_start else data[-size:])[: 16 * entries]
+    inner = [codec for codec in sharding.codecs if isinstance(codec, ShardingCodec)]
+    if not inner:
+        index[:8] = struct.pack("<Q", 2**64 - 2)
+    else:
+        (inner_sharding,) = inner
+        before = sharding.codecs[: sharding.codecs.index(inner_sharding)]
+        compressed = any(isinstance(codec, ZstdCodec) for codec in sharding.codecs)
+        offset, length = struct.unpack_from("<QQ", index)
+        chunk = data[offset : offset + length]
+        if compressed:
+            chunk = numcodecs.Zstd().decode(chunk)
+        chunk = _edit(chunk, inner_sharding, _transposed(sharding.chunk_shape, before))
+        if compressed:
+            chunk = numcodecs.Zstd(level=1).encode(chunk)
+        body = data[size:] if at_start else data[:-size]
+        offset = len(data) if at_start else len(body)
+        data = data + chunk if at_start else body + chunk + bytes(size)
+        index[:16] = struct.pack("<QQ", offset, len(chunk))
+    if checksum:
+        index += struct.pack("<I", crc32c(bytes(index)))
+    return bytes(index) + data[size:] if at_start else data[:-size] + bytes(index)
+
+
 def _corrupt(path: Path, name: str) -> None:
     """Give the first index entry of shard (0, 0) of array ``name`` an
-    offset whose sum with its length wraps ``u64``; of a shard of shards,
-    that of its inner shard (0, 0). A compressor around the sharding codec is
-    decoded, and the shard encoded again, around the edit."""
-    *_, compressors, location = LAYOUTS[name]
+    offset whose sum with its length wraps ``u64`` (``_edit``). A compressor
+    around the sharding codec is decoded, and the shard encoded again, around
+    the edit."""
+    _, serializer, filters, compressors = LAYOUTS[name]
     shard = path / name / "c" / "0" / "0"
     data = shard.read_bytes()
     if compressors:
         data = numcodecs.Zstd().decode(data)
-    edited = bytearray(data)
-    # The index holds 4 x 2 inner chunks of two little-endian u64.
-    at = 0 if location == "start" else len(edited) - 8 * 16
-    if name == "nested":
-        # Inner shard (0, 0), by the shard's index; its own index, at its
-        # end, holds 2 x 2 inner chunks.
-        offset, length = struct.unpack_from("<QQ", edited, at)
-        at = offset + length - 4 * 16
-    edited[at : at + 8] = struct.pack("<Q", 2**64 - 2)
-    data = bytes(edited)
+    data = _edit(data, serializer, _transposed((8, 4), filters))
     if compressors:
         data = numcodecs.Zstd(level=1).encode(data)
     shard.write_bytes(data)

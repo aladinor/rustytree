@@ -2143,22 +2143,31 @@ mod reads {
         }
     }
 
-    /// Bytes of an index entry (two little-endian `u64`), and entries of an
-    /// index of a shard and of an inner shard of [`with_first_offset`].
+    /// Bytes of an index entry (two little-endian `u64`).
     const ENTRY: usize = 16;
-    const SHARD_ENTRIES: usize = 8;
-    const INNER_SHARD_ENTRIES: usize = 4;
+
+    /// The nested layouts of [`with_first_offset`]: placeholder, and the
+    /// entries of the index of a shard, of its inner shards, and so on.
+    const NESTED_LAYOUTS: [(&str, &[usize]); 3] = [
+        ("NESTED_DEEP", &[2, 4, 4]),
+        ("NESTED_TRANSPOSED", &[4, 2]),
+        ("NESTED", &[8, 4]),
+    ];
 
     /// The array of [`metadata`] with `codecs` as its codec chain, in which
     /// `SHARDING` stands for a sharding codec of inner chunks of 2 x 2 whose
     /// index has no checksum, so that it can be edited (`SHARDING_WIDE`: of
     /// inner chunks of 2 x 8, which only a transposed shard of 4 x 8
-    /// holds; `NESTED`: of inner chunks of 2 x 2 that are each a shard of
-    /// inner chunks of 1 x 1). With `offset`, shard `c/0/0`'s first index
-    /// entry, inner chunk (0, 0), is given the offset `offset` makes of the
-    /// shard's length (with `NESTED`, the first entry of inner shard (0, 0),
-    /// of that inner shard's length); a
-    /// bytes-to-bytes codec after the sharding codec is decoded, and the
+    /// holds). Nested sharding, each index at the end ([`NESTED_LAYOUTS`]):
+    /// `NESTED` has inner chunks of 2 x 2 that are each a shard of inner
+    /// chunks of 1 x 1; `NESTED_DEEP` inner shards of 4 x 4 of inner shards
+    /// of 2 x 2 of inner chunks of 1 x 1; `NESTED_TRANSPOSED` inner shards of
+    /// 2 x 4, transposed to 4 x 2 before their sharding codec, of inner chunks
+    /// of 4 x 1, which do not divide them untransposed. With `offset`, shard
+    /// `c/0/0`'s first index entry, inner chunk (0, 0), is given the offset
+    /// `offset` makes of the shard's length; with nested sharding, the first
+    /// entry of the deepest inner shard (0, 0), of that inner shard's length.
+    /// A bytes-to-bytes codec after the sharding codec is decoded, and the
     /// shard encoded again, around the edit.
     fn with_first_offset(
         codecs: &str,
@@ -2173,12 +2182,28 @@ mod reads {
                     "index_location": "end"}}}}"#
             )
         };
-        let nested = codecs.contains("NESTED");
+        let levels = NESTED_LAYOUTS
+            .iter()
+            .find(|(name, _)| codecs.contains(name))
+            .map_or(&[8][..], |(_, levels)| levels);
+        let inner = sharding("[1, 1]", RAW);
+        let transpose = r#"{"name": "transpose", "configuration": {"order": [1, 0]}}"#;
         let codecs = codecs
             .replace(
-                "NESTED",
-                &sharding("[2, 2]", &format!("[{}]", sharding("[1, 1]", RAW))),
+                "NESTED_DEEP",
+                &sharding(
+                    "[4, 4]",
+                    &format!("[{}]", sharding("[2, 2]", &format!("[{inner}]"))),
+                ),
             )
+            .replace(
+                "NESTED_TRANSPOSED",
+                &sharding(
+                    "[2, 4]",
+                    &format!("[{transpose}, {}]", sharding("[4, 1]", RAW)),
+                ),
+            )
+            .replace("NESTED", &sharding("[2, 2]", &format!("[{inner}]")))
             .replace("SHARDING_WIDE", &sharding("[2, 8]", RAW))
             .replace("SHARDING", &sharding("[2, 2]", RAW));
         let metadata: ArrayMetadata = serde_json::from_str(&format!(
@@ -2207,19 +2232,19 @@ mod reads {
                     .expect("decode");
                 shard = decoded.into_owned();
             }
-            // The index of the shard, or with `NESTED` that of inner shard
-            // (0, 0), from the first entry of the shard's; each index at the
-            // end, an entry two little-endian `u64`.
-            let (start, len, entries) = if nested {
-                let at = shard.len() - SHARD_ENTRIES * ENTRY;
+            // The deepest inner shard (0, 0), by the first entry of each
+            // index above it, each at the end of its shard, its offset from
+            // the start of that shard.
+            let (entries, inners) = levels.split_last().expect("a level at least");
+            let (mut start, mut len) = (0, shard.len());
+            for entries in inners {
+                let at = start + len - entries * ENTRY;
                 let [offset, length] = [at, at + 8].map(|at| {
                     let bytes: [u8; 8] = shard[at..at + 8].try_into().expect("8 bytes");
                     usize::try_from(u64::from_le_bytes(bytes)).expect("small")
                 });
-                (offset, length, INNER_SHARD_ENTRIES)
-            } else {
-                (0, shard.len(), SHARD_ENTRIES)
-            };
+                (start, len) = (start + offset, length);
+            }
             let at = start + len - entries * ENTRY;
             let offset = offset(len);
             shard[at..at + 8].copy_from_slice(&offset.to_le_bytes());
@@ -2322,25 +2347,33 @@ mod reads {
         assert_healthy_reads(&store, &wide, &codecs, false);
     }
 
-    /// A shard of shards (nested sharding): a corrupt index of inner shard
-    /// (0, 0) fails every read that decodes the shard whole, as zarrs
-    /// decodes each inner shard whole within it (#210), and a read that
-    /// decodes the shard inner chunk by inner chunk (#208); a healthy array
-    /// reads its values with one `get` a shard decoded whole.
+    /// A shard of shards (nested sharding, each of [`NESTED_LAYOUTS`]): a
+    /// corrupt index of the deepest inner shard (0, 0) fails every read that
+    /// decodes the shard whole, as zarrs decodes each inner shard whole
+    /// within it (#210), and a read that decodes the shard inner chunk by
+    /// inner chunk (#208); a healthy array reads its values with one `get` a
+    /// shard decoded whole.
     #[test]
     fn an_index_of_an_inner_shard_fails_the_read() {
-        let (store, healthy) = with_first_offset("[NESTED]", None);
-        assert!(Shards::new(healthy.as_ref()).is_some());
-        assert_healthy_reads(&store, &healthy, "[NESTED]", true);
-        for offset in [PAST_THE_END, WRAPPING] {
-            let (_, array) = with_first_offset("[NESTED]", Some(offset));
-            for ranges in WHOLE_SHARD_READS {
-                let read = crate::runtime::handle().block_on(read_selection::<i32>(&array, ranges));
-                let err = read.expect_err("an inner chunk outside its inner shard");
-                assert!(err.to_string().contains(OUT_OF_BOUNDS), "{ranges:?}: {err}");
+        for (layout, _) in NESTED_LAYOUTS {
+            let codecs = format!("[{layout}]");
+            let (store, healthy) = with_first_offset(&codecs, None);
+            assert!(Shards::new(healthy.as_ref()).is_some(), "{layout}");
+            assert_healthy_reads(&store, &healthy, &codecs, true);
+            for offset in [PAST_THE_END, WRAPPING] {
+                let (_, array) = with_first_offset(&codecs, Some(offset));
+                for ranges in WHOLE_SHARD_READS {
+                    let read =
+                        crate::runtime::handle().block_on(read_selection::<i32>(&array, ranges));
+                    let err = read.expect_err("an inner chunk outside its inner shard");
+                    assert!(
+                        err.to_string().contains(OUT_OF_BOUNDS),
+                        "{layout} {ranges:?}: {err}"
+                    );
+                }
+                let err = read_with_shards(&array, 0, SHARD_AND_MORE).expect_err("by inner chunk");
+                assert!(err.to_string().contains(OUT_OF_BOUNDS), "{layout}: {err}");
             }
-            let err = read_with_shards(&array, 0, SHARD_AND_MORE).expect_err("by inner chunk");
-            assert!(err.to_string().contains(OUT_OF_BOUNDS), "{err}");
         }
     }
 
