@@ -38,7 +38,9 @@ use zarrs::plugin::ExtensionName;
 use zarrs_storage::byte_range::ByteRange;
 use zarrs_storage::{AsyncReadableListableStorageTraits, Bytes};
 
-use crate::chunk_tasks::{Decoder, OutputBytes, Parts, READ_CONCURRENCY, run_chunk_tasks};
+use crate::chunk_tasks::{
+    Decoder, OutputBytes, Parts, READ_CONCURRENCY, outlived_read, run_chunk_tasks,
+};
 use crate::dtype_dispatch::for_each_supported_dtype;
 use crate::shards::{
     AxisSelection, RANGE_CONCURRENCY, ShardIndex, Shards, coalesce, row_major, with_cells,
@@ -535,8 +537,7 @@ async fn read_whole_chunks(
     )
     .await?;
     // Every task has finished and dropped its `Arc`.
-    let output = Arc::into_inner(output)
-        .ok_or_else(|| ArrayError::Other("rustytree: a chunk task outlived its read".to_owned()))?;
+    let output = Arc::into_inner(output).ok_or_else(outlived_read)?;
     Ok(output.into_vec())
 }
 
@@ -1887,19 +1888,13 @@ where
                     .members
                     .into_iter()
                     .map(|(subset, offset, length)| (subset, offset - group.start, length));
-                decode_inner_chunks(
-                    array,
-                    shards,
-                    bytes,
-                    members,
-                    NonZeroUsize::MIN,
-                    selection,
-                    decoder,
-                    options,
-                )?
-                .try_concat()
-                .await
-                .map(Some)
+                let batches = inner_chunk_batches(&bytes, members, NonZeroUsize::MIN)?;
+                // Freed with the last inner chunk decoded, as in a whole shard.
+                drop(bytes);
+                decode_inner_chunks(array, shards, batches, selection, decoder, options)
+                    .try_concat()
+                    .await
+                    .map(Some)
             }
         })
         .buffer_unordered(RANGE_CONCURRENCY)
@@ -1933,11 +1928,9 @@ where
 /// zarrs decodes. A shard that was never written, and an inner chunk the
 /// index lists as never written, keep the fill value.
 ///
-/// The parts of each batch go to `parts` as soon as the batch is decoded,
-/// so they are copied into the output while the rest of the shard decodes,
-/// and the fetched shard is freed once its last inner chunk is decoded
-/// (#212). The read holds, besides its output, the fetched shard and the
-/// parts of the batches not yet copied, not every part of the shard.
+/// The batches go to `parts` one by one as each is decoded, or all together
+/// once the last is, as [`streams_batches`] decides (#212). Either way the
+/// fetched shard is freed once its last inner chunk is decoded.
 async fn read_whole_shard<E, S>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: &Arc<Shards>,
@@ -1988,12 +1981,57 @@ where
     }
     let batch = decode_batch(ranges.len());
     let options = inner_chunk_options(array, shards, ranges.len().div_ceil(batch.get()))?;
-    // `bytes` moves in: only the inner chunks' slices keep the fetched shard.
-    decode_inner_chunks(
-        array, shards, bytes, ranges, batch, selection, decoder, &options,
-    )?
-    .try_for_each(|batch| parts.send(batch))
-    .await
+    let inner_bytes = inner_chunk_bytes::<E>(shards.inner_shape());
+    let streams = streams_batches(
+        bytes.len(),
+        inner_bytes.saturating_mul(ranges.len()),
+        inner_bytes.saturating_mul(batch.get()),
+        decoder.most_parts_waiting(),
+    );
+    let batches = inner_chunk_batches(&bytes, ranges, batch)?;
+    // From here only the inner chunks' slices keep the fetched shard, which
+    // is freed once its last inner chunk is decoded, not when this read of it
+    // ends.
+    drop(bytes);
+    let batches = decode_inner_chunks(array, shards, batches, selection, decoder, &options);
+    if streams {
+        batches.try_for_each(|batch| parts.send(batch)).await
+    } else {
+        parts.send(batches.try_concat().await?).await
+    }
+}
+
+/// Whether [`read_whole_shard`] sends a shard's decoded batches to the read
+/// one by one as they are decoded (#212), rather than all together once the
+/// last is decoded, as #208 did: when decoding the shard grows it by more
+/// than the parts that can wait to be copied while it streams.
+///
+/// `encoded` is the fetched shard's size, `decoded` that of its written inner
+/// chunks decoded, `batch` that of one decode task's inner chunks decoded,
+/// and `waiting` the most batches decoded and not yet copied while the
+/// shard streams ([`Decoder::most_parts_waiting`]).
+///
+/// Streamed, the read holds the fetched shard, the output being filled and
+/// up to `waiting` batches; collected, it holds the fetched shard and the
+/// decoded shard's parts, and then those parts and the output, the fetched
+/// shard being freed by then. Streaming saves `decoded - encoded` and costs
+/// the batches that wait, which pile up when the calling thread copies more
+/// slowly than the decode threads decode: an uncompressed shard, whose
+/// decode is a copy too, gains nothing from streaming and peaked higher
+/// streamed (`docs/architecture.md`, *Memory*).
+fn streams_batches(encoded: usize, decoded: usize, batch: usize, waiting: usize) -> bool {
+    decoded.saturating_sub(encoded) > batch.saturating_mul(waiting)
+}
+
+/// The decoded size of one inner chunk of `inner_shape`, counted as `E` (a
+/// `String` counts its own size), saturating at `usize::MAX`.
+fn inner_chunk_bytes<E>(inner_shape: &[NonZeroU64]) -> usize {
+    inner_shape
+        .iter()
+        .try_fold(1u64, |n, len| n.checked_mul(len.get()))
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_mul(size_of::<E>()))
+        .unwrap_or(usize::MAX)
 }
 
 /// How many of a shard's `count` inner chunks [`read_whole_shard`] decodes
@@ -2014,12 +2052,7 @@ const MAX_DECODE_TASKS_PER_SHARD: usize = 64;
 /// when an inner chunk holds at least `min_bytes` decoded, counted as `E` (a
 /// `String` counts its own size, not its text).
 fn decodes_by_inner_chunk<E>(inner_shape: &[NonZeroU64], min_bytes: usize) -> bool {
-    inner_shape
-        .iter()
-        .try_fold(1u64, |n, len| n.checked_mul(len.get()))
-        .and_then(|n| usize::try_from(n).ok())
-        .and_then(|n| n.checked_mul(size_of::<E>()))
-        .is_none_or(|bytes| bytes >= min_bytes)
+    inner_chunk_bytes::<E>(inner_shape) >= min_bytes
 }
 
 /// The inner chunks `inner` (by their indices within the shard) of the shard
@@ -2068,34 +2101,17 @@ fn inner_chunk_options(
     Ok(Arc::new(options))
 }
 
-/// Decode the inner chunks `members` (each with its box in the array and its
-/// offset and length in `bytes`) out of `bytes` on the decode runtime, `batch`
-/// of them one after the other in each decode task: a stream of what
-/// `selection` takes from each inner chunk of a batch, one item per batch, in
-/// the order the batches finish. Each inner chunk is dropped once its part is
-/// made, so a task holds one decoded inner chunk at a time, and `bytes` is
-/// freed once the last inner chunk is decoded. An inner chunk that reaches
-/// past `bytes` fails the read before any is decoded, as zarrs's own shard
-/// decode fails it.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the read's array, shards, bytes, inner chunks, selection and decode settings"
-)]
-fn decode_inner_chunks<E, S>(
-    array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
-    shards: &Arc<Shards>,
-    bytes: Bytes,
+/// The inner chunks `members` (each with its box in the array and its offset
+/// and length in `bytes`) as slices of `bytes`, in order, in batches of
+/// `batch` (the last one shorter). The slices share `bytes`'s buffer, which
+/// stays until the last of them is dropped. An inner chunk that reaches past
+/// `bytes` fails the read before any is decoded, as zarrs's own shard decode
+/// fails it.
+fn inner_chunk_batches(
+    bytes: &Bytes,
     members: impl IntoIterator<Item = (ArraySubset, u64, u64)>,
     batch: NonZeroUsize,
-    selection: &Arc<S>,
-    decoder: &Decoder,
-    options: &Arc<CodecOptions>,
-) -> Result<impl Stream<Item = Result<Vec<Part<E>>, ArrayError>>, ArrayError>
-where
-    E: Clone + Send + 'static,
-    Vec<E>: FromArrayBytes,
-    S: ChunkSelection<E>,
-{
+) -> Result<Vec<Vec<(ArraySubset, Bytes)>>, ArrayError> {
     let encoded = members.into_iter().map(|(subset, offset, length)| {
         usize::try_from(offset)
             .ok()
@@ -2110,32 +2126,52 @@ where
                 ))
             })
     });
-    let batches = in_batches(encoded, batch)?;
-    // Only the inner chunks' slices keep the fetched bytes from here on, so
-    // they are freed once the last inner chunk is decoded.
-    drop(bytes);
-    let chunk_reads = batches.into_iter().map(|members| {
-        let array = Arc::clone(array);
-        let shards = Arc::clone(shards);
-        let options = Arc::clone(options);
-        let selection = Arc::clone(selection);
-        decoder.decode(move || {
-            members
-                .into_iter()
-                .map(|(subset, encoded)| {
-                    let chunk = decode_elements::<E>(
-                        &array,
-                        shards.inner_codecs(),
-                        shards.inner_shape(),
-                        Cow::Borrowed(&encoded),
-                        &options,
-                    )?;
-                    selection.owned_part(&subset, chunk)
-                })
-                .collect::<Result<Vec<_>, ArrayError>>()
+    in_batches(encoded, batch)
+}
+
+/// Decode `batches` of inner chunks ([`inner_chunk_batches`]) on the decode
+/// runtime, a batch one inner chunk after the other in each decode task: a
+/// stream of what `selection` takes from each inner chunk of a batch, one
+/// item per batch, in the order the batches finish. Each inner chunk is
+/// dropped once its part is made, so a task holds one decoded inner chunk at
+/// a time, and the fetched bytes go with the last slice of them decoded.
+fn decode_inner_chunks<E, S>(
+    array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
+    shards: &Arc<Shards>,
+    batches: Vec<Vec<(ArraySubset, Bytes)>>,
+    selection: &Arc<S>,
+    decoder: &Decoder,
+    options: &Arc<CodecOptions>,
+) -> impl Stream<Item = Result<Vec<Part<E>>, ArrayError>>
+where
+    E: Clone + Send + 'static,
+    Vec<E>: FromArrayBytes,
+    S: ChunkSelection<E>,
+{
+    batches
+        .into_iter()
+        .map(|members| {
+            let array = Arc::clone(array);
+            let shards = Arc::clone(shards);
+            let options = Arc::clone(options);
+            let selection = Arc::clone(selection);
+            decoder.decode(move || {
+                members
+                    .into_iter()
+                    .map(|(subset, encoded)| {
+                        let chunk = decode_elements::<E>(
+                            &array,
+                            shards.inner_codecs(),
+                            shards.inner_shape(),
+                            Cow::Borrowed(&encoded),
+                            &options,
+                        )?;
+                        selection.owned_part(&subset, chunk)
+                    })
+                    .collect::<Result<Vec<_>, ArrayError>>()
+            })
         })
-    });
-    Ok(chunk_reads.collect::<FuturesUnordered<_>>())
+        .collect::<FuturesUnordered<_>>()
 }
 
 /// `items` in order, in batches of `batch`, the last one shorter when
@@ -2752,6 +2788,32 @@ mod tests {
         ArraySubset::new_with_ranges(&ranges)
     }
 
+    /// A shard's batches are sent one by one only when decoding it grows it
+    /// by more than the batches that may wait (#212): never for an
+    /// uncompressed shard, whose encoded size is its decoded size and its
+    /// index, and for a compressed one only past that margin.
+    #[test]
+    fn a_shard_streams_its_batches_only_when_decoding_grows_it_enough() {
+        use super::streams_batches;
+        const MIB: usize = 1 << 20;
+        // 12 decode slots, 4 waiting in the channel and 1 being sent.
+        let waiting = 17;
+        // Uncompressed, 64 MiB of 1 MiB or of 4 KiB inner chunks (a batch of
+        // 256 is 1 MiB), the index (16 bytes an inner chunk and a crc32c)
+        // included in the fetched bytes.
+        assert!(!streams_batches(64 * MIB + 1028, 64 * MIB, MIB, waiting));
+        assert!(!streams_batches(64 * MIB + 262_148, 64 * MIB, MIB, waiting));
+        // zstd, 64 MiB fetched as about 17 MiB: streamed, on any host.
+        assert!(streams_batches(17 * MIB, 64 * MIB, MIB, waiting));
+        assert!(streams_batches(17 * MIB, 64 * MIB, MIB, 4 + 1 + 16));
+        // Exactly at the margin, collected; one byte past it, streamed.
+        assert!(!streams_batches(47 * MIB, 64 * MIB, MIB, waiting));
+        assert!(streams_batches(47 * MIB - 1, 64 * MIB, MIB, waiting));
+        // A shard larger encoded than decoded, and a margin past `usize`.
+        assert!(!streams_batches(2 * MIB, MIB, 1, waiting));
+        assert!(!streams_batches(0, usize::MAX, usize::MAX, 2));
+    }
+
     /// The rule for a shard read whole (#208): decoded inner chunk by inner
     /// chunk when an inner chunk holds at least 4 KiB decoded, in at most 64
     /// tasks (batches) however many inner chunks there are.
@@ -2920,6 +2982,120 @@ mod tests {
             assert_eq!(
                 copied(&[(0, 2), (4, 8)], &[(0, 2), (5, 5)]),
                 Vec::<i32>::new()
+            );
+        }
+    }
+
+    /// What `read_whole_shard` sends of a shard decoded by inner chunk, as
+    /// `streams_batches` decides (#212), and that every element arrives.
+    mod whole_shard_sends {
+        use std::sync::Arc;
+
+        use zarrs::array::{Array, ArrayMetadata, CodecOptions};
+        use zarrs_storage::AsyncReadableListableStorageTraits;
+        use zarrs_storage::store::AsyncMemoryStore;
+
+        use super::super::{CutSelection, Part, read_whole_shard};
+        use super::subset;
+        use crate::chunk_tasks::{Decoder, READ_CONCURRENCY, run_chunk_tasks};
+        use crate::shards::{AxisSelection, Shards};
+
+        /// One shard of 64 inner chunks of 1024 `int32` (4 KiB each: decoded
+        /// by inner chunk, one inner chunk a batch).
+        const LEN: u64 = 64 * 1024;
+
+        /// The sizes of the values `read_whole_shard` sends for the shard,
+        /// stored with the inner codecs `inner_codecs` (JSON), in the order
+        /// they arrive, after checking every element.
+        fn sent(inner_codecs: &str) -> Vec<usize> {
+            let metadata: ArrayMetadata = serde_json::from_str(&format!(
+                r#"{{"zarr_format": 3, "node_type": "array", "shape": [{LEN}],
+                    "data_type": "int32",
+                    "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [{LEN}]}}}},
+                    "chunk_key_encoding": {{"name": "default"}},
+                    "fill_value": -1,
+                    "codecs": [{{"name": "sharding_indexed", "configuration": {{
+                        "chunk_shape": [1024],
+                        "codecs": {inner_codecs},
+                        "index_codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}},
+                                         {{"name": "crc32c"}}],
+                        "index_location": "end"}}}}]}}"#
+            ))
+            .expect("valid array metadata");
+            let values: Vec<i32> = (0..LEN)
+                .map(|i| i32::try_from(i % 100).expect("small"))
+                .collect();
+            crate::runtime::handle().block_on(async {
+                let memory = Arc::new(AsyncMemoryStore::new());
+                let written =
+                    Array::new_with_metadata(memory.clone(), "/a", metadata).expect("array");
+                written.async_store_metadata().await.expect("metadata");
+                written
+                    .async_store_chunk(&[0], values.clone())
+                    .await
+                    .expect("shard");
+                let store: Arc<dyn AsyncReadableListableStorageTraits> = memory;
+                let array = Arc::new(Array::async_open(store, "/a").await.expect("open"));
+                let shards = Arc::new(Shards::new(array.as_ref()).expect("sharded"));
+                let request = subset(&[(0, LEN)]);
+                let selection = Arc::new(CutSelection {
+                    request: request.clone(),
+                    axes: vec![AxisSelection::range(0, LEN)],
+                });
+                let decoder = Decoder::for_tasks(READ_CONCURRENCY);
+                let options = Arc::new(CodecOptions::default());
+                let mut out = vec![0_i32; values.len()];
+                let mut sizes = Vec::new();
+                run_chunk_tasks(
+                    [[0_u64]],
+                    1,
+                    |indices, parts| {
+                        let (array, shards, selection, decoder, options) = (
+                            Arc::clone(&array),
+                            Arc::clone(&shards),
+                            Arc::clone(&selection),
+                            decoder.clone(),
+                            Arc::clone(&options),
+                        );
+                        async move {
+                            read_whole_shard(
+                                &array, &shards, &indices, &selection, &decoder, &options, &parts,
+                            )
+                            .await
+                        }
+                    },
+                    |parts: Vec<Part<i32>>| {
+                        sizes.push(parts.len());
+                        parts
+                            .iter()
+                            .try_for_each(|part| part.copy_to(&request, &mut out))
+                    },
+                )
+                .await
+                .expect("read");
+                assert_eq!(out, values, "{inner_codecs}");
+                sizes
+            })
+        }
+
+        #[test]
+        fn an_uncompressed_shard_is_sent_whole() {
+            assert_eq!(
+                sent(r#"[{"name": "bytes", "configuration": {"endian": "little"}}]"#),
+                vec![64]
+            );
+        }
+
+        /// zstd stores the shard's 256 KiB in a few KiB, more than the 21
+        /// batches of 4 KiB that may wait with 16 decode slots short of it.
+        #[test]
+        fn a_compressed_shard_is_sent_batch_by_batch() {
+            assert_eq!(
+                sent(
+                    r#"[{"name": "bytes", "configuration": {"endian": "little"}},
+                        {"name": "zstd", "configuration": {"level": 1, "checksum": false}}]"#
+                ),
+                vec![1; 64]
             );
         }
     }

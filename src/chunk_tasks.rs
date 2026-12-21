@@ -47,14 +47,11 @@ pub(crate) const READ_CONCURRENCY: usize = 32;
 /// send, and starts no decode meanwhile (decode slots already granted to its
 /// queued decodes stay unused until it goes on).
 ///
-/// When the calling thread copies more slowly than the decode threads decode
-/// (an uncompressed shard, whose decode is a copy too), the parts waiting
-/// here and in the tasks are what the read holds besides its output and the
-/// fetched shards. Measured on a 12-thread laptop (#212), a 64 MiB shard of
-/// zstd 1 MiB inner chunks plus one element peaked 95 to 98 MiB above the
-/// start with 1, 2 or 4, and 103 to 113 with 16; a 32 MiB uncompressed
-/// shard of 512 KiB inner chunks 72 to 74 against 77 to 80. Read times were
-/// the same within the noise.
+/// When the calling thread copies more slowly than the decode threads decode,
+/// the values waiting here and in the tasks are what a read holds besides its
+/// output and the fetched shards ([`Decoder::most_parts_waiting`]). Chosen by
+/// measurement (#212): with 1, 2 or 4 a 64 MiB shard of zstd inner chunks
+/// peaked alike and lower than with 16, at the same read time.
 const PARTS_IN_FLIGHT: usize = 4;
 
 /// Where a chunk task of [`run_chunk_tasks`] sends what it reads, as it reads
@@ -69,11 +66,15 @@ impl<T> Parts<T> {
         // The receiver lives until `run_chunk_tasks` returns, and no task
         // outlives that call, so this fails only if the read has already
         // ended (a runtime shutting down).
-        self.0
-            .send(value)
-            .await
-            .map_err(|_| ArrayError::Other("rustytree: a chunk task outlived its read".to_owned()))
+        self.0.send(value).await.map_err(|_| outlived_read())
     }
+}
+
+/// The error of a chunk task found still running, or still holding the
+/// read's output, after its read has ended. `run_chunk_tasks` awaits every
+/// task before it returns, so this is reported rather than expected.
+pub(crate) fn outlived_read() -> ArrayError {
+    ArrayError::Other("rustytree: a chunk task outlived its read".to_owned())
 }
 
 /// What [`run_chunk_tasks`] waits for next.
@@ -260,6 +261,8 @@ fn decode_runtime() -> &'static Runtime {
 #[derive(Clone)]
 pub(crate) struct Decoder {
     slots: Arc<Semaphore>,
+    /// The slots `slots` started with.
+    limit: usize,
 }
 
 impl Decoder {
@@ -270,9 +273,20 @@ impl Decoder {
     }
 
     fn with_limit(limit: usize) -> Self {
+        let limit = limit.max(1);
         Self {
-            slots: Arc::new(Semaphore::new(limit.max(1))),
+            slots: Arc::new(Semaphore::new(limit)),
+            limit,
         }
+    }
+
+    /// The most decoded values a task of [`run_chunk_tasks`] decoding with
+    /// this decoder can hold, not yet consumed, while it sends them one by
+    /// one: those waiting in the channel ([`PARTS_IN_FLIGHT`]), the one it
+    /// is waiting to send, and one a slot for the decodes that finish
+    /// meanwhile.
+    pub(crate) fn most_parts_waiting(&self) -> usize {
+        PARTS_IN_FLIGHT + 1 + self.limit
     }
 
     /// Run `decode` on [`decode_runtime`] once a slot is free, and wait for
