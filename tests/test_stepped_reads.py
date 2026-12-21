@@ -476,10 +476,16 @@ def test_even_spacing_is_checked_across_blocks(monkeypatch: pytest.MonkeyPatch) 
     n = 2 * _SPACING_BLOCK + 10
     even = np.arange(n, dtype=np.int64) * 2
     assert _sorted_positions(even, 0, 2 * n)[2] == 2
-    # Uneven only across the first two block boundaries: a gap of 3, then 1.
+    # Uneven across the first block boundary (a gap of 3), caught in the
+    # first block, which takes in the gap across that boundary.
     uneven = even.copy()
     uneven[_SPACING_BLOCK : 2 * _SPACING_BLOCK] += 1
     assert _sorted_positions(uneven, 0, 2 * n)[2] is None
+    # Even through the first two blocks and uneven only inside the third
+    # (gaps of 3, then 1), its span kept: every block is checked.
+    late = even.copy()
+    late[2 * _SPACING_BLOCK + 5] += 1
+    assert _sorted_positions(late, 0, 2 * n)[2] is None
     assert _sorted_positions(np.array([0, 1, 3, 4]), 0, n)[2] is None
     assert _sorted_positions(np.array([4, 3, 1, 0]), 0, n)[2] is None
     assert _sorted_positions(np.array([0, 2, 3, 5]), 0, n)[2] is None
@@ -581,10 +587,8 @@ _FLAT_LENGTH = 4_000_000
 #: tasks run on other threads, so they cannot borrow NumPy's array) and the
 #: result (1 byte each). A step holds the result, and before the read the
 #: check that the positions ascend (1 byte each, freed before the result is
-#: allocated). xarray's `explicit_indexing_adapter`, which outer keys went
-#: through before #206, copied the positions to make them non-negative and
-#: took their differences: 17 bytes per position at its peak (a mask of
-#: 999,589 positions of 2,000,000 grew 19.4 to 22.6 MiB).
+#: allocated). What a read held before #206 is in docs/architecture.md (the
+#: memory of a read of positions).
 _MASK_READS: dict[str, tuple[Callable[[], np.ndarray], int]] = {
     "mask": (lambda: np.random.default_rng(0).random(_FLAT_LENGTH) < 0.5, 9),
     "full mask": (lambda: np.ones(_FLAT_LENGTH, dtype=bool), 2),
@@ -593,16 +597,13 @@ _MASK_READS: dict[str, tuple[Callable[[], np.ndarray], int]] = {
 
 #: What a first read adds to peak memory in a fresh process, whatever it
 #: selects: its decode threads, the chunks in flight and the allocator's
-#: slack. A mask read's bound is its bytes per position plus this.
-#: Measured from a clean child, 3 runs of each case on a 12-CPU laptop,
-#: against bounds of 30.2 MiB (the uneven mask, 1,999,159 positions), 20.6
-#: (full) and 16.8 (alternate): release builds 22.6 to 23.5, 5.6 to 7.3 and
-#: 6.5 to 8.1 MiB, debug builds 24.5 to 26.6, 6.8 to 8.9 and 7.5 to 10.9
-#: MiB; the uneven mask less its 17.2 MiB of positions' copy and result,
-#: 5.4 to 6.3 MiB (release) and 7.3 to 9.4 (debug). Past a bound, on both
-#: builds: one more copy of the uneven mask's positions held through the
-#: read (37 to 42 MiB), the alternate mask's differences taken whole (20 to
-#: 26 MiB), or xarray's adapter (37 to 68 MiB).
+#: slack. A mask read's bound is its bytes per position plus this. From a
+#: clean child, 3 runs of each case on a 12-CPU laptop, the growth less
+#: those bytes per position was at most 6.3 MiB on release builds and 9.4
+#: on debug builds (both the uneven mask). Past a bound, on both builds:
+#: one more copy of the uneven mask's positions held through the read (37
+#: to 42 MiB against its bound of 30.2), or the alternate mask's
+#: differences taken whole (20 to 26 MiB against 16.8).
 _FIRST_READ_MB = 13
 
 

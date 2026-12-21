@@ -1312,12 +1312,11 @@ indexing protocol to the handle:
   `_raw_indexing_method` as it is (#206), which reads every outer key
   itself: the adapter would first copy each array of positions to make it
   non-negative (`np.where`) and take its differences to see whether it is
-  sorted, 17 bytes per position at its peak, more than the read of a
-  boolean mask's positions then holds (see the memory of a read of
-  positions, below). A vectorized (pointwise) key does not go through
-  the adapter either, which would read the outer selection of the
-  distinct positions along each axis and pick the points from it in
-  memory: `__getitem__` hands a `VectorizedIndexer` to
+  sorted, more than the read of a boolean mask's positions then holds
+  (see the memory of a read of positions, below). A vectorized
+  (pointwise) key does not go through the adapter either, which would
+  read the outer selection of the distinct positions along each axis and
+  pick the points from it in memory: `__getitem__` hands a `VectorizedIndexer` to
   `_vectorized_indexing_method` (#176), below. With
   `IndexingSupport.BASIC`, before #162, xarray read a list such as
   `isel(t=[0, 63])` as the slice `0:64` and picked the positions in memory:
@@ -1350,21 +1349,42 @@ indexing protocol to the handle:
   This is the normalisation layer for the contract above: `slice.indices()`
   clamps the endpoints, and a reversed slice (`v[5:3]`) is folded to
   an empty range here rather than reaching Rust.
-- Memory of a read of positions (#206), measured from a fresh process
-  on a release build. xarray holds the positions of a boolean mask as an
-  `int64` array (8 bytes each) from the `isel` on, before any read. A read
-  of an uneven list then adds, at its peak, the copy of the positions in
-  the Rust `AxisSelection::Positions` (8 bytes each, held through the read:
-  the chunk tasks run on the decode threads without the GIL, so they cannot
-  borrow NumPy's array without `unsafe`) and the result (its itemsize per
-  position); before it, the check that the positions ascend takes 1 byte
-  each and is freed before Rust is entered. An evenly spaced list is read
-  as a step: the result, and that check. A first read in a fresh process
-  also starts its decode threads, a few MiB whatever it selects. For half
-  of 2,000,000 `int8` (999,589 positions, chunks of 100,000) that is 12.2 to
-  14.1 MiB; through the adapter, before #206, it was 19.4 to 22.6 MiB.
+- Memory of a read of positions (#206). xarray holds the positions of a
+  boolean mask as an `int64` array (8 bytes each) from the `isel` on,
+  before any read. A read of an uneven list then adds, at its peak, the
+  copy of the positions in the Rust `AxisSelection::Positions` (8 bytes
+  each, held through the read: the chunk tasks run on the decode threads
+  without the GIL, so they cannot borrow NumPy's array without `unsafe`)
+  and the result (its itemsize per position); before it, the check that
+  the positions ascend takes 1 byte each and is freed before Rust is
+  entered. An evenly spaced list is read as a step: the result, and that
+  check. A first read in a fresh process also starts its decode threads, a
+  few MiB whatever it selects. Before #206 an outer key went through
+  `explicit_indexing_adapter`, whose copy and differences of the positions
+  held 17 bytes per position at its peak, and a key whose ends allowed
+  even spacing then had the differences of the whole key taken (9 bytes
+  per position).
   `tests/test_stepped_reads.py::test_stepped_read_memory_follows_the_selection`
-  bounds it.
+  bounds it. Measured on release builds (`maturin develop --release` of
+  #215 and of the `main` it was based on) on a 12-thread Intel i7-9750H
+  laptop, from local-disk stores, plain Zarr v3 and icechunk, of 2,000,000
+  `int8` in chunks of 100,000: peak memory as the growth of peak RSS over
+  `.values` in a fresh process with the selection loaded from a file, 5
+  runs per store; read time as the median of 21 warm reads, 3 processes
+  per store and build, the builds alternated. Each range covers both
+  stores.
+
+  | Selection | Peak growth, before (MiB) | after (MiB) | Read, before (ms) | after (ms) |
+  | --- | --- | --- | --- | --- |
+  | Half, by a random mask (999,589 positions) | 19.4-22.5 | 12.7-14.1 | 7.55-8.93 | 2.48-2.62 |
+  | The same positions as a sorted list | 20.5-22.4 | 12.2-14.1 | 6.12-7.02 | 2.45-2.78 |
+  | 0.1%, by a random mask | 2.2-3.9 | 2.5-4.2 | 0.37-0.41 | 0.27-0.36 |
+  | 90%, by a random mask | 35.2-36.6 | 20.3-21.5 | 13.03-13.57 | 4.03-4.39 |
+  | All, by a mask (read as a range) | 33.5-34.5 | 3.7-5.0 | 12.72-13.91 | 1.23-1.35 |
+  | `slice(None, None, 7)` (a basic key, path unchanged) | | | 0.39-0.46 | 0.32-0.44 |
+
+  `engine="zarr"` grows 14.2-14.9 MiB on the half mask and 14.4-15.1 MiB
+  on the list.
 - Slices can arrive with any step: `explicit_indexing_adapter` passes
   a `BasicIndexer`'s slices through with their step
   (`isel(t=slice(None, None, 2))`, `thin`, and dask's fused chunk reads
