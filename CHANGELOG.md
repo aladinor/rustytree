@@ -489,7 +489,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 - In a read of several shards, a shard read whole and decoded inner chunk
   by inner chunk ([#208]) no longer holds all of its decoded parts until
   the last is ready: each batch is copied into the output as soon as it
-  is decoded ([#PR], #212). The chunk tasks of a read now send what they
+  is decoded ([#223], #212). The chunk tasks of a read now send what they
   read to the calling thread through a channel of at most 4 waiting
   values, instead of returning it when they end. Values and requests are
   unchanged. Measured on release builds (`maturin develop --release` of
@@ -2815,3 +2815,4 @@ below.
 [#214]: https://github.com/aladinor/rustytree/pull/214
 [#215]: https://github.com/aladinor/rustytree/pull/215
 [#221]: https://github.com/aladinor/rustytree/pull/221
+[#223]: https://github.com/aladinor/rustytree/pull/223
