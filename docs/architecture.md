@@ -416,8 +416,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
 - What one read holds besides its output: the encoded bytes of the chunks
   in flight (up to 32), and per decode slot one chunk being decoded with
   its intermediate buffers. On the cut and stepped paths a decoded chunk
-  never leaves its decode thread: the elements the read selects are
-  gathered there, and only they go back to be copied into the output.
+  that the selection takes only part of never leaves its decode thread:
+  the elements the read selects are gathered there, and only they go back
+  to be copied into the output; a decoded chunk that lies wholly inside a
+  cut goes back as it is, being all selected (#193).
   Measured on a 12-CPU laptop: reading 48 MiB as 192 whole chunks grew peak
   RSS by about 60 MiB (`main`: 98 MiB, which holds the decoded bytes and a
   converted copy at once); reading 0.9 MB cut from 200 chunks of 480 KB, by
@@ -434,7 +436,34 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   73 MiB before (release builds, 12-CPU laptop, a fresh process per read,
   three runs each; `tests/test_one_chunk_reads.py`). A shard's inner
   chunks decode on zarrs's rayon pool, one thread per logical CPU, and
-  each thread adds a little to that peak (about 0.3 MiB here).
+  each thread adds a little to that peak (about 0.3 MiB here). A
+  by-chunk read of several shards (one that is not exactly a set of whole
+  shards) of an array whose only codec is `sharding_indexed` does not hold
+  a decoded shard when the shard's inner chunks hold at least 4 KiB
+  decoded each (#193, #208): a shard whose inner chunks it all touches is
+  then decoded inner chunk by inner chunk. A shard of smaller inner chunks
+  is still decoded whole, as is a shard read alone, each shard of a read of
+  exactly whole shards, a shard of an array with a codec around
+  `sharding_indexed`, and each shard of a whole-chunk read of a
+  variable-length (`string`) dtype. A chunk that lies wholly inside a by-chunk read is copied into the
+  output from its decoded buffer, not gathered into a new one first. The parts of one
+  shard still come back together, so such a read can hold, besides its
+  output, about one shard's worth of selected elements, and the fetched
+  shard stays until its last inner chunk is decoded: a 32 MiB shard plus
+  one slot of the next peaks about as before or higher (70.9 to 74.6 MiB of
+  growth against 66.5 to 73.8 for #193's `uint16` array of 512 KiB inner
+  chunks and `float32` shards of 256 KiB ones, uncompressed and zstd; 75.4
+  to 76.2 against 67.0 to 67.1, about 9 MiB more, for an uncompressed
+  `float32` shard of 512 KiB inner chunks plus one element), a 64 MiB
+  uncompressed shard of 1 MiB inner chunks at 153 MiB against 129 (#208),
+  while every 16th row of two 32 MiB shards grows 24 to 26 MiB instead of
+  132 to 134 (release builds, 12-CPU laptop, three to five runs each). On icechunk, a
+  chunk or shard stored in more than 12 MiB is held twice while it is
+  fetched: icechunk splits the request (its `ideal_concurrent_request_size`,
+  12 MiB by default) and collects every part before copying them into one
+  buffer (icechunk 2.5.0; measured with icechunk-python alone, 31.8 MiB of
+  growth for a 16 MiB uncompressed chunk, 16.4 MiB with the request left
+  whole; #194).
 - A read of one chunk, and a whole-chunk read of a variable-length dtype
   (vlen `string`), run on the calling thread as before. `max_concurrency`
   bounds group discovery and how many eager coordinate pre-fetches run at
@@ -1213,7 +1242,34 @@ dropping it.
   *Sharded arrays* (#160). An array whose only codec is `sharding_indexed`
   is read shard by shard, as zarr-python 3.4 reads it (`src/shards.rs`). A
   shard whose inner chunks the selection all touches (it need not cover
-  them whole) is read whole with one request, as any other chunk. Of any
+  them whole) is read whole with one request, as any other chunk. When the
+  read touches other shards too without being exactly a set of whole
+  shards (a whole shard plus a slot of the next, or every inner chunk of
+  two shards cut by a stepped or listed selection or by points) and an
+  inner chunk holds at least 4 KiB decoded (counted in the read's element
+  type, a `String` as its own 24 bytes), the shard's index is taken from
+  the fetched bytes and each inner chunk is decoded on the decode runtime,
+  as the inner chunks of a partial read are, in at most 64
+  tasks a shard, a batch of inner chunks one after the other in each
+  (`read_whole_shard`, #193, #208); zarrs is not asked to decode the shard
+  whole, which made a buffer the size of the shard, converted it into a
+  second and gathered the selected elements into a third. A shard of
+  smaller inner chunks is decoded whole by zarrs on the decode runtime, as
+  before, once its index, decoded in the same decode task and dropped
+  before zarrs decodes the shard, is checked to hold only byte ranges
+  inside the shard (zarrs panics on an entry whose end wraps `u64`): many
+  small inner chunks decode faster that way than as tasks. A sweep of
+  `float32` shards of 64 to 16,384 inner chunks of 32 B to 1 MiB (shards up
+  to 64 MiB, uncompressed and zstd), each read as a shard plus one element
+  from a local-disk store, timed as the median of 15 reads in one fresh
+  process, three runs, on release builds of this change and of the commit
+  before it on a 12-thread Intel i7-9750H laptop: by inner chunk, batched,
+  was as fast or faster from 4 KiB up, and up to 3 times slower at 256 B
+  and below. When it is the read's only shard (whether the read covers it
+  exactly or not), when the read is exactly a set of whole shards, and for
+  any read of an array with a codec around `sharding_indexed`, zarrs
+  decodes each shard whole without that check, as before, and panics on
+  such an index (#210). Of any
   other shard the read fetches the shard index (a suffix range of the
   index's size, or a range from the start when `index_location` is
   `start`) and then only the inner chunks holding a selected position,

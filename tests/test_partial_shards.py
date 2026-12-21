@@ -311,6 +311,12 @@ REQUEST_CASES: list[tuple[str, dict[str, Any]]] = [
     ("far", {"tf": slice(0, 3)}),
     ("far", {"tf": 1, "yf": slice(0, 9)}),
     ("strings", {"n": slice(1, 4)}),
+    # A whole shard and a slot of the next (#193): the first whole, in one
+    # request, the second by range.
+    ("raw", {"t": slice(0, 13)}),
+    ("zstd", {"t": slice(0, 13)}),
+    ("gaps", {"tg": slice(0, 9)}),
+    ("strings", {"n": slice(0, 7)}),
     # Stepped: evenly spaced distinct positions.
     ("raw", {"t": [1, 9]}),
     ("raw", {"t": [20, 1, 1]}),
@@ -336,6 +342,8 @@ REQUEST_CASES: list[tuple[str, dict[str, Any]]] = [
     ),
     ("tiles", {"t": _points([0, 4]), "x": _points([0, 15])}),
     ("zstd", {"t": _points([23, 2, 14]), "x": _points([0, 19, 7]), "y": slice(2, 9)}),
+    # A point in every inner chunk of shard 0 and one in shard 1 (#193).
+    ("raw", {"t": _points([*range(12), 13]), "y": _points([*range(12), 0])}),
     ("gaps", {"tg": _points([3, 17, 24, 0]), "x": _points([0, 5, 19, 7])}),
     ("far", {"tf": _points([0, 3, 3]), "yf": _points([0, 1000, 5])}),
     ("strings", {"n": _points([[0, 5], [11, 5]], ("a", "b"))}),

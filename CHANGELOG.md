@@ -384,6 +384,75 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `engine="zarr"` still does; the same slice alone still raises). The
   measurements are in `docs/architecture.md`, under the memory of a read
   of positions.
+- A read of several shards that is not exactly a set of whole shards, of an
+  array whose only codec is `sharding_indexed` (a whole shard plus a slot of
+  the next, every inner chunk of two shards cut by a stepped or listed
+  selection or by points), no longer has zarrs decode
+  a shard whose every inner chunk it touches whole when its inner chunks
+  hold at least 4 KiB decoded each ([#208], #193); a read of exactly whole
+  shards is unchanged. The shard is still fetched whole with one
+  request, as zarr-python fetches it; its index is now read from those
+  bytes and its inner chunks are decoded on the decode runtime, in at most
+  64 tasks a shard, as the inner chunks of a partial read are. zarrs decoded
+  the shard into one buffer, converted it into a second and gathered the
+  selection into a third, each the size of the shard. A shard of smaller
+  inner chunks is still decoded whole by zarrs, which is faster for many
+  small inner chunks, but in such a read its index is now checked first,
+  and dropped before zarrs decodes the shard. So in a read this change
+  covers, a shard read whole whose index has an entry whose end wraps `u64`
+  raises `ValueError` where zarrs panicked, whether its inner chunks are
+  decoded one by one or by zarrs. Every other read still hands such a shard
+  to zarrs unchecked and still panics (#210): any read that touches only
+  one shard, whether it covers it exactly or not; a read of exactly whole
+  shards; and any read of an array with a codec around `sharding_indexed`.
+  A chunk that lies wholly inside a by-chunk
+  read is no longer gathered into a copy before it is written to the
+  output. Values and requests are unchanged. Measured on release builds
+  (`maturin develop --release` of this change and of the commit before it,
+  each in its own environment) on a 12-thread Intel i7-9750H laptop, from
+  a local-disk store and a local icechunk repository, each figure the range
+  over three runs of the median of 15 reads in a fresh process; peak memory
+  the growth of peak RSS over one read in a fresh process, three runs.
+  32 MiB shards of 512 KiB inner chunks plus one slot of the next shard
+  (the case of #193): 56.7-57.2 to 31.3-32.5 ms (zarr-python 31.8-33.2 ms)
+  on local disk and 65.6-66.3 to 38.8-43.0 ms (zarr-python 42.1-43.2 ms)
+  on icechunk; page faults 43k to 27k. With 256 KiB zstd inner chunks:
+  50.9-51.1 to 22.4-22.6 ms. 2,000 points across two 32 MiB shards:
+  42.5-43.8 to 23.4-24.0 ms and 128-133 to 20 MiB of peak growth. Every
+  16th row of two 32 MiB shards grew peak RSS by 24-26 MiB instead of
+  132-134 MiB. Over shards of 64 to 16,384 inner chunks of 4 KiB to 1 MiB
+  (shards up to 64 MiB of `float32`, a shard plus one element), reads took
+  as long as before or up to 2.1 times less; with inner chunks of 256 B or
+  less, decoded whole as before, as long as before. Shards of one-byte
+  inner chunks (`int8` (1,048,576) in shards of 131,072, index checked, then
+  decoded whole by zarrs) peak a little higher than before, as the index (16
+  bytes per inner chunk) is decoded once more in each decode task. The size
+  of the residue depends on the method. When a read of seven shards plus one
+  element is the first read of a fresh process, it grows peak RSS by up to
+  about 2 to 8 MiB more than before, depending on the index codecs. With
+  the index stored as `bytes` and `crc32c`: 31.5-36.7 against 31.6-32.7 MiB
+  here (zstd inner chunks: 39.6-40.1 against 36.0-36.6), and 34.6-38.1
+  against 31.9-36.3 in review measurements. With `bytes` alone: 27.6-34.7
+  against 21.4-27.9 (review). After a small warm-up read in the same
+  process, the two builds' ranges overlap (review). What did not improve,
+  or got heavier: a read of a whole shard plus a slot peaks about as
+  before or slightly higher, as one shard's parts are all collected before
+  they are copied out and the fetched shard stays until its last inner
+  chunk is decoded (512 KiB inner chunks 74.3-74.6 against 73.0-73.8 MiB;
+  256 KiB zstd 72.0 against 69.9-70.1 MiB; uncompressed 70.9-71.9 against
+  66.5-66.8 MiB; a 64 MiB uncompressed shard of 1 MiB inner chunks 153
+  against 129 MiB; a 32 MiB uncompressed shard of 512 KiB inner chunks
+  75.4-76.2 against 67.0-67.1 MiB; 64 MiB shards of 16,384 inner chunks of
+  4 KiB 136.8-138.1 against 131.1-131.8 MiB; other 64 MiB shards 1 to 3 MiB
+  more); a read of exactly one shard is still decoded whole by zarrs
+  on the calling thread (#210); unsharded reads that cut a chunk stay slower
+  than zarr-python (a 32 MiB uncompressed chunk plus one slot: 43.4-44.0 ms
+  against 21.6-22.0 ms, from 54.9-57.2 ms). An uncompressed chunk of more
+  than 12 MiB read from icechunk still peaks at about twice its size
+  (#194): the second copy is made inside icechunk 2.5.0, which splits the
+  request and collects every part before joining them; icechunk-python
+  alone shows the same growth (31.8 MiB for a 16 MiB chunk, 16.4 MiB with
+  `ideal_concurrent_request_size` raised past it).
 
 ### Fixed
 
@@ -2648,5 +2717,6 @@ below.
 [#202]: https://github.com/aladinor/rustytree/pull/202
 [#205]: https://github.com/aladinor/rustytree/pull/205
 [#207]: https://github.com/aladinor/rustytree/pull/207
+[#208]: https://github.com/aladinor/rustytree/pull/208
 [#214]: https://github.com/aladinor/rustytree/pull/214
 [#215]: https://github.com/aladinor/rustytree/pull/215
