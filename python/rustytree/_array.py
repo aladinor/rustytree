@@ -48,8 +48,9 @@ def _sorted_positions(
         )
     if key.size == 0:
         return np.empty(0, dtype=np.int64), None, 1
-    # One comparison pass for the usual key, ascending already (xarray
-    # sorts its keys); then the bounds from its ends, not two more passes.
+    # One comparison pass for the usual key, ascending already (the
+    # positions of a boolean mask); then the bounds from its ends, not two
+    # more passes.
     ascending = _strictly_increasing(key)
     low, high = (int(key[0]), int(key[-1])) if ascending else (int(key.min()), int(key.max()))
     key = _in_axis(key, axis, dim_size, low, high)
@@ -60,11 +61,36 @@ def _sorted_positions(
         key, order = np.unique(key, return_inverse=True)
     if len(key) < 2:
         return key, order, 1
-    # Evenly spaced positions span `step * (n - 1)`: checked first, in O(1),
-    # so a dense uneven key (a boolean mask) costs no further pass.
+    return key, order, _even_step(key)
+
+
+#: How many differences `_even_step` takes at once, so that it holds a block
+#: of them, not 9 bytes per position (#206).
+_SPACING_BLOCK = 1 << 16
+
+
+def _even_step(key: np.ndarray) -> int | None:
+    """The spacing of the strictly increasing `int64` positions `key` (two
+    or more) when it is even, else None.
+
+    Evenly spaced positions span `step * (n - 1)`: checked first, in O(1),
+    so a dense uneven key (a boolean mask) costs no further pass. For a
+    step of 1 that is the whole check, since `n` strictly increasing
+    integers that span `n - 1` are consecutive: a mask of a whole block, or
+    of everything, costs no pass either. A longer step is checked block by
+    block, each block's differences freed before the next.
+    """
     step = int(key[1] - key[0])
-    even = int(key[-1] - key[0]) == step * (len(key) - 1) and bool((np.diff(key) == step).all())
-    return key, order, step if even else None
+    if int(key[-1] - key[0]) != step * (len(key) - 1):
+        return None
+    if step == 1:
+        return step
+    for start in range(0, len(key) - 1, _SPACING_BLOCK):
+        # `+ 1`: each block's last position starts the next block, so the
+        # difference across the boundary is checked too.
+        if not (np.diff(key[start : start + _SPACING_BLOCK + 1]) == step).all():
+            return None
+    return step
 
 
 def _in_axis(key: np.ndarray, axis: int, dim_size: int, low: int, high: int) -> np.ndarray:
@@ -209,8 +235,9 @@ class RustyBackendArray(BackendArray):
 
     The handle is opened once during the walk (so shape and dtype are
     cached cheaply); this wrapper only fetches chunk bytes when xarray
-    indexes into it. Basic and outer keys go through xarray's
-    `explicit_indexing_adapter` with ``IndexingSupport.OUTER``:
+    indexes into it. Basic keys go through xarray's
+    `explicit_indexing_adapter` with ``IndexingSupport.OUTER``, and outer
+    keys straight to `_raw_indexing_method` (#206):
     `ZarrsArrayHandle.read_subset` reads, along each axis, a range (stepped
     or not) or a list of positions, and every combination of one selected
     position per axis, as zarr-python's orthogonal indexing does (#162);
@@ -255,10 +282,15 @@ class RustyBackendArray(BackendArray):
 
     def __getitem__(self, key: indexing.ExplicitIndexer) -> np.ndarray:
         # A vectorized (pointwise) key is read here, point by point, as
-        # zarr-python's `vindex` reads it (#176); any other through xarray's
-        # outer indexing, as before.
+        # zarr-python's `vindex` reads it (#176). An outer key goes straight
+        # to `_raw_indexing_method`, which reads any outer key itself: the
+        # adapter would first copy its arrays of positions and take their
+        # differences, 17 bytes per position (#206, docs/architecture.md). A
+        # basic key (integers and slices) goes through the adapter.
         if isinstance(key, indexing.VectorizedIndexer):
             return self._vectorized_indexing_method(key.tuple)
+        if isinstance(key, indexing.OuterIndexer):
+            return self._raw_indexing_method(key.tuple)
         return indexing.explicit_indexing_adapter(
             key,
             self.shape,
@@ -361,15 +393,14 @@ class RustyBackendArray(BackendArray):
         #   - slice  (any step: `explicit_indexing_adapter` passes a
         #            `BasicIndexer`'s slices through with their step, so
         #            `isel(t=slice(None, None, 2))`, `thin` and dask's fused
-        #            chunk reads arrive here stepped; a negative step is
-        #            normally rewritten by xarray's `_decompose_slice` into
-        #            a positive-step slice plus an in-memory reversal, but
-        #            a direct caller may still pass one)
+        #            chunk reads arrive here stepped; the adapter rewrites a
+        #            negative step into a positive-step slice plus an
+        #            in-memory reversal, but an `OuterIndexer`'s slices
+        #            arrive as they are (`__getitem__`), with any step)
         #   - 1-D integer ndarray  (positions along this axis, from an
         #            `OuterIndexer`: `isel(t=[0, 63])`, or the positions of a
-        #            boolean mask; xarray sorts them,
-        #            but they may repeat, and a direct caller may pass any
-        #            order)
+        #            boolean mask, which ascend; a list's may repeat, count
+        #            from the end or come in any order)
         # Translate every entry into an exclusive (start, stop) range and a
         # positive step, and remember which axes the int entries collapse so
         # we can squeeze them back out after the read. A stepped slice becomes
