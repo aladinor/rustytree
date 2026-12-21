@@ -1283,6 +1283,19 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for PointSelection<E> {
         shards.inner_chunks_with_cells(shard, &self.axes, &self.point_axes, &cells)
     }
 
+    /// Each point in `subset` takes the positions the other axes select.
+    fn selected_in(&self, subset: &ArraySubset) -> Result<u64, ArrayError> {
+        let (start, end) = (subset.start(), subset.end_exc());
+        let across: u64 = self
+            .axes
+            .iter()
+            .enumerate()
+            .filter(|(axis, _)| !self.point_axes.contains(axis))
+            .map(|(axis, selection)| pick(selection, start[axis], end[axis]).count)
+            .product();
+        Ok(self.points_in(subset)?.len() as u64 * across)
+    }
+
     fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError> {
         let points = self.points_in(subset)?;
         let (start, end) = (subset.start(), subset.end_exc());
@@ -1594,6 +1607,10 @@ trait ChunkSelection<E>: Send + Sync + 'static {
         shard: &ArraySubset,
     ) -> Result<Option<Vec<Vec<u64>>>, ArrayError>;
 
+    /// How many elements the selection takes from the box `subset` of the
+    /// array: what the parts of the chunks in it hold.
+    fn selected_in(&self, subset: &ArraySubset) -> Result<u64, ArrayError>;
+
     /// The chunk's [`Part`], gathered into a new buffer. Runs on a decode
     /// thread, so the whole decoded chunk never leaves it.
     fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError>;
@@ -1627,6 +1644,10 @@ impl<E: Clone> ChunkSelection<E> for CutSelection {
         shard: &ArraySubset,
     ) -> Result<Option<Vec<Vec<u64>>>, ArrayError> {
         shards.inner_chunks(shard, &self.axes)
+    }
+
+    fn selected_in(&self, subset: &ArraySubset) -> Result<u64, ArrayError> {
+        Ok(subset.overlap(&self.request)?.num_elements())
     }
 
     fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError> {
@@ -1746,6 +1767,10 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for SteppedSelection<E>
         shard: &ArraySubset,
     ) -> Result<Option<Vec<Vec<u64>>>, ArrayError> {
         shards.inner_chunks(shard, &self.axes)
+    }
+
+    fn selected_in(&self, subset: &ArraySubset) -> Result<u64, ArrayError> {
+        Ok(self.picks(subset).iter().map(|pick| pick.count).product())
     }
 
     fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError> {
@@ -2059,14 +2084,9 @@ where
     }
     let batch = decode_batch(ranges.len());
     let options = inner_chunk_options(array, shards, ranges.len().div_ceil(batch.get()))?;
-    let inner_bytes = inner_chunk_bytes::<E>(shards.inner_shape());
-    let streams = streams_batches(
-        bytes.len(),
-        inner_bytes.saturating_mul(ranges.len()),
-        inner_bytes.saturating_mul(batch.get()),
-        decoder.most_parts_waiting(),
-    );
     let batches = inner_chunk_batches(&bytes, ranges, batch)?;
+    let (held, largest) = held_bytes::<E, S>(selection, &batches)?;
+    let streams = streams_batches(bytes.len(), held, largest, decoder.most_parts_waiting());
     // From here only the inner chunks' slices keep the fetched shard, which
     // is freed once its last inner chunk is decoded, not when this read of it
     // ends.
@@ -2081,35 +2101,45 @@ where
 
 /// Whether [`read_whole_shard`] sends a shard's decoded batches to the read
 /// one by one as they are decoded (#212), rather than all together once the
-/// last is decoded, as #208 did: when decoding the shard grows it by more
-/// than the parts that can wait to be copied while it streams.
+/// last is decoded, as #208 did.
 ///
-/// `encoded` is the fetched shard's size, `decoded` that of its written inner
-/// chunks decoded, `batch` that of one decode task's inner chunks decoded,
-/// and `waiting` the most batches decoded and not yet copied while the
-/// shard streams ([`Decoder::most_parts_waiting`]).
-///
-/// Streamed, the read holds the fetched shard, the output being filled and
-/// up to `waiting` batches; collected, it holds the fetched shard and the
-/// decoded shard's parts, and then those parts and the output, the fetched
-/// shard being freed by then. Streaming saves `decoded - encoded` and costs
-/// the batches that wait, which pile up when the calling thread copies more
-/// slowly than the decode threads decode: an uncompressed shard, whose
-/// decode is a copy too, gains nothing from streaming and peaked higher
+/// `encoded` is the fetched shard's size, `held` that of all its parts and
+/// `batch` that of the largest batch's ([`held_bytes`]), and `waiting` the
+/// most batches decoded and not yet copied while the shard streams
+/// ([`Decoder::most_parts_waiting`]). Streaming saves
+/// `held - min(encoded, held)`: collected, the parts and the fetched shard,
+/// then the parts and the output (as large as the parts), are held at once.
+/// It costs the batches that wait, which pile up when the calling thread
+/// copies more slowly than the decode threads decode. An uncompressed shard,
+/// or a small share of a compressed one, saves nothing and peaked higher
 /// streamed (`docs/architecture.md`, *Memory*).
-fn streams_batches(encoded: usize, decoded: usize, batch: usize, waiting: usize) -> bool {
-    decoded.saturating_sub(encoded) > batch.saturating_mul(waiting)
+fn streams_batches(encoded: usize, held: usize, batch: usize, waiting: usize) -> bool {
+    held.saturating_sub(encoded) > batch.saturating_mul(waiting)
 }
 
-/// The decoded size of one inner chunk of `inner_shape`, counted as `E` (a
-/// `String` counts its own size), saturating at `usize::MAX`.
-fn inner_chunk_bytes<E>(inner_shape: &[NonZeroU64]) -> usize {
-    inner_shape
-        .iter()
-        .try_fold(1u64, |n, len| n.checked_mul(len.get()))
-        .and_then(|n| usize::try_from(n).ok())
-        .and_then(|n| n.checked_mul(size_of::<E>()))
-        .unwrap_or(usize::MAX)
+/// What the parts of `batches` of inner chunks hold, in bytes counted as `E`:
+/// all of them, and the largest batch's. Each inner chunk's part holds what
+/// `selection` takes from its box. Saturates at `usize::MAX`.
+fn held_bytes<E, S: ChunkSelection<E>>(
+    selection: &S,
+    batches: &[Vec<(ArraySubset, Bytes)>],
+) -> Result<(usize, usize), ArrayError> {
+    let (mut all, mut largest) = (0u64, 0u64);
+    for batch in batches {
+        let mut held = 0u64;
+        for (subset, _) in batch {
+            held = held.saturating_add(selection.selected_in(subset)?);
+        }
+        all = all.saturating_add(held);
+        largest = largest.max(held);
+    }
+    let bytes = |elements: u64| {
+        usize::try_from(elements)
+            .ok()
+            .and_then(|n| n.checked_mul(size_of::<E>()))
+            .unwrap_or(usize::MAX)
+    };
+    Ok((bytes(all), bytes(largest)))
 }
 
 /// How many of a shard's `count` inner chunks [`read_whole_shard`] decodes
@@ -2130,7 +2160,12 @@ const MAX_DECODE_TASKS_PER_SHARD: usize = 64;
 /// when an inner chunk holds at least `min_bytes` decoded, counted as `E` (a
 /// `String` counts its own size, not its text).
 fn decodes_by_inner_chunk<E>(inner_shape: &[NonZeroU64], min_bytes: usize) -> bool {
-    inner_chunk_bytes::<E>(inner_shape) >= min_bytes
+    inner_shape
+        .iter()
+        .try_fold(1u64, |n, len| n.checked_mul(len.get()))
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_mul(size_of::<E>()))
+        .is_none_or(|bytes| bytes >= min_bytes)
 }
 
 /// The inner chunks `inner` (by their indices within the shard) of the shard
@@ -2889,12 +2924,12 @@ mod tests {
         ArraySubset::new_with_ranges(&ranges)
     }
 
-    /// A shard's batches are sent one by one only when decoding it grows it
-    /// by more than the batches that may wait (#212): never for an
-    /// uncompressed shard, whose encoded size is its decoded size and its
-    /// index, and for a compressed one only past that margin.
+    /// A shard's batches are sent one by one only when its parts outgrow the
+    /// fetched shard by more than the batches that may wait (#212): never
+    /// for an uncompressed shard, whose encoded size is its decoded size and
+    /// its index, and for a compressed one only past that margin.
     #[test]
-    fn a_shard_streams_its_batches_only_when_decoding_grows_it_enough() {
+    fn a_shard_streams_its_batches_only_when_its_parts_outgrow_it_enough() {
         use super::streams_batches;
         const MIB: usize = 1 << 20;
         // 12 decode slots, 4 waiting in the channel and 1 being sent.
@@ -2910,9 +2945,42 @@ mod tests {
         // Exactly at the margin, collected; one byte past it, streamed.
         assert!(!streams_batches(47 * MIB, 64 * MIB, MIB, waiting));
         assert!(streams_batches(47 * MIB - 1, 64 * MIB, MIB, waiting));
+        // Every 2nd element of that zstd shard: 32 MiB of parts in batches of
+        // half a MiB, streamed; every 8th, 8 MiB, less than the fetched
+        // shard, collected.
+        assert!(streams_batches(17 * MIB, 32 * MIB, MIB / 2, waiting));
+        assert!(!streams_batches(17 * MIB, 8 * MIB, MIB / 8, waiting));
         // A shard larger encoded than decoded, and a margin past `usize`.
         assert!(!streams_batches(2 * MIB, MIB, 1, waiting));
         assert!(!streams_batches(0, usize::MAX, usize::MAX, 2));
+    }
+
+    /// What the parts of each batch of inner chunks hold: what the selection
+    /// takes from each inner chunk's box, counted as `E`.
+    #[test]
+    fn the_parts_of_inner_chunks_hold_what_the_selection_takes() {
+        use super::{SteppedSelection, held_bytes};
+        use crate::shards::AxisSelection;
+        use zarrs_storage::Bytes;
+        let inner = |start: u64| (subset(&[(start, start + 16)]), Bytes::new());
+        // Inner chunks of 16 at 0, 16, 32 and the ragged 48 (the array ends
+        // at 56), in batches of 2 and 1.
+        let batches = vec![vec![inner(0), inner(16)], vec![inner(32)], vec![inner(48)]];
+        let every = |step| SteppedSelection {
+            axes: vec![AxisSelection::Stepped {
+                start: 0,
+                stop: 56,
+                step,
+            }],
+            out_shape: vec![56_u64.div_ceil(step)],
+            fill: 0_f32,
+        };
+        // Every element: 16 + 16, 16 and the 8 left of the ragged one.
+        let held = held_bytes::<f32, _>(&every(1), &batches).expect("held");
+        assert_eq!(held, (56 * 4, 32 * 4));
+        // Every 4th: 4 + 4, 4 and 2.
+        let held = held_bytes::<f32, _>(&every(4), &batches).expect("held");
+        assert_eq!(held, (14 * 4, 8 * 4));
     }
 
     /// The rule for a shard read whole (#208): decoded inner chunk by inner
@@ -3096,7 +3164,7 @@ mod tests {
         use zarrs_storage::AsyncReadableListableStorageTraits;
         use zarrs_storage::store::AsyncMemoryStore;
 
-        use super::super::{CutSelection, Part, read_whole_shard};
+        use super::super::{Part, SteppedSelection, read_whole_shard};
         use super::subset;
         use crate::chunk_tasks::{Decoder, READ_CONCURRENCY, run_chunk_tasks};
         use crate::shards::{AxisSelection, Shards};
@@ -3105,10 +3173,15 @@ mod tests {
         /// by inner chunk, one inner chunk a batch).
         const LEN: u64 = 64 * 1024;
 
+        const RAW: &str = r#"[{"name": "bytes", "configuration": {"endian": "little"}}]"#;
+        const ZSTD: &str = r#"[{"name": "bytes", "configuration": {"endian": "little"}},
+                               {"name": "zstd", "configuration": {"level": 1, "checksum": false}}]"#;
+
         /// The sizes of the values `read_whole_shard` sends for the shard,
-        /// stored with the inner codecs `inner_codecs` (JSON), in the order
-        /// they arrive, after checking every element.
-        fn sent(inner_codecs: &str) -> Vec<usize> {
+        /// stored with the inner codecs `inner_codecs` (JSON), when every
+        /// `step`th element is read, in the order they arrive, after
+        /// checking every element read.
+        fn sent(inner_codecs: &str, step: u64) -> Vec<usize> {
             let metadata: ArrayMetadata = serde_json::from_str(&format!(
                 r#"{{"zarr_format": 3, "node_type": "array", "shape": [{LEN}],
                     "data_type": "int32",
@@ -3126,26 +3199,36 @@ mod tests {
             let values: Vec<i32> = (0..LEN)
                 .map(|i| i32::try_from(i % 100).expect("small"))
                 .collect();
+            let expected: Vec<i32> = values
+                .iter()
+                .step_by(usize::try_from(step).expect("small"))
+                .copied()
+                .collect();
             crate::runtime::handle().block_on(async {
                 let memory = Arc::new(AsyncMemoryStore::new());
                 let written =
                     Array::new_with_metadata(memory.clone(), "/a", metadata).expect("array");
                 written.async_store_metadata().await.expect("metadata");
                 written
-                    .async_store_chunk(&[0], values.clone())
+                    .async_store_chunk(&[0], values)
                     .await
                     .expect("shard");
                 let store: Arc<dyn AsyncReadableListableStorageTraits> = memory;
                 let array = Arc::new(Array::async_open(store, "/a").await.expect("open"));
                 let shards = Arc::new(Shards::new(array.as_ref()).expect("sharded"));
-                let request = subset(&[(0, LEN)]);
-                let selection = Arc::new(CutSelection {
-                    request: request.clone(),
-                    axes: vec![AxisSelection::range(0, LEN)],
+                let request = subset(&[(0, expected.len() as u64)]);
+                let selection = Arc::new(SteppedSelection {
+                    axes: vec![AxisSelection::Stepped {
+                        start: 0,
+                        stop: LEN,
+                        step,
+                    }],
+                    out_shape: request.shape().to_vec(),
+                    fill: -1,
                 });
                 let decoder = Decoder::for_tasks(READ_CONCURRENCY);
                 let options = Arc::new(CodecOptions::default());
-                let mut out = vec![0_i32; values.len()];
+                let mut out = vec![0_i32; expected.len()];
                 let mut sizes = Vec::new();
                 run_chunk_tasks(
                     [[0_u64]],
@@ -3174,30 +3257,30 @@ mod tests {
                 )
                 .await
                 .expect("read");
-                assert_eq!(out, values, "{inner_codecs}");
+                assert_eq!(out, expected, "{inner_codecs} by {step}");
                 sizes
             })
         }
 
         #[test]
         fn an_uncompressed_shard_is_sent_whole() {
-            assert_eq!(
-                sent(r#"[{"name": "bytes", "configuration": {"endian": "little"}}]"#),
-                vec![64]
-            );
+            assert_eq!(sent(RAW, 1), vec![64]);
         }
 
-        /// zstd stores the shard's 256 KiB in a few KiB, more than the 21
-        /// batches of 4 KiB that may wait with 16 decode slots short of it.
+        /// zstd stores the shard's 256 KiB in about 12 KiB, less by far than
+        /// what the parts of a read of all of it or of every 2nd element
+        /// hold beyond the at most 21 batches that may wait.
         #[test]
         fn a_compressed_shard_is_sent_batch_by_batch() {
-            assert_eq!(
-                sent(
-                    r#"[{"name": "bytes", "configuration": {"endian": "little"}},
-                        {"name": "zstd", "configuration": {"level": 1, "checksum": false}}]"#
-                ),
-                vec![1; 64]
-            );
+            assert_eq!(sent(ZSTD, 1), vec![1; 64]);
+            assert_eq!(sent(ZSTD, 2), vec![1; 64]);
+        }
+
+        /// Every 64th element of that shard: parts of 4 KiB in all, less
+        /// than the fetched shard, so streaming would save nothing.
+        #[test]
+        fn a_small_share_of_a_compressed_shard_is_sent_whole() {
+            assert_eq!(sent(ZSTD, 64), vec![64]);
         }
     }
 
