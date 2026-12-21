@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import contextlib
 import json
-import tracemalloc
+import subprocess
+import sys
 import warnings
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -39,7 +40,7 @@ import zarr
 from zarr.core.buffer import default_buffer_prototype
 from zarr.core.sync import sync
 
-from conftest import assert_same_array, same_value, write_store
+from conftest import assert_same_array, measurement_env, same_value, write_store
 
 from rustytree import backend
 
@@ -454,17 +455,43 @@ def test_a_grid_uniform_by_declaration_is_not_listed(
 MANY_CHUNKS = 2**20
 
 
-def _python_peak(path: Path, group: str) -> int:
-    """The peak of what Python allocates (`tracemalloc`) while it opens
-    ``group``'s variable and reads its encoding."""
+#: Run in a fresh interpreter by `_python_peaks`: opens each of the groups
+#: named on the command line once to import and fill each codec setup's
+#: cache, then again under `tracemalloc`, and prints the peak of what Python
+#: allocated during each second open.
+_PYTHON_PEAK_CHILD = """
+import sys
+import tracemalloc
+
+import xarray as xr
+
+path, groups = sys.argv[1], sys.argv[2:]
+for group in groups:
+    xr.open_dataset(path, group=group, engine="rustytree")
+peaks = []
+for group in groups:
     tracemalloc.start()
-    try:
-        ds = xr.open_dataset(str(path), group=group, engine="rustytree")
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    assert ds["v"].encoding["chunks"] == (100,)
-    return peak
+    ds = xr.open_dataset(path, group=group, engine="rustytree")
+    peaks.append(tracemalloc.get_traced_memory()[1])
+    tracemalloc.stop()
+    assert ds["v"].encoding["chunks"] == (100,), (group, ds["v"].encoding["chunks"])
+print(*peaks)
+"""
+
+
+def _python_peaks(path: Path, *groups: str) -> list[int]:
+    """The peak of what Python allocates (`tracemalloc`) while it opens each
+    of ``groups``' variable, measured in a fresh interpreter with
+    `measurement_env`, so that neither threads left by other tests nor a
+    tracing already on in this process count."""
+    result = subprocess.run(
+        [sys.executable, "-c", _PYTHON_PEAK_CHILD, str(path), *groups],
+        capture_output=True,
+        env=measurement_env(),
+    )
+    # The child's traceback, which `check=True` would leave out of the report.
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    return [int(peak) for peak in result.stdout.split()]
 
 
 @pytest.mark.parametrize(
@@ -491,10 +518,7 @@ def test_a_dimension_regular_in_effect_is_not_listed(
     regular_grid = {"name": "regular", "configuration": {"chunk_shape": [100]}}
     _put_document(root, "regular", [extent], regular_grid)
     _put_document(root, "runs", [extent], _rectilinear(chunk_shapes))
-    for group in ("regular", "runs"):  # imports and each codec setup's cache
-        _python_peak(path, group)
-    regular = _python_peak(path, "regular")
-    runs = _python_peak(path, "runs")
+    regular, runs = _python_peaks(path, "regular", "runs")
     assert runs < regular + 2**20, (runs, regular)
 
 

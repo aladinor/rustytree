@@ -1119,9 +1119,12 @@ is a valid grid. Only a dimension that is not regular in effect is listed,
 one entry per chunk, as it is reported. zarrs itself lists a run-length
 dimension's chunks with their offsets when it builds the array, so opening
 1e7 run-length chunks (`[[1, 10000000]]`) still costs what that takes
-(72 to 92 ms and a 231 MB peak in zarrs): 199 to 208 ms and a 339 MB peak
-in a release build, against 130 to 136 ms and 110 MB for the same
-dimension declared uniform (`engine="zarr"` takes 10.1 s and 703 MB).
+(72 to 92 ms and a 231 MB peak in zarrs): 199 to 208 ms and a 339 MB peak,
+against 130 to 136 ms and 110 MB for the same dimension declared uniform
+(`engine="zarr"` takes 10.1 s and 703 MB). These are release builds
+(`maturin develop --release`) on a 12-thread Intel i7-9750H laptop, the
+store on local disk, a fresh process per open, three runs each, peak RSS;
+the zarrs step was timed in Rust on the same build.
 `_RustyDataStore.get_variables` reports them as `engine="zarr"` does
 (`_compact_chunk_sizes`, a copy of xarray's): `chunks` and
 `preferred_chunks` from them, and `shards` too for a sharded array, whose
