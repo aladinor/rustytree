@@ -402,7 +402,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   covers, a shard read whole whose index has an entry whose end wraps `u64`
   raises `ValueError` where zarrs panicked, whether its inner chunks are
   decoded one by one or by zarrs. Every other read still handed such a
-  shard to zarrs unchecked and panicked, until [#NNN] (#210, under Fixed):
+  shard to zarrs unchecked and panicked, until [#222] (#210, under Fixed):
   any read that touches only one shard, whether it covers it exactly or
   not; a read of exactly whole shards; and any read of an array with a
   codec around `sharding_indexed`.
@@ -564,7 +564,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 - A shard read whole whose index has an entry whose end wraps `u64` now
   fails every read with `ValueError` (`zarrs read failed: ... The shard
   index references out-of-bounds bytes`), where zarrs 0.23.14 panicked and
-  Python got `pyo3_runtime.PanicException` ([#NNN], #210). [#208] checked
+  Python got `pyo3_runtime.PanicException` ([#222], #210). [#208] checked
   the index in a read of several shards that is not exactly a set of whole
   shards; every other read still handed the shard to zarrs's whole decode
   unchecked: a read of one shard, whether it covers it exactly or not (a
@@ -2798,3 +2798,4 @@ below.
 [#213]: https://github.com/aladinor/rustytree/pull/213
 [#214]: https://github.com/aladinor/rustytree/pull/214
 [#215]: https://github.com/aladinor/rustytree/pull/215
+[#222]: https://github.com/aladinor/rustytree/pull/222
