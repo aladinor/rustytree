@@ -1066,7 +1066,13 @@ from the grid's configuration). A dimension declared uniform (a
 `rectilinear` scalar, every dimension of `zarrs.regular_bounded`) gets only
 its chunk size, clipped to the shape (none if the dimension is empty),
 which compacts to the same value: listing its chunks would cost one entry
-per chunk, and a dimension of 2**40 chunks of 1 is a valid grid.
+per chunk, and a dimension of 2**40 chunks of 1 is a valid grid. A
+dimension given by its edges is listed, one entry per chunk, and compacted
+in Python, even where its chunks are regular in effect, so it costs time
+and memory at open in proportion to its number of chunks: in a release
+build, 1e7 run-length chunks (`[[1, 10000000]]`) open in 311 to 340 ms with
+a 492 MB peak, against 85 to 87 ms and 338 MB before the fix (zarrs expands
+them at parse either way; `engine="zarr"` takes 10.1 s and 703 MB).
 `_RustyDataStore.get_variables` reports them as `engine="zarr"` does
 (`_compact_chunk_sizes`, a copy of xarray's): `chunks` and
 `preferred_chunks` from them, and `shards` too for a sharded array, whose

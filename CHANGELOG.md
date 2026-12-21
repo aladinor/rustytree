@@ -439,10 +439,15 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   by its edges, the one size along a dimension declared uniform (a
   `rectilinear` dimension given by one int, every dimension of zarrs's
   `zarrs.regular_bounded`), so such a dimension costs the same whatever its
-  number of chunks. A `zarrs.regular_bounded` array with a dimension of
-  length 0 now opens, that dimension reported as `(0,)`; the open raised a
-  `ValueError` before. `_zarr_codec_encoding` parses such an array's codecs
-  over a regular placeholder grid. Regular grids are reported, opened and
+  number of chunks. A dimension given by its edges costs time and memory at
+  open in proportion to its number of chunks, even where they are regular
+  in effect: a release build opens a `[[1, 10000000]]` run-length dimension
+  in 311 to 340 ms with a 492 MB peak, against 85 to 87 ms and 338 MB
+  before this fix (`engine="zarr"`: 10.1 s, 703 MB). A
+  `zarrs.regular_bounded` array with a dimension of length 0 now opens,
+  that dimension reported as `(0,)`; the open raised a `ValueError` before.
+  `_zarr_codec_encoding` parses such an array's codecs over a regular
+  placeholder grid. Regular grids are reported, opened and
   read as before, with the same requests.
 
 ## [0.7.0] - 2026-12-19
