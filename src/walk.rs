@@ -1394,15 +1394,17 @@ fn array_open_err(array_path: &str, err: &ArrayCreateError) -> RustytreeError {
 /// zarrs may come to know beyond these has its chunks listed one by one
 /// ([`listed_chunk_sizes`]).
 ///
-/// An axis given as a list of edges (run-length encoded or not) gets the
-/// size of each chunk, clipped to the axis, without a chunk that starts at
-/// or past its end (a `rectilinear` grid may declare edges beyond the
-/// shape): zarr-python's `Array.write_chunk_sizes`, which `engine="zarr"`
-/// reports such a grid by (#204). An axis declared uniform (one size, as a
-/// `rectilinear` scalar or every axis of `zarrs.regular_bounded`) gets that
-/// size clipped to the axis, and no size if the axis is empty: it compacts
-/// to the same value as its full list, which would take as long to list as
-/// the axis has chunks.
+/// Each axis is read from its declaration in runs of equal chunks
+/// ([`axis_chunk_sizes`]): an axis given by its edges (run-length encoded or
+/// not) or declared uniform by one size, as a `rectilinear` scalar or every
+/// axis of `zarrs.regular_bounded` is. It gets the size of each chunk,
+/// clipped to the axis, without a chunk that starts at or past its end (a
+/// `rectilinear` grid may declare edges beyond the shape): zarr-python's
+/// `Array.write_chunk_sizes`, which `engine="zarr"` reports such a grid by
+/// (#204). Where those sizes are regular in effect, the axis gets the first
+/// of them alone, which compacts to the same value; no size if the axis is
+/// empty. Nothing proportional to the number of chunks is built for such an
+/// axis (#218).
 fn grid_chunk_sizes(
     array: &Array<dyn AsyncReadableListableStorageTraits>,
 ) -> std::result::Result<Option<Vec<Vec<u64>>>, Box<dyn std::error::Error + Send + Sync>> {
@@ -1418,9 +1420,11 @@ fn grid_chunk_sizes(
                 grid.to_typed_configuration()?;
             std::iter::zip(&chunk_shapes, shape)
                 .map(|(axis, &extent)| match axis {
-                    ChunkEdgeLengths::Scalar(size) => clipped_edges(once(*size), extent),
+                    ChunkEdgeLengths::Scalar(size) => {
+                        axis_chunk_sizes(once(uniform(*size)), extent)
+                    }
                     ChunkEdgeLengths::Varying(runs) => {
-                        clipped_edges(runs.iter().flat_map(run_edges), extent)
+                        axis_chunk_sizes(runs.iter().map(declared_run), extent)
                     }
                 })
                 .collect()
@@ -1430,10 +1434,10 @@ fn grid_chunk_sizes(
             std::iter::zip(&config.chunk_shape, shape)
                 .map(|(axis, &extent)| match axis {
                     RectangularChunkGridDimensionConfiguration::Fixed(size) => {
-                        clipped_edges(once(*size), extent)
+                        axis_chunk_sizes(once(uniform(*size)), extent)
                     }
                     RectangularChunkGridDimensionConfiguration::Varying(edges) => {
-                        clipped_edges(edges.iter().copied(), extent)
+                        axis_chunk_sizes(edges.iter().copied().map(edge_run), extent)
                     }
                 })
                 .collect()
@@ -1441,7 +1445,7 @@ fn grid_chunk_sizes(
         "zarrs.regular_bounded" => {
             let config: RegularBoundedChunkGridConfiguration = grid.to_typed_configuration()?;
             std::iter::zip(&config.chunk_shape, shape)
-                .map(|(&size, &extent)| clipped_edges(once(size), extent))
+                .map(|(&size, &extent)| axis_chunk_sizes(once(uniform(size)), extent))
                 .collect()
         }
         _ => listed_chunk_sizes(array)?,
@@ -1476,31 +1480,86 @@ fn listed_chunk_sizes(
     Ok(sizes)
 }
 
-/// The size of each chunk along an axis of length `extent` declared with
-/// `edges`, clipped to the axis, up to the first chunk that starts at or
-/// past its end: the one size of an axis declared uniform, none if the axis
-/// is empty.
-fn clipped_edges(edges: impl Iterator<Item = NonZeroU64>, extent: u64) -> Vec<u64> {
-    let mut sizes = Vec::new();
-    let mut start = 0u64;
-    for edge in edges {
-        if start >= extent {
-            break;
-        }
-        sizes.push(edge.get().min(extent - start));
-        start = start.saturating_add(edge.get());
+/// A run of chunks along an axis: their size and how many there are.
+type Run = (NonZeroU64, NonZeroU64);
+
+/// The run of an axis declared uniform by `size`: as many chunks of that
+/// size as the axis takes.
+fn uniform(size: NonZeroU64) -> Run {
+    (size, NonZeroU64::MAX)
+}
+
+/// The run of one edge.
+fn edge_run(edge: NonZeroU64) -> Run {
+    (edge, NonZeroU64::MIN)
+}
+
+/// The run of one run-length element of a `rectilinear` axis.
+fn declared_run(element: &RunLengthElement) -> Run {
+    match *element {
+        RunLengthElement::Single(edge) => edge_run(edge),
+        RunLengthElement::Repeated([edge, count]) => (edge, count),
     }
+}
+
+/// The chunk sizes of an axis of length `extent` declared by `runs`, as
+/// [`grid_chunk_sizes`] reports them: each chunk's size clipped to the axis,
+/// up to the first chunk that starts at or past its end, or the first size
+/// alone where those sizes are regular in effect ([`regular_size`]). Takes
+/// as long as the declaration has runs, plus the chunks of an axis that is
+/// not regular in effect, whose every size is reported.
+fn axis_chunk_sizes(runs: impl IntoIterator<Item = Run>, extent: u64) -> Vec<u64> {
+    let clipped = clipped_runs(runs, extent);
+    if let Some(size) = regular_size(&clipped) {
+        return vec![size];
+    }
+    // Each count is at most the extent, and zarrs has listed as many chunks
+    // of its own to build the grid, so the list fits in memory.
+    let len = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+    let mut sizes = Vec::with_capacity(len(clipped.iter().map(|&(_, count)| count).sum()));
+    sizes.extend(
+        clipped
+            .into_iter()
+            .flat_map(|(size, count)| std::iter::repeat_n(size, len(count))),
+    );
     sizes
 }
 
-/// The edges of one run-length element of a `rectilinear` axis.
-fn run_edges(run: &RunLengthElement) -> std::iter::RepeatN<NonZeroU64> {
-    match *run {
-        RunLengthElement::Single(edge) => std::iter::repeat_n(edge, 1),
-        RunLengthElement::Repeated([edge, count]) => {
-            std::iter::repeat_n(edge, usize::try_from(count.get()).unwrap_or(usize::MAX))
+/// The chunks of `runs` along an axis of length `extent`, clipped to it, up
+/// to the first chunk that starts at or past its end, as `(size, count)`
+/// runs with a count of at least one. Each run is split into its chunks but
+/// the last, and that last one alone, the one the end may clip.
+fn clipped_runs(runs: impl IntoIterator<Item = Run>, extent: u64) -> Vec<(u64, u64)> {
+    let mut clipped = Vec::new();
+    let mut left = extent;
+    for (size, count) in runs {
+        if left == 0 {
+            break;
         }
+        // The chunks of the run that start before the end (at least one):
+        // every one but the last ends before it, so is whole.
+        let within = count.get().min(left.div_ceil(size.get()));
+        let whole = (within - 1) * size.get();
+        let last = size.get().min(left - whole);
+        if within > 1 {
+            clipped.push((size.get(), within - 1));
+        }
+        clipped.push((last, 1));
+        left -= whole + last;
     }
+    clipped
+}
+
+/// The one size the chunks of `clipped` (as [`clipped_runs`] gives them,
+/// the last chunk a run of its own) compact to: the first, if every chunk
+/// but the last has that size and the last is no larger. This is the rule
+/// of xarray's `_compact_chunk_sizes`, by which `engine="zarr"` reports a
+/// dimension by one int, and which `_compact_chunk_sizes` in `backend.py`
+/// mirrors. `None` for an empty axis.
+fn regular_size(clipped: &[(u64, u64)]) -> Option<u64> {
+    let (&(last, _), init) = clipped.split_last()?;
+    let first = init.first().map_or(last, |&(size, _)| size);
+    (init.iter().all(|&(size, _)| size == first) && last <= first).then_some(first)
 }
 
 /// Project an array's metadata into a `VarMeta`. The array is kept alive
@@ -1784,14 +1843,15 @@ impl_eager_element!(f64, F64);
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::num::NonZeroU64;
     use std::sync::Arc;
 
     use super::{
-        RootCell, ancestors_of, eager_phase, failed_walk, grid_chunk_sizes, group_is_array_message,
-        group_not_found_message, in_subtree, listed_chunk_sizes, map_group_open_err,
-        normalize_path, parent_of, should_eager_fetch, var_signature,
-        walk_icechunk_session_snapshot, walk_icechunk_with_ancestors, walk_recursive,
-        walk_with_ancestors,
+        RootCell, Run, ancestors_of, axis_chunk_sizes, eager_phase, edge_run, failed_walk,
+        grid_chunk_sizes, group_is_array_message, group_not_found_message, in_subtree,
+        listed_chunk_sizes, map_group_open_err, normalize_path, parent_of, should_eager_fetch,
+        uniform, var_signature, walk_icechunk_session_snapshot, walk_icechunk_with_ancestors,
+        walk_recursive, walk_with_ancestors,
     };
     use crate::array::zarrs_dtype_to_numpy_str;
     use crate::error::RustytreeError;
@@ -2151,8 +2211,9 @@ mod tests {
     /// A `rectilinear` grid lists each chunk's size along each axis, as
     /// zarr-python's `write_chunk_sizes` does (#204): run-length encoded
     /// spellings expanded, sizes clipped to the shape, chunks that start
-    /// past its end left out; an axis declared by one size gets that size,
-    /// clipped. A `regular` grid lists none.
+    /// past its end left out. An axis regular in effect, whether declared by
+    /// one size or by edges, gets its first size alone (#218). A `regular`
+    /// grid lists none.
     #[test]
     fn rectilinear_grids_list_each_chunk_clipped_to_the_shape() {
         let rectilinear = |shape: &[u64], chunk_shapes: &str| {
@@ -2179,12 +2240,17 @@ mod tests {
         // Not listed per chunk: `[4, 4, 2]` and `[4]` compact alike.
         let bare_int = rectilinear(&[10], "[4]");
         assert_eq!(bare_int, Some(vec![vec![4]]));
-        let bare_int_empty = rectilinear(&[0, 4], "[4, [2, 2]]");
-        assert_eq!(bare_int_empty, Some(vec![vec![], vec![2, 2]]));
+        let bare_int_empty = rectilinear(&[0, 4], "[4, [1, 3]]");
+        assert_eq!(bare_int_empty, Some(vec![vec![], vec![1, 3]]));
         let huge = rectilinear(&[1 << 40, 3], "[1, [1, 2]]");
         assert_eq!(huge, Some(vec![vec![1], vec![1, 2]]));
+        // Regular in effect, given by edges: one size, not one per chunk.
         let run_past_end = rectilinear(&[5], "[[[2, 10]]]");
-        assert_eq!(run_past_end, Some(vec![vec![2, 2, 1]]));
+        assert_eq!(run_past_end, Some(vec![vec![2]]));
+        let regular_edges = rectilinear(&[10, 4], "[[4, 4, 2], [[2, 2]]]");
+        assert_eq!(regular_edges, Some(vec![vec![4], vec![2]]));
+        let huge_run = rectilinear(&[1 << 20], "[[[1, 1048576]]]");
+        assert_eq!(huge_run, Some(vec![vec![1]]));
         let empty = rectilinear(&[0], "[[4]]");
         assert_eq!(empty, Some(vec![vec![]]));
         let zero_d = rectilinear(&[], "[]");
@@ -2234,10 +2300,124 @@ mod tests {
         };
         let mixed = rectangular(&[10, 10], "[4, [3, 3, 4]]");
         assert_eq!(mixed, Some(vec![vec![4], vec![3, 3, 4]]));
+        let varying_regular = rectangular(&[10, 10], "[4, [3, 3, 3, 1]]");
+        assert_eq!(varying_regular, Some(vec![vec![4], vec![3]]));
         let fixed_past_end = rectangular(&[3, 10], "[5, [10]]");
         assert_eq!(fixed_past_end, Some(vec![vec![3], vec![10]]));
         let fixed_empty = rectangular(&[0, 10], "[4, [10]]");
         assert_eq!(fixed_empty, Some(vec![vec![], vec![10]]));
+    }
+
+    /// `n` as the size or count of a run.
+    fn size(n: u64) -> NonZeroU64 {
+        NonZeroU64::new(n).expect("non-zero")
+    }
+
+    /// `axis_chunk_sizes` against the chunk-by-chunk reference, for every
+    /// declaration of one to three runs of sizes 1 to 3 and counts 1 to 3,
+    /// and every axis declared uniform by a size of 1 to 4, on every extent
+    /// up to past the declared end: each chunk's size clipped to the axis,
+    /// without a chunk that starts at or past its end (zarr-python's
+    /// `write_chunk_sizes`), or its first size alone where xarray's
+    /// `_compact_chunk_sizes` reports it by one int.
+    #[test]
+    fn axis_chunk_sizes_list_the_chunks_or_the_one_size_they_compact_to() {
+        /// Each chunk's size, one by one.
+        fn listed(runs: &[Run], extent: u64) -> Vec<u64> {
+            let edges = runs.iter().flat_map(|&(size, count)| {
+                std::iter::repeat_n(
+                    size.get(),
+                    usize::try_from(count.get()).unwrap_or(usize::MAX),
+                )
+            });
+            let mut sizes = Vec::new();
+            let mut start = 0;
+            for edge in edges {
+                if start >= extent {
+                    break;
+                }
+                sizes.push(edge.min(extent - start));
+                start += edge;
+            }
+            sizes
+        }
+        /// xarray's rule, as it is written there.
+        fn compacts(sizes: &[u64]) -> bool {
+            let Some((last, init)) = sizes.split_last() else {
+                return false;
+            };
+            init.iter().collect::<BTreeSet<_>>().len() <= 1 && *last <= sizes[0]
+        }
+        let options: Vec<Run> = (1..=3)
+            .flat_map(|n| (1..=3).map(move |count| (size(n), size(count))))
+            .collect();
+        let mut declarations: Vec<Vec<Run>> = Vec::new();
+        let mut longest: Vec<Vec<Run>> = vec![Vec::new()];
+        for _ in 0..3 {
+            longest = longest
+                .iter()
+                .flat_map(|runs| {
+                    options
+                        .iter()
+                        .map(|&run| [runs.as_slice(), &[run]].concat())
+                })
+                .collect();
+            declarations.extend(longest.iter().cloned());
+        }
+        assert_eq!(declarations.len(), 9 + 81 + 729);
+        let (mut regular, mut irregular) = (0, 0);
+        for runs in &declarations {
+            let end: u64 = runs
+                .iter()
+                .map(|&(size, count)| size.get() * count.get())
+                .sum();
+            for extent in 0..=end + 2 {
+                let expected = listed(runs, extent);
+                let got = axis_chunk_sizes(runs.iter().copied(), extent);
+                if compacts(&expected) {
+                    regular += 1;
+                    assert_eq!(got, vec![expected[0]], "{runs:?} on {extent}");
+                } else {
+                    irregular += u64::from(!expected.is_empty());
+                    assert_eq!(got, expected, "{runs:?} on {extent}");
+                }
+            }
+        }
+        for n in 1..=4 {
+            for extent in 0..=12 {
+                let expected = listed(&[(size(n), size(extent.max(1)))], extent);
+                let got = axis_chunk_sizes([uniform(size(n))], extent);
+                let one = expected.first().map(|&first| vec![first]);
+                assert_eq!(got, one.unwrap_or_default(), "uniform {n} on {extent}");
+            }
+        }
+        // Both branches are taken often.
+        assert!(regular > 1000 && irregular > 1000, "{regular} {irregular}");
+    }
+
+    /// An axis regular in effect is reported by its first size however many
+    /// chunks it has: nothing is built per chunk, so a run of 2**62 chunks,
+    /// whose list would not fit in any memory, takes no longer than one.
+    /// (zarrs builds a list of its own for a run-length axis when it opens
+    /// the array, so a whole open of such a run is bounded by zarrs.)
+    #[test]
+    fn an_axis_regular_in_effect_is_not_listed_however_many_chunks_it_has() {
+        let huge = 1 << 62;
+        assert_eq!(axis_chunk_sizes([(size(1), size(huge))], huge), vec![1]);
+        assert_eq!(axis_chunk_sizes([(size(4), size(huge))], huge - 1), vec![4]);
+        let quarter = (size(4), size(huge / 4));
+        let runs = [quarter, quarter, (size(2), size(1))];
+        assert_eq!(axis_chunk_sizes(runs, 2 * huge + 2), vec![4]);
+        assert_eq!(axis_chunk_sizes([uniform(size(3))], u64::MAX), vec![3]);
+        let one_edge = edge_run(size(u64::MAX));
+        assert_eq!(axis_chunk_sizes([one_edge], u64::MAX), vec![u64::MAX]);
+        // Not regular in effect: every chunk is listed, as it is reported.
+        let runs = [
+            (size(2), size(1)),
+            (size(4), size(2)),
+            (size(1), size(huge)),
+        ];
+        assert_eq!(axis_chunk_sizes(runs, 12), vec![2, 4, 4, 1, 1]);
     }
 
     /// The chunk-by-chunk listing, kept for a grid `grid_chunk_sizes` does

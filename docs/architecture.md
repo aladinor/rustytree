@@ -1106,17 +1106,25 @@ one) also carries `chunk_sizes` (#204): per dimension, the size of each
 chunk, clipped to the array's shape, without a chunk that starts past its
 end, as zarr-python's `Array.write_chunk_sizes` gives them
 (`walk::grid_chunk_sizes`, made in the walk with the rest of `VarMeta`
-from the grid's configuration). A dimension declared uniform (a
-`rectilinear` scalar, every dimension of `zarrs.regular_bounded`) gets only
-its chunk size, clipped to the shape (none if the dimension is empty),
-which compacts to the same value: listing its chunks would cost one entry
-per chunk, and a dimension of 2**40 chunks of 1 is a valid grid. A
-dimension given by its edges is listed, one entry per chunk, and compacted
-in Python, even where its chunks are regular in effect, so it costs time
-and memory at open in proportion to its number of chunks: in a release
-build, 1e7 run-length chunks (`[[1, 10000000]]`) open in 311 to 340 ms with
-a 492 MB peak, against 85 to 87 ms and 338 MB before the fix (zarrs expands
-them at parse either way; `engine="zarr"` takes 10.1 s and 703 MB).
+from the grid's configuration). Each dimension is read as runs of equal
+chunks, whatever its spelling (a `rectilinear` scalar or a
+`zarrs.regular_bounded` size is one run as long as the dimension, an edge a
+run of one), clipped to the shape run by run (`walk::clipped_runs`), with
+no work per chunk. Where the clipped sizes are regular in effect by
+xarray's `_compact_chunk_sizes` rule (all equal but a last one no larger,
+`walk::regular_size`), the dimension gets only its first size (none if the
+dimension is empty), which compacts to the same value (#218): listing its
+chunks would cost one entry per chunk, and a dimension of 2**40 chunks of 1
+is a valid grid. Only a dimension that is not regular in effect is listed,
+one entry per chunk, as it is reported. zarrs itself lists a run-length
+dimension's chunks with their offsets when it builds the array, so opening
+1e7 run-length chunks (`[[1, 10000000]]`) still costs what that takes
+(72 to 92 ms and a 231 MB peak in zarrs): 199 to 208 ms and a 339 MB peak,
+against 130 to 136 ms and 110 MB for the same dimension declared uniform
+(`engine="zarr"` takes 10.1 s and 703 MB). These are release builds
+(`maturin develop --release`) on a 12-thread Intel i7-9750H laptop, the
+store on local disk, a fresh process per open, three runs each, peak RSS;
+the zarrs step was timed in Rust on the same build.
 `_RustyDataStore.get_variables` reports them as `engine="zarr"` does
 (`_compact_chunk_sizes`, a copy of xarray's): `chunks` and
 `preferred_chunks` from them, and `shards` too for a sharded array, whose
