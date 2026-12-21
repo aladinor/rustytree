@@ -565,47 +565,56 @@ _SCAN_READS: dict[str, dict[str, Any]] = {
 #: measure from a clean child (3 to 6 MiB).
 _PEAK_LIMIT_MB = 16
 
-#: The mask reads of the memory test, of `flat` (2,000,000 int8): a dense
-#: uneven mask of about half of it, read as its 999,589 positions; every
-#: element, read as one range; and every other one, read as a step. Each
-#: with the bytes per selected position its read holds at its peak (#206),
-#: measured from a clean child. The positions, xarray's `int64` array, exist
-#: before the read. An uneven list holds the copy of them the Rust read
-#: keeps (8 bytes each: its chunk tasks run on other threads, so they cannot
-#: borrow NumPy's array) and the result (1 byte each). A step holds the
-#: result, and before the read the check that the positions ascend (1 byte
-#: each, freed before the result is allocated). xarray's
-#: `explicit_indexing_adapter`, which outer keys went through before #206,
-#: copied the positions to make them non-negative and took their
-#: differences: 17 bytes per position at its peak, and the uneven mask grew
-#: 19.4 to 22.6 MiB.
+#: The length of `flat`, the int8 array the mask reads of the memory test
+#: select from: long enough that a mask of half of it, about 2,000,000
+#: positions, holds 15 MiB more with one more 8-byte copy of them, well
+#: past the few MiB by which a first read's fixed cost varies between
+#: builds and runs.
+_FLAT_LENGTH = 4_000_000
+
+#: The mask reads of the memory test: a dense uneven mask of about half of
+#: `flat`, read as its positions; every element, read as one range; and
+#: every other one, read as a step. Each with the bytes per selected
+#: position its read holds at its peak (#206), measured from a clean child.
+#: The positions, xarray's `int64` array, exist before the read. An uneven
+#: list holds the copy of them the Rust read keeps (8 bytes each: its chunk
+#: tasks run on other threads, so they cannot borrow NumPy's array) and the
+#: result (1 byte each). A step holds the result, and before the read the
+#: check that the positions ascend (1 byte each, freed before the result is
+#: allocated). xarray's `explicit_indexing_adapter`, which outer keys went
+#: through before #206, copied the positions to make them non-negative and
+#: took their differences: 17 bytes per position at its peak (a mask of
+#: 999,589 positions of 2,000,000 grew 19.4 to 22.6 MiB).
 _MASK_READS: dict[str, tuple[Callable[[], np.ndarray], int]] = {
-    "mask": (lambda: np.random.default_rng(0).random(2_000_000) < 0.5, 9),
-    "full mask": (lambda: np.ones(2_000_000, dtype=bool), 2),
-    "alternate mask": (lambda: np.arange(2_000_000) % 2 == 0, 2),
+    "mask": (lambda: np.random.default_rng(0).random(_FLAT_LENGTH) < 0.5, 9),
+    "full mask": (lambda: np.ones(_FLAT_LENGTH, dtype=bool), 2),
+    "alternate mask": (lambda: np.arange(_FLAT_LENGTH) % 2 == 0, 2),
 }
 
 #: What a first read adds to peak memory in a fresh process, whatever it
 #: selects: its decode threads, the chunks in flight and the allocator's
-#: slack. A mask read's bound is its bytes per position plus this. Measured
-#: from a clean child on release builds, 3 runs of each on a 12-CPU laptop:
-#: the uneven mask 12.4 to 14.1 MiB (8.6 of them the positions' copy and
-#: the result), the full mask 3.3 to 5.0, the alternate one 4.1 to 6.4; the
-#: stepped and list reads above 4.0 to 5.2 in all. Past a bound: 8 bytes
-#: more per position held through the read (one more copy of the positions,
-#: 7.6 MiB for the uneven mask), or the differences of the positions taken
-#: whole (9 bytes per position) for the full or the alternate mask.
-_FIRST_READ_MB = 8
+#: slack. A mask read's bound is its bytes per position plus this.
+#: Measured from a clean child, 3 runs of each case on a 12-CPU laptop,
+#: against bounds of 30.2 MiB (the uneven mask, 1,999,159 positions), 20.6
+#: (full) and 16.8 (alternate): release builds 22.6 to 23.5, 5.6 to 7.3 and
+#: 6.5 to 8.1 MiB, debug builds 24.5 to 26.6, 6.8 to 8.9 and 7.5 to 10.9
+#: MiB; the uneven mask less its 17.2 MiB of positions' copy and result,
+#: 5.4 to 6.3 MiB (release) and 7.3 to 9.4 (debug). Past a bound, on both
+#: builds: one more copy of the uneven mask's positions held through the
+#: read (37 to 42 MiB), the alternate mask's differences taken whole (20 to
+#: 26 MiB), or xarray's adapter (37 to 68 MiB).
+_FIRST_READ_MB = 13
 
 
 def _write_scans(root: zarr.Group) -> None:
     """1,000 scans of 128 x 128 float32, one chunk each, and `flat`,
-    2,000,000 int8 in chunks of 100,000. Each scan is constant, so the store
-    is small on disk while every chunk still decodes to its full 64 KiB."""
+    `_FLAT_LENGTH` int8 in chunks of 100,000. Each scan is constant, so the
+    store is small on disk while every chunk still decodes to its full
+    64 KiB."""
     flat = root.create_array(
-        "flat", shape=(2_000_000,), chunks=(100_000,), dtype="int8", dimension_names=("n",)
+        "flat", shape=(_FLAT_LENGTH,), chunks=(100_000,), dtype="int8", dimension_names=("n",)
     )
-    flat[:] = (np.arange(2_000_000) % 100).astype("int8")
+    flat[:] = (np.arange(_FLAT_LENGTH) % 100).astype("int8")
     scans = root.create_array(
         "scans",
         shape=(1000, 128, 128),

@@ -377,8 +377,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   15.1 MiB on the half mask. `test_stepped_read_memory_follows_the_selection`
   now measures the mask read from a clean child, through `peak_read_growth`
   like its other cases, with a bound from what the read holds (9 bytes per
-  position, plus 8 MiB for a first read); it gained a mask of everything
-  and one of every other element.
+  position of an uneven list, 2 of a step, plus 13 MiB for a first read,
+  which covers debug builds); its array is 4,000,000 `int8` instead of
+  2,000,000, so that one more copy of the positions (15 MiB) clears the
+  bound on either build, and it gained a mask of everything and one of
+  every other element.
 
 ### Fixed
 
