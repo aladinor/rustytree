@@ -7,7 +7,9 @@
 //!     generic [`walk_via_zarrs`], which lists each group and builds every
 //!     node from the metadata its parent's listing read (#177), or, below
 //!     a start group with consolidated metadata, from that metadata alone
-//!     (#199). With `recursive=false` it visits the one group.
+//!     (#199). With `recursive=false` it visits the one group. With
+//!     `ancestors`, the walk of a group below the root also visits each of
+//!     the group's ancestors for its arrays, in the same call (#200).
 //!   - Phase C eager-fetch runs after either path produces `NodeData`.
 //!
 //! No chunk data is fetched at the metadata stage; the lazy chunk-read
@@ -39,8 +41,8 @@ use crate::error::{Result, RustytreeError};
 use crate::glob::GlobPredicate;
 use crate::node::{EagerElements, NodeData, VarMeta};
 use crate::node_location::{
-    At, Children, Consolidated, Cover, MAP_ROOT, Root, child_nodes, listed_child_nodes, locate,
-    read_root,
+    At, Children, Consolidated, Cover, MAP_ROOT, Root, child_nodes, child_path, listed_child_nodes,
+    locate, read_root,
 };
 use crate::store::WalkSource;
 
@@ -208,16 +210,17 @@ fn group_from_metadata(
 type VanillaGroup = Group<dyn AsyncReadableListableStorageTraits>;
 
 /// What a read of the store's root group found ([`Root`]), kept for the
-/// other walks of one Python open (#199): an `open_datatree(group=...)`
-/// opens the group's subtree, then each of its ancestors, one walk each,
-/// and the root's `zarr.json` (on a store with consolidated metadata, the
-/// part of the map the first walk's [`Cover`] holds, which holds every
-/// later walk's) is read by the first walk that needs it and, when it is a
-/// Zarr v3 group, by no other, so that every walk of the open takes its
-/// nodes from the same map. A root that is not (missing, unreadable, not
-/// a v3 group) is read again by the walk that opens it, for its error. A
-/// walk the cover does not hold reads the root again for itself.
-pub(crate) type RootCell = tokio::sync::OnceCell<Root>;
+/// other walks of one call of [`walk_recursive`] (#199, #200): an
+/// `open_datatree(group=...)` walks the group's subtree and each of its
+/// ancestors ([`walk_with_ancestors`]), and the root's `zarr.json` (on a
+/// store with consolidated metadata, the part of the map the subtree's
+/// [`Cover`] holds, which holds every ancestor's) is read by the first walk
+/// that needs it and, when it is a Zarr v3 group, by no other, so that
+/// every walk takes its nodes from the same map. A root that is not
+/// (missing, unreadable, not a v3 group) is read again by the walk that
+/// opens it, for its error. A walk the cover does not hold reads the root
+/// again for itself.
+type RootCell = tokio::sync::OnceCell<Root>;
 
 /// A node of consolidated metadata: the map, shared, and the node in it.
 type InMap = (Arc<Consolidated>, At);
@@ -236,10 +239,15 @@ type InMap = (Arc<Consolidated>, At);
 /// (xarray's `_iter_zarr_groups` walks the groups that metadata built),
 /// each read from the store.
 enum Origin {
-    /// The group the walk starts at, read from the store. With `trust`, its
-    /// consolidated metadata, if it has some, gives its whole subtree; else
-    /// it is listed (xarray's `consolidated=False`).
-    Start { trust: bool },
+    /// The group the walk starts at, read from the store, or built from the
+    /// metadata its parent's listing read (`listed`), with no second read:
+    /// the parent is an ancestor [`walk_with_ancestors`] visited (#200).
+    /// With `trust`, its consolidated metadata, if it has some, gives its
+    /// whole subtree; else it is listed (xarray's `consolidated=False`).
+    Start {
+        trust: bool,
+        listed: Option<GroupMetadata>,
+    },
     /// Named by the consolidated metadata of an ancestor the walk read from
     /// the store (`names`, the group's node there): read from the store
     /// too, or built from the metadata its parent's listing read (`listed`),
@@ -255,6 +263,20 @@ enum Origin {
     /// Its node in the consolidated metadata of the group the walk starts at
     /// (or the root's): it and every node below it are taken from there.
     Consolidated(InMap),
+}
+
+impl Origin {
+    /// This origin, a start group taking `listed` as its metadata if it is
+    /// to be read from the store and its parent's listing read it.
+    fn listed(self, listed: Option<GroupMetadata>) -> Self {
+        match self {
+            Self::Start {
+                trust,
+                listed: None,
+            } => Self::Start { trust, listed },
+            origin => origin,
+        }
+    }
 }
 
 /// How the walk starts at the group at `path`: as zarr-python's open does.
@@ -276,8 +298,12 @@ async fn start(
     root: &RootCell,
 ) -> Result<Origin> {
     let relative = path.trim_matches('/');
+    let read_store = Origin::Start {
+        trust,
+        listed: None,
+    };
     if !trust || relative.is_empty() {
-        return Ok(Origin::Start { trust });
+        return Ok(read_store);
     }
     let read = |cover| async move {
         read_root(store, cover).await.map_err(|err| {
@@ -296,13 +322,13 @@ async fn start(
         &own
     };
     let Some(map) = &root.map else {
-        return Ok(Origin::Start { trust });
+        return Ok(read_store);
     };
     match map.find(relative) {
         Some(at) if matches!(map.metadata(at), Some(NodeMetadata::Group(_))) => {
             Ok(Origin::Consolidated((Arc::clone(map), at)))
         }
-        Some(_) => Ok(Origin::Start { trust }),
+        Some(_) => Ok(read_store),
         None => Err(RustytreeError::NotInConsolidated(path.to_string())),
     }
 }
@@ -502,8 +528,8 @@ fn named(
 /// listed only when it was read from the store (`Start`, `Named`) or by its
 /// parent's listing (`Listed`) and has no consolidated metadata of its own,
 /// or its own is not to be used (`consolidated=False`). The root group, when
-/// an earlier walk of the same open read it ([`RootCell`]), is built from
-/// that read.
+/// an earlier walk of the same call read it ([`RootCell`]), is built from
+/// that read; a start group its parent's listing read, from that metadata.
 ///
 /// `recursive` picks the error texts of the walk (`" during walk"`, "child
 /// groups") or of `recursive=false` (none, "arrays"), as before #199.
@@ -524,7 +550,7 @@ async fn visit(
             let (listed, groups) = from_map(store, path, &map, at, recursive, lenient)?;
             return Ok((listed, consolidated(&map, groups)));
         }
-        Origin::Start { trust } => {
+        Origin::Start { trust, listed } => {
             let read = match root.get() {
                 Some(Root {
                     group: Some(metadata),
@@ -540,7 +566,10 @@ async fn visit(
                 let group = group_from_metadata(store, &path, metadata, ctx)?;
                 (group, map.filter(|_| trust).map(Children::Consolidated))
             } else {
-                let group = open_group(store, &path, ctx).await?;
+                let group = match listed {
+                    Some(metadata) => group_from_metadata(store, &path, metadata, ctx)?,
+                    None => open_group(store, &path, ctx).await?,
+                };
                 let children = if trust {
                     Some(
                         child_nodes(store, &path, &group)
@@ -679,14 +708,22 @@ fn consolidated(map: &Arc<Consolidated>, groups: Vec<(String, At)>) -> Vec<(Stri
 /// matches the pattern nor is an ancestor of a match), since the walk's
 /// conservative prune keeps some of those; see [`GlobPredicate::selects`].
 ///
-/// `root` is what the walks of one open have read of the store's root
-/// group ([`RootCell`]); a vanilla walk reads the root at most once
-/// through it. Icechunk walks ignore it.
+/// `ancestors` also visits each ancestor of `root_path` for its arrays, as
+/// a `recursive=false` walk of it would, in the same call (#200): the
+/// nodes of `root_path`'s walk come first, then each ancestor's, closest
+/// first. See [`walk_with_ancestors`] and [`walk_icechunk_with_ancestors`].
+/// The call fails as those walks did, one call each: `root_path`'s walk,
+/// then each ancestor's, closest first (the pre-fetch fails no walk: a
+/// value it cannot read stays lazy).
+///
+/// A vanilla walk reads the store's root `zarr.json` at most once per call
+/// ([`RootCell`]), for every walk of the call.
 ///
 /// With `RUSTYTREE_TIMING` set, prints the `walk (metadata)` and
 /// `eager phase` spans (see [`crate::runtime::timing`]).
 #[expect(
     clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
     reason = "the options of the Python open, passed through from `open_datatree`"
 )]
 pub(crate) async fn walk_recursive(
@@ -695,7 +732,7 @@ pub(crate) async fn walk_recursive(
     max_concurrency: Option<usize>,
     recursive: bool,
     consolidated: bool,
-    root: &RootCell,
+    ancestors: bool,
     glob: Option<&GlobPredicate>,
     eager_coords: bool,
     drop_variables: &BTreeSet<String>,
@@ -703,6 +740,10 @@ pub(crate) async fn walk_recursive(
     let semaphore = Arc::new(Semaphore::new(max_concurrency.unwrap_or(32).max(1)));
     let walk_start = Instant::now();
     let mut nodes = match source {
+        WalkSource::Icechunk(bundle) if ancestors => {
+            walk_icechunk_with_ancestors(&bundle.session, &bundle.store, root_path, recursive, glob)
+                .await?
+        }
         WalkSource::Icechunk(bundle) => {
             // Snapshot fast-path: read group + array metadata directly
             // from the session's snapshot (fetched on a new session's
@@ -719,16 +760,30 @@ pub(crate) async fn walk_recursive(
             .await?
         }
         WalkSource::Vanilla(store) => {
-            walk_via_zarrs(
-                &store,
-                root_path,
-                &semaphore,
-                recursive,
-                consolidated,
-                glob,
-                root,
-            )
-            .await?
+            let root = RootCell::default();
+            if ancestors {
+                walk_with_ancestors(
+                    &store,
+                    root_path,
+                    &semaphore,
+                    recursive,
+                    consolidated,
+                    glob,
+                    &root,
+                )
+                .await?
+            } else {
+                walk_via_zarrs(
+                    &store,
+                    root_path,
+                    &semaphore,
+                    recursive,
+                    consolidated,
+                    glob,
+                    &root,
+                )
+                .await?
+            }
         }
     };
     crate::runtime::timing("walk (metadata)", walk_start);
@@ -780,6 +835,140 @@ async fn walk_via_zarrs(
     root: &RootCell,
 ) -> Result<Vec<NodeData>> {
     let origin = start(store, root_path, consolidated, recursive, root).await?;
+    walk_from(store, root_path, origin, semaphore, recursive, glob, root).await
+}
+
+/// [`walk_via_zarrs`] of the group at `root_path` and of each of its
+/// ancestors, for its arrays, in one call (#200): what an
+/// `open_datatree(group=...)` that merges its ancestors' variables
+/// (`include_ancestor_coords`) opens. The group's nodes come first, then
+/// each ancestor's, closest first, each as a walk of it alone gives it (an
+/// ancestor's as a `recursive=false` walk).
+///
+/// On a store without consolidated metadata each ancestor is listed, from
+/// the root down, and its listing reads the metadata of each of its
+/// children: the next group on the path is built from that read instead of
+/// being read again ([`Origin::Start`]), so each `zarr.json` is read once.
+/// The siblings of each group on the path are read too: a listing tells a
+/// group from an array only by its metadata, and the ancestors' arrays are
+/// what the merge needs. With the root's consolidated metadata every node
+/// comes from the root's `zarr.json` ([`start`]); a group with
+/// consolidated metadata of its own gives its arrays, and the next group on
+/// the path is read from the store, as its own walk reads it.
+///
+/// The walk fails as the walks it replaces did, one after the other: the
+/// group's walk first, then each ancestor's, closest first. Each ancestor
+/// is visited before the group's subtree, but its error is reported only
+/// when the subtree's walk succeeds. A group its parent's listing did not
+/// read as a group (the listing failed, or holds an array or nothing
+/// there) is read from the store, as its own walk did, for the same error.
+async fn walk_with_ancestors(
+    store: &AsyncReadableListableStorage,
+    root_path: &str,
+    semaphore: &Arc<Semaphore>,
+    recursive: bool,
+    consolidated: bool,
+    glob: Option<&GlobPredicate>,
+    root: &RootCell,
+) -> Result<Vec<NodeData>> {
+    // The group's start first: the cover of its root read holds the
+    // ancestors' walks.
+    let origin = start(store, root_path, consolidated, recursive, root).await?;
+    let group = normalize_path(root_path);
+    let paths = ancestors_of(&group);
+    let nexts = paths
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .chain([group.as_str()]);
+    let mut ancestors = Vec::new();
+    // The metadata of the next group on the path, if its parent's listing
+    // read it as a group; a failed visit leaves none.
+    let mut listed = None;
+    for (ancestor, next) in paths.iter().zip(nexts) {
+        let walked = match visit_ancestor(store, ancestor, listed.take(), consolidated, root).await
+        {
+            Ok((visited, children)) => {
+                listed = listed_group(children, next);
+                visited.into_node(store)
+            }
+            Err(err) => Err(err),
+        };
+        ancestors.push(walked);
+    }
+    let origin = origin.listed(listed);
+    let mut nodes = walk_from(store, root_path, origin, semaphore, recursive, glob, root).await?;
+    for ancestor in ancestors.into_iter().rev() {
+        nodes.push(ancestor?);
+    }
+    Ok(nodes)
+}
+
+/// Each ancestor of the group at the absolute path `path`, from the root
+/// down: `["/", "/a"]` for `/a/b`, none for the root.
+fn ancestors_of(path: &str) -> Vec<String> {
+    let mut ancestors = Vec::new();
+    let mut group = "/".to_string();
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        let child = child_path(&group, name);
+        ancestors.push(std::mem::replace(&mut group, child));
+    }
+    ancestors
+}
+
+/// The visit of the ancestor at `path` of a [`walk_with_ancestors`], as a
+/// `recursive=false` walk of it visits it: built from `listed`, the
+/// metadata its parent's listing read, if any.
+async fn visit_ancestor(
+    store: &AsyncReadableListableStorage,
+    path: &str,
+    listed: Option<GroupMetadata>,
+    consolidated: bool,
+    root: &RootCell,
+) -> Result<(ListedGroup, Vec<(String, Origin)>)> {
+    let origin = start(store, path, consolidated, false, root)
+        .await?
+        .listed(listed);
+    visit(store, path.to_string(), origin, false, root).await
+}
+
+/// The group whose walk failed with `err` in a [`walk_recursive`] of
+/// `root_path` (with its `ancestors`): the ancestor `err` says is not
+/// found, else `root_path`. The `s3://` open names the key of that group's
+/// `zarr.json` in its not-found error ([`crate::store::name_s3_not_found`]),
+/// as when each ancestor's walk was a call of its own.
+pub(crate) fn failed_walk(err: &RustytreeError, root_path: &str, ancestors: bool) -> String {
+    let missing = match err {
+        RustytreeError::NotFound(message) if ancestors => ancestors_of(root_path)
+            .into_iter()
+            .find(|ancestor| *message == group_not_found_message(ancestor)),
+        _ => None,
+    };
+    missing.unwrap_or_else(|| root_path.to_string())
+}
+
+/// The metadata a listing read for the group at `path`, if `children` (a
+/// visit's child groups) holds it as one.
+fn listed_group(children: Vec<(String, Origin)>, path: &str) -> Option<GroupMetadata> {
+    children
+        .into_iter()
+        .find_map(|(child, origin)| match origin {
+            Origin::Listed(metadata) if child == path => Some(metadata),
+            _ => None,
+        })
+}
+
+/// The walk of [`walk_via_zarrs`] from the group at `root_path`, once
+/// [`start`] has found where to take it from (`origin`).
+async fn walk_from(
+    store: &AsyncReadableListableStorage,
+    root_path: &str,
+    origin: Origin,
+    semaphore: &Arc<Semaphore>,
+    recursive: bool,
+    glob: Option<&GlobPredicate>,
+    root: &RootCell,
+) -> Result<Vec<NodeData>> {
     if !recursive {
         // The group and its arrays; its child groups are skipped.
         let (listed, _groups) = visit(store, root_path.to_string(), origin, false, root).await?;
@@ -804,6 +993,39 @@ async fn walk_via_zarrs(
         .into_iter()
         .map(|group| group.into_node(store))
         .collect()
+}
+
+/// [`walk_icechunk_session_snapshot`] of the group at `root_path`, then of
+/// each of its ancestors with `recursive=false`, closest first, on the same
+/// session (#200): what [`walk_with_ancestors`] gives on a plain store.
+/// The walks are those the Python open made, one per call, before #200,
+/// in the same order, with the same errors; the session
+/// is now built once for all of them, which on a local repository path
+/// saves a build (and a read of the snapshot) per ancestor. An ancestor
+/// walk is made only when the walks before it found their group: without
+/// it the Python open raises `KeyError` naming the missing group, as when
+/// the walks were its own.
+async fn walk_icechunk_with_ancestors(
+    session: &Arc<RwLock<Session>>,
+    store: &AsyncReadableListableStorage,
+    root_path: &str,
+    recursive: bool,
+    glob: Option<&GlobPredicate>,
+) -> Result<Vec<NodeData>> {
+    let mut nodes =
+        walk_icechunk_session_snapshot(session, store, root_path, recursive, glob).await?;
+    let group = normalize_path(root_path);
+    if !nodes.iter().any(|node| node.path == group) {
+        return Ok(nodes);
+    }
+    for ancestor in ancestors_of(&group).iter().rev() {
+        let found = walk_icechunk_session_snapshot(session, store, ancestor, false, None).await?;
+        if found.is_empty() {
+            break;
+        }
+        nodes.extend(found);
+    }
+    Ok(nodes)
 }
 
 /// Snapshot-fast-path walker for icechunk sessions.
@@ -1479,9 +1701,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        RootCell, eager_phase, group_is_array_message, in_subtree, map_group_open_err,
-        normalize_path, parent_of, should_eager_fetch, var_signature,
-        walk_icechunk_session_snapshot, walk_recursive, walk_via_zarrs,
+        RootCell, ancestors_of, eager_phase, failed_walk, group_is_array_message,
+        group_not_found_message, in_subtree, map_group_open_err, normalize_path, parent_of,
+        should_eager_fetch, var_signature, walk_icechunk_session_snapshot,
+        walk_icechunk_with_ancestors, walk_recursive, walk_via_zarrs, walk_with_ancestors,
     };
     use crate::array::zarrs_dtype_to_numpy_str;
     use crate::error::RustytreeError;
@@ -1741,7 +1964,7 @@ mod tests {
                     None,
                     true,
                     true,
-                    &RootCell::default(),
+                    false,
                     Some(&glob),
                     true,
                     &no_drops(),
@@ -2948,6 +3171,475 @@ mod tests {
                     .expect("walk");
                 assert_eq!(walked(&nodes), tree(&[("/", &[]), ("/g", &["a"])]));
             }
+        });
+    }
+
+    /// The walks an `open_datatree(group=path)` made before #200, one call
+    /// of the Python open each, sharing the open's root read: `path`'s
+    /// subtree, then each ancestor with `recursive=false`, closest first.
+    async fn walks_one_by_one(
+        store: &AsyncReadableListableStorage,
+        path: &str,
+        semaphore: &Arc<Semaphore>,
+        trust: bool,
+    ) -> crate::error::Result<Vec<NodeData>> {
+        let root = RootCell::default();
+        let mut nodes = walk_via_zarrs(store, path, semaphore, true, trust, None, &root).await?;
+        for ancestor in ancestors_of(path).iter().rev() {
+            nodes.extend(
+                walk_via_zarrs(store, ancestor, semaphore, false, trust, None, &root).await?,
+            );
+        }
+        Ok(nodes)
+    }
+
+    /// Everything a walk gives of each node, in order: its path and attrs,
+    /// and each array's path, dims, dtype, shape, attrs, signature and
+    /// metadata.
+    fn described(nodes: &[NodeData]) -> Vec<String> {
+        nodes
+            .iter()
+            .map(|node| {
+                let vars: Vec<String> = node
+                    .vars
+                    .iter()
+                    .map(|var| {
+                        format!(
+                            "{} {:?} {} {:?} {:?} {:?} {}",
+                            var.path,
+                            var.dims,
+                            var.dtype,
+                            var.shape,
+                            var.attrs,
+                            var.sig,
+                            serde_json::to_string(var.array.metadata()).expect("metadata"),
+                        )
+                    })
+                    .collect();
+                format!("{} {:?} {vars:?}", node.path, node.attrs)
+            })
+            .collect()
+    }
+
+    /// The store the ancestor walks of #200 are checked on: below the root
+    /// (array `x`), `/g` (array `a`) beside `/s`, `/g/h` (array `c`) beside
+    /// `/g/t`, and `/g/h/k` (array `e`); each of `/s` and `/g/t` holds an
+    /// array too. By key, the metadata of each node.
+    fn ancestor_store() -> BTreeMap<String, String> {
+        let group = GROUP_ZARR_JSON.to_string();
+        let array = array_json().to_string();
+        let mut store = BTreeMap::new();
+        for key in ["", "g/", "s/", "g/h/", "g/t/", "g/h/k/"] {
+            store.insert(format!("{key}zarr.json"), group.clone());
+        }
+        for key in ["x/", "g/a/", "s/b/", "g/h/c/", "g/t/d/", "g/h/k/e/"] {
+            store.insert(format!("{key}zarr.json"), array.clone());
+        }
+        store
+    }
+
+    /// The root's consolidated metadata of [`ancestor_store`], each node's
+    /// entry its metadata there, and `extra` entries.
+    fn ancestor_map(extra: &[(&str, serde_json::Value)]) -> String {
+        let mut entries: Vec<(&str, serde_json::Value)> = vec![
+            ("x", array_json()),
+            ("g", group_json()),
+            ("g/a", array_json()),
+            ("s", group_json()),
+            ("s/b", array_json()),
+            ("g/h", group_json()),
+            ("g/h/c", array_json()),
+            ("g/t", group_json()),
+            ("g/t/d", array_json()),
+            ("g/h/k", group_json()),
+            ("g/h/k/e", array_json()),
+        ];
+        entries.retain(|(key, _)| extra.iter().all(|(other, _)| other != key));
+        entries.extend(extra.iter().cloned());
+        consolidated_root(&entries)
+    }
+
+    /// A store's metadata, changed by `edits`: each key set to a value, or
+    /// removed (`None`).
+    fn edited(edits: &[(&str, Option<String>)]) -> BTreeMap<String, String> {
+        let mut store = ancestor_store();
+        for (key, value) in edits {
+            match value {
+                Some(value) => store.insert((*key).to_string(), value.clone()),
+                None => store.remove(*key),
+            };
+        }
+        store
+    }
+
+    /// The variants of [`ancestor_store`] the #200 walk is checked on: each
+    /// broken or changed in one or two places, by name.
+    #[expect(clippy::too_many_lines, reason = "one table of cases")]
+    fn ancestor_cases() -> Vec<(&'static str, BTreeMap<String, String>)> {
+        let invalid = || Some("{not json".to_string());
+        let array = || Some(array_json().to_string());
+        let v2 = || Some(r#"{"zarr_format": 2}"#.to_string());
+        let must_understand = |mut metadata: serde_json::Value| {
+            metadata["ext"] = serde_json::json!({"must_understand": true});
+            Some(metadata.to_string())
+        };
+        let v2_array = r#"{"zarr_format": 2, "shape": [3], "chunks": [3], "dtype": "<f8",
+            "compressor": null, "fill_value": 0, "order": "C", "filters": null}"#;
+        let mut stale = group_json();
+        stale["attributes"] = serde_json::json!({"title": "old"});
+        let mut fresh = group_json();
+        fresh["attributes"] = serde_json::json!({"title": "new"});
+        let mut g_map: serde_json::Value = serde_json::from_str(&consolidated_root(&[
+            ("a", array_json()),
+            ("h", group_json()),
+            ("h/c", array_json()),
+        ]))
+        .expect("map");
+        g_map["attributes"] = serde_json::json!({"title": "g"});
+        vec![
+            ("clean", edited(&[])),
+            ("root invalid", edited(&[("zarr.json", invalid())])),
+            ("root missing", edited(&[("zarr.json", None)])),
+            (
+                "root zarr v2",
+                edited(&[("zarr.json", None), (".zgroup", v2())]),
+            ),
+            ("root is an array", edited(&[("zarr.json", array())])),
+            (
+                "root's array invalid",
+                edited(&[("x/zarr.json", invalid())]),
+            ),
+            ("sibling invalid", edited(&[("s/zarr.json", invalid())])),
+            (
+                "sibling zarr v2 in zarr.json",
+                edited(&[("s/zarr.json", v2())]),
+            ),
+            (
+                "parent's sibling invalid",
+                edited(&[("g/t/zarr.json", invalid())]),
+            ),
+            ("parent missing", edited(&[("g/zarr.json", None)])),
+            ("parent invalid", edited(&[("g/zarr.json", invalid())])),
+            (
+                "parent zarr v2 in zarr.json",
+                edited(&[("g/zarr.json", v2())]),
+            ),
+            (
+                "parent must_understand",
+                edited(&[("g/zarr.json", must_understand(group_json()))]),
+            ),
+            (
+                "parent's array must_understand",
+                edited(&[("g/a/zarr.json", must_understand(array_json()))]),
+            ),
+            (
+                "parent's array zarr v2",
+                edited(&[
+                    ("g/a/zarr.json", None),
+                    ("g/a/.zarray", Some(v2_array.to_string())),
+                ]),
+            ),
+            ("group missing", edited(&[("g/h/zarr.json", None)])),
+            ("group is an array", edited(&[("g/h/zarr.json", array())])),
+            ("group invalid", edited(&[("g/h/zarr.json", invalid())])),
+            (
+                "group must_understand",
+                edited(&[("g/h/zarr.json", must_understand(group_json()))]),
+            ),
+            (
+                "subtree broken",
+                edited(&[("g/h/k/e/zarr.json", invalid())]),
+            ),
+            (
+                "subtree and an ancestor broken",
+                edited(&[("g/h/k/e/zarr.json", invalid()), ("s/zarr.json", invalid())]),
+            ),
+            (
+                "group and its parent's listing broken",
+                edited(&[("g/h/zarr.json", invalid()), ("g/t/zarr.json", invalid())]),
+            ),
+            (
+                "group missing, its parent's listing broken",
+                edited(&[("g/h/zarr.json", None), ("g/t/zarr.json", invalid())]),
+            ),
+            (
+                "parent and root broken",
+                edited(&[("g/zarr.json", invalid()), ("x/zarr.json", invalid())]),
+            ),
+            (
+                "parent with a map",
+                edited(&[("g/zarr.json", Some(g_map.to_string()))]),
+            ),
+            (
+                "root map",
+                edited(&[("zarr.json", Some(ancestor_map(&[])))]),
+            ),
+            (
+                "root map, stale",
+                edited(&[
+                    ("zarr.json", Some(ancestor_map(&[("g", stale)]))),
+                    ("g/zarr.json", Some(fresh.to_string())),
+                    ("g/new/zarr.json", Some(GROUP_ZARR_JSON.to_string())),
+                ]),
+            ),
+            (
+                "root map, keys no node can have",
+                edited(&[(
+                    "zarr.json",
+                    Some(ancestor_map(&[
+                        ("g/..", group_json()),
+                        ("g/h/..", array_json()),
+                        ("..", array_json()),
+                    ])),
+                )]),
+            ),
+            (
+                "root map without the group",
+                edited(&[(
+                    "zarr.json",
+                    Some(consolidated_root(&[
+                        ("x", array_json()),
+                        ("g", group_json()),
+                        ("g/a", array_json()),
+                    ])),
+                )]),
+            ),
+            (
+                "root map names the group an array",
+                edited(&[("zarr.json", Some(ancestor_map(&[("g/h", array_json())])))]),
+            ),
+            (
+                "root map, broken parent in the store",
+                edited(&[
+                    ("zarr.json", Some(ancestor_map(&[]))),
+                    ("g/zarr.json", invalid()),
+                    ("s/zarr.json", invalid()),
+                ]),
+            ),
+        ]
+    }
+
+    /// #200: the walk of a group and its ancestors in one call gives what
+    /// the walks it replaces gave, one after the other: the same nodes, or
+    /// the same error (the subtree's first, then each ancestor's, closest
+    /// first), on every case of [`ancestor_cases`], at every depth, with
+    /// and without consolidated metadata. When it opens, it reads each
+    /// `zarr.json` once and no more of them than those walks did.
+    #[test]
+    fn a_walk_with_ancestors_is_the_walks_it_replaces() {
+        crate::runtime::handle().block_on(async {
+            let semaphore = Arc::new(Semaphore::new(2));
+            for (case, contents) in ancestor_cases() {
+                let recording = Recording::new();
+                for (key, value) in &contents {
+                    recording.put(key, value).await;
+                }
+                let store: AsyncReadableListableStorage = recording.clone();
+                for path in ["/g", "/g/h", "/g/h/k"] {
+                    for trust in [true, false] {
+                        let case = format!("{case}: {path} trust={trust}");
+                        let before = walks_one_by_one(&store, path, &semaphore, trust)
+                            .await
+                            .map(|nodes| described(&nodes))
+                            .map_err(|err| format!("{err:?}"));
+                        let read_before = reads(&recording.take()).len();
+                        let root = RootCell::default();
+                        let after =
+                            walk_with_ancestors(&store, path, &semaphore, true, trust, None, &root)
+                                .await
+                                .map(|nodes| described(&nodes))
+                                .map_err(|err| format!("{err:?}"));
+                        let calls = recording.take();
+                        assert_eq!(after, before, "{case}");
+                        if after.is_ok() {
+                            let reads = reads(&calls);
+                            assert!(reads.values().all(|&n| n == 1), "{case}: {calls:?}");
+                            assert!(reads.len() <= read_before, "{case}: {calls:?}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// #200: on a store without consolidated metadata, the walk of `/g/h`
+    /// and its ancestors reads the root's `zarr.json`, each child of each
+    /// ancestor (the siblings `/s` and `/g/t` too: only its metadata tells
+    /// a group from an array) and the subtree's nodes, each once, and lists
+    /// each ancestor and each group of the subtree once; nothing below a
+    /// sibling. The walks it replaces read `/g`'s and `/g/h`'s twice.
+    #[test]
+    fn a_walk_with_ancestors_reads_each_zarr_json_once() {
+        crate::runtime::handle().block_on(async {
+            let semaphore = Arc::new(Semaphore::new(2));
+            let recording = Recording::new();
+            for (key, value) in &ancestor_store() {
+                recording.put(key, value).await;
+            }
+            let store: AsyncReadableListableStorage = recording.clone();
+            for trust in [true, false] {
+                let root = RootCell::default();
+                let nodes =
+                    walk_with_ancestors(&store, "/g/h", &semaphore, true, trust, None, &root)
+                        .await
+                        .expect("walk");
+                assert_eq!(
+                    walked(&nodes),
+                    tree(&[
+                        ("/g/h", &["c"]),
+                        ("/g/h/k", &["e"]),
+                        ("/g", &["a"]),
+                        ("/", &["x"]),
+                    ])
+                );
+                let calls = recording.take();
+                let expected: BTreeMap<&str, usize> = [
+                    "zarr.json",
+                    "x/zarr.json",
+                    "g/zarr.json",
+                    "s/zarr.json",
+                    "g/a/zarr.json",
+                    "g/h/zarr.json",
+                    "g/t/zarr.json",
+                    "g/h/c/zarr.json",
+                    "g/h/k/zarr.json",
+                    "g/h/k/e/zarr.json",
+                ]
+                .into_iter()
+                .map(|key| (key, 1))
+                .collect();
+                assert_eq!(reads(&calls), expected, "trust={trust}: {calls:?}");
+                let mut listed: Vec<&str> = calls
+                    .iter()
+                    .filter_map(|call| call.strip_prefix("list_dir "))
+                    .collect();
+                listed.sort_unstable();
+                assert_eq!(listed, ["", "g/", "g/h/", "g/h/k/"], "trust={trust}");
+
+                walks_one_by_one(&store, "/g/h", &semaphore, trust)
+                    .await
+                    .expect("walks");
+                let before = recording.take();
+                let twice: Vec<&str> = reads(&before)
+                    .into_iter()
+                    .filter_map(|(key, n)| (n > 1).then_some(key))
+                    .collect();
+                assert_eq!(twice, ["g/h/zarr.json", "g/zarr.json"], "trust={trust}");
+            }
+        });
+    }
+
+    #[test]
+    fn ancestors_of_goes_from_the_root_down() {
+        assert_eq!(ancestors_of("/"), Vec::<String>::new());
+        assert_eq!(ancestors_of(""), Vec::<String>::new());
+        assert_eq!(ancestors_of("/a"), ["/"]);
+        assert_eq!(ancestors_of("/a/"), ["/"]);
+        assert_eq!(ancestors_of("/a/__b/c"), ["/", "/a", "/a/__b"]);
+    }
+
+    /// The `s3://` open names the key of the group whose walk failed: an
+    /// ancestor's when it is the one not found (#200).
+    #[test]
+    fn failed_walk_names_the_missing_ancestor() {
+        let not_found = |path: &str| RustytreeError::NotFound(group_not_found_message(path));
+        for (err, ancestors, expected) in [
+            (not_found("/a"), true, "/a"),
+            (not_found("/"), true, "/"),
+            (not_found("/a/b"), true, "/a/b"),
+            (not_found("/a/b/c"), true, "/a/b"),
+            (not_found("/a"), false, "/a/b"),
+            (not_found("/x"), true, "/a/b"),
+            (
+                RustytreeError::Other(group_not_found_message("/a")),
+                true,
+                "/a/b",
+            ),
+        ] {
+            assert_eq!(failed_walk(&err, "/a/b", ancestors), expected, "{err:?}");
+        }
+    }
+
+    /// #200, icechunk: the walk of a group and its ancestors on one session
+    /// gives what the walks it replaces gave, one call each: the subtree,
+    /// then each ancestor with `recursive=false`, closest first, stopping
+    /// at a group not found (the Python open raises `KeyError` there).
+    #[test]
+    fn icechunk_walk_with_ancestors_is_the_walks_it_replaces() {
+        let dir = unique_temp_dir("walk-ancestors");
+        crate::runtime::handle().block_on(async {
+            let storage = new_local_filesystem_storage(&dir)
+                .await
+                .expect("create local storage");
+            let repo = Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            let writer = AsyncIcechunkStore::new(
+                repo.writable_session("main")
+                    .await
+                    .expect("writable session"),
+            );
+            put_icechunk_nodes(
+                &writer,
+                &["/", "/g", "/s", "/g/h", "/g/t", "/g/h/k", "/n/m"],
+                &[
+                    "/x", "/g/a", "/s/b", "/g/h/c", "/g/t/d", "/g/h/k/e", "/n/m/f",
+                ],
+            )
+            .await;
+            writer
+                .session()
+                .write()
+                .await
+                .commit("init")
+                .execute()
+                .await
+                .expect("commit");
+            let session = Arc::new(RwLock::new(
+                repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string()))
+                    .await
+                    .expect("read-only session"),
+            ));
+            let store: AsyncReadableListableStorage =
+                Arc::new(AsyncIcechunkStore::from(session.clone()));
+            for path in ["/g", "/g/h", "/g/h/k", "/nope", "/g/a", "/n/m", "/n"] {
+                let mut before = walk_icechunk_session_snapshot(&session, &store, path, true, None)
+                    .await
+                    .map(|nodes| walked(&nodes))
+                    .map_err(|err| format!("{err:?}"));
+                if let Ok(nodes) = &mut before
+                    && nodes.iter().any(|(node, _)| node == path)
+                {
+                    for ancestor in ancestors_of(path).iter().rev() {
+                        let found =
+                            walk_icechunk_session_snapshot(&session, &store, ancestor, false, None)
+                                .await
+                                .expect("ancestor");
+                        if found.is_empty() {
+                            break;
+                        }
+                        nodes.extend(walked(&found));
+                    }
+                }
+                let after = walk_icechunk_with_ancestors(&session, &store, path, true, None)
+                    .await
+                    .map(|nodes| walked(&nodes))
+                    .map_err(|err| format!("{err:?}"));
+                assert_eq!(after, before, "{path}");
+            }
+            assert_eq!(
+                walk_icechunk_with_ancestors(&session, &store, "/g/h", true, None)
+                    .await
+                    .map(|nodes| walked(&nodes))
+                    .expect("walk"),
+                tree(&[
+                    ("/g/h", &["c"]),
+                    ("/g/h/k", &["e"]),
+                    ("/g", &["a"]),
+                    ("/", &["x"]),
+                ])
+            );
         });
     }
 

@@ -199,7 +199,7 @@ fn node_prefix(path: &str) -> Result<StorePrefix, NodeCreateError> {
 }
 
 /// The path of the child `name` of the group at `parent`.
-fn child_path(parent: &str, name: &str) -> String {
+pub(crate) fn child_path(parent: &str, name: &str) -> String {
     if parent == "/" {
         format!("/{name}")
     } else {

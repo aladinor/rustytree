@@ -260,9 +260,9 @@ def test_eager_coords_is_passed_only_for_lazy_indexes(
     xr.open_groups(
         str(multilevel_zarr_store), engine="rustytree", group="volume_a", lazy_indexes=True
     )
-    # Subtree open: one walk plus one ancestor open of "/"; `open_groups`
-    # merges no ancestor, so one walk.
-    assert len(rust_open_kwargs) == 5
+    # Subtree open: one walk of the subtree and its ancestor "/" (#200; one
+    # more call for "/" before); `open_groups` merges no ancestor, so one walk.
+    assert len(rust_open_kwargs) == 4
     assert all(kw["eager_coords"] is False for kw in rust_open_kwargs)
 
 
