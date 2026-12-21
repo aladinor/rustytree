@@ -416,7 +416,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   23 MiB (#206). Test-only.
 - An array with a `rectilinear` chunk grid (chunks of different sizes
   along a dimension, such as `[4, 3, 1, 1, 1]`) is reported as
-  `engine="zarr"` reports it ([#NN], #204). Its values were read correctly,
+  `engine="zarr"` reports it ([#213], #204). Its values were read correctly,
   but the open reported the grid as regular, with every chunk the size of
   the first: `encoding["chunks"]` and `["preferred_chunks"]` held chunk
   `(0, 0, ...)`'s shape, so `chunks={}` cut dask chunks of that size across
@@ -2630,4 +2630,4 @@ below.
 [#202]: https://github.com/aladinor/rustytree/pull/202
 [#205]: https://github.com/aladinor/rustytree/pull/205
 [#207]: https://github.com/aladinor/rustytree/pull/207
-[#NN]: https://github.com/aladinor/rustytree/pull/NN
+[#213]: https://github.com/aladinor/rustytree/pull/213
