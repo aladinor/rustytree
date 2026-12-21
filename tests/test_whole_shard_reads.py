@@ -388,8 +388,8 @@ def test_a_shard_index_past_u64_fails_a_read_of_several_shards(
     zarrs, which would panic on it, so the index is checked first, with
     zarrs's message) and large ones (decoded by inner chunk) (#208). Before
     #208 both cases raised a PanicException, as zarrs decoded either shard
-    whole. A read of exactly whole shards still goes to zarrs unchecked and
-    panics (#210)."""
+    whole. Every other read that decodes a shard whole is pinned in
+    ``tests/test_corrupt_shard_index.py`` (#210)."""
     import struct
 
     from zarr.codecs import ShardingCodec

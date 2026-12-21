@@ -1211,16 +1211,20 @@ absent and the handle's `chunks` gives the chunk (shard) shape, as before.
   written; `read_subset` hands those bytes to NumPy as a view of the
   array's dtype, without a copy (a `bool` array goes through zarrs's
   conversion, which checks every byte is 0 or 1). For exactly one whole
-  chunk (or one whole shard) of a fixed-size dtype, zarrs's own read runs
-  on the calling thread and is asked for its decoded bytes (`ArrayBytes`),
-  which it hands over as they are (`read_chunk_bytes`, #179). For an
+  chunk (or one whole shard) of a fixed-size dtype, zarrs's own one-chunk
+  read runs on the calling thread, its fetch and decode made by rustytree
+  so that a shard's index is checked first (#210), and its decoded bytes
+  (`ArrayBytes`) are kept as they are (`read_chunk_bytes`, #179). For an
   integer or float dtype NumPy gets them the same way, as a view; `bool`
   bytes are converted as above, and those of a fixed-width string array
   (`<U`) into Python `str` objects, as for several chunks. Asked for a
   typed `Vec`, zarrs copies them into it; decoding into the output as `read_whole_chunks` does would
   decompress into a temporary and copy that. Either way that is a second
   buffer the size of the result. For a variable-length dtype, zarrs's own
-  read runs on the calling thread.
+  read runs on the calling thread; of a sharded array, rustytree's copy of
+  it (`read_whole_vlen_chunks`: each chunk fetched and decoded on the
+  calling thread, as many in flight as zarrs has), so that each shard's
+  index is checked first (#210).
   Otherwise (a selection that cuts through a chunk, or reaches a ragged
   edge, where the last chunk runs past the array) the output, the size of
   the selection, starts out holding the fill value; the chunks are fetched
@@ -1295,8 +1299,23 @@ absent and the handle's `chunks` gives the chunk (shard) shape, as before.
   and below. When it is the read's only shard (whether the read covers it
   exactly or not), when the read is exactly a set of whole shards, and for
   any read of an array with a codec around `sharding_indexed`, zarrs
-  decodes each shard whole without that check, as before, and panics on
-  such an index (#210). Of any
+  decodes each shard whole, as before, and the same check now runs first,
+  in the task that decodes it (`decode_checked` and `decode_into_checked`
+  in `src/shards.rs`, #210): every whole decode of a chunk goes through
+  them, and they check the index whenever the array-to-bytes codec is
+  `sharding_indexed`. With a compressor after the sharding codec, they
+  decode the compressor first to reach the index and hand zarrs the rest
+  of the chain, so nothing is decoded twice; with a transpose before it,
+  the index is that of the transposed shard. The check decodes the index
+  once more (zarrs decodes it again) and sends no request; it costs time
+  and memory in proportion to the index (16 bytes an inner chunk): about
+  2 ms and 1.1 to 1.5 MiB of peak for a shard of 131,072 inner chunks;
+  for shards of 32 and 128 inner chunks the medians moved by 0.1 and
+  0.7 ms, inside the ranges of the runs (see the #210 entry of
+  `CHANGELOG.md`). A read of
+  exactly whole shards of a variable-length dtype, which zarrs's own read
+  served, is read by `read_whole_vlen_chunks` in the same way, on the
+  calling thread. Of any
   other shard the read fetches the shard index (a suffix range of the
   index's size, or a range from the start when `index_location` is
   `start`) and then only the inner chunks holding a selected position,
