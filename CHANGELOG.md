@@ -372,6 +372,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `_RootRead` and the `_root` keyword of `_rustytree.open_datatree`, which
   shared the root's read between the separate walks (#199), are gone; the
   private `_ancestors` keyword takes their place.
+- A read by a boolean mask or a list of positions holds about half the
+  memory per position it did, and a dense one reads 2 to 10 times faster
+  ([#215], #206): an outer key (`isel` by a mask or a list) no longer
+  goes through xarray's `explicit_indexing_adapter`, which copied its
+  positions and took their differences, and evenly spaced positions are
+  recognised without taking their differences whole. Values are
+  unchanged; one error is not: an empty slice with a negative step beside
+  an array, such as `isel(y=[0, 2], x=slice(2, 5, -1))`, now reads as
+  empty, as NumPy reads it, where it raised `IndexError` (as
+  `engine="zarr"` still does; the same slice alone still raises). The
+  measurements are in `docs/architecture.md`, under the memory of a read
+  of positions.
 - A read of several shards that is not exactly a set of whole shards, of an
   array whose only codec is `sharding_indexed` (a whole shard plus a slot of
   the next, every inner chunk of two shards cut by a stepped or listed
@@ -2707,3 +2719,4 @@ below.
 [#207]: https://github.com/aladinor/rustytree/pull/207
 [#208]: https://github.com/aladinor/rustytree/pull/208
 [#214]: https://github.com/aladinor/rustytree/pull/214
+[#215]: https://github.com/aladinor/rustytree/pull/215
