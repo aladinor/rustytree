@@ -1614,12 +1614,18 @@ fn regular_size(clipped: &[(u64, u64)]) -> Option<u64> {
 /// list of every declared chunk (16 bytes each, after an 8-byte one per
 /// chunk of a `rectilinear` axis while it expands the runs), whatever the
 /// array's shape: a run of 2**40 chunks makes the allocation fail and the
-/// process abort. An open of a run of this many chunks peaks at about
-/// 0.8 GB above the interpreter's own memory, nearly all of it zarrs's list,
-/// where `engine="zarr"` (zarr-python, which also lists every declared
-/// chunk) peaks at 2.1 GB and takes 41 s; twice as many chunks are past
-/// what zarr-python opens in 2 GB. The largest grids known to be in use
-/// have about 1e7 chunks along an axis (#221), under a third of it.
+/// process abort. A run of this many chunks of 1 opens in 0.37 to 0.38 s
+/// with an 877 MB peak RSS, about 0.8 GB above the interpreter's own,
+/// nearly all of it zarrs's list, on an array of shape `[10]` or
+/// `[33554432]` alike. `engine="zarr"` (zarr-python, which also lists every
+/// declared chunk) takes 24 to 26 s and 1.67 GB on `[10]`, and on
+/// `[33554432]` is killed under a 2 GB cap (it opens it with 6 GB, in 36
+/// to 38 s at 2.14 GB); it is killed under 2 GB on a run of 2**26 on
+/// `[10]` too. Those are `open_datatree` in a fresh process under a
+/// `systemd-run` memory cap without swap, three runs each, release build
+/// (`.so` md5 `dd3dec72f0f37934679d338e1501bf44`), 12-thread Intel
+/// i7-9750H, local disk. The largest grids known to be in use have about
+/// 1e7 chunks along an axis (#221), under a third of the bound.
 const MAX_LISTED_CHUNKS: u128 = 1 << 25;
 
 /// Why the chunk grid of an array is refused before zarrs builds it
@@ -2413,13 +2419,7 @@ mod tests {
     #[test]
     fn rectilinear_grids_list_each_chunk_clipped_to_the_shape() {
         let rectilinear = |shape: &[u64], chunk_shapes: &str| {
-            chunk_sizes_on(
-                shape,
-                &format!(
-                    r#"{{"name": "rectilinear", "configuration": {{"kind": "inline",
-                        "chunk_shapes": {chunk_shapes}}}}}"#
-                ),
-            )
+            chunk_sizes_on(shape, &rectilinear_grid(chunk_shapes))
         };
         let plain = rectilinear(&[10, 4], "[[4, 3, 1, 1, 1], [4]]");
         assert_eq!(plain, Some(vec![vec![4, 3, 1, 1, 1], vec![4]]));
@@ -2623,13 +2623,7 @@ mod tests {
     #[test]
     fn listed_chunk_sizes_list_every_chunk_clipped_to_the_shape() {
         let listed = |shape: &[u64], chunk_shapes: &str| {
-            let array = array_on(
-                shape,
-                &format!(
-                    r#"{{"name": "rectilinear", "configuration": {{"kind": "inline",
-                        "chunk_shapes": {chunk_shapes}}}}}"#
-                ),
-            );
+            let array = array_on(shape, &rectilinear_grid(chunk_shapes));
             listed_chunk_sizes(&array).expect("the grid lists its chunks")
         };
         assert_eq!(
@@ -2643,16 +2637,18 @@ mod tests {
         assert_eq!(listed(&[], "[]"), Vec::<Vec<u64>>::new());
     }
 
+    /// The JSON of an inline `rectilinear` grid of `chunk_shapes` (JSON).
+    fn rectilinear_grid(chunk_shapes: &str) -> String {
+        format!(
+            r#"{{"name": "rectilinear", "configuration": {{"kind": "inline",
+                "chunk_shapes": {chunk_shapes}}}}}"#
+        )
+    }
+
     /// The `check_chunk_grid` of an int32 array of `shape` on a
     /// `rectilinear` grid of `chunk_shapes` (JSON).
     fn check_rectilinear(shape: &[u64], chunk_shapes: &str) -> Result<(), GridRefusal> {
-        check_chunk_grid(&metadata_on(
-            shape,
-            &format!(
-                r#"{{"name": "rectilinear", "configuration": {{"kind": "inline",
-                    "chunk_shapes": {chunk_shapes}}}}}"#
-            ),
-        ))
+        check_chunk_grid(&metadata_on(shape, &rectilinear_grid(chunk_shapes)))
     }
 
     /// The `check_chunk_grid` of an int32 array of `shape` on a
@@ -4005,9 +4001,8 @@ mod tests {
     /// The `zarr.json` of an int32 array of shape `[10]` whose `rectilinear`
     /// grid declares a run of 2**40 chunks, which zarrs would list (#219).
     fn huge_run_json() -> serde_json::Value {
-        let grid = r#"{"name": "rectilinear", "configuration": {"kind": "inline",
-            "chunk_shapes": [[[1, 1099511627776]]]}}"#;
-        serde_json::to_value(metadata_on(&[10], grid)).expect("array metadata")
+        let grid = rectilinear_grid("[[[1, 1099511627776]]]");
+        serde_json::to_value(metadata_on(&[10], &grid)).expect("array metadata")
     }
 
     /// The error a walk or open gave is the refused grid of the array at

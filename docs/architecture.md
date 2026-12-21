@@ -1125,6 +1125,11 @@ against 130 to 136 ms and 110 MB for the same dimension declared uniform
 (`maturin develop --release`) on a 12-thread Intel i7-9750H laptop, the
 store on local disk, a fresh process per open, three runs each, peak RSS;
 the zarrs step was timed in Rust on the same build.
+`_RustyDataStore.get_variables` reports them as `engine="zarr"` does
+(`_compact_chunk_sizes`, a copy of xarray's): `chunks` and
+`preferred_chunks` from them, and `shards` too for a sharded array, whose
+`chunks` is then the inner chunk shape. For a `regular` grid the key is
+absent and the handle's `chunks` gives the chunk (shard) shape, as before.
 
 Before zarrs builds an array, its chunk grid is checked
 (`walk::check_chunk_grid`, #219). zarrs lists every chunk that a
@@ -1135,20 +1140,16 @@ chunks made that allocation fail and the process abort, with no Python
 exception. A grid zarrs would list more than 2**25 (33,554,432) chunks of,
 along all its axes together (`walk::MAX_LISTED_CHUNKS`), or whose chunks
 along an axis end past 2**64 - 1, where zarrs's chunk offsets wrap, is
-refused with `ValueError` naming the array, the axis and the count
-(`RustytreeError::ChunkGrid`). The check reads the declaration run by run,
-with no work per chunk, and leaves the grids zarrs builds without a list
-(`regular`, `zarrs.regular_bounded`, an axis given by one size) alone. It
+refused with `ValueError` (`RustytreeError::ChunkGrid`): the first names
+the array, the axis and the count, the second the array and the axis. The
+check reads the declaration run by run, with no work per chunk, and leaves
+the grids zarrs builds without a list (`regular`, `zarrs.regular_bounded`,
+an axis given by one size) alone. It
 runs wherever rustytree hands an array's metadata to zarrs: the plain walk
 (`walk::array_from_metadata`, from a listing or consolidated metadata), the
 icechunk walk (`walk::build_var_meta_from_snapshot`) and the reopen of a
 pickled handle (`walk::open_array`, which reads `zarr.json` as zarrs's
 `Array::async_open` does, for `array::reopen_handle`).
-`_RustyDataStore.get_variables` reports them as `engine="zarr"` does
-(`_compact_chunk_sizes`, a copy of xarray's): `chunks` and
-`preferred_chunks` from them, and `shards` too for a sharded array, whose
-`chunks` is then the inner chunk shape. For a `regular` grid the key is
-absent and the handle's `chunks` gives the chunk (shard) shape, as before.
 
 `ZarrsArrayHandle` exposes:
 

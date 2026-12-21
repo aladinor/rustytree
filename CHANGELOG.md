@@ -503,12 +503,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   builds an array, rustytree now refuses with `ValueError` a grid it would
   list more than 33,554,432 (2**25) chunks of along all its axes together,
   naming the array, the axis and the count, and a grid whose chunks along
-  an axis end past 2**64 - 1, where zarrs's chunk offsets wrap. The walk of
-  a plain store (from a listing or consolidated metadata), the walk of an
-  icechunk session and the reopen of a pickled array handle all check it.
-  `engine="zarr"` lists every declared chunk too: it raises `MemoryError`
-  from 2**33 chunks on, and an open of 2**25 takes it 41 s and 2.1 GB,
-  against 0.4 s and 0.9 GB here. Grids under the bound open as before,
+  an axis end past 2**64 - 1, where zarrs's chunk offsets wrap, naming the
+  array and the axis. The walk of a plain store (from a listing or
+  consolidated metadata), the walk of an icechunk session and the reopen of
+  a pickled array handle all check it. `engine="zarr"` lists every declared
+  chunk too: it raises `MemoryError` from 2**33 chunks on. A run of 2**25
+  chunks of 1 (`open_datatree`, a fresh process under a 2 GB memory cap
+  without swap, three runs, peak RSS, release build `.so` md5
+  `dd3dec72f0f37934679d338e1501bf44`) opens here in 0.37 to 0.38 s at
+  877 MB whether the array's shape is `[10]` or `[33554432]`; zarr-python
+  takes 24 to 26 s and 1.67 GB on `[10]` and is killed for memory on
+  `[33554432]`, which it opens with a 6 GB cap in 36 to 38 s at 2.14 GB.
+  Grids under the bound open as before,
   with the same chunks and at the same cost: on release builds of this
   change and of the commit before it, opens of a store of 200 regular
   arrays (0.17 s, 111 MB), of a run of 1e7 chunks (0.21 to 0.25 s, 337 MB)
