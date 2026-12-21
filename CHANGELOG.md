@@ -342,6 +342,31 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     Zarr v3 `zarr.json` raises the Zarr v2 `NotImplementedError` naming
     the array, where it raised `RuntimeError` (`engine="zarr"` raises
     `AttributeError`).
+- A default `open_datatree(group=...)`, which merges the variables of the
+  group's ancestors onto its root, now walks the group and every ancestor
+  in one Rust call, which lists each ancestor once, from the root down,
+  and builds the next group on the path from the metadata that listing
+  read ([#213], #200). Before, each ancestor was a walk of its own, whose
+  listing read the `zarr.json` of the group and of each ancestor below
+  the root again. On a store without consolidated metadata each
+  `zarr.json` is now read once: the root's, each child's of each ancestor
+  (siblings too, since only its metadata tells a group from an array, but
+  nothing below a sibling), and each node's of the subtree. A group 1, 2
+  and 3 deep in a 9-group store takes 26, 24 and 22 metadata requests
+  instead of 27, 26 and 25 (with `consolidated=False` on a consolidated
+  store likewise); a consolidated store still takes 1. On an icechunk
+  repository opened by its path, the open builds the session once instead
+  of once per ancestor: 6 files read instead of 12, 18 and 24 for a group
+  1, 2 and 3 deep (a `Session` or `session.store` was already shared, and
+  reads 2). The opened tree is unchanged, and so is every error: the
+  subtree's error comes first, then each ancestor's, closest first, then
+  the `KeyError` of an ancestor not found, with the same type and message
+  (on S3, naming the missing ancestor's key). An open that fails can send
+  more requests before its error than before, as the ancestors are listed
+  before the group's walk fails. The private `_RootRead` and
+  the `_root` keyword of `_rustytree.open_datatree`, which shared the
+  root's read between the separate walks (#199), are gone; the private
+  `_ancestors` keyword takes their place.
 
 ### Fixed
 
@@ -2606,3 +2631,4 @@ below.
 [#202]: https://github.com/aladinor/rustytree/pull/202
 [#205]: https://github.com/aladinor/rustytree/pull/205
 [#207]: https://github.com/aladinor/rustytree/pull/207
+[#213]: https://github.com/aladinor/rustytree/pull/213

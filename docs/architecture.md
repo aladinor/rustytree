@@ -169,13 +169,25 @@ holds the two pieces the walk uses instead:
   (`access_denied`: `object_store`'s 403 and 401, a local file the process
   may not open) has no map, and the group is read from the store as before;
   any other storage error fails the open. The read is kept in a `RootCell`
-  (a `tokio::sync::OnceCell`) shared by every walk of one Python
-  `open_datatree` call (the subtree's, then each ancestor's, #200): the
-  entrypoint makes a private `_RootRead` per call and passes it as the
-  `_root` keyword, the first walk that needs the root reads it, and a walk
-  that starts at the root builds it from that read
-  (`group_from_metadata`), so the root's `zarr.json` is read once per open
-  and every walk takes its nodes from the same map. When the start group
+  (a `tokio::sync::OnceCell`) of the Rust call, which a default
+  `open_datatree(group=...)` makes once for the group and every ancestor
+  it merges (the private `_ancestors=True`, #200; `walk_with_ancestors`):
+  the first walk that needs the root reads it, and a walk that starts at
+  the root builds it from that read (`group_from_metadata`), so the root's
+  `zarr.json` is read once per open and every walk takes its nodes from
+  the same map. That call lists each ancestor once, from the root down
+  (`recursive=false`: its arrays, and its children read to tell groups
+  from arrays), and builds the next group on the path from the metadata
+  its parent's listing read (`Origin::Start { listed }`), so on a store
+  without consolidated metadata each `zarr.json` is read once (before
+  #200 every ancestor was a walk of its own, a Python call each, and its
+  listing read the group's `zarr.json` and each ancestor's below the root
+  again). The subtree is walked after the ancestors and its errors come
+  first, then each ancestor's, closest first, as the separate walks
+  raised them; an ancestor its parent's listing did not yield is opened
+  on its own, failing as it did. On icechunk (`walk_icechunk_with_ancestors`)
+  the call takes the ancestors from the session it already holds, where
+  a repository path built a session per walk. When the start group
   has consolidated metadata, its own or the root's entry for it, every
   node below it is built from there (`Origin::Consolidated`,
   `consolidated_subtree`) and nothing else is read or listed; a `group=`
@@ -471,10 +483,10 @@ RustytreeBackendEntrypoint.open_datatree           [python/rustytree/backend.py]
    ▼  (one PyO3 call, GIL released around `Python::detach` + block_on)
 _rustytree.open_datatree(source, *, group, branch, storage_options,
                          max_concurrency, recursive, glob, eager_coords,
-                         drop_variables, consolidated, _root)
-   │  • _root: the open's private _RootRead (open_datatree only), its
-   │    RootCell shared by the open's walks; bound to the store of its
-   │    first walk (ValueError for another), not picklable
+                         drop_variables, consolidated, _ancestors)
+   │  • _ancestors: private, open_datatree(group=) with
+   │    include_ancestor_coords only: walk each ancestor of `group`
+   │    too (recursive=False), in the same call
    │
    ▼  Rust: runtime.block_on(...)
 1. Build WalkSource:
@@ -483,13 +495,13 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
      • local path → auto-detect icechunk vs vanilla
      • s3:// URL  → vanilla S3 (icechunk-on-S3 requires a Session)
 2. walk::walk_recursive(source, root, max_concurrency, recursive,
-                         consolidated, &RootCell, glob, eager_coords,
+                         consolidated, ancestors, glob, eager_coords,
                          drop_variables)
      • Icechunk: snapshot walk via Session::list_nodes (fetches the
        snapshot on a new session; in memory on a cached one)
        (one parse per group from `user_data`)
      • Vanilla: start (root's zarr.json first for a group= below the
-       root, read once per open through the RootCell; its map parsed as
+       root, read once per call through the RootCell; its map parsed as
        JSON whole, but only the entries the walk's Cover needs built:
        the group's subtree and its ancestors' children); below a start
        group with consolidated metadata every node is built from it,
@@ -502,6 +514,9 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
        skips their listings; icechunk: skips
        Array::new_with_metadata)
      • recursive=False short-circuits to a single NodeData
+     • ancestors: each ancestor listed once from the root down, the
+       next group built from its parent's listing, then the subtree;
+       nodes returned subtree first, then ancestors closest first
 3. eager_phase: parallel try_join_all over 1-D self-named coords
      (gated on the same semaphore), numeric and vlen string, only when
      eager_coords is true and within their element caps; never a
@@ -514,9 +529,10 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
    ▼  Back in Python (RustytreeBackendEntrypoint)
 5. If glob → _filter_by_glob(tree, pattern) — PurePosixPath.match
    plus auto-include ancestors
-6. If literal `group=` not in tree → KeyError; open_datatree then walks
-   each ancestor it merges (step 8) and drops its _RootRead, so the
-   root's map is let go before anything is decoded
+6. If literal `group=` not in tree → KeyError; open_datatree takes the
+   ancestors it merges (step 8) out of the same tree (an ancestor not
+   in it → KeyError); the Rust call has returned, so the root's map is
+   let go before anything is decoded
 7. _group_datasets: for each (path, node):
      • _RustyDataStore(node, plans) — AbstractDataStore shim
      • one group: StoreBackendEntrypoint.open_dataset(store, ...)
@@ -741,8 +757,9 @@ out keeps each of the root's own variables as `engine="zarr"` has it. Since
 no name is then in two of the merged Datasets, xarray's merge overrides
 nothing and never has to pick a status; the merged root keeps the subtree
 root's attrs and closer. That merge runs on un-indexed Datasets (the
-ancestors come from `_open_unindexed_dataset`, which skips the pre-fetch but
-attaches no index, and the subtree root is built without one), exactly as on a default open, and `attach_lazy_indexes` runs on the
+ancestors' nodes come from the open's one Rust call, their coordinates
+pre-fetched as the subtree's (not with `lazy_indexes=True`), and are
+decoded with no index, and the subtree root is built without one), exactly as on a default open, and `attach_lazy_indexes` runs on the
 merged root afterwards. Merging Datasets that already carried a `LazyIndex`
 would align them, and outer-join a child's own copy of an ancestor's
 coordinate with the ancestor's, where the default open lets the child's
