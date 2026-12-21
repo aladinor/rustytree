@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use crate::error::{Result, RustytreeError};
 
 /// Where to read a Zarr v3 store from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StoreSpec {
     /// Local filesystem (icechunk vs vanilla auto-detected at the path).
     Local(PathBuf),
