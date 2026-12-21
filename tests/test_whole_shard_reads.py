@@ -34,7 +34,7 @@ from conftest import (
     peak_read_growth,
     write_store,
 )
-from zarr.codecs import BytesCodec
+from zarr.codecs import BytesCodec, ZstdCodec
 
 #: Two layouts of shards of rows 0:4, 4:8 and the ragged 8:12 (one row in
 #: the array). "small": (9, 6) in shards of 4 x 6 holding inner chunks of
@@ -325,6 +325,58 @@ def test_a_read_through_whole_shards_never_holds_a_decoded_shard(tmp_path: Path,
     assert result_mb == 4.0
     assert growth_mb < 64, (
         f"reading {result_mb:.0f} MiB through two whole 32 MiB shards grew peak RSS by "
+        f"{growth_mb:.0f} MiB"
+    )
+
+
+#: The elements of one 64 MiB shard of `float32`, and of one 1 MiB inner chunk.
+_BIG_SHARD = 16 * 2**20
+_BIG_INNER = 2**18
+
+
+def _write_big_inner_chunks(root: zarr.Group) -> None:
+    """A 64 MiB shard of `float32` in zstd inner chunks of 1 MiB, of whole
+    numbers below 1,000, which compress to about 17 MiB, then one inner
+    chunk in a second shard; an inner chunk holds well over 4 KiB, so a
+    shard read whole is decoded inner chunk by inner chunk (#208)."""
+    arr = root.create_array(
+        "big",
+        shape=(_BIG_SHARD + _BIG_INNER,),
+        chunks=(_BIG_INNER,),
+        shards=(_BIG_SHARD,),
+        dtype="float32",
+        compressors=ZstdCodec(level=1),
+        fill_value=0.0,
+        dimension_names=("t",),
+    )
+    arr[...] = np.arange(_BIG_SHARD + _BIG_INNER, dtype=np.float32) % 1000
+
+
+@needs_proc_clear_refs
+def test_a_whole_shard_is_copied_out_as_it_is_decoded(tmp_path: Path) -> None:
+    """A 64 MiB shard of 1 MiB inner chunks plus one element of the next:
+    the parts of each batch of inner chunks are copied into the output as
+    they are decoded (#212), so the read holds its output (64 MiB), the
+    fetched shard (about 17 MiB) and the few parts not yet copied. With all
+    of a shard's parts collected before any was copied (#208), it held the
+    decoded shard's 64 MiB of parts on top of the output being filled from
+    them. Measured with `RAYON_NUM_THREADS=4` on a 12-CPU laptop, release
+    builds, three runs each: 83 to 87 MiB here, against 143.5 to 143.6 with
+    the parts collected and 133 to 134 before #208, when zarrs decoded the
+    shard whole. The bound, 112 MiB, is the output and the encoded shard
+    with about 30 MiB to spare.
+
+    The read is measured by `peak_read_growth`: a fresh child with
+    `measurement_env()`, so allocator settings left in this process cannot
+    hide growth, and `RAYON_NUM_THREADS=4`.
+    """
+    source, _ = write_store("vanilla", tmp_path, _write_big_inner_chunks)
+    growth_mb, result_mb = peak_read_growth(
+        source, "big", {"t": slice(0, _BIG_SHARD + 1)}, mask_and_scale=False
+    )
+    assert result_mb == pytest.approx(64, abs=0.01)
+    assert growth_mb < 112, (
+        f"reading a 64 MiB shard of 1 MiB inner chunks plus one element grew peak RSS by "
         f"{growth_mb:.0f} MiB"
     )
 

@@ -486,6 +486,32 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   dimension's chunks with their offsets when it builds the array (72 to
   92 ms, a 231 MB peak and 155 MB kept for 1e7 chunks), so an open of such
   a run still grows with its number of chunks, outside rustytree.
+- In a read of several shards, a shard read whole and decoded inner chunk
+  by inner chunk ([#208]) no longer holds all of its decoded parts until
+  the last is ready: each batch is copied into the output as soon as it
+  is decoded ([#PR], #212). The chunk tasks of a read now send what they
+  read to the calling thread through a channel of at most 4 waiting
+  values, instead of returning it when they end. Values and requests are
+  unchanged. Measured on release builds (`maturin develop --release` of
+  this change, of `main` with #208, and of `main` just before #208) on a
+  12-thread Intel i7-9750H laptop, from a local-disk store, a shard of
+  `float32` plus one element, peak RSS growth over one read in a fresh
+  process, three runs each. Shards of zstd inner chunks peak lower than
+  with #208 and than before it: 64 MiB of 1 MiB inner chunks 93.8-98.8 MiB
+  (#208: 144.7-144.9; before: 142.2-142.3), 64 MiB of 4 KiB inner chunks
+  103.9-108.5 (137.5-138.4; 131.2-131.4), 32 MiB of 512 KiB inner chunks
+  49.9-52.0 (73.2-74.8; 72.9-73.1); the 32 MiB zstd shards of the #208
+  table plus one slot 47.0-50.7 against 71.2-71.7 MiB, and 53.9-56.3
+  against 76.4-76.6 from icechunk. Uncompressed shards do not gain: 64 MiB
+  of 1 MiB inner chunks 142.3-147.0 (#208: 153.3-153.4; before:
+  128.8-129.4), 32 MiB of 512 KiB inner chunks 75.9-78.6 (76.8-77.8;
+  66.6-66.7), and 64 MiB of 4 KiB inner chunks peak higher than with #208,
+  141.1-146.3 (135.7-136.5; 130.6-130.8); there the calling thread copies
+  more slowly than the decode threads decode, and each decode thread's
+  allocator arena keeps the buffers it decoded (`docs/architecture.md`).
+  Reads took as long as with #208 or less (a shard of 1 MiB uncompressed
+  inner chunks plus one element: 62.4-64.9 ms against 77.6-95.8 ms; the
+  median of 15 reads in a fresh process, three runs).
 
 ### Fixed
 

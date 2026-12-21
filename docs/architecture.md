@@ -446,17 +446,38 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   exactly whole shards, a shard of an array with a codec around
   `sharding_indexed`, and each shard of a whole-chunk read of a
   variable-length (`string`) dtype. A chunk that lies wholly inside a by-chunk read is copied into the
-  output from its decoded buffer, not gathered into a new one first. The parts of one
-  shard still come back together, so such a read can hold, besides its
-  output, about one shard's worth of selected elements, and the fetched
-  shard stays until its last inner chunk is decoded: a 32 MiB shard plus
-  one slot of the next peaks about as before or higher (70.9 to 74.6 MiB of
-  growth against 66.5 to 73.8 for #193's `uint16` array of 512 KiB inner
-  chunks and `float32` shards of 256 KiB ones, uncompressed and zstd; 75.4
-  to 76.2 against 67.0 to 67.1, about 9 MiB more, for an uncompressed
-  `float32` shard of 512 KiB inner chunks plus one element), a 64 MiB
-  uncompressed shard of 1 MiB inner chunks at 153 MiB against 129 (#208),
-  while every 16th row of two 32 MiB shards grows 24 to 26 MiB instead of
+  output from its decoded buffer, not gathered into a new one first. The parts of such a
+  shard go to the calling future batch by batch as they are decoded, and
+  are copied into the output while the rest of the shard decodes (#212),
+  so the read holds, besides its output, the fetched shard (until its last
+  inner chunk is decoded) and the parts not yet copied: at most 4 batches
+  waiting in the channel (`PARTS_IN_FLIGHT`), one per shard task waiting
+  to send, and those of the decodes running meanwhile. Before #212 a
+  shard's parts all came back together. Measured on a 12-thread laptop
+  (release builds, a shard of `float32` plus one element, three runs
+  each), against #208 and against zarrs decoding the shard whole before
+  it: with zstd inner chunks a 64 MiB shard of 1 MiB inner chunks grows
+  93.8 to 98.8 MiB (#208: 144.7 to 144.9; before: 142.2 to 142.3), one of
+  16,384 inner chunks of 4 KiB 103.9 to 108.5 (137.5 to 138.4; 131.2 to
+  131.4), a 32 MiB shard of 512 KiB inner chunks 49.9 to 52.0 (73.2 to
+  74.8; 72.9 to 73.1). Uncompressed shards do not gain, and one of many
+  small inner chunks peaks higher than with #208: there the fetched
+  shard is as large as the output, the calling thread copies more slowly
+  than the decode threads decode, so parts wait, and each decode thread's
+  allocator arena keeps the buffers of the inner chunks it decoded
+  (glibc raises its mmap threshold once a 1 MiB buffer is freed). A 64 MiB
+  uncompressed shard of 1 MiB inner chunks grows 142.3 to 147.0 MiB (#208:
+  153.3 to 153.4; before: 128.8 to 129.4), one of 4 KiB inner chunks 141.1
+  to 146.3 (135.7 to 136.5; 130.6 to 130.8), a 32 MiB one of 512 KiB inner
+  chunks 75.9 to 78.6 (76.8 to 77.8; 66.6 to 66.7). With
+  `MALLOC_MMAP_THRESHOLD_` fixed at 128 KiB the 1 MiB case grew 131.7 MiB
+  (one run, an earlier build of this change with 16 values in the
+  channel; #208 132.4, before 129.1), so the excess is mostly the arenas.
+  Decoding the inner chunks straight into the output, as
+  `read_whole_chunks` decodes whole chunks, would leave no parts and no
+  per-inner-chunk buffers, but needs a shared output and new `unsafe`
+  (not done). Every 16th row of two
+  32 MiB shards grows 24 to 26 MiB instead of
   132 to 134 (release builds, 12-CPU laptop, three to five runs each). On icechunk, a
   chunk or shard stored in more than 12 MiB is held twice while it is
   fetched: icechunk splits the request (its `ideal_concurrent_request_size`,
@@ -1288,7 +1309,11 @@ absent and the handle's `chunks` gives the chunk (shard) shape, as before.
   tasks a shard, a batch of inner chunks one after the other in each
   (`read_whole_shard`, #193, #208); zarrs is not asked to decode the shard
   whole, which made a buffer the size of the shard, converted it into a
-  second and gathered the selected elements into a third. A shard of
+  second and gathered the selected elements into a third. The parts of
+  each batch go to the calling future as soon as the batch is decoded,
+  through a channel of at most 4 waiting values (`Parts`,
+  `PARTS_IN_FLIGHT` in `src/chunk_tasks.rs`), and are copied into the
+  output while the rest of the shard decodes (#212). A shard of
   smaller inner chunks is decoded whole by zarrs on the decode runtime, as
   before, once its index, decoded in the same decode task and dropped
   before zarrs decodes the shard, is checked to hold only byte ranges

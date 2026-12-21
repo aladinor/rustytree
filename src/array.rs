@@ -17,7 +17,8 @@ use std::borrow::Cow;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, OnceLock};
 
-use futures::{StreamExt, TryStreamExt};
+use futures::stream::FuturesUnordered;
+use futures::{Stream, StreamExt, TryStreamExt};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyIndexError, PyNotImplementedError, PyValueError};
@@ -37,7 +38,7 @@ use zarrs::plugin::ExtensionName;
 use zarrs_storage::byte_range::ByteRange;
 use zarrs_storage::{AsyncReadableListableStorageTraits, Bytes};
 
-use crate::chunk_tasks::{Decoder, OutputBytes, READ_CONCURRENCY, run_chunk_tasks};
+use crate::chunk_tasks::{Decoder, OutputBytes, Parts, READ_CONCURRENCY, run_chunk_tasks};
 use crate::dtype_dispatch::for_each_supported_dtype;
 use crate::shards::{
     AxisSelection, RANGE_CONCURRENCY, ShardIndex, Shards, coalesce, row_major, with_cells,
@@ -497,7 +498,7 @@ async fn read_whole_chunks(
     run_chunk_tasks(
         chunks.indices(),
         chunk_limit,
-        |indices| {
+        |indices, _| {
             let array = Arc::clone(array);
             let options = Arc::clone(&options);
             let output = Arc::clone(&output);
@@ -1753,7 +1754,7 @@ where
         return run_chunk_tasks(
             chunks,
             chunk_limit,
-            |indices| {
+            |indices, parts| {
                 let array = Arc::clone(array);
                 let shards = shards.clone();
                 let options = Arc::clone(&options);
@@ -1766,14 +1767,14 @@ where
                             .inner_chunks(shards, &array.chunk_subset(indices)?)?
                         {
                             Some(inner) => {
-                                read_inner_chunks(
+                                let read = read_inner_chunks(
                                     &array, shards, indices, inner, &selection, &decoder,
-                                )
-                                .await
+                                );
+                                parts.send(read.await?).await
                             }
                             None => {
                                 read_whole_shard(
-                                    &array, shards, indices, &selection, &decoder, &options,
+                                    &array, shards, indices, &selection, &decoder, &options, &parts,
                                 )
                                 .await
                             }
@@ -1784,17 +1785,16 @@ where
                         .await
                         .map_err(ArrayError::StorageError)?
                     else {
-                        return Ok(Vec::new());
+                        return Ok(());
                     };
                     let indices = indices.to_vec();
-                    decoder
+                    let part = decoder
                         .decode(move || {
                             let chunk = decode_chunk::<E>(&array, &indices, encoded, &options)?;
-                            let part =
-                                selection.owned_part(&array.chunk_subset(&indices)?, chunk)?;
-                            Ok(vec![part])
+                            selection.owned_part(&array.chunk_subset(&indices)?, chunk)
                         })
-                        .await
+                        .await?;
+                    parts.send(vec![part]).await
                 }
             },
             |parts: Vec<Part<E>>| {
@@ -1890,13 +1890,14 @@ where
                 decode_inner_chunks(
                     array,
                     shards,
-                    &bytes,
+                    bytes,
                     members,
                     NonZeroUsize::MIN,
                     selection,
                     decoder,
                     options,
-                )
+                )?
+                .try_concat()
                 .await
                 .map(Some)
             }
@@ -1913,8 +1914,8 @@ where
 }
 
 /// Read the shard at `shard_indices`, every inner chunk of which holds an
-/// element `selection` selects, and return what `selection` takes from each
-/// inner chunk.
+/// element `selection` selects, and send what `selection` takes from each
+/// inner chunk to `parts`, as it is decoded.
 ///
 /// The shard is fetched whole, with one request, as zarr-python fetches a
 /// shard whose every inner chunk a read touches (`_is_total_shard`). When its
@@ -1931,6 +1932,12 @@ where
 /// decoded index is held while the task waits for a decode slot or while
 /// zarrs decodes. A shard that was never written, and an inner chunk the
 /// index lists as never written, keep the fill value.
+///
+/// The parts of each batch go to `parts` as soon as the batch is decoded,
+/// so they are copied into the output while the rest of the shard decodes,
+/// and the fetched shard is freed once its last inner chunk is decoded
+/// (#212). The read holds, besides its output, the fetched shard and the
+/// parts of the batches not yet copied, not every part of the shard.
 async fn read_whole_shard<E, S>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: &Arc<Shards>,
@@ -1938,7 +1945,8 @@ async fn read_whole_shard<E, S>(
     selection: &Arc<S>,
     decoder: &Decoder,
     options: &Arc<CodecOptions>,
-) -> Result<Vec<Part<E>>, ArrayError>
+    parts: &Parts<Vec<Part<E>>>,
+) -> Result<(), ArrayError>
 where
     E: Clone + Send + 'static,
     Vec<E>: FromArrayBytes,
@@ -1949,7 +1957,7 @@ where
         .await
         .map_err(ArrayError::StorageError)?
     else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if !decodes_by_inner_chunk::<E>(shards.inner_shape(), shards.min_inner_chunk_bytes()) {
         let array = Arc::clone(array);
@@ -1957,7 +1965,7 @@ where
         let indices = shard_indices.to_vec();
         let selection = Arc::clone(selection);
         let options = Arc::clone(options);
-        return decoder
+        let part = decoder
             .decode(move || {
                 // zarrs panics on an index entry whose end wraps `u64`. The
                 // index is a temporary, dropped before zarrs decodes the
@@ -1966,24 +1974,25 @@ where
                     .index_in(&array, &indices, &bytes)?
                     .check_within(bytes.len())?;
                 let shard = decode_chunk::<E>(&array, &indices, bytes, &options)?;
-                Ok(vec![
-                    selection.owned_part(&array.chunk_subset(&indices)?, shard)?,
-                ])
+                selection.owned_part(&array.chunk_subset(&indices)?, shard)
             })
-            .await;
+            .await?;
+        return parts.send(vec![part]).await;
     }
     let ranges = {
         let index = shards.index_in(array, shard_indices, &bytes)?;
         written_inner_chunks(array, shards, shard_indices, &index, index.inner_chunks())?
     };
     if ranges.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let batch = decode_batch(ranges.len());
     let options = inner_chunk_options(array, shards, ranges.len().div_ceil(batch.get()))?;
+    // `bytes` moves in: only the inner chunks' slices keep the fetched shard.
     decode_inner_chunks(
-        array, shards, &bytes, ranges, batch, selection, decoder, &options,
-    )
+        array, shards, bytes, ranges, batch, selection, decoder, &options,
+    )?
+    .try_for_each(|batch| parts.send(batch))
     .await
 }
 
@@ -2061,25 +2070,27 @@ fn inner_chunk_options(
 
 /// Decode the inner chunks `members` (each with its box in the array and its
 /// offset and length in `bytes`) out of `bytes` on the decode runtime, `batch`
-/// of them one after the other in each decode task, and return what
-/// `selection` takes from each. Each inner chunk is dropped once its part is
-/// made, so a task holds one decoded inner chunk at a time. An inner chunk
-/// that reaches past `bytes` fails the read, as zarrs's own shard decode
-/// fails it.
+/// of them one after the other in each decode task: a stream of what
+/// `selection` takes from each inner chunk of a batch, one item per batch, in
+/// the order the batches finish. Each inner chunk is dropped once its part is
+/// made, so a task holds one decoded inner chunk at a time, and `bytes` is
+/// freed once the last inner chunk is decoded. An inner chunk that reaches
+/// past `bytes` fails the read before any is decoded, as zarrs's own shard
+/// decode fails it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the read's array, shards, bytes, inner chunks, selection and decode settings"
 )]
-async fn decode_inner_chunks<E, S>(
+fn decode_inner_chunks<E, S>(
     array: &Arc<Array<dyn AsyncReadableListableStorageTraits>>,
     shards: &Arc<Shards>,
-    bytes: &Bytes,
+    bytes: Bytes,
     members: impl IntoIterator<Item = (ArraySubset, u64, u64)>,
     batch: NonZeroUsize,
     selection: &Arc<S>,
     decoder: &Decoder,
     options: &Arc<CodecOptions>,
-) -> Result<Vec<Part<E>>, ArrayError>
+) -> Result<impl Stream<Item = Result<Vec<Part<E>>, ArrayError>>, ArrayError>
 where
     E: Clone + Send + 'static,
     Vec<E>: FromArrayBytes,
@@ -2099,7 +2110,11 @@ where
                 ))
             })
     });
-    let chunk_reads = in_batches(encoded, batch)?.into_iter().map(|members| {
+    let batches = in_batches(encoded, batch)?;
+    // Only the inner chunks' slices keep the fetched bytes from here on, so
+    // they are freed once the last inner chunk is decoded.
+    drop(bytes);
+    let chunk_reads = batches.into_iter().map(|members| {
         let array = Arc::clone(array);
         let shards = Arc::clone(shards);
         let options = Arc::clone(options);
@@ -2120,8 +2135,7 @@ where
                 .collect::<Result<Vec<_>, ArrayError>>()
         })
     });
-    let parts = futures::future::try_join_all(chunk_reads).await?;
-    Ok(parts.into_iter().flatten().collect())
+    Ok(chunk_reads.collect::<FuturesUnordered<_>>())
 }
 
 /// `items` in order, in batches of `batch`, the last one shorter when
