@@ -405,6 +405,9 @@ fn var_to_pydict<'py>(
     if let Some(sig) = &var.sig {
         dict.set_item("sig", sig)?;
     }
+    if let Some(sizes) = &var.chunk_sizes {
+        dict.set_item("chunk_sizes", sizes)?;
+    }
     let handle = ZarrsArrayHandle::new(
         var.array.clone(),
         var.path.clone(),

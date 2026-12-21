@@ -1057,6 +1057,17 @@ metadata its group's listing read or consolidated metadata gave; from the
 snapshot for icechunk); the handle keeps that `Arc<Array>` alive instead of
 dropping it.
 
+A var dict of an array whose chunk grid is not `regular` (a `rectilinear`
+one) also carries `chunk_sizes` (#204): per dimension, the size of each
+chunk, clipped to the array's shape, without a chunk that starts past its
+end, as zarr-python's `Array.write_chunk_sizes` gives them
+(`walk::grid_chunk_sizes`, made in the walk with the rest of `VarMeta`).
+`_RustyDataStore.get_variables` reports them as `engine="zarr"` does
+(`_compact_chunk_sizes`, a copy of xarray's): `chunks` and
+`preferred_chunks` from them, and `shards` too for a sharded array, whose
+`chunks` is then the inner chunk shape. For a `regular` grid the key is
+absent and the handle's `chunks` gives the chunk (shard) shape, as before.
+
 `ZarrsArrayHandle` exposes:
 
 - `shape`, `dtype` (canonical NumPy string), `chunks`. A vlen `string`
@@ -1069,6 +1080,11 @@ dropping it.
   without attributes and dimension names, with the shape zeroed and, unless
   the array is sharded, a unit chunk grid (a non-`regular` grid keeps the
   real shape and grid). Arrays that share a codec setup share the string.
+  `_zarr_codec_encoding` replaces a non-`regular` grid by a regular
+  placeholder before the parse (`_placeholder_grid`), so the keys depend
+  neither on the grid nor on zarr-python's `array.rectilinear_chunks`
+  switch, and `_RustyDataStore.get_variables` sets `shards` from the
+  array's `chunk_sizes` (#204).
   `_RustyDataStore` uses it as a cache key: `_zarr_codec_encoding`, the one
   place that uses zarr-python classes outside its public API
   (`ArrayV3Metadata.from_dict`, `AsyncArray`, `StorePath`, `MemoryStore`),

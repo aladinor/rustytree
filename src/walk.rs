@@ -23,7 +23,7 @@ use icechunk::format::snapshot::NodeData as IceNodeData;
 use icechunk::session::Session;
 use tokio::sync::{RwLock, Semaphore};
 use zarrs::array::{
-    AdditionalFieldUnsupportedError, Array, ArrayCreateError, ArrayMetadata, data_type,
+    AdditionalFieldUnsupportedError, Array, ArrayCreateError, ArrayError, ArrayMetadata, data_type,
 };
 use zarrs::group::{Group, GroupCreateError, GroupMetadata};
 use zarrs::metadata::v3::AdditionalFieldsV3;
@@ -1066,7 +1066,7 @@ fn build_var_meta_from_snapshot(
             "icechunk: failed to construct Array from snapshot for {array_path}: {err}"
         ))
     })?;
-    Ok(var_meta_of(array_path.to_string(), array))
+    var_meta_of(array_path.to_string(), array)
 }
 
 /// The signature of an array: its `NumPy` dtype, dimension names and
@@ -1192,7 +1192,7 @@ fn array_from_metadata(
         .and_then(|_| validate_array_metadata(&metadata))
         .and_then(|()| Array::new_with_metadata(array_store, at, metadata))
         .map_err(|err| array_open_err(&array_path, &err))?;
-    Ok(var_meta_of(array_path, array))
+    var_meta_of(array_path, array)
 }
 
 /// The error of an array the vanilla walk could not open.
@@ -1200,13 +1200,54 @@ fn array_open_err(array_path: &str, err: &ArrayCreateError) -> RustytreeError {
     RustytreeError::Other(format!("failed to open array {array_path}: {err}"))
 }
 
+/// The size of each chunk along each axis of `array`, as zarr-python's
+/// `Array.write_chunk_sizes` gives them, for an array whose chunk grid is
+/// not `regular` (a `rectilinear` one); `None` for a `regular` grid (and
+/// for Zarr v2 metadata, which the walk refuses anyway).
+///
+/// Each size is clipped to the array's shape, and a chunk that starts at or
+/// past the end of an axis is left out (a `rectilinear` grid may declare
+/// edges beyond the shape), so the sizes along an axis add up to its
+/// length: the dask convention, and what `engine="zarr"` reports such a grid
+/// by (#204). A `regular` grid is reported by its chunk shape, as before.
+/// The reads take the same grid from zarrs (`AxisGrid` in `src/array.rs`).
+fn grid_chunk_sizes(
+    array: &Array<dyn AsyncReadableListableStorageTraits>,
+) -> std::result::Result<Option<Vec<Vec<u64>>>, ArrayError> {
+    let ArrayMetadata::V3(metadata) = array.metadata() else {
+        return Ok(None);
+    };
+    if metadata.chunk_grid.name() == "regular" {
+        return Ok(None);
+    }
+    let shape = array.shape();
+    let mut indices = vec![0; shape.len()];
+    let mut sizes = Vec::with_capacity(shape.len());
+    for (axis, (&extent, &count)) in shape.iter().zip(array.chunk_grid_shape()).enumerate() {
+        let mut axis_sizes = Vec::new();
+        for chunk in 0..count {
+            indices[axis] = chunk;
+            let start = array.chunk_origin(&indices)?[axis];
+            if start >= extent {
+                break;
+            }
+            let len = array.chunk_shape(&indices)?[axis].get();
+            axis_sizes.push(len.min(extent - start));
+        }
+        indices[axis] = 0;
+        sizes.push(axis_sizes);
+    }
+    Ok(Some(sizes))
+}
+
 /// Project an array's metadata into a `VarMeta`. The array is kept alive
 /// in an `Arc` so `ZarrsArrayHandle` can read chunks later without
-/// re-opening.
+/// re-opening. Fails only if the chunk grid cannot list its chunks
+/// ([`grid_chunk_sizes`]).
 fn var_meta_of(
     array_path: String,
     array: Array<dyn AsyncReadableListableStorageTraits>,
-) -> VarMeta {
+) -> Result<VarMeta> {
     let dims: Vec<String> = array.dimension_names().as_ref().map_or_else(
         || {
             (0..array.shape().len())
@@ -1228,8 +1269,10 @@ fn var_meta_of(
     let shape = array.shape().to_vec();
     let attrs = clone_attrs(array.attributes());
     let sig = var_signature(&array, &dtype, &dims, &attrs);
+    let chunk_sizes = grid_chunk_sizes(&array)
+        .map_err(|err| RustytreeError::Other(format!("chunk grid of array {array_path}: {err}")))?;
 
-    VarMeta {
+    Ok(VarMeta {
         path: array_path,
         dims,
         dtype,
@@ -1238,7 +1281,8 @@ fn var_meta_of(
         array: Arc::new(array),
         eager: None,
         sig,
-    }
+        chunk_sizes,
+    })
 }
 
 /// Decide whether a var's values should be pre-fetched during the walk
@@ -1479,8 +1523,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        RootCell, eager_phase, group_is_array_message, in_subtree, map_group_open_err,
-        normalize_path, parent_of, should_eager_fetch, var_signature,
+        RootCell, eager_phase, grid_chunk_sizes, group_is_array_message, in_subtree,
+        map_group_open_err, normalize_path, parent_of, should_eager_fetch, var_signature,
         walk_icechunk_session_snapshot, walk_recursive, walk_via_zarrs,
     };
     use crate::array::zarrs_dtype_to_numpy_str;
@@ -1545,6 +1589,7 @@ mod tests {
             array: Arc::new(array),
             eager: None,
             sig: None,
+            chunk_sizes: None,
         }
     }
 
@@ -1815,6 +1860,60 @@ mod tests {
             &dims,
             &attrs,
         )
+    }
+
+    /// The `grid_chunk_sizes` of an array of `shape` on `chunk_grid` (JSON).
+    fn chunk_sizes_on(shape: &[u64], chunk_grid: &str) -> Option<Vec<Vec<u64>>> {
+        let store: AsyncReadableListableStorage = Arc::new(AsyncObjectStore::new(InMemory::new()));
+        let metadata: ArrayMetadata = serde_json::from_str(&format!(
+            r#"{{"zarr_format": 3, "node_type": "array", "shape": {shape:?},
+                "data_type": "int32", "chunk_grid": {chunk_grid},
+                "chunk_key_encoding": {{"name": "default"}}, "fill_value": 0,
+                "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}"#
+        ))
+        .expect("valid array metadata");
+        let array = Array::new_with_metadata(store, "/v", metadata).expect("array builds");
+        grid_chunk_sizes(&array).expect("the grid lists its chunks")
+    }
+
+    /// A `rectilinear` grid lists each chunk's size along each axis, as
+    /// zarr-python's `write_chunk_sizes` does (#204): run-length encoded
+    /// and scalar spellings expanded, sizes clipped to the shape, chunks
+    /// that start past its end left out. A `regular` grid lists none.
+    #[test]
+    fn rectilinear_grids_list_each_chunk_clipped_to_the_shape() {
+        let rectilinear = |shape: &[u64], chunk_shapes: &str| {
+            chunk_sizes_on(
+                shape,
+                &format!(
+                    r#"{{"name": "rectilinear", "configuration": {{"kind": "inline",
+                        "chunk_shapes": {chunk_shapes}}}}}"#
+                ),
+            )
+        };
+        let plain = rectilinear(&[10, 4], "[[4, 3, 1, 1, 1], [4]]");
+        assert_eq!(plain, Some(vec![vec![4, 3, 1, 1, 1], vec![4]]));
+        let run_length = rectilinear(&[10, 4], "[[[2, 3], [1, 4]], 4]");
+        assert_eq!(run_length, Some(vec![vec![2, 2, 2, 1, 1, 1, 1], vec![4]]));
+        let mixed = rectilinear(&[10, 4], "[[[2, 3], 1, [1, 3]], [1, 3]]");
+        assert_eq!(mixed, Some(vec![vec![2, 2, 2, 1, 1, 1, 1], vec![1, 3]]));
+        let edge_past_end = rectilinear(&[10], "[[4, 3, 5]]");
+        assert_eq!(edge_past_end, Some(vec![vec![4, 3, 3]]));
+        let chunk_past_end = rectilinear(&[10], "[[4, 6, 3]]");
+        assert_eq!(chunk_past_end, Some(vec![vec![4, 6]]));
+        let bare_int_past_end = rectilinear(&[3], "[5]");
+        assert_eq!(bare_int_past_end, Some(vec![vec![3]]));
+        let empty = rectilinear(&[0], "[[4]]");
+        assert_eq!(empty, Some(vec![vec![]]));
+        let zero_d = rectilinear(&[], "[]");
+        assert_eq!(zero_d, Some(vec![]));
+        assert_eq!(
+            chunk_sizes_on(
+                &[10, 4],
+                r#"{"name": "regular", "configuration": {"chunk_shape": [4, 4]}}"#
+            ),
+            None
+        );
     }
 
     #[test]
