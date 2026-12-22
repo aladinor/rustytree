@@ -787,8 +787,9 @@ a dimension name, is built by the constructor, which checks that.
 What plans cost where they save nothing: on a local tree of 2,000 groups
 that all have different layouts, so that every group is recorded and none
 replayed, an open took about 3 to 6 percent longer and held about 10 MB
-more transient memory than with plans off (measured in review; the open
-does not stop recording after a number of layouts that do not repeat).
+more transient memory than with plans off (measured in review, build not
+recorded; the open does not stop recording after a number of layouts that
+do not repeat).
 
 How much a plan saves is in the Python decode step of each replayed group;
 the pull request (#149) reports the measurements.

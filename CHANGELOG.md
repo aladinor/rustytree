@@ -13,9 +13,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
-- The last two figures of the #188 review ([#237], #188): the KLOT glob
-  speed-up ratio of the #25 bullet in `docs/architecture.md` (*Performance*),
-  whose build was not named, is gone, and `docs/contributing.md`
+- The last three figures of the #188 review ([#237], #188): in
+  `docs/architecture.md`, the KLOT glob speed-up ratio of the #25 bullet
+  (*Performance*), whose build was not named, is gone, and the 3 to 6
+  percent that decode plans cost an open where they save nothing (*Decode
+  plans*) now says its build was not recorded; `docs/contributing.md`
   (*Measurements*) now exempts rough network-bound expectations, such as the
   README's for an open of KLOT, from naming a build or machine. Docs only.
 - `docs/architecture.md` (*Concurrency*) no longer gives the timing of a
