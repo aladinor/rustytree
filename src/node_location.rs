@@ -888,30 +888,13 @@ impl<'de> Visitor<'de> for Covered<'_> {
     }
 }
 
-/// Whether `err` is `object_store`'s refusal of a request for want of
-/// permission or credentials: HTTP 403 or 401 from an object store, or a
-/// local file the process may not open. `zarrs_object_store` hands every
-/// `object_store` error on as [`StorageError::Other`] with its text, so it
-/// is told by that text. The test `access_denied_is_object_store_permission_errors`
-/// pins the 403 and 401 texts against the `object_store` this crate builds
-/// with; `object_store`'s local error cannot be built outside it, so the
-/// local text is pinned end to end by the Python test
-/// `test_a_group_below_a_local_root_it_may_not_read_opens` (skipped when the
-/// suite runs as root).
-fn access_denied(err: &StorageError) -> bool {
-    let StorageError::Other(text) = err else {
-        return false;
-    };
-    text.starts_with("The operation lacked the necessary privileges to complete")
-        || text.starts_with("The operation lacked valid authentication credentials")
-        || (text.starts_with("Generic LocalFileSystem error: Unable to open file ")
-            && text.ends_with(&local_access_denied().to_string()))
-}
-
-/// The error the operating system gives for a file the process may not
-/// open (`EACCES`, Windows's `ERROR_ACCESS_DENIED`).
-fn local_access_denied() -> std::io::Error {
-    std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 })
+/// Whether `err` is a store's refusal of a read for want of permission or
+/// credentials: an I/O error of kind `PermissionDenied`. A plain store's
+/// read gives one for `object_store`'s HTTP 403 and 401 and for a local
+/// file the process may not open (`store::storage_error`, #211), where
+/// `zarrs_object_store` would hand the error on as text alone.
+pub(crate) fn access_denied(err: &StorageError) -> bool {
+    matches!(err, StorageError::IOError(err) if err.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 /// A key below `prefix`.
@@ -997,7 +980,7 @@ mod tests {
     use zarrs_storage::byte_range::ByteRange;
     use zarrs_storage::{
         AsyncListableStorageTraits, AsyncReadableListableStorage, AsyncReadableStorageTraits,
-        StoreKey, StoreKeys, StorePrefix,
+        StorageError, StoreKey, StoreKeys, StorePrefix,
     };
 
     use super::{
@@ -1876,16 +1859,23 @@ mod tests {
             );
             assert_eq!(recording.take(), ["get zarr.json"]);
 
-            for (error, denied) in [
-                (denied_error(), true),
-                (unauthenticated_error(), true),
+            let refused = || {
+                let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, DENIED);
+                StorageError::IOError(Arc::new(err))
+            };
+            let failures: [(fn() -> StorageError, bool); 3] = [
+                (refused, true),
+                // A refusal is told by its kind, not by its text.
+                (|| StorageError::Other(DENIED.to_string()), false),
                 (
-                    "Generic S3 error: Error after 10 retries: HTTP 503".to_string(),
+                    || StorageError::Other("Generic S3 error: HTTP 503".to_string()),
                     false,
                 ),
-            ] {
+            ];
+            for (failure, denied) in failures {
+                let error = failure().to_string();
                 let recording = Recording::new();
-                recording.fail_gets(&error);
+                recording.fail_gets(failure);
                 let store: AsyncReadableListableStorage = recording.clone();
                 let found = read_root(&store, Cover::new("/", true)).await;
                 match found {
@@ -1903,59 +1893,10 @@ mod tests {
         });
     }
 
-    /// The text `zarrs_object_store` hands on for `object_store`'s refusal
-    /// of a read for want of permission (HTTP 403).
-    fn denied_error() -> String {
-        zarrs_object_store::object_store::Error::PermissionDenied {
-            path: "zarr.json".into(),
-            source: "HTTP 403".into(),
-        }
-        .to_string()
-    }
-
-    /// As [`denied_error`], for want of credentials (HTTP 401).
-    fn unauthenticated_error() -> String {
-        zarrs_object_store::object_store::Error::Unauthenticated {
-            path: "zarr.json".into(),
-            source: "HTTP 401".into(),
-        }
-        .to_string()
-    }
-
-    /// The text of a local file the process may not read, as
-    /// `object_store`'s `LocalFileSystem` reports it.
-    fn local_denied_error() -> String {
-        zarrs_object_store::object_store::Error::Generic {
-            store: "LocalFileSystem",
-            source: format!(
-                "Unable to open file /x/zarr.json: {}",
-                super::local_access_denied()
-            )
-            .into(),
-        }
-        .to_string()
-    }
-
-    /// `access_denied` tells `object_store`'s permission errors by the
-    /// text `zarrs_object_store` hands on, pinned here against the
-    /// `object_store` this crate builds with.
-    #[test]
-    fn access_denied_is_object_store_permission_errors() {
-        use zarrs_storage::StorageError;
-        for (text, denied) in [
-            (denied_error(), true),
-            (unauthenticated_error(), true),
-            (local_denied_error(), true),
-            ("Generic S3 error: HTTP 500".to_string(), false),
-            ("Object at location zarr.json not found".to_string(), false),
-        ] {
-            assert_eq!(
-                super::access_denied(&StorageError::Other(text.clone())),
-                denied,
-                "{text}"
-            );
-        }
-    }
+    /// The text of `object_store`'s refusal of a read for want of
+    /// permission (HTTP 403).
+    const DENIED: &str =
+        "The operation lacked the necessary privileges to complete for path zarr.json: HTTP 403";
 
     /// Zarr v2 metadata is returned as such, for the walk to refuse it,
     /// and Zarr v2 metadata in a `zarr.json` is an error, as with zarrs.

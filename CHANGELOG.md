@@ -502,6 +502,24 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   assertion changed: dropping a request from the S3 counter fails the same
   13 tests with the old copies and the shared helpers, and not counting
   zarr-python's `get` the same 14.
+- A root `zarr.json` the credentials may not read is told by the error's
+  kind, not by its text ([#228], #211). A `group=` open of a plain store
+  takes such a root as having no consolidated metadata (since [#207]); it
+  recognised the refusal by the wording of `object_store`'s and the
+  operating system's messages, because `zarrs_object_store` hands every
+  error on as text, so a change of wording in a dependency could have
+  turned the open into a failure, or a failure into an open, with no
+  compile error. The plain stores' `RangedReads` now reads a whole value
+  itself, with the same one `GET`, and on that read and on its read of one
+  byte range gives `object_store`'s `PermissionDenied` (HTTP 403) and
+  `Unauthenticated` (HTTP 401), and on a local store a file the operating
+  system refuses to open (`io::ErrorKind::PermissionDenied`), as an I/O
+  error of that kind; the walk tests the kind. Opens are unchanged: the
+  same requests, the same error messages, an HTTP 403 or 401 or an
+  unreadable local root opens the group, any other error fails as before.
+  The one widening: a local root the system refuses with `EPERM`
+  ("Operation not permitted", such as a macOS privacy-protected folder)
+  now opens the group as `EACCES` did, where before it failed the open.
 
 ### Fixed
 
@@ -2890,3 +2908,4 @@ below.
 [#222]: https://github.com/aladinor/rustytree/pull/222
 [#224]: https://github.com/aladinor/rustytree/pull/224
 [#225]: https://github.com/aladinor/rustytree/pull/225
+[#228]: https://github.com/aladinor/rustytree/pull/228

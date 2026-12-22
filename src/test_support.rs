@@ -85,8 +85,8 @@ pub(crate) fn session_bytes_for_new_repo(name: &str) -> (TempDir, Vec<u8>) {
 pub(crate) struct Recording {
     inner: AsyncMemoryStore,
     calls: Mutex<Vec<String>>,
-    /// The text of the error every `get` fails with, once set.
-    failing: Mutex<Option<String>>,
+    /// What makes the error every `get` fails with, once set.
+    failing: Mutex<Option<fn() -> StorageError>>,
 }
 
 impl Recording {
@@ -109,9 +109,9 @@ impl Recording {
         std::mem::take(&mut *self.calls.lock().expect("not poisoned"))
     }
 
-    /// Fail every `get` from now on with [`StorageError::Other`] of `text`.
-    pub(crate) fn fail_gets(&self, text: &str) {
-        *self.failing.lock().expect("not poisoned") = Some(text.to_string());
+    /// Fail every `get` from now on with the error `failure` makes.
+    pub(crate) fn fail_gets(&self, failure: fn() -> StorageError) {
+        *self.failing.lock().expect("not poisoned") = Some(failure);
     }
 
     pub(crate) async fn put(&self, key: &str, value: &str) {
@@ -129,8 +129,8 @@ impl Recording {
 impl AsyncReadableStorageTraits for Recording {
     async fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
         self.record("get", key.as_str());
-        if let Some(text) = self.failing.lock().expect("not poisoned").clone() {
-            return Err(StorageError::Other(text));
+        if let Some(failure) = *self.failing.lock().expect("not poisoned") {
+            return Err(failure());
         }
         self.inner.get(key).await
     }
