@@ -13,6 +13,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- `docs/usage.md` now says how a full-tree open of a store without
+  consolidated metadata treats a node whose name holds a backslash, where
+  `engine="zarr"` leaves the node out or raises `KeyError`, and that writing
+  such a tree back with `to_zarr` is not safe ([#238], #183). A test pins
+  both engines. No behaviour change.
 - `docs/architecture.md` (*Concurrency*) no longer gives the timing of a
   small read delayed by decoding on the main runtime's workers, whose build
   was not recorded and whose measurement variant was never committed, nor
@@ -3099,3 +3104,4 @@ below.
 [#234]: https://github.com/aladinor/rustytree/pull/234
 [#235]: https://github.com/aladinor/rustytree/pull/235
 [#236]: https://github.com/aladinor/rustytree/pull/236
+[#238]: https://github.com/aladinor/rustytree/pull/238
