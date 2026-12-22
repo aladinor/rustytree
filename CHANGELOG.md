@@ -552,7 +552,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   ([#230], #229): it said every open inferred each CF time variable's
   dtype, but since [#149], also in 0.7.0, a tree open has xarray decode one
   group per group layout, so it pays the inference once per layout's time
-  variable; an `open_dataset` pays it per time variable of its group.
+  variable (in every group when [#149] leaves a layout or the options to
+  xarray); an `open_dataset` pays it per time variable of its group.
   Counted in release builds of v0.7.0 and of `main` (5b76f9c), with a
   counting wrapper on xarray's inference, on a local 185-group tree from
   `benchmarks/synthetic_tree.py` (184 CF time variables) and a 16-group
