@@ -548,6 +548,19 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   assertion changed: dropping a request from the S3 counter fails the same
   13 tests with the old copies and the shared helpers, and not counting
   zarr-python's `get` the same 14.
+- The 0.7.0 entry of [#150] says when xarray's time dtype inference is paid
+  ([#230], #229): it said every open inferred each CF time variable's
+  dtype, but since [#149], also in 0.7.0, a tree open has xarray decode one
+  group per group layout, so it pays the inference once per layout's time
+  variable (in every group when [#149] leaves a layout or the options to
+  xarray); an `open_dataset` pays it per time variable of its group.
+  Counted in release builds of v0.7.0 and of `main` (5b76f9c), with a
+  counting wrapper on xarray's inference, on a local 185-group tree from
+  `benchmarks/synthetic_tree.py` (184 CF time variables) and a 16-group
+  tree with three layouts (16 CF time variables), 3 fresh processes each:
+  5 and 3 calls per `open_datatree` or `open_groups`, default or lazy, one
+  per time variable for an `open_dataset` of each group, and 184 and 16 for
+  `engine="zarr"` with the same coder. Docs only.
 - Timing figures in this changelog and in `docs/` that predate the
   *Measurements* rule of `docs/contributing.md` now name their build
   ([#227], #188). Where the pull request recorded it, the figure says
@@ -1046,14 +1059,25 @@ in full in its entry below:
     or not: 60 and 40 on that tree, whose dates are in year 1, against 21
     and 1 in earlier releases.
   - The per-process cache of inferred time dtypes is gone: xarray infers
-    each variable's dtype on every open, about 0.11 ms per CF time
-    variable (re-measured in a release build at 96ce70b on a 12-thread
-    i7-9750H: 0.108 to 0.109 ms per call of xarray's inference alone, no
-    store, KLOT's units, best of 5 x 20,000 calls in each of 3 fresh
-    processes). On KLOT (184 time variables) a cold `lazy_indexes=True`
-    open, the first of a fresh process, took 1.163 s
-    [1.081 - 1.379, fastest 1.028] instead of 1.135 s [1.043 - 1.398,
-    fastest 0.972] (median [quartiles]; 30 alternated fresh processes per
+    the dtype of each CF time variable it decodes, about 0.11 ms per call
+    (re-measured in a release build at 96ce70b on a 12-thread i7-9750H:
+    0.108 to 0.109 ms per call of xarray's inference alone, no store,
+    KLOT's units, best of 5 x 20,000 calls in each of 3 fresh processes).
+    Since [#149] a tree open (`open_datatree`, `open_groups`) has xarray
+    decode the first group of each group layout only, so it pays this once
+    per layout's time variable, not per group (again in every group of a
+    layout [#149] leaves to xarray); an `open_dataset` pays it for each
+    time variable of its group. Counted in a release build of v0.7.0 on a
+    local 185-group tree from `benchmarks/synthetic_tree.py` (184 CF time
+    variables), the same in 3 fresh processes: 5 calls per `open_datatree`
+    or `open_groups`, default or lazy (about 0.5 ms, derived from that
+    count and the per-call cost), and one per time variable over an
+    `open_dataset` of each group. This change was timed before [#149],
+    when an open inferred every one of KLOT's 184 time variables: a cold
+    `lazy_indexes=True` open of KLOT, the first of a fresh process, took
+    1.163 s [1.081 - 1.379, fastest 1.028] instead of 1.135 s
+    [1.043 - 1.398, fastest 0.972] (median [quartiles]; 30 alternated
+    fresh processes per
     build, the two builds in one environment, anonymous, same laptop and
     network; dev or release build not recorded, network-bound): about 0.03
     to 0.05 s slower, inside the spread of the network.
@@ -2991,3 +3015,4 @@ below.
 [#225]: https://github.com/aladinor/rustytree/pull/225
 [#227]: https://github.com/aladinor/rustytree/pull/227
 [#228]: https://github.com/aladinor/rustytree/pull/228
+[#230]: https://github.com/aladinor/rustytree/pull/230
