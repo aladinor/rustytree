@@ -502,6 +502,22 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   assertion changed: dropping a request from the S3 counter fails the same
   13 tests with the old copies and the shared helpers, and not counting
   zarr-python's `get` the same 14.
+- Timing figures in this changelog and in `docs/` that predate the
+  *Measurements* rule of `docs/contributing.md` now name their build
+  ([#227], #188). Where the pull request recorded it, the figure says
+  "release build" (#145's walk and open in `docs/architecture.md`, the
+  KLOT open of #19 and the local repeat opens of #127) or is re-measured
+  where it was a dev build (#171's helper cost, about 0.6 and 0.9 ms
+  instead of 0.5 and 0.8 ms). #134's first open without `icechunk`, its
+  200-group open and its getter were re-measured in a release build of
+  that change (bcfb7ab): about 120 ms longer instead of about 100 ms, 655 /
+  721 / 664 ms instead of 849 / 856 / 906 ms, 5.5 µs per array. #150's
+  0.11 ms per CF time variable and #169's per-dask-chunk cost, which are
+  xarray's and dask's, carry their release-build re-measurement beside
+  them. Network-bound figures on KLOT and MRMS whose build was not
+  recorded now say so, and so does the p95 of 32 to 37 ms in
+  `docs/architecture.md`, whose measurement variant was never committed.
+  No number was changed without a measurement.
 - A root `zarr.json` the credentials may not read is told by the error's
   kind, not by its text ([#228], #211). A `group=` open of a plain store
   takes such a root as having no consolidated metadata (since [#207]); it
@@ -980,12 +996,16 @@ in full in its entry below:
     and 1 in earlier releases.
   - The per-process cache of inferred time dtypes is gone: xarray infers
     each variable's dtype on every open, about 0.11 ms per CF time
-    variable. On KLOT (184 time variables) a cold `lazy_indexes=True`
-    open, the first of a fresh process, took 1.163 s [1.081 - 1.379,
-    fastest 1.028] instead of 1.135 s [1.043 - 1.398, fastest 0.972]
-    (median [quartiles]; 30 alternated fresh processes per build, the two
-    builds in one environment, anonymous, same laptop and network): about
-    0.03 to 0.05 s slower, inside the spread of the network.
+    variable (re-measured in a release build at 96ce70b on a 12-thread
+    i7-9750H: 0.108 to 0.109 ms per call of xarray's inference alone, no
+    store, KLOT's units, best of 5 x 20,000 calls in each of 3 fresh
+    processes). On KLOT (184 time variables) a cold `lazy_indexes=True`
+    open, the first of a fresh process, took 1.163 s
+    [1.081 - 1.379, fastest 1.028] instead of 1.135 s [1.043 - 1.398,
+    fastest 0.972] (median [quartiles]; 30 alternated fresh processes per
+    build, the two builds in one environment, anonymous, same laptop and
+    network; dev or release build not recorded, network-bound): about 0.03
+    to 0.05 s slower, inside the spread of the network.
   - A default open no longer imports `dask` (xarray 2026.12's default
     index pass no longer asks whether a coordinate is a dask collection);
     a `lazy_indexes=True` open already imported none.
@@ -1144,8 +1164,8 @@ in full in its entry below:
   0.349 s instead of 0.387 s (Icechunk: 0.392 s instead of 0.449 s). Read
   anonymously from `s3://nexrad-arco/KLOT` over the same laptop's network, a
   64-chunk read was network-bound and about the same: 135 MB/s before, 140
-  after, zarr-python 141 (an earlier build of this change; medians of 3, wide
-  spread).
+  after, zarr-python 141 (an earlier build of this change, dev or release not
+  recorded; medians of 3, wide spread).
 - An Icechunk open no longer starts a thread per group ([#145], #137). The
   walk built each group's arrays from the snapshot (CPU work, no I/O) as one
   `spawn_blocking` job per group, all at once, and tokio's blocking pool
@@ -1256,10 +1276,14 @@ in full in its entry below:
 - "Dask and `chunks`" in `docs/usage.md` now says how to estimate what a
   `chunks={}` open costs ([#169], #136): about 0.15 to 0.2 µs and 48 bytes
   held after the open per dask chunk along each dimension of each variable,
-  the same with `engine="zarr"`, and about 1 kB per task when a computation
-  materialises the graph. The 48 bytes are memory held, not a bound on the
-  peak, which was not measured at KLOT's size. On KLOT the estimate matches
-  the full-tree open of 2026-12-02 (21 s, 6.5 GB held), which the section
+  the same with `engine="zarr"` (dask's and xarray's cost, not set by the
+  rustytree build; 0.125 to 0.138 µs in a release build at 96ce70b on a
+  12-thread i7-9750H, local disk, conditions in `docs/usage.md` *Dask and
+  `chunks`*), and
+  about 1 kB per task when a computation materialises the graph. The 48
+  bytes are memory held, not a bound on the peak, which was not measured at
+  KLOT's size. On KLOT the estimate matches the full-tree open of 2026-12-02
+  (21 s, 6.5 GB held; build not recorded, network-bound), which the section
   now gives next to the 2026-11-30 runs that did not finish; the 13.9 GB
   reached by one of those is marked unexplained. It adds that dask's private
   caches keep part of that memory after the tree is dropped, and documents
@@ -1337,14 +1361,19 @@ in full in its entry below:
   parses each distinct codec setup once per process. zarr-python is imported
   at the first open that has an array; an open already imported it whenever
   `icechunk` is installed, and without `icechunk` the first open of a process
-  takes about 100 ms longer (117-136 ms instead of 18-25 ms for a one-array
-  local store). The keys are left out, with no warning, where zarr-python is
-  not importable or cannot parse the codecs (for example `packbits`, which
-  rustytree reads and zarr-python does not know); the open and the reads
-  are unaffected. On a local plain Zarr store of 200 groups and 4,000 arrays
-  (9 interleaved opens each, on a laptop shared with other jobs), the median
-  open took 849 ms before, 856 ms with the codec cache filled and 906 ms with
-  it empty; the getter costs about 5 us per array.
+  takes about 120 ms longer (114-140 ms instead of 5.9-6.3 ms for a one-array
+  local store on local disk, the lowest to the highest of five fresh processes
+  each; re-measured in a release build of this change, bcfb7ab, on a 12-thread
+  i7-9750H, the code before it run as its own Python package on that build).
+  The keys are left out, with no warning, where zarr-python is not importable
+  or cannot parse the codecs (for example `packbits`, which rustytree reads
+  and zarr-python does not know); the open and the reads are unaffected. On a
+  local plain Zarr store of 200 groups and 4,000 arrays (9 interleaved opens
+  each after a warm-up, in one process, on a 12-thread i7-9750H shared with
+  other jobs; re-measured in a release build of bcfb7ab), the median open took
+  655 ms before, 721 ms with the codec cache filled and 664 ms with it empty,
+  all inside a spread of 577 to 828 ms; the getter costs about 5.5 µs per
+  array (median of 7 passes over the 4,000 array handles).
 - A plain Zarr store opened by `s3://` URL now honours the prefix and reads
   node names literally ([#141], issue #135). The prefix of
   `s3://bucket/prefix` was dropped, because `object_store`'s S3 builder takes
@@ -2908,4 +2937,5 @@ below.
 [#222]: https://github.com/aladinor/rustytree/pull/222
 [#224]: https://github.com/aladinor/rustytree/pull/224
 [#225]: https://github.com/aladinor/rustytree/pull/225
+[#227]: https://github.com/aladinor/rustytree/pull/227
 [#228]: https://github.com/aladinor/rustytree/pull/228
