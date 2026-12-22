@@ -195,20 +195,15 @@ def test_uncommitted_group_opens_as_engine_zarr(tmp_path: Path, group: str) -> N
 
 # ---- a `group=` that names an array or no node ------------------------------
 #
-# A `group=` that names an array raises `RuntimeError` from `open_datatree`
-# and `open_groups` on every icechunk session, committed or not, and
-# `KeyError` from `open_dataset`; a repository whose root node is an array
-# fails every opener as before #178. These types differ from each other and from
-# engine="zarr" (`ContainsArrayError`, `GroupNotFoundError`); aligning them is
-# #191.
+# A `group=` that names an array raises the same `ValueError` from every opener
+# on every icechunk session, committed or not (#191; `test_array_groups.py` has
+# the other stores and the root array).
 
 
 def _assert_array_group_errors(session: icechunk.Session, group: str) -> None:
-    for open_ in (xr.open_datatree, xr.open_groups):
-        with pytest.raises(RuntimeError, match=f"group '{group}' is an array, not a group"):
+    for open_ in (xr.open_datatree, xr.open_groups, xr.open_dataset):
+        with pytest.raises(ValueError, match=f"^group '{group}' is an array, not a group$"):
             open_(session, engine="rustytree", group=group)
-    with pytest.raises(KeyError, match=f"group '{group}' not found"):
-        xr.open_dataset(session, engine="rustytree", group=group)
 
 
 @pytest.mark.parametrize(
@@ -217,16 +212,13 @@ def _assert_array_group_errors(session: icechunk.Session, group: str) -> None:
     ids=["read-only", "writable"],
 )
 def test_group_naming_an_array_raises(tmp_path: Path, name: str, arrays: list[str]) -> None:
-    # `/a/v` is committed, `/a/v2` uncommitted; both raised `RuntimeError`
-    # before #178 too, with "arrays under /a have no parent group".
+    # `/a/v` is committed, `/a/v2` uncommitted.
     session = _session(tmp_path, name)
     for group in arrays:
         _assert_array_group_errors(session, group)
 
 
 def test_group_naming_an_array_under_an_uncommitted_group_raises(tmp_path: Path) -> None:
-    # Before #178, `open_datatree` and `open_groups` raised `KeyError` here
-    # ("not found"): the walk kept the uncommitted parent group.
     repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "repo")))
     _commit(repo)
     session = repo.writable_session("main")
@@ -235,36 +227,11 @@ def test_group_naming_an_array_under_an_uncommitted_group_raises(tmp_path: Path)
 
 
 def test_group_naming_an_uncommitted_root_array_of_an_empty_repo_raises(tmp_path: Path) -> None:
-    # Nothing committed; as above, `KeyError` before #178.
+    # Nothing committed.
     repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "repo")))
     session = repo.writable_session("main")
     _array(zarr.group(session.store), "v", [1, 2], "x")
     _assert_array_group_errors(session, "/v")
-
-
-@pytest.mark.parametrize("group", [None, "/"])
-def test_root_array_store_raises_as_before(tmp_path: Path, group: str | None) -> None:
-    # A repository whose root node is an array: every opener raises what it
-    # raised before #178.
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "repo")))
-    session = repo.writable_session("main")
-    zarr.create_array(session.store, shape=(2,), dtype="i4", dimension_names=["x"])[:] = [1, 2]
-    session.commit("root array")
-    readonly = repo.readonly_session("main")
-    kwargs = {} if group is None else {"group": group}
-    for open_ in (xr.open_datatree, xr.open_groups, xr.open_dataset):
-        with pytest.raises(RuntimeError, match="arrays under / have no parent group"):
-            open_(readonly, engine="rustytree", **kwargs)
-    with pytest.raises(RuntimeError, match="arrays under / have no parent group"):
-        xr.open_datatree(readonly, engine="rustytree", group_filter="/*")
-
-
-def test_group_naming_an_array_of_a_plain_store_raises(tmp_path: Path) -> None:
-    path = str(tmp_path / "store.zarr")
-    _array(zarr.open_group(path, mode="w", zarr_format=3).create_group("a"), "v", [1, 2], "x")
-    for open_ in (xr.open_datatree, xr.open_groups, xr.open_dataset):
-        with pytest.raises(RuntimeError, match="failed to open group /a/v"):
-            open_(path, engine="rustytree", group="/a/v")
 
 
 @pytest.mark.parametrize("name", ["readonly", "everything"])
