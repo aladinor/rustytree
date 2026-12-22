@@ -3,29 +3,53 @@ name: Release
 # Tag-driven: pushing a `vX.Y.Z` tag builds wheels + sdist and attaches
 # them to a GitHub Release with auto-generated notes. Every `vX.Y.Z`
 # tag also publishes to PyPI through trusted publishing (the
-# `pypi-publish` job below).
+# `pypi-publish` job below). The tag must name the version in Cargo.toml:
+# the `check-tag` job fails the run before anything is built otherwise.
 #
 # `workflow_dispatch` lets us dry-run the matrix without cutting a
 # real release (e.g. on a release-prep branch) — the artifacts are
-# uploaded but the `release` job is skipped because the ref isn't a
-# tag.
+# uploaded but the `check-tag`, `release` and `pypi-publish` jobs are
+# skipped because the ref isn't a tag.
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
+# Read-only for every job that does not declare its own `permissions:`. The
+# build jobs run third-party actions and every build script of the
+# dependency tree, so they must not hold a token that can write to the
+# repository or request an OIDC token. A job's own block replaces this one.
 permissions:
-  contents: write   # gh release create
-  id-token: write   # PyPI trusted publishing
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
 jobs:
+  # Tag-only: fail before anything is built or uploaded when the tag is not
+  # `v` plus the version in Cargo.toml, which is what the wheels and the
+  # sdist carry. The script reads the tag from `GITHUB_REF_NAME`, so the
+  # ref name never passes through a shell.
+  check-tag:
+    name: tag matches Cargo.toml
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install packaging
+      - run: python tools/check_release_tag.py
+
   build-wheels:
     name: wheel ${{ matrix.platform.target }} py${{ matrix.python-version }}
+    needs: check-tag
+    # A job whose `needs` was skipped is skipped too unless its `if` calls a
+    # status function: build when the check passed, or was skipped (a branch).
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.check-tag.result) }}
     strategy:
       fail-fast: false
       matrix:
@@ -69,6 +93,8 @@ jobs:
 
   build-sdist:
     name: sdist
+    needs: check-tag
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.check-tag.result) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -87,9 +113,11 @@ jobs:
   # matrix without cutting a release.
   release:
     name: GitHub release
-    needs: [build-wheels, build-sdist]
+    needs: [check-tag, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write   # gh release create
     # Two rapid tag pushes shouldn't race: serialize per-tag, but
     # don't cancel an in-flight release run (it's already uploaded
     # most of its artifacts).
@@ -121,7 +149,7 @@ jobs:
   # publishes both a GitHub Release and a PyPI release.
   pypi-publish:
     name: PyPI publish
-    needs: [build-wheels, build-sdist]
+    needs: [check-tag, build-wheels, build-sdist]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi

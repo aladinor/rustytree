@@ -13,6 +13,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- A tag run of the release workflow now fails before it builds anything
+  when the tag is not `v` plus the version in `Cargo.toml` ([#NNN], #197).
+  Before, a tag on the wrong commit, or with a typo, published whatever
+  version that commit's `Cargo.toml` had. A pre-release tag may be written
+  in semver or in PEP 440 form (`v0.8.0-rc.1`, `v0.8.0rc1`). The check is
+  `tools/check_release_tag.py`, which can also be run before pushing a tag.
+- The release workflow's build jobs no longer hold a token that can write
+  to the repository or request an OIDC token ([#NNN], #186). The default is
+  now `contents: read`; only the `release` job has `contents: write`, and
+  only `pypi-publish` has `id-token: write`.
 - `docs/usage.md` now says how a full-tree open of a store without
   consolidated metadata treats a node whose name holds a backslash, where
   `engine="zarr"` leaves the node out or raises `KeyError`, and that writing
@@ -3140,3 +3150,4 @@ below.
 [#238]: https://github.com/aladinor/rustytree/pull/238
 [#237]: https://github.com/aladinor/rustytree/pull/237
 [#239]: https://github.com/aladinor/rustytree/pull/239
+[#NNN]: https://github.com/aladinor/rustytree/pull/NNN

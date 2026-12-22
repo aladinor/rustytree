@@ -4,7 +4,9 @@ Releases are tag-driven: pushing a `vX.Y.Z` tag triggers
 [`.github/workflows/release.yml`](../.github/workflows/release.yml),
 which builds wheels (manylinux x86_64 + manylinux aarch64 + macOS
 arm64, CPython 3.12 + 3.13 + 3.14), builds an sdist, and attaches
-everything to a GitHub Release with auto-generated notes.
+everything to a GitHub Release with auto-generated notes. The tag must
+be `v` plus the version in `Cargo.toml`; otherwise the run fails before
+it builds anything (see [If the tag does not match](#if-the-tag-does-not-match)).
 
 PyPI publishing is enabled via trusted-publishing OIDC; every
 `vX.Y.Z` tag publishes to PyPI alongside the GitHub Release. See
@@ -53,9 +55,7 @@ should not.
    described under [What the workflow builds](#what-the-workflow-builds))
    and check that every artefact carries the new version: each
    filename, each wheel's `METADATA` and the sdist's `PKG-INFO` (a
-   pre-release shows its PEP 440 form, `X.Y.Zrc1`). Nothing checks
-   the tag against this version automatically yet
-   ([#197](https://github.com/aladinor/rustytree/issues/197)).
+   pre-release shows its PEP 440 form, `X.Y.Zrc1`).
    ```bash
    gh workflow run release.yml --ref chore/release-vX.Y.Z
    sleep 10                                   # let the run register
@@ -68,15 +68,31 @@ should not.
    for s in dist-check/sdist/*.tar.gz; do tar -xzOf "$s" "$(basename "$s" .tar.gz)/PKG-INFO" | grep ^Version; done
    ```
    Then merge the release-prep PR.
-5. Tag and push from `main`:
+5. Tag and push from `main`. The tag is `v` plus `Cargo.toml`'s version
+   (`v0.8.0-rc.1` and `v0.8.0rc1` both match `0.8.0-rc.1`); the second
+   line checks it before the push (it needs `packaging`, which the dev
+   environment has):
    ```bash
    git checkout main && git pull --ff-only
+   python tools/check_release_tag.py vX.Y.Z
    git tag -s vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
    ```
 6. Watch the Release workflow run. Once green, edit the auto-
    generated GitHub Release notes if useful (the auto notes mostly
    list the merged PRs since the last tag).
+
+### If the tag does not match
+
+The first job of a tag run, `tag matches Cargo.toml`, runs
+[`tools/check_release_tag.py`](../tools/check_release_tag.py) on the
+tagged commit. When the tag names another version, or no version at all,
+the job fails and every other job is skipped: nothing is built, and no
+GitHub Release or PyPI version is created. No version number is used up,
+so the fix is to push the right tag: `vX.Y.Z` on the commit whose
+`Cargo.toml` says `X.Y.Z`. As nothing was released from it, the wrong tag
+can be deleted (`git push origin :refs/tags/<tag>` and `git tag -d <tag>`),
+unlike the tag of a published release.
 
 ## What the workflow builds
 
@@ -90,10 +106,17 @@ should not.
   don't ship wheels for (Windows, macOS Intel, linux musl) build
   from source via `pip install rustytree-xarray --no-binary rustytree-xarray`.
 
-The `release` job is gated on `startsWith(github.ref, 'refs/tags/v')`,
-so you can `workflow_dispatch` the build matrix from a release-prep
+The `release` and `pypi-publish` jobs are gated on
+`startsWith(github.ref, 'refs/tags/v')`, and the tag check runs only on a
+tag, so you can `workflow_dispatch` the build matrix from a release-prep
 branch without cutting an actual release — useful for dry-running the
-matrix before the real tag push.
+matrix before the real tag push. Dispatch it from a branch: a dispatch
+from a `v*` tag is a tag run, and publishes.
+
+Jobs get a read-only token (`contents: read`) unless they declare more:
+`release` has `contents: write`, to create the GitHub Release, and
+`pypi-publish` has `id-token: write`, for trusted publishing. A dry run
+does not exercise those two.
 
 ## Enable PyPI publishing
 
@@ -115,6 +138,9 @@ For a `0.x.y → 0.x.(y+1)` hotfix:
 
 1. Create `hotfix/vX.Y.(Y+1)` from the previous release tag (not
    `main`), apply the fix, follow the cut-a-release flow above.
+   A tag run uses the `release.yml` of the tagged commit, and 0.7.0 and
+   older have no tag check: run `tools/check_release_tag.py` from `main`'s
+   version of the file there, or bring the check onto the branch.
 2. Cherry-pick the fix back onto `main` if it's not already there.
 
 ## After a release
@@ -123,7 +149,7 @@ For a `0.x.y → 0.x.(y+1)` hotfix:
   hides the GitHub Release, and on PyPI an owner yanks the version on
   the project page (`https://pypi.org/manage/project/rustytree-xarray/releases/`,
   *Options* → *Yank*), which makes `pip` skip it unless pinned exactly.
-  Don't `git tag -d` a pushed tag — it makes downstream installs
+  Don't `git tag -d` the pushed tag of a release — it makes downstream installs
   inscrutable.
 - Bug reports against a released version: tag them with
   `regression-X.Y.Z` for triage.
