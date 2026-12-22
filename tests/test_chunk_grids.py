@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import json
 import pickle
+import shutil
 import subprocess
 import sys
 import warnings
@@ -703,6 +704,105 @@ def test_a_grid_over_the_bound_raises(
     source = _write_store_with("vanilla", tmp_path, "over", shape, _rectilinear(chunk_shapes))
     message = _refused_in_child(_OPEN_CHILD, source, "open_datatree", "over")
     assert f"declares {count} chunks along axis {axis}" in message
+
+
+@pytest.mark.parametrize("opener", ["open_datatree", "open_groups"])
+@pytest.mark.parametrize("kind", ["vanilla", "consolidated"])
+def test_arrays_over_the_budget_of_one_open_raise(tmp_path: Path, kind: str, opener: str) -> None:
+    """Arrays each within `MAX_LISTED_CHUNKS` that together list more than
+    the budget of one open, 2**25 too, raise `ValueError` naming the array
+    that crosses it, the total and the budget (#226). An array of 2**40
+    chunks on a regular grid counts nothing. The first array lists 4 chunks
+    and the last, refused before zarrs lists them, 2**25. (An icechunk walk
+    may build them in either order:
+    ``an_icechunk_walk_refuses_an_array_that_crosses_the_budget`` in
+    `src/walk.rs`.)"""
+
+    def write(root: zarr.Group) -> None:
+        regular = {"name": "regular", "configuration": {"chunk_shape": [1]}}
+        _put_document(root, "a", [10], _rectilinear([[4, 3, 2, 1]]))
+        _put_document(root, "b", [2**40], regular)
+        _put_document(root, "c", [10], _rectilinear([[[1, MAX_LISTED_CHUNKS]]]))
+
+    source, _ = write_store("vanilla", tmp_path, write)
+    if kind == "consolidated":
+        _consolidate_by_hand(Path(source))
+    message = _refused_in_child(_OPEN_CHILD, source, opener, "")
+    assert f"array /c/v: its chunk grid declares {MAX_LISTED_CHUNKS} chunks" in message
+    assert f"{MAX_LISTED_CHUNKS + 4} with the arrays opened before it" in message
+    assert f"more than the {MAX_LISTED_CHUNKS} chunks" in message
+
+
+#: Run in a child process: `open_datatree` of the store at ``argv[1]`` with
+#: the keywords ``argv[2]`` (JSON); prints the groups it opened, or the
+#: message of the `ValueError` it raised.
+_OPEN_WITH_CHILD = """
+import json
+import sys
+
+import xarray as xr
+
+try:
+    print(*xr.open_datatree(sys.argv[1], engine="rustytree", **json.loads(sys.argv[2])).groups)
+except ValueError as err:
+    print(err)
+"""
+
+
+@pytest.mark.parametrize(
+    ("small", "large", "keywords", "refused"),
+    [
+        # In one group: no keyword leaves the large array out.
+        ("g/v", "g/w", {"group": "g"}, True),
+        ("g/v", "g/w", {"group": "g", "drop_variables": ["w"]}, True),
+        # In different groups.
+        ("g/v", "h/w", {}, True),
+        ("g/v", "h/w", {"group": "g"}, False),
+        # In an ancestor of the group, whose arrays are built last.
+        ("g/v", "w", {"group": "g"}, True),
+        ("g/v", "w", {"group": "g", "include_ancestor_coords": False}, False),
+        # The walk leaves out no group by a relative pattern or one with `[`.
+        ("g/v", "h/w", {"group_filter": "g"}, True),
+        ("g/v", "h/w", {"group_filter": "/[g]"}, True),
+        # By an absolute pattern of `*`, only one whose path cannot lead to a
+        # match: `/h` could hold an `x`.
+        ("g/v", "h/w", {"group_filter": "/g*"}, False),
+        ("g/x/v", "h/w", {"group_filter": "/g/*"}, False),
+        ("g/x/v", "h/w", {"group_filter": "/*/x"}, True),
+    ],
+)
+def test_what_counts_toward_the_budget_of_one_open(
+    tmp_path: Path, small: str, large: str, keywords: dict[str, Any], refused: bool
+) -> None:
+    """Every array the walk builds counts toward the budget of one open
+    (#226): dropped variables, merged ancestors and groups filtered out after
+    the walk too. ``small`` lists 4 chunks and ``large`` 2**25, which is over
+    the budget with it: refused before zarrs lists them, or not built."""
+
+    def write(root: zarr.Group) -> None:
+        *parents, name, _ = small.split("/")
+        for parent in parents:
+            root = root.create_group(parent)
+        _put_document(root, name, [10], _rectilinear([[4, 3, 2, 1]]))
+
+    source, _ = write_store("vanilla", tmp_path, write)
+    store = Path(source)
+    document = json.loads((store / small / "zarr.json").read_text())
+    document["chunk_grid"] = _rectilinear([[[1, MAX_LISTED_CHUNKS]]])
+    target = store / large
+    target.mkdir(parents=True)
+    (target / "zarr.json").write_text(json.dumps(document))
+    group = target.parent / "zarr.json"
+    if not group.exists():
+        shutil.copy(store / "g" / "zarr.json", group)
+
+    result = _run_child(_OPEN_WITH_CHILD, source, json.dumps(keywords))
+    assert result.returncode == 0, result.stderr
+    total = f"{MAX_LISTED_CHUNKS + 4} with the arrays opened before it"
+    assert (f"array /{large}: " in result.stdout and total in result.stdout) == refused, (
+        result.stdout
+    )
+    assert result.stdout.startswith("/") != refused, result.stdout
 
 
 def test_a_grid_whose_chunks_end_past_u64_max_raises(tmp_path: Path) -> None:

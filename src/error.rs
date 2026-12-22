@@ -57,9 +57,10 @@ pub(crate) enum RustytreeError {
     InvalidInput(String),
 
     /// An array whose chunk grid is refused before zarrs builds it (#219):
-    /// zarrs would list more chunks than it may, or chunk offsets past
-    /// `u64::MAX` ([`crate::walk::check_chunk_grid`]). `path` is the array's
-    /// absolute path in the store.
+    /// zarrs would list more chunks than it may, for the array or with the
+    /// others of its open (#226), or chunk offsets past `u64::MAX`
+    /// ([`crate::walk::GridRefusal`]). `path` is the array's absolute path in
+    /// the store.
     #[error("array {path}: {refusal}")]
     ChunkGrid {
         path: String,

@@ -13,6 +13,28 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- The arrays of one open now share a budget of 33,554,432 (2**25) listed
+  chunks ([#240], #226). zarrs lists every chunk a `rectilinear` (or zarrs's
+  `rectangular`) axis given by edges declares, and only each array's own
+  count was bounded (2**25, #219, which stays): a store of several such
+  arrays could still exhaust memory at open, with no Python error. The array
+  that would take the total over the budget is refused with `ValueError`
+  before zarrs lists its chunks, naming the array, its count, the total and
+  the budget, on plain, consolidated and icechunk stores. Arrays on
+  `regular` grids count nothing. Every array the open builds counts, those
+  named in `drop_variables` and those of groups `group_filter` drops after
+  the walk included: any group, for a relative pattern or one with `?` or
+  `[`; for an absolute pattern whose only wildcard is `*`, a group whose
+  path could lead to a match, such as a `/h` that has no `x` under `/*/x`.
+  A store refused whole opens group by group with `group=` only if its large
+  arrays are in different groups, and with `include_ancestor_coords=False` if
+  one is in an ancestor of the group; arrays of one group that are over the
+  budget together are refused however they are opened. Without the budget,
+  `open_datatree` of two arrays of 2**25 chunks whose sizes are not regular
+  in effect grew peak RSS by 4.3 GiB, and of one by 2.3 GiB; of two that are
+  regular in effect, by 1.3 GiB (three fresh processes each, release build
+  `.so` md5 `01a6e0d7d07872bc82386d2aa9035ff9`, 12-thread Intel i7-9750H,
+  local disk).
 - `docs/usage.md` now says how a full-tree open of a store without
   consolidated metadata treats a node whose name holds a backslash, where
   `engine="zarr"` leaves the node out or raises `KeyError`, and that writing
@@ -3137,6 +3159,7 @@ below.
 [#234]: https://github.com/aladinor/rustytree/pull/234
 [#235]: https://github.com/aladinor/rustytree/pull/235
 [#236]: https://github.com/aladinor/rustytree/pull/236
-[#238]: https://github.com/aladinor/rustytree/pull/238
 [#237]: https://github.com/aladinor/rustytree/pull/237
+[#238]: https://github.com/aladinor/rustytree/pull/238
 [#239]: https://github.com/aladinor/rustytree/pull/239
+[#240]: https://github.com/aladinor/rustytree/pull/240
