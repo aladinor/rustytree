@@ -342,6 +342,8 @@ class RustyBackendArray(BackendArray):
         # Per axis that is not a point axis: its result dimensions and, when
         # its positions were sorted or repeat, where each comes from.
         others: list[tuple[list[int], np.ndarray | None]] = []
+        # How many positions each of those axes reads.
+        lengths: list[int] = []
         for axis, (array, dims, dim_size) in enumerate(
             zip(arrays, varying, self.shape, strict=True)
         ):
@@ -355,18 +357,12 @@ class RustyBackendArray(BackendArray):
             )
             ranges[axis], steps[axis], positions[axis] = _axis_read(selected, step, dim_size)
             others.append((dims, order))
+            lengths.append(len(selected))
         flat = self._handle.read_subset(
             ranges, steps, positions=positions, points=points if point_axes else None
         )
         # The read: one row per point (in the order of `point_dims`, row-major),
         # then the other axes, each as long as its read positions.
-        lengths = [
-            len(range(start, stop, step)) if listed is None else len(listed)
-            for axis, ((start, stop), step, listed) in enumerate(
-                zip(ranges, steps, positions, strict=True)
-            )
-            if axis not in point_axes
-        ]
         out = flat.reshape([shape[dim] for dim in point_dims] + lengths)
         # Each other axis back to its result dimensions, in the key's order,
         # last first so the earlier ones keep their place.

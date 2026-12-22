@@ -1234,40 +1234,34 @@ impl<E> PointSelection<E> {
                 .zip(lens)
                 .all(|(&axis, &len)| subset.shape()[axis] == len)
         });
-        let (low, high) = if one_inner {
-            (
-                self.sorted
-                    .partition_point(|&(c, i, _)| (c, i) < (chunk, inner)),
-                self.sorted
-                    .partition_point(|&(c, i, _)| (c, i) <= (chunk, inner)),
-            )
-        } else {
-            (
-                self.sorted.partition_point(|&(c, _, _)| c < chunk),
-                self.sorted.partition_point(|&(c, _, _)| c <= chunk),
-            )
+        // Where a point is sorted relative to those of the box.
+        let order = |&(c, i, _): &(u64, u64, usize)| {
+            let by_chunk = c.cmp(&chunk);
+            if one_inner {
+                by_chunk.then(i.cmp(&inner))
+            } else {
+                by_chunk
+            }
         };
-        Ok(&self.sorted[low..high])
+        let low = self.sorted.partition_point(|point| order(point).is_lt());
+        let rest = &self.sorted[low..];
+        Ok(&rest[..rest.partition_point(|point| order(point).is_eq())])
     }
 
     /// The chunks that hold a point, each once, by their indices along the
     /// point axes, in order.
     fn chunk_cells(&self) -> Vec<Vec<u64>> {
-        let mut cells = Vec::new();
-        let mut last = None;
-        for &(chunk, _, point) in &self.sorted {
-            if last != Some(chunk) {
-                last = Some(chunk);
-                cells.push(
-                    self.grids
-                        .iter()
-                        .zip(&self.coords)
-                        .map(|(grid, coords)| grid.chunk(coords[point]))
-                        .collect(),
-                );
-            }
-        }
-        cells
+        self.sorted
+            .chunk_by(|(a, ..), (b, ..)| a == b)
+            .map(|points| {
+                let (_, _, point) = points[0];
+                self.grids
+                    .iter()
+                    .zip(&self.coords)
+                    .map(|(grid, coords)| grid.chunk(coords[point]))
+                    .collect()
+            })
+            .collect()
     }
 }
 
@@ -1284,23 +1278,19 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for PointSelection<E> {
         };
         // The inner chunks holding a point, each once: the points of the
         // shard are sorted by inner chunk.
-        let mut cells = Vec::new();
-        let mut last = None;
-        for &(_, inner, point) in self.points_in(shard)? {
-            if last != Some(inner) {
-                last = Some(inner);
-                cells.push(
-                    self.point_axes
-                        .iter()
-                        .zip(lens)
-                        .zip(&self.coords)
-                        .map(|((&axis, &len), coords)| {
-                            coords[point] / len - shard.start()[axis] / len
-                        })
-                        .collect(),
-                );
-            }
-        }
+        let cells: Vec<Vec<u64>> = self
+            .points_in(shard)?
+            .chunk_by(|(_, a, _), (_, b, _)| a == b)
+            .map(|points| {
+                let (_, _, point) = points[0];
+                self.point_axes
+                    .iter()
+                    .zip(lens)
+                    .zip(&self.coords)
+                    .map(|((&axis, &len), coords)| coords[point] / len - shard.start()[axis] / len)
+                    .collect()
+            })
+            .collect();
         shards.inner_chunks_with_cells(shard, &self.axes, &self.point_axes, &cells)
     }
 
@@ -3869,9 +3859,11 @@ mod tests {
         };
 
         use super::super::{
-            AxisGrid, AxisSelection, Pick, Points, Source, copy_stepped, read_axes,
-            read_points_output, read_stepped_selection, stepped_axes,
+            AxisGrid, AxisSelection, ChunkSelection, Pick, PointSelection, Points, Source,
+            copy_stepped, read_axes, read_points_output, read_stepped_selection, stepped_axes,
         };
+        use super::subset;
+        use crate::shards::Shards;
 
         type Counted = PerformanceMetricsStorageAdapter<AsyncMemoryStore>;
 
@@ -4416,6 +4408,84 @@ mod tests {
                     assert_eq!(store.reads(), chunks, "{points:?}");
                 }
             });
+        }
+
+        /// How a pointwise selection groups its points (#203), on 2 x 2
+        /// shards of 2 x 2 inner chunks of 2 x 2: every chunk and inner
+        /// chunk that holds a point once, in row-major order, and the points
+        /// of a box by inner chunk, those of one inner chunk in the caller's
+        /// order, also when a point repeats, when the box is before, between
+        /// or after those that hold one, and when it is the first or the
+        /// last.
+        #[test]
+        fn points_are_grouped_by_the_chunk_and_inner_chunk_holding_them() {
+            let metadata: ArrayMetadata = serde_json::from_str(
+                r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 8],
+                    "data_type": "int32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+                    "chunk_key_encoding": {"name": "default"},
+                    "fill_value": -1,
+                    "codecs": [{"name": "sharding_indexed", "configuration": {
+                        "chunk_shape": [2, 2],
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "index_location": "end"}}]}"#,
+            )
+            .expect("valid array metadata");
+            let store: Arc<dyn AsyncReadableListableStorageTraits> =
+                Arc::new(AsyncMemoryStore::new());
+            let array = Array::new_with_metadata(store, "/a", metadata).expect("array");
+            let shards = Shards::new(&array).expect("sharded");
+            let select = |rows: &[u64], columns: &[u64]| {
+                let points = Points {
+                    axes: vec![0, 1],
+                    coords: vec![rows.into(), columns.into()],
+                };
+                let axes = vec![AxisSelection::range(0, 8); 2];
+                let shape = vec![points.len() as u64];
+                PointSelection::new(&array, Some(&shards), axes, &points, shape, -1_i32)
+                    .expect("selection")
+            };
+            // Shard (0, 1) holds points 0, 2, 4 and 6: 2, 4 and 6 in its
+            // inner chunk (0, 1), 0 in (1, 0). Shard (1, 0) holds 1, 3 and 5:
+            // 3 in (0, 1), 1 and 5 in (1, 1).
+            let selection = select(&[3, 7, 0, 5, 1, 7, 0], &[4, 3, 6, 2, 7, 3, 6]);
+            assert_eq!(selection.chunk_cells(), [[0, 1], [1, 0]]);
+            for (rows, columns, points) in [
+                ((0, 4), (0, 4), vec![]),
+                ((0, 4), (4, 8), vec![2, 4, 6, 0]),
+                ((4, 8), (0, 4), vec![3, 1, 5]),
+                ((4, 8), (4, 8), vec![]),
+                ((0, 2), (4, 6), vec![]),
+                ((0, 2), (6, 8), vec![2, 4, 6]),
+                ((2, 4), (4, 6), vec![0]),
+                ((2, 4), (6, 8), vec![]),
+                ((4, 6), (0, 2), vec![]),
+                ((4, 6), (2, 4), vec![3]),
+                ((6, 8), (2, 4), vec![1, 5]),
+            ] {
+                let held: Vec<usize> = selection
+                    .points_in(&subset(&[rows, columns]))
+                    .expect("points")
+                    .iter()
+                    .map(|&(_, _, point)| point)
+                    .collect();
+                assert_eq!(held, points, "{rows:?} {columns:?}");
+            }
+            for (rows, columns, inner) in [
+                ((0, 4), (4, 8), vec![vec![0, 1], vec![1, 0]]),
+                ((4, 8), (0, 4), vec![vec![0, 1], vec![1, 1]]),
+                ((4, 8), (4, 8), vec![]),
+            ] {
+                let shard = subset(&[rows, columns]);
+                let read = selection.inner_chunks(&shards, &shard).expect("inner");
+                assert_eq!(read, Some(inner), "{rows:?} {columns:?}");
+            }
+            // No point at all.
+            let none = select(&[], &[]);
+            assert_eq!(none.chunk_cells(), Vec::<Vec<u64>>::new());
+            let shard = subset(&[(0, 4), (0, 4)]);
+            assert_eq!(none.points_in(&shard).expect("points"), []);
         }
 
         #[test]
