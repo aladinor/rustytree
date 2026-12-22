@@ -33,6 +33,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   regular in effect, by 1.3 GiB (three fresh processes each, release build
   `.so` md5 `01a6e0d7d07872bc82386d2aa9035ff9`, 12-thread Intel i7-9750H,
   local disk).
+- `docs/usage.md` now says how a full-tree open of a store without
+  consolidated metadata treats a node whose name holds a backslash, where
+  `engine="zarr"` leaves the node out or raises `KeyError`, and that writing
+  such a tree back with `to_zarr` is not safe ([#238], #183). A test pins
+  both engines. No behaviour change.
 - The last three figures of the #188 review ([#237], #188): in
   `docs/architecture.md`, the KLOT glob speed-up ratio of the #25 bullet
   (*Performance*), whose build was not named, is gone, and the 3 to 6
@@ -3153,5 +3158,6 @@ below.
 [#235]: https://github.com/aladinor/rustytree/pull/235
 [#236]: https://github.com/aladinor/rustytree/pull/236
 [#237]: https://github.com/aladinor/rustytree/pull/237
+[#238]: https://github.com/aladinor/rustytree/pull/238
 [#239]: https://github.com/aladinor/rustytree/pull/239
 [#240]: https://github.com/aladinor/rustytree/pull/240
