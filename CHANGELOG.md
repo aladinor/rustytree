@@ -13,6 +13,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- The last three figures of the #188 review ([#237], #188): in
+  `docs/architecture.md`, the KLOT glob speed-up ratio of the #25 bullet
+  (*Performance*), whose build was not named, is gone, and the 3 to 6
+  percent that decode plans cost an open where they save nothing (*Decode
+  plans*) now says its build was not recorded; `docs/contributing.md`
+  (*Measurements*) now exempts rough network-bound expectations, such as the
+  README's for an open of KLOT, from naming a build or machine. Docs only.
 - A `group=` that names a Zarr v3 array now raises
   `ValueError: group '/a/v' is an array, not a group` from `open_datatree`,
   `open_groups` and `open_dataset` on local, `s3://` and icechunk stores,
@@ -3125,4 +3132,5 @@ below.
 [#234]: https://github.com/aladinor/rustytree/pull/234
 [#235]: https://github.com/aladinor/rustytree/pull/235
 [#236]: https://github.com/aladinor/rustytree/pull/236
+[#237]: https://github.com/aladinor/rustytree/pull/237
 [#239]: https://github.com/aladinor/rustytree/pull/239
