@@ -21,9 +21,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   that would take the total over the budget is refused with `ValueError`
   before zarrs lists its chunks, naming the array, its count, the total and
   the budget, on plain, consolidated and icechunk stores. Arrays on
-  `regular` grids count nothing, and an open with `group=` counts the arrays
-  it opens (the ancestors' it merges included), so a store refused whole may
-  open group by group. Without the budget, `open_datatree` of two arrays of
+  `regular` grids count nothing. Every array the open builds counts, those
+  named in `drop_variables` and those of groups a relative `group_filter`, or
+  one with `?` or `[`, drops after the walk included. A store refused whole
+  opens group by group with `group=` only if its large arrays are in
+  different groups, and with `include_ancestor_coords=False` if one is in an
+  ancestor of the group; arrays of one group that are over the budget
+  together are refused however they are opened. Without the budget, `open_datatree` of two arrays of
   2**25 chunks whose sizes are not regular in effect grew peak RSS by 4.3
   GiB, and of one by 2.3 GiB; of two that are regular in effect, by 1.3 GiB
   (three fresh processes each, release build `.so` md5

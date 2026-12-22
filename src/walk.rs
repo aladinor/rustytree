@@ -1290,7 +1290,7 @@ fn build_var_meta_from_snapshot(
             "icechunk: failed to parse array zarr.json at {array_path}: {err}"
         ))
     })?;
-    budget.take(refuse_chunk_grid(&metadata, array_path)?, array_path)?;
+    budget.admit(&metadata, array_path)?;
 
     let (array_store, at) = locate(store, array_path);
     let array = Array::new_with_metadata(array_store, at, metadata).map_err(|err| {
@@ -1426,19 +1426,19 @@ fn array_from_metadata(
         .map_err(ArrayCreateError::from)
         .and_then(|_| validate_array_metadata(&metadata))
         .map_err(|err| array_open_err(&array_path, &err))?;
-    budget.take(refuse_chunk_grid(&metadata, &array_path)?, &array_path)?;
+    budget.admit(&metadata, &array_path)?;
     let array = Array::new_with_metadata(array_store, at, metadata)
         .map_err(|err| array_open_err(&array_path, &err))?;
     var_meta_of(array_path, array)
 }
 
-/// [`check_chunk_grid`] of the array at `path` (its absolute path in the
-/// store), as the error the open raises.
-fn refuse_chunk_grid(metadata: &ArrayMetadata, path: &str) -> Result<u64> {
-    check_chunk_grid(metadata).map_err(|refusal| RustytreeError::ChunkGrid {
+/// The error an open raises for the array at `path` (its absolute path in
+/// the store), whose chunk grid is refused.
+fn chunk_grid_err(path: &str, refusal: GridRefusal) -> RustytreeError {
+    RustytreeError::ChunkGrid {
         path: path.to_string(),
         refusal,
-    })
+    }
 }
 
 /// Open the array at `path` of `store` as zarrs's `Array::async_open` does,
@@ -1467,7 +1467,8 @@ pub(crate) async fn open_array(
     };
     let metadata = ArrayMetadata::V3(metadata);
     validate_array_metadata(&metadata).map_err(&on_error)?;
-    refuse_chunk_grid(&metadata, path)?;
+    // One array: its own bound alone, with no budget to draw on.
+    check_chunk_grid(&metadata).map_err(|refusal| chunk_grid_err(path, refusal))?;
     Array::new_with_metadata(store, at, metadata).map_err(on_error)
 }
 
@@ -1691,7 +1692,7 @@ const MAX_LISTED_CHUNKS_PER_OPEN: u64 = 1 << 25;
 /// What one call of [`walk_recursive`] may still have zarrs list (#226):
 /// the chunks listed for the arrays built so far, against
 /// [`MAX_LISTED_CHUNKS_PER_OPEN`]. An array draws on it before zarrs builds
-/// it ([`ChunkBudget::take`]), so the one that would cross it is refused
+/// it ([`ChunkBudget::admit`]), so the one that would cross it is refused
 /// before its list is allocated.
 ///
 /// A clone shares the count: the icechunk walk builds its groups on several
@@ -1718,11 +1719,19 @@ impl ChunkBudget {
         }
     }
 
-    /// Count the `count` chunks zarrs is about to list for the array at
-    /// `path` ([`check_chunk_grid`]), or refuse the array, counting nothing,
-    /// if they would take the total over the limit. An array zarrs lists no
-    /// chunk of always passes.
-    fn take(&self, count: u64, path: &str) -> Result<()> {
+    /// Let zarrs build the array at `path` from `metadata`: its chunk grid
+    /// passes [`check_chunk_grid`] and the chunks zarrs will list for it fit
+    /// in the budget, which they are taken from.
+    fn admit(&self, metadata: &ArrayMetadata, path: &str) -> Result<()> {
+        check_chunk_grid(metadata)
+            .and_then(|count| self.take(count))
+            .map_err(|refusal| chunk_grid_err(path, refusal))
+    }
+
+    /// Count the `count` chunks zarrs is about to list for an array, or
+    /// refuse it, counting nothing, if they would take the total over the
+    /// limit. An array zarrs lists no chunk of always passes.
+    fn take(&self, count: u64) -> std::result::Result<(), GridRefusal> {
         // Relaxed: the count is all the threads share.
         self.listed
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |listed| {
@@ -1731,13 +1740,10 @@ impl ChunkBudget {
                     .filter(|&total| total <= self.limit)
             })
             .map(drop)
-            .map_err(|listed| RustytreeError::ChunkGrid {
-                path: path.to_string(),
-                refusal: GridRefusal::OverBudget {
-                    count,
-                    total: listed.saturating_add(count),
-                    budget: self.limit,
-                },
+            .map_err(|listed| GridRefusal::OverBudget {
+                count,
+                total: listed.saturating_add(count),
+                budget: self.limit,
             })
     }
 }
@@ -1799,7 +1805,7 @@ impl std::fmt::Display for GridRefusal {
                 "its chunk grid declares {count} chunks, {total} with the arrays opened before \
                  it, more than the {budget} chunks rustytree lets zarrs list for all the arrays \
                  of one open (zarrs lists every declared chunk when it opens an array; `group=` \
-                 opens a part of the store)"
+                 opens fewer arrays, if they are in different groups)"
             ),
         }
     }
@@ -2964,18 +2970,18 @@ mod tests {
              18446744073709551615, the largest offset zarrs can hold"
         );
         let budget = ChunkBudget::new(10);
-        budget.take(6, "/g/u").expect("within the budget");
-        let err = budget.take(5, "/g/v").expect_err("over the budget");
+        budget.take(6).expect("within the budget");
+        let refusal = budget.take(5).expect_err("over the budget");
         assert_eq!(
-            err.to_string(),
-            "array /g/v: its chunk grid declares 5 chunks, 11 with the arrays opened before it, \
+            refusal.to_string(),
+            "its chunk grid declares 5 chunks, 11 with the arrays opened before it, \
              more than the 10 chunks rustytree lets zarrs list for all the arrays of one open \
-             (zarrs lists every declared chunk when it opens an array; `group=` opens a part of \
-             the store)"
+             (zarrs lists every declared chunk when it opens an array; `group=` opens fewer \
+             arrays, if they are in different groups)"
         );
         // A refused array counts nothing: one that still fits passes.
-        budget.take(4, "/g/w").expect("fills the budget");
-        budget.take(0, "/g/x").expect("nothing to list");
+        budget.take(4).expect("fills the budget");
+        budget.take(0).expect("nothing to list");
     }
 
     #[test]

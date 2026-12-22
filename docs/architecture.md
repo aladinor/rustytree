@@ -1215,8 +1215,9 @@ the total over the budget is refused with `ValueError`
 (`GridRefusal::OverBudget`), before its list is allocated; the counter is
 shared by the threads that build an icechunk walk's groups, so there the
 array named may differ between opens. It counts the arrays one
-`walk_recursive` call builds, the ancestors a `group=` open merges included,
-and not those outside the group. An array on a grid built without a list
+`walk_recursive` call builds: the ancestors a `group=` open merges, dropped
+variables, and groups the glob predicate cannot prune (`GlobPredicate`) but
+Python filters out later are included, and arrays outside the group are not. An array on a grid built without a list
 counts nothing. The reopen of a pickled handle builds one array and has no
 budget. Growth of peak RSS over `open_datatree` of arrays of 2**25 chunks,
 without the budget (the same to 1 MiB in three fresh processes each, release
