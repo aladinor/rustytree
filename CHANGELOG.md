@@ -646,9 +646,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   takes a new optional input, `gates`: the output of test gates already run,
   which reviewers use instead of running full suites again. A fix commit
   that changes only comments may now skip its review round, as one that
-  changes only tests or docs could. The tiers, the round-1 read finder, the
-  vote, the models and the shape of the result are unchanged. No code or test
-  changes.
+  changes only tests or docs could. `tools/review/models.json` has a new
+  `light` profile, Sonnet finders and Opus verifiers, that whoever starts a
+  review can pass for a Markdown-only PR; it is a trial. The tiers, the
+  round-1 read finder, the vote, the default models and the shape of the
+  result are unchanged. No code or test changes.
 
 ### Fixed
 

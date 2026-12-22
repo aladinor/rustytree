@@ -17,7 +17,8 @@ export const meta = {
 //
 // args: { guide: '/abs/path/REVIEW.md',
 //         models: { finder, verifier, finder_overrides: { <area key>: model } },
-//           from tools/review/models.json, the one place models are set
+//           from tools/review/models.json, the one place models are set: the whole file
+//           for the default profile, or its `profiles.light` (REVIEW.md "Choosing models")
 //         prs: [{ number, branch, intent, issue, files: [...], unsafeFiles: [...], prFiles: [...], round,
 //                 gates: { path, sha } }] }
 // round: 1 (default) for a PR's first review, 2+ for reviews of fix commits.
@@ -187,6 +188,7 @@ for (const key of Object.keys(FINDER_OVERRIDES)) {
   if (!FINDER_OVERRIDES[key]) throw new Error(`args.models.finder_overrides.${key} names no model`)
 }
 const finderModel = area => FINDER_OVERRIDES[area.key] || MODELS.finder
+log(`models: finders ${MODELS.finder}${Object.entries(FINDER_OVERRIDES).map(([k, m]) => `, ${k} finder ${m}`).join('')}; verifiers ${MODELS.verifier}`)
 // code-review effort: pinned, never left to the level last typed, never ultra
 const CODE_REVIEW_LEVEL = { deep: 'high', standard: 'medium', quick: 'medium' }
 

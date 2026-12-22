@@ -101,7 +101,9 @@ like these (the args are documented at the top of the script):
 ```
 
 - `models`: the object in
-  [`tools/review/models.json`](../tools/review/models.json), as is.
+  [`tools/review/models.json`](../tools/review/models.json), as is, or its
+  `profiles.light` object for a Markdown-only PR (see "Choosing models" in
+  [`REVIEW.md`](../REVIEW.md)).
 - `files`: `gh pr diff N --name-only`; with `unsafeFiles` it sets the tier.
 - `unsafeFiles`: `git grep -l -w unsafe origin/<branch> -- '*.rs'` (the
   workflow keeps the files in `files`, and accepts git grep's
