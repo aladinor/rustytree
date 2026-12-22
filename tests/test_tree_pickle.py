@@ -16,11 +16,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-import icechunk
 import numpy as np
 import pytest
 import xarray as xr
 import zarr
+from conftest import write_store
 
 
 def _layout(root: zarr.Group) -> None:
@@ -39,15 +39,7 @@ def _layout(root: zarr.Group) -> None:
 @pytest.fixture(params=["zarr", "icechunk"])
 def store(request: pytest.FixtureRequest, tmp_path: Path) -> Any:
     """A local Zarr v3 directory, or a local Icechunk repository's session store."""
-    if request.param == "zarr":
-        path = tmp_path / "store.zarr"
-        _layout(zarr.create_group(store=str(path), zarr_format=3))
-        return str(path)
-    storage = icechunk.local_filesystem_storage(str(tmp_path / "repo"))
-    session = icechunk.Repository.create(storage).writable_session("main")
-    _layout(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("init")
-    return icechunk.Repository.open(storage).readonly_session("main").store
+    return write_store(request.param, tmp_path, _layout)[1]
 
 
 def _pickle_counting(obj: Any) -> tuple[bytes, Counter[str]]:
@@ -84,11 +76,7 @@ def test_loaded_tree_pickles_without_the_store(store: Any, open_kwargs: str) -> 
 def test_unloaded_tree_pickles_its_arrays_once(tmp_path: Path, open_kwargs: str) -> None:
     """An unloaded Icechunk tree pickles (issue #44) with each array handle
     held by its variable only, and reads the same values once revived."""
-    storage = icechunk.local_filesystem_storage(str(tmp_path / "repo"))
-    session = icechunk.Repository.create(storage).writable_session("main")
-    _layout(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("init")
-    store = icechunk.Repository.open(storage).readonly_session("main").store
+    _, store = write_store("icechunk", tmp_path, _layout)
 
     dt = xr.open_datatree(store, engine="rustytree", **_OPENS[open_kwargs])
     blob, held = _pickle_counting(dt)

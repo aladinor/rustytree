@@ -45,6 +45,7 @@ from conftest import (
     handle_of,
     measurement_env,
     s3_options,
+    write_icechunk,
     write_store,
 )
 from zarr.abc.store import RangeByteRequest, SuffixByteRequest
@@ -402,10 +403,7 @@ def test_requests_are_zarr_pythons(
     )
     s3.reads.clear()
     got = actual[name].isel(selection).values
-    if got.dtype.kind in "OT":
-        assert got.tolist() == expected.tolist()
-    else:
-        assert got.tobytes() == expected.tobytes()
+    assert_same_array(got, expected, f"{name} {selection}")
     chunk_reads = [read for read in s3.reads if "/c/" in read.key]
     assert all(read.method == "GET" for read in chunk_reads), chunk_reads
     assert Counter((read.key, read.range) for read in chunk_reads) == want
@@ -795,10 +793,10 @@ def test_issue_reproducer_reads_one_inner_chunk(tmp_path: Path, kind: str) -> No
         ds.to_zarr(source, zarr_format=3, consolidated=False, encoding=encoding)
     else:
         source = str(tmp_path / "repo")
-        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(source))
-        session = repo.writable_session("main")
-        ds.to_zarr(session.store, zarr_format=3, consolidated=False, encoding=encoding)
-        session.commit("issue")
+        write_icechunk(
+            tmp_path / "repo",
+            lambda s: ds.to_zarr(s, zarr_format=3, consolidated=False, encoding=encoding),
+        )
     result = subprocess.run(
         [sys.executable, "-c", _RCHAR_SCRIPT, source],
         capture_output=True,

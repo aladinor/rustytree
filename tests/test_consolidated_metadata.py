@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -43,6 +44,8 @@ from conftest import (
     deep_tree,
     group_dataset,
     measurement_env,
+    needs_proc_clear_refs,
+    peak_child_growth,
     rustytree_requests,
     s3_options,
     write_icechunk,
@@ -748,25 +751,31 @@ def test_the_root_read_is_let_go_before_decoding(
 
 # ---- What a group= open of a large map costs -----------------------------------
 
-#: Measures in a fresh interpreter the growth of peak RSS while one open of
-#: `/g1` (named in `argv[2]`) of the store at `argv[1]` runs, in MiB.
-_GROUP_OPEN_PEAK = """
+#: The prelude of a `peak_child_growth` child whose "read" is one open of
+#: `/g1` of a store, by `open_dataset` or `open_datatree`; the store's path and
+#: the opener's name are pickled on stdin.
+_GROUP_OPEN_PRELUDE = """
+import pickle
 import sys
+
+import numpy as np
 import xarray as xr
 
-def status_kb(field):
-    with open("/proc/self/status") as f:
-        return next(int(line.split()[1]) for line in f if line.startswith(field + ":"))
-
+path, open_name = pickle.load(sys.stdin.buffer)
 opens = {
-    "dataset": lambda: xr.open_dataset(sys.argv[1], engine="rustytree", group="/g1"),
-    "tree": lambda: xr.open_datatree(sys.argv[1], engine="rustytree", group="/g1"),
+    "dataset": lambda: xr.open_dataset(path, engine="rustytree", group="/g1"),
+    "tree": lambda: xr.open_datatree(path, engine="rustytree", group="/g1"),
 }
-with open("/proc/self/clear_refs", "w") as f:
-    f.write("5")
-before = status_kb("VmRSS")
-opened = opens[sys.argv[2]]()
-print((status_kb("VmHWM") - before) / 1024)
+
+
+class Open:
+    @property
+    def values(self):
+        self.opened = opens[open_name]()
+        return np.empty(0)
+
+
+var = Open()
 """
 
 #: Peak-RSS growth allowed for an open of one group of `_large_map_store`'s
@@ -796,7 +805,7 @@ def _large_map_store(path: Path, groups: int, arrays: int) -> Path:
     return _root_map_store(path, metadata)
 
 
-@pytest.mark.skipif(not Path("/proc/self/clear_refs").exists(), reason="needs Linux /proc")
+@needs_proc_clear_refs
 @pytest.mark.parametrize("open_name", ["dataset", "tree"])
 def test_a_group_open_of_a_large_map_builds_its_part_alone(tmp_path: Path, open_name: str) -> None:
     """An open of one group of a store whose map names 2,000 groups of 10
@@ -810,15 +819,8 @@ def test_a_group_open_of_a_large_map_builds_its_part_alone(tmp_path: Path, open_
 
     def growth(groups: int) -> float:
         path = _large_map_store(tmp_path / f"{groups}" / "store.zarr", groups, 10)
-        result = subprocess.run(
-            [sys.executable, "-c", _GROUP_OPEN_PEAK, str(path), open_name],
-            capture_output=True,
-            text=True,
-            check=True,
-            env=env,
-            timeout=300,
-        )
-        return float(result.stdout)
+        stdin = pickle.dumps((str(path), open_name))
+        return peak_child_growth(_GROUP_OPEN_PRELUDE, stdin, env=env, timeout=300)[0]
 
     small, large = growth(2), growth(2000)
     assert large - small < _GROUP_OPEN_PEAK_LIMIT_MB, (

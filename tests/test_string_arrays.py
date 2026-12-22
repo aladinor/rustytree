@@ -34,7 +34,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from conftest import vars_by_name
+from conftest import vars_by_name, write_icechunk, write_store
 from xarray.core import indexing
 
 from rustytree._array import RustyBackendArray
@@ -60,21 +60,13 @@ def _write_vlen_layout(root: zarr.Group) -> None:
 
 @pytest.fixture
 def vlen_zarr_store(tmp_path: Path) -> Path:
-    path = tmp_path / "vlen.zarr"
-    _write_vlen_layout(zarr.create_group(store=str(path), zarr_format=3))
-    return path
+    return Path(write_store("vanilla", tmp_path, _write_vlen_layout)[0])
 
 
 @pytest.fixture
 def vlen_icechunk_repo(tmp_path: Path) -> Path:
     """icechunk repo with the vlen layout (exercises the snapshot walker)."""
-    icechunk = pytest.importorskip("icechunk")
-    path = tmp_path / "repo"
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
-    _write_vlen_layout(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("init")
-    return path
+    return Path(write_store("icechunk", tmp_path, _write_vlen_layout)[0])
 
 
 @pytest.fixture
@@ -97,15 +89,15 @@ def utf32_zarr_store(tmp_path: Path) -> Path:
 def utf32_icechunk_repo(tmp_path: Path) -> Path:
     """icechunk repo with a `fixed_length_utf32` layout (its zarr.json carries a
     capacity config field the vlen `string` one lacks)."""
-    icechunk = pytest.importorskip("icechunk")
     path = tmp_path / "repo"
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
     ds = xr.Dataset({"sweep_mode": ((), SCALAR_VALUE), "modes": ("n", np.array(LABELS))})
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        ds.to_zarr(session.store, zarr_format=3, consolidated=False, mode="w")
-    session.commit("init")
+
+    def write(store: Any) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ds.to_zarr(store, zarr_format=3, consolidated=False, mode="w")
+
+    write_icechunk(path, write)
     return path
 
 
@@ -532,16 +524,8 @@ def string_tree(request: pytest.FixtureRequest, tmp_path: Path) -> tuple[Any, An
     """``(rustytree source, engine="zarr" source)`` of `_write_string_tree`, on
     both walkers. The icechunk one is opened from a read-only session store,
     the source whose handles pickle (the `dask.distributed` path)."""
-    if request.param == "zarr":
-        path = tmp_path / "strings.zarr"
-        _write_string_tree(zarr.create_group(store=str(path), zarr_format=3))
-        return str(path), str(path)
-    icechunk = pytest.importorskip("icechunk")
-    storage = icechunk.local_filesystem_storage(str(tmp_path / "repo"))
-    session = icechunk.Repository.create(storage).writable_session("main")
-    _write_string_tree(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("init")
-    store = icechunk.Repository.open(storage).readonly_session("main").store
+    # Both engines open what `write_store` gives for `engine="zarr"`.
+    _, store = write_store(request.param, tmp_path, _write_string_tree)
     return store, store
 
 
