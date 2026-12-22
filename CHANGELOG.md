@@ -625,8 +625,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   runs the security and interop finders, and runs the read-correctness finder
   only when the fix commits touch the read path. In round 1 the security
   finder runs only when a security-relevant path changed. Two verifiers vote
-  on each finding, and the third only where its vote could change the
-  outcome. `tools/review/pr-review.workflow.js` takes two new optional
+  on each finding, and the third only where its vote could change whether
+  the finding is kept, its severity or its disposition; a finding both reject
+  shows `0/2` and the severity its finder gave. `tools/review/pr-review.workflow.js` takes two new optional
   inputs: `securityFiles`, the files whose changed lines mention credentials,
   sessions, storage options or pickling, and `gates`, the output of test
   gates already run, which reviewers use instead of running full suites

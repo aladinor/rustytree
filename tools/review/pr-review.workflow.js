@@ -58,6 +58,10 @@ for (const role of ['finder', 'verifier']) {
   if (!MODELS[role]) throw new Error(`args.models.${role} is required (pass tools/review/models.json)`)
 }
 
+// Dependencies, build and release: deep tier, and
+// security-relevant (SECURITY below).
+const BUILD = [/^Cargo\.(toml|lock)$/, /^pyproject\.toml$/, /^rust-toolchain\.toml$/, /^\.github\//]
+
 // The `read` and `security` finders exist only at the deep tier, and they are
 // the ones pinned to the strongest model (finder_overrides in
 // tools/review/models.json), so the read path, credential code and wire
@@ -67,8 +71,7 @@ for (const role of ['finder', 'verifier']) {
 const DEEP = [
   /^src\/(array|shards|chunk_tasks|store|icechunk_store|py_credentials|dtype_dispatch|runtime|logging|lib)\.rs$/,
   /^python\/rustytree\/(_array|_decode_plan|backend)\.py$/,
-  /^Cargo\.toml$/, /^Cargo\.lock$/, /^pyproject\.toml$/, /^rust-toolchain\.toml$/,
-  /^\.github\//, /(^|\/)LICENSE$/,
+  ...BUILD, /(^|\/)LICENSE$/,
 ]
 function tierFor(pr) {
   const files = pr.files
@@ -87,9 +90,9 @@ function tierFor(pr) {
   return code.length ? 'standard' : 'quick'
 }
 
-// Which deep-tier finders run, by round and changed paths (REVIEW.md "Review
-// process" step 2). The three lists below are the only place the script holds
-// them; REVIEW.md states the same ones.
+// Which finders run, by round and changed paths (REVIEW.md "Review
+// process" step 2). The lists here and BUILD above are the only place the
+// script holds them; REVIEW.md states the same ones.
 //
 // Read path: the code that turns stored bytes into the values a read returns.
 // From round 2 on the `read` finder runs only when the fix commits touch it.
@@ -103,7 +106,7 @@ const READ_PATH = [
 const SECURITY = [
   /^src\/(store|icechunk_store|lib|url)\.rs$/,  // stores, sessions, ReopenSpec, storage options, URLs
   /^python\/rustytree\/backend\.py$/,          // session bytes and storage_options from the caller
-  /^\.github\//, /^pyproject\.toml$/, /^Cargo\.(toml|lock)$/, /^rust-toolchain\.toml$/,
+  ...BUILD,
   /^(src|python|tests|benchmarks|tools|scripts)\/.*(cred|secret|token|auth|session|pickle|storage|logging)/i,
 ]
 // Mostly other code, with a `__reduce__` in it: these run the finder unless
@@ -120,13 +123,13 @@ function areasFor(pr) {
   if (pr.round === 1) {
     if (!securityRelevant(pr)) skip.security = 'no security-relevant path changed'
   } else {
-    skip.security = skip.interop = 'round 1 only'
+    for (const key of ['security', 'interop', ...SKILL_AREAS.map(a => a.key)]) skip[key] = 'round 1 only'
     if (!touches(pr.files, READ_PATH)) skip.read = 'the fix commits touch no read-path file'
   }
-  const areas = AREAS[pr.tier] || AREAS.standard
+  const areas = (AREAS[pr.tier] || AREAS.standard).concat(SKILL_AREAS)
   const left = areas.filter(a => skip[a.key])
   if (left.length) log(`PR #${pr.number}, round ${pr.round}: not run: ${left.map(a => `${a.key} (${skip[a.key]})`).join(', ')}`)
-  return areas.filter(a => !skip[a.key]).concat(pr.round === 1 ? SKILL_AREAS : [])
+  return areas.filter(a => !skip[a.key])
 }
 
 for (const pr of args.prs) {
@@ -270,13 +273,15 @@ They set what happens to the finding (REVIEW.md "Rounds"), so judge them on the 
 // the finding real, and then one `needs_decision` vote, or one vote that the
 // fix is out of scope, on an Important finding stops the PR.
 const FACT_DEFAULTS = { introduced: false, in_scope: false, needs_decision: true }
+// How many of the ballots `yes` answer a fact against its default.
+const votesAgainst = (yes, fact) => yes.filter(v => v[fact] === !FACT_DEFAULTS[fact]).length
 // `yes`: the ballots of the verifiers that judged the finding real. A fact
 // leaves its default only with at least 2 of those ballots against it, the
 // same 2 of 3 as `real`; a ballot that left the fact out does not count.
 function voteFacts(yes) {
   const facts = {}
   for (const [fact, safe] of Object.entries(FACT_DEFAULTS)) {
-    facts[fact] = yes.filter(v => v[fact] === !safe).length >= 2 ? !safe : safe
+    facts[fact] = votesAgainst(yes, fact) >= 2 ? !safe : safe
   }
   return facts
 }
@@ -300,12 +305,15 @@ function voteSeverity(severities) {
   return { severity: winners[0], tie: winners.length > 1 }
 }
 // Whether the third verifier (impact) votes on a finding: only when its vote could
-// change the outcome, given the ballots of the first two. `real` or, among two real
+// change the outcome (which list the finding is in; if kept, its severity and
+// disposition), given the ballots of the first two. `real` or, among two real
 // ballots, the severity differs; or a fact of an Important finding is one vote short
 // of leaving its default. When they agree, two of three votes are already cast. A
 // fact split on a Nit or a Pre-existing finding does not count: the disposition is
 // `follow-up` either way, and the fact takes its cautious value. A finding with a
-// missing ballot (a verifier died or skipped it) always gets the third vote.
+// missing ballot (a verifier died or skipped it) always gets the third vote. One
+// that both judge not real is rejected as it would be with a third vote, but shows
+// 0/2 and the finder's severity, not 1/3 and the severity of a lone real ballot.
 function needsThird(ballots, suggestion) {
   if (ballots.length < 2) return true
   const yes = ballots.filter(v => v.real === true)
@@ -313,8 +321,7 @@ function needsThird(ballots, suggestion) {
   if (suggestion) return false  // always a Nit, always `follow-up`
   const [a, b] = yes.map(v => v.severity)
   if (a !== b || !SEVERITY_ORDER.includes(a)) return true
-  return a === 'Important' && Object.entries(FACT_DEFAULTS).some(([fact, safe]) =>
-    yes.filter(v => v[fact] === !safe).length === 1)
+  return a === 'Important' && Object.keys(FACT_DEFAULTS).some(fact => votesAgainst(yes, fact) === 1)
 }
 // END pure rules
 
@@ -366,11 +373,12 @@ if (all.length) {
     },
     required: ['verdicts'],
   }
-  const LENSES = [
+  // The first two vote on every finding, the third where `needsThird` says so.
+  const VOTERS = [
     { key: 'evidence', ask: 'Re-check each finding\'s evidence yourself at the PR head. real=true only if the cited code exists, says what the finding claims, and the conclusion follows.' },
     { key: 'skeptic', ask: 'Try to refute each finding: look for code, tests, docs or reasoning showing it is wrong, overstated, already handled, or out of scope. Default to real=false when you cannot confirm it.' },
-    { key: 'impact', ask: 'Judge whether each finding matters under the guide: would fixing it prevent a real failure or a misleading doc? Style or wording-only findings are real=false. Set the severity you think is right. Exception: a finding from area "simplify" is a suggestion: real=true when the change it proposes is correct and keeps behaviour, and its severity is Nit.' },
   ]
+  const THIRD = { key: 'impact', ask: 'Judge whether each finding matters under the guide: would fixing it prevent a real failure or a misleading doc? Style or wording-only findings are real=false. Set the severity you think is right. Exception: a finding from area "simplify" is a suggestion: real=true when the change it proposes is correct and keeps behaviour, and its severity is Nit.' }
   // Has the lenses vote on `asked`, in parallel, and records their ballots.
   const castVotes = async (lenses, asked, prs) => {
     const list = JSON.stringify(asked.map(({ id, pr, area, severity, title, location, claim, evidence, fix }) =>
@@ -411,11 +419,11 @@ ${list}`, { label: `verify:${l.key}`, phase: 'Verify', schema: VERDICTS, model: 
     }
   }
   phase('Verify')
-  await castVotes(LENSES.filter(l => l.key !== 'impact'), all, PRS)
+  await castVotes(VOTERS, all, PRS)
   const split = all.filter(f => needsThird(verdicts[f.id] || [], isSuggestion(f)))
   log(`${split.length} of ${all.length} finding(s) need the third verifier`)
   if (split.length) {
-    await castVotes(LENSES.filter(l => l.key === 'impact'), split, PRS.filter(pr => split.some(f => f.pr === pr.number)))
+    await castVotes([THIRD], split, PRS.filter(pr => split.some(f => f.pr === pr.number)))
   }
 }
 
