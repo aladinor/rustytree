@@ -634,14 +634,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   on `regular` grids still share only with the same shard shape). As for
   `regular` grids, a warning xarray's CF decode issues is then issued once
   for such groups of one layout, not once per group.
-- The pointwise read says two things more directly ([#203]).
+- The pointwise read says two things more directly ([#235], #203).
   `_vectorized_indexing_method` stores the number of positions it reads
   along each other axis when it plans the axis, instead of computing it
   again after the read, and `PointSelection` in `src/array.rs` groups its
   sorted points with `slice::chunk_by` and looks for the end of a chunk's
   points only after their start. Values, requests and the order of the
   points are unchanged.
-
 - The multi-agent PR review of `REVIEW.md` runs fewer agents ([#233]), after
   an audit of its first 53 runs. On the deep tier the security finder runs
   only when a security-relevant path changed, in every round. From round 2 on
@@ -3060,7 +3059,6 @@ below.
 [#198]: https://github.com/aladinor/rustytree/pull/198
 [#201]: https://github.com/aladinor/rustytree/pull/201
 [#202]: https://github.com/aladinor/rustytree/pull/202
-[#203]: https://github.com/aladinor/rustytree/issues/203
 [#205]: https://github.com/aladinor/rustytree/pull/205
 [#207]: https://github.com/aladinor/rustytree/pull/207
 [#208]: https://github.com/aladinor/rustytree/pull/208
@@ -3078,3 +3076,4 @@ below.
 [#231]: https://github.com/aladinor/rustytree/pull/231
 [#232]: https://github.com/aladinor/rustytree/pull/232
 [#233]: https://github.com/aladinor/rustytree/pull/233
+[#235]: https://github.com/aladinor/rustytree/pull/235

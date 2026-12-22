@@ -4413,9 +4413,10 @@ mod tests {
         /// How a pointwise selection groups its points (#203), on 2 x 2
         /// shards of 2 x 2 inner chunks of 2 x 2: every chunk and inner
         /// chunk that holds a point once, in row-major order, and the points
-        /// of a box in the caller's order, also when a point repeats, when
-        /// the box is before, between or after those that hold one, and when
-        /// it is the first or the last.
+        /// of a box by inner chunk, those of one inner chunk in the caller's
+        /// order, also when a point repeats, when the box is before, between
+        /// or after those that hold one, and when it is the first or the
+        /// last.
         #[test]
         fn points_are_grouped_by_the_chunk_and_inner_chunk_holding_them() {
             let metadata: ArrayMetadata = serde_json::from_str(
