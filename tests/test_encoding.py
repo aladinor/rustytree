@@ -25,7 +25,7 @@ import xarray as xr
 import zarr
 from zarr.codecs import BloscCodec, BytesCodec, GzipCodec, TransposeCodec, ZstdCodec
 
-from conftest import same_value
+from conftest import DecodeCalls, same_value
 
 from rustytree import backend
 from rustytree._rustytree import open_datatree as rust_open
@@ -298,6 +298,73 @@ def test_each_codec_setup_is_parsed_once(tmp_path: Path, monkeypatch: pytest.Mon
     assert tree["g3/a"].encoding["compressors"] == (ZstdCodec(level=1),)
     xr.open_datatree(str(tmp_path / "s.zarr"), engine="rustytree")
     assert len(calls) == 2
+
+
+#: A chunk grid of each kind for a ``(10, 4)`` array, and the chunk sizes
+#: ``encoding`` reports for it. `regular` is first: the arrays are written on
+#: it and their ``zarr.json`` is then given the grid.
+GRIDS = {
+    "regular": ("regular", {"chunk_shape": [5, 4]}, (5, 4)),
+    "edges": (
+        "rectilinear",
+        {"kind": "inline", "chunk_shapes": [[4, 3, 1, 1, 1], [4]]},
+        ((4, 3, 1, 1, 1), 4),
+    ),
+    "runs": (
+        "rectilinear",
+        {"kind": "inline", "chunk_shapes": [[1, 5, 4], [[2, 2]]]},
+        ((1, 5, 4), 2),
+    ),
+    "one_size": ("rectilinear", {"kind": "inline", "chunk_shapes": [3, 4]}, (3, 4)),
+    "rectangular": ("rectangular", {"chunk_shape": [[4, 6], 4]}, ((4, 6), 4)),
+    "regular_bounded": ("zarrs.regular_bounded", {"chunk_shape": [4, 4]}, (4, 4)),
+}
+
+
+def test_arrays_on_any_chunk_grid_share_one_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Arrays that differ only in their chunk grid share one entry of the
+    codec cache and one CF decode plan (#217), and each still reports its own
+    chunks and shards: the grid is no part of what the open reuses between
+    them. A sharded array on a ``regular`` grid has an entry of its own, which
+    holds its ``shards``."""
+    path = tmp_path / "s.zarr"
+    root = zarr.create_group(store=str(path), zarr_format=3)
+    for name, (grid, configuration, _) in GRIDS.items():
+        group = root.create_group(name)
+        # CF-encoded, so the open decodes the `regular` group (whose sharded
+        # array keeps its shard shape in the signature) and the first group on
+        # another grid, and replays that one's decode for the other grids.
+        kwargs = {
+            "shape": (10, 4),
+            "dtype": "i2",
+            "dimension_names": ["t", "x"],
+            "attributes": {"scale_factor": 0.5},
+        }
+        group.create_array("plain", chunks=(5, 4), **kwargs)
+        group.create_array("sharded", chunks=(1, 2), shards=(5, 4), **kwargs)
+        for array in ("plain", "sharded"):
+            document_path = path / name / array / "zarr.json"
+            document = json.loads(document_path.read_text())
+            document["chunk_grid"] = {"name": grid, "configuration": configuration}
+            document_path.write_text(json.dumps(document))
+    monkeypatch.setattr(backend, "_CODEC_ENCODING_CACHE", {})
+    decodes = DecodeCalls(monkeypatch)
+    tree = xr.open_datatree(str(path), engine="rustytree")
+    # The root, the `regular` group, and one for the five other grids.
+    assert decodes.count == 3
+    # The unsharded arrays, the sharded ones, and the sharded `regular` one.
+    assert len(backend._CODEC_ENCODING_CACHE) == 3
+    for name, (_, _, sizes) in GRIDS.items():
+        preferred = dict(zip(("t", "x"), sizes))
+        plain = tree[name]["plain"].encoding
+        assert (plain["chunks"], plain["shards"]) == (sizes, None), name
+        assert plain["preferred_chunks"] == preferred, name
+        sharded = tree[name]["sharded"].encoding
+        assert (sharded["chunks"], sharded["shards"]) == ((1, 2), sizes), name
+        assert sharded["preferred_chunks"] == preferred, name
+        assert sharded["compressors"] == plain["compressors"] == (ZstdCodec(),), name
 
 
 def test_codec_encoding_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:

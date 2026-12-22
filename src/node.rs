@@ -71,8 +71,9 @@ pub(crate) struct VarMeta {
     /// the Python side will build a lazy `RustyBackendArray` instead.
     pub eager: Option<EagerElements>,
     /// Everything the Python side's per-variable setup and CF decoding read
-    /// from the array's metadata, except its name, shape and chunk shape, as
-    /// one string (see `walk::var_signature`). Two arrays with equal
+    /// from the array's metadata, except its name, shape and chunk shape (a
+    /// sharded array on a `regular` grid keeps its shard shape), as one
+    /// string (see `walk::var_signature`). Two arrays with equal
     /// signatures are set up and decoded alike. Built in the walk, off the
     /// GIL. `None` when the codec setup cannot be described (Zarr v2
     /// metadata, which the walk refuses anyway): such a variable is set up

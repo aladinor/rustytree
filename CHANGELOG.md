@@ -619,6 +619,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   against 196 to 228 ms, and the peak does not change (152 MiB, 152 before):
   xarray makes an index array as long as each dimension, with either engine,
   before it hands over the points.
+- The placeholder chunk grid the codec keys of `encoding` are described
+  over is built in one place, `placeholder_chunk_grid` in `src/array.rs`
+  ([#232], #217). `ZarrsArrayHandle.codec_metadata` gave it for a `regular`
+  grid only; for any other (`rectilinear`, zarrs's `rectangular` and
+  `zarrs.regular_bounded`) it kept the array's shape and grid, and
+  `_placeholder_grid` in `backend.py`, now removed, rewrote the document
+  before zarr-python parsed it. zarr-python gets the same documents as
+  before, and `encoding` and values are unchanged. The string is also the
+  key of the codec cache and part of the signature a tree open reuses a
+  variable's setup and decode plan by, so arrays that differ only in such a
+  grid or in their shape now share one parse, one setup and one plan, as
+  arrays on `regular` grids do, instead of having one each (sharded arrays
+  on `regular` grids still share only with the same shard shape). As for
+  `regular` grids, a warning xarray's CF decode issues is then issued once
+  for such groups of one layout, not once per group.
 
 - The multi-agent PR review of `REVIEW.md` runs fewer agents ([#233]), after
   an audit of its first 53 runs. From round 2 on, the deep tier no longer
@@ -3050,4 +3065,5 @@ below.
 [#228]: https://github.com/aladinor/rustytree/pull/228
 [#230]: https://github.com/aladinor/rustytree/pull/230
 [#231]: https://github.com/aladinor/rustytree/pull/231
+[#232]: https://github.com/aladinor/rustytree/pull/232
 [#233]: https://github.com/aladinor/rustytree/pull/233
