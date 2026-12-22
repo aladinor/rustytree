@@ -461,36 +461,37 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   takes a small share of each holds only that share collected. Streamed, the
   read holds, besides its output, the fetched shard (until its last inner
   chunk is decoded) and those waiting batches, not every part. A shard whose
-  taken elements do not outgrow it enough, such as an uncompressed shard or
-  every 4th element or fewer of a compressed one, sends all its parts
-  together once the last is decoded, as #208 did: streamed, it gained
-  nothing and peaked higher, because the calling thread copies into the
-  output more slowly than the decode threads decode, so batches wait, and
-  each decode thread's allocator arena keeps the buffers it decoded.
-  Measured on a 12-thread laptop (release builds of this change at
-  `4c7a2d2`, of `main` at `b5711c9` and of `0d2c91d` before #208, `float32`
-  from a local store, the growth of peak RSS in a fresh process, five runs
-  each, builds alternating), this change against `main` and before #208: a
-  shard plus one element, zstd, a 64 MiB shard of 1 MiB inner chunks 94.7 to
-  103.4 (144.8; 142.2 to 142.5) MiB, of 4 KiB inner chunks 104.9 to 112.9
-  (137.5 to 138.1; 131.3 to 131.5), a 32 MiB shard of 512 KiB inner chunks
-  50.5 to 51.6 (74.7; 72.9 to 73.4); blosc lz4 with shuffle, 64 MiB of 1 MiB
-  inner chunks 101.3 to 109.3 (154.2 to 154.3; 148.5 to 148.8); every 2nd
-  element of two such 64 MiB shards, zstd 112.3 to 118.4 (149.1 to 151.1;
-  265.5 to 267.2), lz4 121.9 to 129.2 (153.6; 269.5 to 271.3); columns 0:512
-  of 1024 of two 64 MiB 2-D shards, zstd 113.1 to 116.2 (149.2 to 152.1;
-  258.7 to 269.0), lz4 115.9 to 124.6 (153.7; 268.6 to 274.1). Every 4th,
-  8th, 16th and 64th element and columns 0:64 collect, as `main` does; zstd
-  every 4th element peaked 88.3 to 89.9 (83.6 to 88.2; 265.2 to 268.4) in
-  those runs and 81.4 to 90.1 against 81.2 to 89.9 in 20 more, the builds'
-  order swapped each run. Uncompressed shards stay as with #208 and above
-  their figure before it: 64 MiB of 1 MiB inner chunks 152.4 to 153.5 (153.0
-  to 153.3; 129.0 to 129.4), of 4 KiB inner chunks 135.7 to 136.7 (135.7 to
-  137.0; 130.5 to 130.8), 32 MiB of 512 KiB inner chunks 76.6 to 77.9 (77.4
-  to 77.8; 66.4 to 66.7). Decoding the inner chunks straight into the
-  output, as `read_whole_chunks` decodes whole chunks, would leave no parts
-  and no per-inner-chunk buffers, but needs a shared output and new `unsafe`
-  (not done). Every 16th row of two
+  taken elements do not outgrow its stored size by that margin, such as an
+  uncompressed shard, or in the measured zstd and lz4 stores (64 MiB shards
+  of 1 MiB inner chunks stored in 17.0 to 19.1 MiB) every 4th element or
+  fewer, sends all its parts together once the last is decoded, as #208 did:
+  streamed, it gained nothing and peaked higher, because the calling thread
+  copies into the output more slowly than the decode threads decode, so
+  batches wait, and each decode thread's allocator arena keeps the buffers
+  it decoded. Measured on a 12-thread laptop (release builds of this change
+  at `4c7a2d2`, of `main` at `b5711c9` and of `0d2c91d` before #208,
+  `float32` from a local store, the growth of peak RSS in a fresh process,
+  five runs each, builds alternating), this change against `main` and before
+  #208: a shard plus one element, zstd, a 64 MiB shard of 1 MiB inner chunks
+  94.7 to 103.4 (144.8; 142.2 to 142.5) MiB, of 4 KiB inner chunks 104.9 to
+  112.9 (137.5 to 138.1; 131.3 to 131.5), a 32 MiB shard of 512 KiB inner
+  chunks 50.5 to 51.6 (74.7; 72.9 to 73.4); blosc lz4 with shuffle, 64 MiB
+  of 1 MiB inner chunks 101.3 to 109.3 (154.2 to 154.3; 148.5 to 148.8);
+  every 2nd element of two such 64 MiB shards, zstd 112.3 to 118.4 (149.1 to
+  151.1; 265.5 to 267.2), lz4 121.9 to 129.2 (153.6; 269.5 to 271.3);
+  columns 0:512 of 1024 of two 64 MiB 2-D shards, zstd 113.1 to 116.2 (149.2
+  to 152.1; 258.7 to 269.0), lz4 115.9 to 124.6 (153.7; 268.6 to 274.1). In
+  these stores every 4th, 8th, 16th and 64th element and columns 0:64
+  collect, as `main` does; zstd every 4th element peaked 88.3 to 89.9 (83.6
+  to 88.2; 265.2 to 268.4) in those runs and 81.4 to 90.1 against 81.2 to
+  89.9 in 20 more, the builds' order swapped each run. Uncompressed shards
+  stay as with #208 and above their figure before it: 64 MiB of 1 MiB inner
+  chunks 152.4 to 153.5 (153.0 to 153.3; 129.0 to 129.4), of 4 KiB inner
+  chunks 135.7 to 136.7 (135.7 to 137.0; 130.5 to 130.8), 32 MiB of 512 KiB
+  inner chunks 76.6 to 77.9 (77.4 to 77.8; 66.4 to 66.7). Decoding the inner
+  chunks straight into the output, as `read_whole_chunks` decodes whole
+  chunks, would leave no parts and no per-inner-chunk buffers, but needs a
+  shared output and new `unsafe` (not done). Every 16th row of two
   32 MiB shards grows 24 to 26 MiB instead of
   132 to 134 (release builds, 12-CPU laptop, three to five runs each). On icechunk, a
   chunk or shard stored in more than 12 MiB is held twice while it is
