@@ -721,8 +721,9 @@ results. Measured on 2026-12-01 against `s3://nexrad-arco/KLOT` (185
 groups, anonymous, from a laptop; fresh processes, 3 with the keyword and
 5 without, each doing one first open and three repeat opens of one
 `session.store`; medians): a repeat open took 0.399 s with the keyword and
-0.535 s without it. On a local 185-group store with KLOT's layout: 0.404 s
-against 0.525 s.
+0.535 s without it (build not recorded; network-bound). On a local
+185-group store with KLOT's layout, in a release build: 0.404 s against
+0.525 s.
 
 Do not pass it without `lazy_indexes=True` unless you want no indexes at
 all. On a default open it leaves every dimension coordinate without an
@@ -941,11 +942,12 @@ per variable, repeated for every variable of every node. rustytree 0.5.3,
 The cost follows the number of chunks along a single dimension, not the
 total number of chunks. For comparison, the public MRMS store of
 dynamical.org (chunks `(648, 100, 100)`, 164 x 35 x 70 = 401,800 chunks per
-variable) opens with `chunks={}` in 1.1 s and 42 MB.
+variable) opens with `chunks={}` in 1.1 s and 42 MB (build not recorded;
+network-bound).
 
 Measured on KLOT on 2026-11-30, on a 30 GB laptop, anonymous read-only,
-each run under a memory cap. These are measurements of that store on that
-machine, not guarantees:
+each run under a memory cap (build not recorded; network-bound). These are
+measurements of that store on that machine, not guarantees:
 
 | Open | Result |
 |---|---|
@@ -958,9 +960,10 @@ Dask versions 2023.12 to 2026.11 and the Frisky scheduler gave the same
 numbers.
 
 A later run finished. On 2026-12-02, with `main` after #130 and
-`lazy_indexes=True`, the full-tree `chunks={}` open took 21 s, and the
-process held 6.5 GB once it returned (#136); its peak was not recorded, and
-under a 3 GB cap it was killed. That is the same growth of about 0.3 GB/s as
+`lazy_indexes=True`, the full-tree `chunks={}` open took 21 s (build not
+recorded), and the process held 6.5 GB once it returned (#136); its peak
+was not recorded, and under a 3 GB cap it was killed. That is the same
+growth of about 0.3 GB/s as
 the runs above. The record does not say why the runs of 2026-11-30 did not
 finish, nor which version, mode or memory figure the 13.9 GB run had. Eleven
 pull requests were merged in between (#116 to #130); #130 only moved the
@@ -969,8 +972,10 @@ open builds. The 13.9 GB is unexplained.
 
 To estimate the cost before opening, add up, over every variable, its number
 of dask chunks along each dimension (a sum over dimensions, not a product).
-Per unit of that sum the open takes about 0.15 to 0.2 µs and the process
-holds about 48 bytes once the open returns, the same with `engine="zarr"`.
+Per unit of that sum the open takes about 0.15 to 0.2 µs (0.125 to 0.138 µs
+in a release build on local disk, see below; the range above is from the run
+whose build was not recorded) and the process holds about 48 bytes once the
+open returns, the same with `engine="zarr"`.
 That is the memory held, not a bound on the peak: on small stores (1.6
 million dask chunks, 84 MB) the process peak during the open was no higher
 than what it held, but at KLOT's size the peak was not measured and can be
@@ -987,7 +992,12 @@ chunk tuples in two private caches (`dask.utils._cumsum` and
 `dask.utils._max`, 128 entries each) until they are evicted or the process
 exits. The per-chunk figures were measured on 2026-12-19 with dask
 2026.11.0, xarray 2026.12.0 and zarr 3.4.2 on small metadata-only stores,
-and the KLOT counts were read from its metadata the same day.
+and the KLOT counts were read from its metadata the same day. Their build
+was not recorded; the time is dask's and xarray's, not set by the rustytree
+build. Re-measured in a release build at 96ce70b (12-thread i7-9750H, local
+disk, 10 variables of 80,000 or 160,000 chunks of 1, best of 3 opens with
+`{}` less best of 3 with `{"t": 1000}`, one process per store), it was
+0.125 to 0.138 µs per dask chunk with either engine.
 
 Two ways to use dask on such a store:
 
@@ -1006,9 +1016,10 @@ dt = xr.open_datatree(session.store, engine="rustytree")
 recent = dt.isel(vcp_time=slice(-288, None)).chunk({"vcp_time": 24})
 ```
 
-On the full KLOT tree with xarray 2026.9.0 (2026-11-30, same laptop) this
-took 1.4 s and 0.30 GB of process memory, and gave `DBZH` 12 dask chunks
-along time. Nothing is read until `.compute()`, and on KLOT the selection of
+On the full KLOT tree with xarray 2026.9.0 (2026-11-30, same laptop; build
+not recorded; network-bound) this took 1.4 s and 0.30 GB of process memory,
+and gave `DBZH` 12 dask chunks along time. Nothing is read until
+`.compute()`, and on KLOT the selection of
 one sweep is about 7.6 GB if fully computed, so compute a reduction or a
 further selection rather than the whole thing.
 
@@ -1050,9 +1061,10 @@ raises no chunk-alignment warning.
 dask picks dask chunks near `array.chunk-size` (25 scans, 132 MB, for
 `DBZH`). It is slower to open, because dask still works through the stored
 chunks of every variable to choose them: on KLOT on 2026-12-19 (the versions
-above, icechunk 2.5.0, same laptop), a full-tree open with
-`lazy_indexes=True` took 21.6 to 29.1 s with `"auto"`, against 2.9 s with
-`{"vcp_time": 24}`. It also fails on variable-length strings: when `"auto"`
+above, icechunk 2.5.0, same laptop; build not recorded; network-bound), a
+full-tree open with `lazy_indexes=True` took 21.6 to 29.1 s with `"auto"`,
+against 2.9 s with `{"vcp_time": 24}`. It also fails on variable-length
+strings: when `"auto"`
 applies to a dimension of a string variable that is still lazy after the
 open (any but an index coordinate, and with `lazy_indexes=True` an index
 coordinate too), dask raises `NotImplementedError: Can not use auto
@@ -1159,8 +1171,9 @@ The win profile depends on backend and workload:
   is fetched once and parsed in Rust; the per-group Python `SyncMixin`
   + GIL ping-pong of `engine="zarr"` is gone. Headline KLOT
   cold-cache: full tree (107 nodes when measured; the store keeps
-  growing, 185 nodes as of 2026-11-29) ≈ 2 s; glob `/*/sweep_0`
-  (15 nodes) ≈ 1.4 s. `engine="zarr"` on the same workload is ~50 s.
+  growing, 185 nodes as of 2026-11-29) ≈ 2 s (release build); glob
+  `/*/sweep_0` (15 nodes) ≈ 1.4 s (build not recorded). `engine="zarr"` on
+  the same workload is ~50 s. All three are network-bound.
 
 - **vanilla Zarr v3 on object storage**: discovery walk runs
   concurrently in async; `engine="zarr"`'s sequential per-group open
