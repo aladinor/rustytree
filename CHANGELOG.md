@@ -635,6 +635,23 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `regular` grids, a warning xarray's CF decode issues is then issued once
   for such groups of one layout, not once per group.
 
+- The multi-agent PR review of `REVIEW.md` runs fewer agents ([#233]), after
+  an audit of its first 53 runs. On the deep tier the security finder runs
+  only when a security-relevant path changed, in every round. From round 2 on
+  the interop finder no longer runs, and the read-correctness finder runs
+  only when the fix commits touch the read path. Two verifiers vote on each
+  finding, and the third only where its vote could change whether the finding
+  is kept, its severity or its disposition; a finding both reject shows `0/2`
+  and the severity its finder gave. `tools/review/pr-review.workflow.js`
+  takes a new optional input, `gates`: the output of test gates already run,
+  which reviewers use instead of running full suites again. A fix commit
+  that changes only comments may now skip its review round, as one that
+  changes only tests or docs could. `tools/review/models.json` has a new
+  `light` profile, Sonnet finders and Opus verifiers, that whoever starts a
+  review can pass for a Markdown-only PR; it is a trial. The tiers, the
+  round-1 read finder, the vote, the default models and the shape of the
+  result are unchanged. No code or test changes.
+
 ### Fixed
 
 - Opening a store whose array declares a huge chunk grid no longer kills
@@ -3052,3 +3069,4 @@ below.
 [#230]: https://github.com/aladinor/rustytree/pull/230
 [#231]: https://github.com/aladinor/rustytree/pull/231
 [#232]: https://github.com/aladinor/rustytree/pull/232
+[#233]: https://github.com/aladinor/rustytree/pull/233

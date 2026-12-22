@@ -1,5 +1,12 @@
 {
   "finder": "opus",
   "finder_overrides": {"read": "fable", "security": "fable"},
-  "verifier": "fable"
+  "verifier": "fable",
+  "profiles": {
+    "light": {
+      "finder": "sonnet",
+      "finder_overrides": {"read": "fable", "security": "fable"},
+      "verifier": "opus"
+    }
+  }
 }
