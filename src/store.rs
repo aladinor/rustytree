@@ -4,8 +4,8 @@
 //! (`<root>/repo` file + `<root>/snapshots/` dir → routed through
 //! `icechunk_store::open_local_icechunk`) and vanilla Zarr v3 directories
 //! (routed through [`RangedReads`] over `LocalFileSystem`, which reads one
-//! byte range with one ranged `GET` and everything else through
-//! `zarrs_object_store::AsyncObjectStore`).
+//! byte range with one ranged `GET`, a whole value with one `GET`, and
+//! everything else through `zarrs_object_store::AsyncObjectStore`).
 //!
 //! `s3://` URLs go through `AmazonS3Builder` for **vanilla Zarr v3 only**,
 //! with the same [`RangedReads`] wrapper.
@@ -626,17 +626,19 @@ fn remote_store(
 /// inner chunks) are one byte range each, which `object_store` can request
 /// directly: an offset and length, an offset to the end, or the last bytes
 /// (a suffix range), as zarr-python requests them. A value that is not there
-/// reads as `None`, as through `zarrs_object_store`. Everything else, reads
-/// of several ranges at once included, goes through `zarrs_object_store`,
-/// which already skips the `HEAD` for a read of a whole value; a single
-/// range could be read the same way there, which would make this adapter
-/// unnecessary.
+/// reads as `None`, as through `zarrs_object_store`. A read of a whole value
+/// is made here too, with the one `GET` `zarrs_object_store` sends for it:
+/// `zarrs_object_store` hands every error on as text alone, and a read the
+/// store refused for want of permission must keep that kind
+/// ([`storage_error`], #211), as both reads made here do. Everything else,
+/// reads of several ranges at once included, goes through
+/// `zarrs_object_store`.
 struct RangedReads<T: ObjectStore> {
     store: Arc<T>,
     zarr: AsyncObjectStore<Arc<T>>,
 }
 
-impl<T: ObjectStore> RangedReads<T> {
+impl<T: ObjectStore + Refusals> RangedReads<T> {
     fn new(store: T) -> Self {
         let store = Arc::new(store);
         Self {
@@ -682,7 +684,7 @@ impl<T: ObjectStore> RangedReads<T> {
         let (got, bytes) = match fetched {
             Ok(fetched) => fetched,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(StorageError::Other(err.to_string())),
+            Err(err) => return Err(storage_error::<T>(err)),
         };
         let expected = got.end.saturating_sub(got.start);
         if wanted.as_ref().is_some_and(|wanted| *wanted != got) || bytes.len() as u64 != expected {
@@ -696,10 +698,85 @@ impl<T: ObjectStore> RangedReads<T> {
     }
 }
 
+/// How an `object_store` store under [`RangedReads`] says that it refused a
+/// read for want of permission or credentials.
+trait Refusals {
+    /// Whether `err` is such a refusal: by default `object_store`'s
+    /// [`refused`], as its remote stores report one.
+    fn refuses(err: &object_store::Error) -> bool {
+        refused(err)
+    }
+}
+
+impl Refusals for LiteralKeys {}
+
+impl Refusals for LiteralNames {
+    /// `LocalFileSystem` reports a file the operating system refuses to open
+    /// or to read as a generic error caused by that refusal
+    /// (`io::ErrorKind::PermissionDenied`: `EACCES` or `EPERM`, Windows's
+    /// `ERROR_ACCESS_DENIED`), whichever step it came from: a file that
+    /// opens but whose read is refused (a FUSE or network filesystem, an
+    /// LSM or fanotify hook) is a refusal too. A generic error of another
+    /// store could carry such a cause from elsewhere (a connection the
+    /// system refused), which is why only this store looks for it.
+    fn refuses(err: &object_store::Error) -> bool {
+        let object_store::Error::Generic { source, .. } = err else {
+            return refused(err);
+        };
+        let source: &(dyn std::error::Error + 'static) = source.as_ref();
+        std::iter::successors(Some(source), |err| err.source())
+            .filter_map(|err| err.downcast_ref::<std::io::Error>())
+            .any(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+    }
+}
+
+/// Whether `err` is `object_store`'s refusal of a request for want of
+/// permission (HTTP 403, `PermissionDenied`) or of valid credentials (HTTP
+/// 401, `Unauthenticated`).
+fn refused(err: &object_store::Error) -> bool {
+    matches!(
+        err,
+        object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }
+    )
+}
+
+/// `err` as a Zarr storage error, with the text `zarrs_object_store` gives
+/// it. `zarrs_object_store` hands every error on as `StorageError::Other`,
+/// text alone; a read the store `T` refused for want of permission or
+/// credentials ([`Refusals`]) is an I/O error of kind `PermissionDenied`
+/// instead, holding `err`, so that the walk tells it by that kind
+/// (`node_location::access_denied`, #211). Its text is `err`'s all the same.
+fn storage_error<T: Refusals>(err: object_store::Error) -> StorageError {
+    if T::refuses(&err) {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, err);
+        StorageError::IOError(Arc::new(err))
+    } else {
+        StorageError::Other(err.to_string())
+    }
+}
+
 #[async_trait::async_trait]
-impl<T: ObjectStore> AsyncReadableStorageTraits for RangedReads<T> {
+impl<T: ObjectStore + Refusals> AsyncReadableStorageTraits for RangedReads<T> {
+    /// The value at `key`, read as `zarrs_object_store` reads it (one `GET`,
+    /// `None` when it is not there, its length checked), its errors given
+    /// by [`storage_error`].
     async fn get(&self, key: &StoreKey) -> std::result::Result<MaybeBytes, StorageError> {
-        self.zarr.get(key).await
+        // `Path::from`, as `zarrs_object_store` makes a key into a path.
+        let path = ObjPath::from(key.as_str());
+        let result = match self.store.get_opts(&path, GetOptions::default()).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(storage_error::<T>(err)),
+        };
+        let expected = result.meta.size;
+        let bytes = result.bytes().await.map_err(storage_error::<T>)?;
+        if bytes.len() as u64 != expected {
+            return Err(StorageError::Other(format!(
+                "Unexpected length of bytes returned, expected {expected}, got {}",
+                bytes.len()
+            )));
+        }
+        Ok(Some(bytes))
     }
 
     async fn get_partial_many<'a>(
@@ -1636,6 +1713,164 @@ mod tests {
                 let bytes = many.next().await.expect("one per range").expect("read");
                 assert_eq!(bytes.as_ref(), &value[range.to_range_usize(256)]);
             }
+            // A whole value, and a missing one, as `zarrs_object_store` reads them.
+            for key in [&key, &missing] {
+                let got = ranged.get(key).await.expect("read");
+                assert_eq!(got, reference.get(key).await.expect("read"), "{key}");
+            }
+        });
+    }
+
+    impl Refusals for Arc<object_store::memory::InMemory> {}
+
+    /// A read an `object_store` store refuses for want of permission or
+    /// credentials is told by its kind (`node_location::access_denied`),
+    /// with the text `zarrs_object_store` gives it; any other error is
+    /// `Other`, as there. A refusal is HTTP 403 or 401, and on the local
+    /// store a generic `LocalFileSystem` error with a `PermissionDenied`
+    /// cause from any step, the open or the read of a file that opened,
+    /// directly or below the step's own error (as `LocalFileSystem`'s
+    /// `UnableToOpenFile` and `UnableToReadBytes` hold it). A generic error
+    /// is a refusal only of the local store: a remote store's could carry an
+    /// operating-system refusal from elsewhere.
+    #[test]
+    fn access_denied_is_object_store_permission_errors() {
+        use crate::node_location::access_denied;
+        use std::io::{Error as IoError, ErrorKind};
+
+        fn generic(store: &'static str, kind: ErrorKind) -> object_store::Error {
+            object_store::Error::Generic {
+                store,
+                source: Box::new(IoError::new(kind, "the cause")),
+            }
+        }
+        /// A step of `LocalFileSystem` that failed with `cause`, shaped as
+        /// its own error is: the step's text, the cause as its source.
+        #[derive(Debug)]
+        struct Step(&'static str, IoError);
+        impl std::fmt::Display for Step {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{} /x/zarr.json: {}", self.0, self.1)
+            }
+        }
+        impl std::error::Error for Step {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.1)
+            }
+        }
+        fn local(step: &'static str, cause: &'static str) -> object_store::Error {
+            object_store::Error::Generic {
+                store: "LocalFileSystem",
+                source: Box::new(Step(step, IoError::new(ErrorKind::PermissionDenied, cause))),
+            }
+        }
+        /// An error, and whether the remote and the local store refuse it.
+        type Case = (fn() -> object_store::Error, bool, bool);
+        let errors: [Case; 9] = [
+            (
+                || object_store::Error::PermissionDenied {
+                    path: "zarr.json".into(),
+                    source: "HTTP 403".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                || object_store::Error::Unauthenticated {
+                    path: "zarr.json".into(),
+                    source: "HTTP 401".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                || generic("LocalFileSystem", ErrorKind::PermissionDenied),
+                false,
+                true,
+            ),
+            (|| generic("S3", ErrorKind::PermissionDenied), false, true),
+            // The open refused (`EACCES`), and the read of a file that
+            // opened refused (`EPERM`): both refusals of the local store.
+            (
+                || local("Unable to open file", "Permission denied (os error 13)"),
+                false,
+                true,
+            ),
+            (
+                || {
+                    local(
+                        "Unable to read data from file",
+                        "Operation not permitted (os error 1)",
+                    )
+                },
+                false,
+                true,
+            ),
+            (
+                || generic("LocalFileSystem", ErrorKind::Other),
+                false,
+                false,
+            ),
+            (
+                || object_store::Error::Generic {
+                    store: "S3",
+                    source: "Error after 10 retries: HTTP 503".into(),
+                },
+                false,
+                false,
+            ),
+            (
+                || object_store::Error::NotModified {
+                    path: "zarr.json".into(),
+                    source: "HTTP 304".into(),
+                },
+                false,
+                false,
+            ),
+        ];
+        for (error, remote, local) in errors {
+            let text = error().to_string();
+            for (got, refused) in [
+                (storage_error::<LiteralKeys>(error()), remote),
+                (storage_error::<LiteralNames>(error()), local),
+            ] {
+                assert_eq!(access_denied(&got), refused, "{text}");
+                assert_eq!(got.to_string(), text);
+            }
+        }
+    }
+
+    /// A local file the process may not open reads as a refusal
+    /// (`node_location::access_denied`) with the text `zarrs_object_store`
+    /// gives it, through the store `build_vanilla_local` makes. Skipped
+    /// where the process can open it anyway (as root). The directory, file
+    /// included, is removed when `tmp` is dropped: removing a file needs
+    /// write permission on its directory, not on the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_file_the_process_may_not_open_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = crate::test_support::unique_temp_dir("refused-file");
+        std::fs::create_dir_all(&tmp).expect("create dir");
+        let file = tmp.join("zarr.json");
+        std::fs::write(&file, "{}").expect("write file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::File::open(&file).is_ok() {
+            return;
+        }
+        let store = build_vanilla_local(&tmp).expect("open store");
+        let reference = AsyncObjectStore::new(LiteralNames {
+            fs: LocalFileSystem::new_with_prefix(&*tmp).expect("local"),
+            root: tmp.to_path_buf(),
+        });
+        let key = StoreKey::new("zarr.json").expect("key");
+        crate::runtime::handle().block_on(async {
+            let err = store.get(&key).await.expect_err("refused");
+            assert!(crate::node_location::access_denied(&err), "{err}");
+            let want = reference.get(&key).await.expect_err("refused");
+            assert_eq!(err.to_string(), want.to_string());
+            assert!(!crate::node_location::access_denied(&want));
         });
     }
 }
