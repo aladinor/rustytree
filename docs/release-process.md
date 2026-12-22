@@ -139,8 +139,8 @@ For a `0.x.y → 0.x.(y+1)` hotfix:
 1. Create `hotfix/vX.Y.(Y+1)` from the previous release tag (not
    `main`), apply the fix, follow the cut-a-release flow above.
    A tag run uses the `release.yml` of the tagged commit, and 0.7.0 and
-   older have no tag check: run `tools/check_release_tag.py` from `main`'s
-   version of the file there, or bring the check onto the branch.
+   older have no tag check: bring `main`'s `release.yml` and
+   `tools/check_release_tag.py` onto the branch first.
 2. Cherry-pick the fix back onto `main` if it's not already there.
 
 ## After a release
