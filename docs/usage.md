@@ -531,8 +531,9 @@ The five keys come from zarr-python, which rustytree imports at the first
 open that has an array (an open already imports it when `icechunk` is
 installed, since `icechunk` imports it). zarr-python parses each distinct
 codec setup once per process, whatever the shape and chunks of the arrays
-that share it, and the variables share the resulting objects. They are left
-out, with no warning, where they cannot be described:
+that share it (sharded arrays on a `regular` grid share it only with the
+same shard shape), and the variables share the resulting objects. They are
+left out, with no warning, where they cannot be described:
 
 - zarr-python is not installed (it is not a dependency of rustytree; xarray
   needs it for `to_zarr` anyway);
