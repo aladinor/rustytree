@@ -1143,8 +1143,7 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
 - **Glob pre-discovery prune** ([#25]): glob `group=` patterns
   compile to a conservative prefix predicate; subtrees that can't
   match are skipped before they are listed (vanilla) or built with
-  `Array::new_with_metadata` (icechunk). On KLOT glob, ~1.8× over
-  the post-walk-only filter.
+  `Array::new_with_metadata` (icechunk).
 
 ## Lazy chunk reads
 

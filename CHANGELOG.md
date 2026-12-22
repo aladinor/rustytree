@@ -13,6 +13,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- The last two figures of the #188 review ([#237], #188): the KLOT glob
+  speed-up ratio of the #25 bullet in `docs/architecture.md` (*Performance*),
+  whose build was not named, is gone, and `docs/contributing.md`
+  (*Measurements*) now exempts rough network-bound expectations, such as the
+  README's for an open of KLOT, from naming a build or machine. Docs only.
 - `docs/architecture.md` (*Concurrency*) no longer gives the timing of a
   small read delayed by decoding on the main runtime's workers, whose build
   was not recorded and whose measurement variant was never committed, nor
@@ -3099,3 +3104,4 @@ below.
 [#234]: https://github.com/aladinor/rustytree/pull/234
 [#235]: https://github.com/aladinor/rustytree/pull/235
 [#236]: https://github.com/aladinor/rustytree/pull/236
+[#237]: https://github.com/aladinor/rustytree/pull/237
