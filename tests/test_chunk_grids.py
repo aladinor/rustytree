@@ -761,10 +761,14 @@ except ValueError as err:
         # In an ancestor of the group, whose arrays are built last.
         ("g/v", "w", {"group": "g"}, True),
         ("g/v", "w", {"group": "g", "include_ancestor_coords": False}, False),
-        # The walk leaves out a group only by an absolute pattern of `*`.
+        # The walk leaves out no group by a relative pattern or one with `[`.
         ("g/v", "h/w", {"group_filter": "g"}, True),
         ("g/v", "h/w", {"group_filter": "/[g]"}, True),
+        # By an absolute pattern of `*`, only one whose path cannot lead to a
+        # match: `/h` could hold an `x`.
         ("g/v", "h/w", {"group_filter": "/g*"}, False),
+        ("g/x/v", "h/w", {"group_filter": "/g/*"}, False),
+        ("g/x/v", "h/w", {"group_filter": "/*/x"}, True),
     ],
 )
 def test_what_counts_toward_the_budget_of_one_open(
@@ -776,7 +780,10 @@ def test_what_counts_toward_the_budget_of_one_open(
     the budget with it: refused before zarrs lists them, or not built."""
 
     def write(root: zarr.Group) -> None:
-        _put_document(root, "g", [10], _rectilinear([[4, 3, 2, 1]]))
+        *parents, name, _ = small.split("/")
+        for parent in parents:
+            root = root.create_group(parent)
+        _put_document(root, name, [10], _rectilinear([[4, 3, 2, 1]]))
 
     source, _ = write_store("vanilla", tmp_path, write)
     store = Path(source)
