@@ -600,6 +600,25 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   and a root that opens but whose read is refused with `EACCES` or `EPERM`
   (a FUSE or network filesystem, an LSM or fanotify hook), each of which
   failed the open before.
+- A pointwise read of an array whose chunk grid is not `regular`
+  (`rectilinear`, zarrs's `rectangular` and `zarrs.regular_bounded`) no
+  longer lists every chunk along each point dimension ([#231], #220). Each
+  such read asked zarrs for the start of every chunk and held them all,
+  however few points it was for. It now asks only for the chunks that hold a
+  point, or for every chunk where the dimension has no more chunks than there
+  are points (`AxisGrid` in `src/array.rs`), so what it builds is bounded by
+  the number of points. Values and requests are unchanged. Measured on
+  release builds (`maturin develop --release`) of this change and of `main`
+  at a20493d on a 12-thread Intel i7-9750H laptop, local disk, five fresh
+  processes per case with the builds alternating, medians over them of the
+  median of seven later reads in each: five points of an array with 1e7
+  chunks along a dimension, read through the array handle, take 0.16 to 0.22
+  ms against 173 to 221 ms on the four such grids measured (0.16 ms on a
+  `regular` grid), and the first read's growth of peak RSS is 1.30 to 1.40
+  MiB against 76.7 to 76.9 MiB. Through `isel` they take 14.9 to 15.9 ms
+  against 196 to 228 ms, and the peak does not change (152 MiB, 152 before):
+  xarray makes an index array as long as each dimension, with either engine,
+  before it hands over the points.
 - The placeholder chunk grid the codec keys of `encoding` are described
   over is built in one place, `placeholder_chunk_grid` in `src/array.rs`
   ([#232], #217). `ZarrsArrayHandle.codec_metadata` gave it for a `regular`
@@ -3031,4 +3050,5 @@ below.
 [#227]: https://github.com/aladinor/rustytree/pull/227
 [#228]: https://github.com/aladinor/rustytree/pull/228
 [#230]: https://github.com/aladinor/rustytree/pull/230
+[#231]: https://github.com/aladinor/rustytree/pull/231
 [#232]: https://github.com/aladinor/rustytree/pull/232

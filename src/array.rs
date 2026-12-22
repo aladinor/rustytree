@@ -1064,41 +1064,61 @@ where
     Ok(ReadOutput::Elements(out))
 }
 
-/// How one axis of an array is divided into chunks: a regular grid's chunk
-/// length, or the start of every chunk along the axis (any other grid zarrs
-/// reads, such as a rectilinear one).
+/// Where the chunks along one axis of an array that hold a point start.
 enum AxisGrid {
+    /// A regular grid's chunk length.
     Regular(u64),
-    Starts(Vec<u64>),
+    /// On any other grid zarrs reads, such as a rectilinear one: the start
+    /// of each chunk that holds a point, and its index along the axis,
+    /// ascending. Chunks that hold none may be listed too.
+    Starts(Vec<(u64, u64)>),
 }
 
 impl AxisGrid {
-    /// The grid along `axis`, of `count` chunks.
+    /// The grid along `axis`, of `count` chunks, for points at `coords`
+    /// along it, all inside the array. What this takes and holds is bounded
+    /// by the number of points, however many chunks the axis has (#220):
+    /// with no more chunks than points, every chunk is listed; otherwise
+    /// zarrs finds the ones that hold a point ([`axis_chunks`]). Listing the
+    /// few chunks of many points spares sorting the points.
     fn new(
         array: &Array<dyn AsyncReadableListableStorageTraits>,
         axis: usize,
         count: u64,
+        coords: &[u64],
     ) -> Result<Self, ArrayError> {
         let mut indices = vec![0; array.dimensionality()];
         if matches!(array.metadata(), ArrayMetadata::V3(metadata) if metadata.chunk_grid.name() == "regular")
         {
             return Ok(Self::Regular(array.chunk_shape(&indices)?[axis].get()));
         }
-        let mut starts = Vec::with_capacity(usize::try_from(count).unwrap_or_default());
-        for chunk in 0..count {
-            indices[axis] = chunk;
-            starts.push(array.chunk_origin(&indices)?[axis]);
-        }
+        let chunks = if count <= coords.len() as u64 {
+            (0..count).collect()
+        } else {
+            let mut positions = coords.to_vec();
+            positions.sort_unstable();
+            positions.dedup();
+            axis_chunks(array, axis, &AxisSelection::Positions(positions.into()))?
+        };
+        let starts = chunks
+            .into_iter()
+            .map(|chunk| {
+                indices[axis] = chunk;
+                Ok((array.chunk_origin(&indices)?[axis], chunk))
+            })
+            .collect::<Result<_, ArrayError>>()?;
         Ok(Self::Starts(starts))
     }
 
-    /// The index along the axis of the chunk holding `position`.
+    /// The index along the axis of the chunk holding `position`, which must
+    /// lie in a chunk that holds a point.
     fn chunk(&self, position: u64) -> u64 {
         match self {
             Self::Regular(len) => position / len,
-            Self::Starts(starts) => starts
-                .partition_point(|&start| start <= position)
-                .saturating_sub(1) as u64,
+            Self::Starts(starts) => {
+                let after = starts.partition_point(|&(start, _)| start <= position);
+                starts[after.checked_sub(1).expect("in a chunk holding a point")].1
+            }
         }
     }
 }
@@ -1143,7 +1163,8 @@ impl<E> PointSelection<E> {
             .axes
             .iter()
             .zip(&chunk_counts)
-            .map(|(&axis, &count)| AxisGrid::new(array, axis, count))
+            .zip(&points.coords)
+            .map(|((&axis, &count), coords)| AxisGrid::new(array, axis, count, coords))
             .collect::<Result<_, _>>()?;
         let inner = shards.map(|shards| {
             points
@@ -3840,7 +3861,7 @@ mod tests {
     mod stepped {
         use std::sync::Arc;
 
-        use zarrs::array::{Array, ArrayMetadata};
+        use zarrs::array::{Array, ArrayCreateError, ArrayMetadata};
         use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
         use zarrs_storage::store::AsyncMemoryStore;
         use zarrs_storage::{
@@ -3848,8 +3869,8 @@ mod tests {
         };
 
         use super::super::{
-            AxisSelection, Pick, Points, Source, copy_stepped, read_axes, read_points_output,
-            read_stepped_selection, stepped_axes,
+            AxisGrid, AxisSelection, Pick, Points, Source, copy_stepped, read_axes,
+            read_points_output, read_stepped_selection, stepped_axes,
         };
 
         type Counted = PerformanceMetricsStorageAdapter<AsyncMemoryStore>;
@@ -3876,6 +3897,19 @@ mod tests {
             .await
         }
 
+        /// The metadata of an int32 array of `shape` on `chunk_grid` (JSON).
+        fn metadata_on(shape: &[u64], chunk_grid: &str) -> ArrayMetadata {
+            serde_json::from_str(&format!(
+                r#"{{"zarr_format": 3, "node_type": "array", "shape": {shape:?},
+                    "data_type": "int32",
+                    "chunk_grid": {chunk_grid},
+                    "chunk_key_encoding": {{"name": "default"}},
+                    "fill_value": -1,
+                    "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}"#,
+            ))
+            .expect("valid array metadata")
+        }
+
         /// [`array`] on the chunk grid of the metadata `grid`.
         async fn array_on_grid(
             shape: &[u64],
@@ -3887,17 +3921,9 @@ mod tests {
             let store = Arc::new(PerformanceMetricsStorageAdapter::new(Arc::new(
                 AsyncMemoryStore::new(),
             )));
-            let metadata: ArrayMetadata = serde_json::from_str(&format!(
-                r#"{{"zarr_format": 3, "node_type": "array", "shape": {shape:?},
-                    "data_type": "int32",
-                    "chunk_grid": {grid},
-                    "chunk_key_encoding": {{"name": "default"}},
-                    "fill_value": -1,
-                    "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}"#,
-            ))
-            .expect("valid array metadata");
             let writable: Arc<dyn AsyncReadableWritableListableStorageTraits> = store.clone();
-            let array = Array::new_with_metadata(writable, "/a", metadata).expect("create array");
+            let array = Array::new_with_metadata(writable, "/a", metadata_on(shape, grid))
+                .expect("create array");
             array
                 .async_store_metadata()
                 .await
@@ -4209,6 +4235,118 @@ mod tests {
                 assert_eq!(actual, expected_points(&shape, &axes, &points));
                 assert_eq!(store.reads(), 6);
             });
+        }
+
+        /// An int32 array of `shape` on `chunk_grid` (JSON), with no chunk
+        /// written, or zarrs's error.
+        fn unwritten(
+            shape: &[u64],
+            chunk_grid: &str,
+        ) -> Result<Array<dyn AsyncReadableListableStorageTraits>, ArrayCreateError> {
+            let store: Arc<dyn AsyncReadableListableStorageTraits> =
+                Arc::new(AsyncMemoryStore::new());
+            Array::new_with_metadata(store, "/a", metadata_on(shape, chunk_grid))
+        }
+
+        /// The metadata of a `rectilinear` grid of these `chunk_shapes`.
+        fn rectilinear(chunk_shapes: &str) -> String {
+            format!(
+                r#"{{"name": "rectilinear", "configuration": {{"kind": "inline",
+                    "chunk_shapes": {chunk_shapes}}}}}"#
+            )
+        }
+
+        /// Every position of an axis is found in its chunk (#220), on every
+        /// kind of grid zarrs reads: against the chunks' edges written out
+        /// by hand, for every pair of points (so at both ends of every chunk
+        /// and run, and fewer points than most of these axes have chunks),
+        /// and for repeated points at every position, out of order. The last
+        /// chunk is clipped where the edges end past the axis, and a declared
+        /// chunk may lie past it.
+        #[test]
+        fn a_point_is_found_in_its_chunk_on_every_kind_of_grid() {
+            let named = |name: &str, chunk_shape: &str| {
+                format!(
+                    r#"{{"name": "{name}", "configuration": {{"chunk_shape": {chunk_shape}}}}}"#
+                )
+            };
+            for (extent, grid, edges) in [
+                (10, named("regular", "[2, 4]"), vec![4, 4, 4]),
+                (10, named("zarrs.regular_bounded", "[2, 4]"), vec![4, 4, 4]),
+                (10, named("rectangular", "[2, 4]"), vec![4, 4, 4]),
+                (10, named("rectangular", "[2, [1, 5, 4]]"), vec![1, 5, 4]),
+                (10, rectilinear("[2, 4]"), vec![4, 4, 4]),
+                (10, rectilinear("[2, [1, 5, 4]]"), vec![1, 5, 4]),
+                (10, rectilinear("[2, [[3, 4]]]"), vec![3, 3, 3, 3]),
+                (
+                    20,
+                    rectilinear("[2, [[2, 3], 1, [5, 2], [1, 3]]]"),
+                    vec![2, 2, 2, 1, 5, 5, 1, 1, 1],
+                ),
+                (5, rectilinear("[2, [[2, 2], [3, 10]]]"), vec![2, 2, 3]),
+            ] {
+                let array = unwritten(&[2, extent], &grid).expect("a valid grid");
+                let expected: Vec<u64> = (0u64..)
+                    .zip(&edges)
+                    .flat_map(|(chunk, &edge)| std::iter::repeat_n(chunk, edge))
+                    .take(as_usize(extent))
+                    .collect();
+                let every: Vec<u64> = (0..extent).collect();
+                let shuffled: Vec<u64> = every.iter().rev().chain(&every).copied().collect();
+                let pairs = every
+                    .iter()
+                    .flat_map(|&one| every.iter().map(move |&other| vec![one, other]));
+                for coords in pairs.chain([shuffled]) {
+                    let count = array.chunk_grid_shape()[1];
+                    let axis = AxisGrid::new(&array, 1, count, &coords).expect("lookup");
+                    for &position in &coords {
+                        assert_eq!(
+                            axis.chunk(position),
+                            expected[as_usize(position)],
+                            "{position} of {coords:?} on {grid}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A run of no chunks, or of chunks of no length, is not a grid:
+        /// zarrs refuses it, so no lookup meets one.
+        #[test]
+        fn a_grid_with_an_empty_run_is_refused() {
+            for runs in ["[[[2, 5], [3, 0]]]", "[[[2, 5], [0, 3]]]", "[[2, 0, 8]]"] {
+                assert!(unwritten(&[10], &rectilinear(runs)).is_err(), "{runs}");
+            }
+        }
+
+        /// What is held for an axis follows the points, not the chunks
+        /// (#220): on an axis of 2**40 chunks declared by one size, which
+        /// could not be listed, and on a run of 2**20.
+        #[test]
+        fn an_axis_of_many_chunks_is_not_listed_for_a_few_points() {
+            const FEW: u64 = 1 << 20;
+            const MANY: u64 = 1 << 40;
+            let bounded =
+                r#"{"name": "zarrs.regular_bounded", "configuration": {"chunk_shape": [3]}}"#;
+            for (count, grid) in [
+                (MANY, bounded.to_owned()),
+                (MANY, rectilinear("[3]")),
+                (FEW, rectilinear(&format!("[[[3, {FEW}]]]"))),
+            ] {
+                let array = unwritten(&[3 * count], &grid).expect("a valid grid");
+                let coords = [3 * count - 1, 0, 2, 3 * (count / 2), 3 * count - 2];
+                let axis = AxisGrid::new(&array, 0, count, &coords).expect("lookup");
+                let AxisGrid::Starts(starts) = &axis else {
+                    panic!("{grid} is not regular");
+                };
+                let last = count - 1;
+                let middle = count / 2;
+                assert_eq!(starts, &[(0, 0), (3 * middle, middle), (3 * last, last)]);
+                assert_eq!(
+                    coords.map(|position| axis.chunk(position)),
+                    [last, 0, 0, middle, last]
+                );
+            }
         }
 
         /// Points (#176) fetch each chunk that holds one once, however many
