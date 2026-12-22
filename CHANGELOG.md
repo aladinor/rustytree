@@ -564,6 +564,29 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   recorded now say so, and so does the p95 of 32 to 37 ms in
   `docs/architecture.md`, whose measurement variant was never committed.
   No number was changed without a measurement.
+- A root `zarr.json` the credentials may not read is told by the error's
+  kind, not by its text ([#228], #211). A `group=` open of a plain store
+  takes such a root as having no consolidated metadata (since [#207]); it
+  recognised the refusal by the wording of `object_store`'s and the
+  operating system's messages, because `zarrs_object_store` hands every
+  error on as text, so a change of wording in a dependency could have
+  turned the open into a failure, or a failure into an open, with no
+  compile error. The plain stores' `RangedReads` now reads a whole value
+  itself, with the same one `GET`, and on that read and on its read of one
+  byte range gives `object_store`'s `PermissionDenied` (HTTP 403) and
+  `Unauthenticated` (HTTP 401), and on a local store any error whose cause
+  is the operating system's refusal (`io::ErrorKind::PermissionDenied`),
+  as an I/O error of that kind; the walk tests the kind. The requests and
+  error messages are unchanged, an HTTP 403 or 401 still opens the group
+  and any other S3 error still fails it. A local root now counts as
+  refused, and opens the group, when the operating system refuses to open
+  it or to read it, with `EACCES` or `EPERM`; before, only an `EACCES`
+  refusal of the open did. That is two widenings, both of a root that
+  cannot be read either way: a root whose open is refused with `EPERM`
+  ("Operation not permitted", such as a macOS privacy-protected folder),
+  and a root that opens but whose read is refused with `EACCES` or `EPERM`
+  (a FUSE or network filesystem, an LSM or fanotify hook), each of which
+  failed the open before.
 
 ### Fixed
 
@@ -2967,3 +2990,4 @@ below.
 [#224]: https://github.com/aladinor/rustytree/pull/224
 [#225]: https://github.com/aladinor/rustytree/pull/225
 [#227]: https://github.com/aladinor/rustytree/pull/227
+[#228]: https://github.com/aladinor/rustytree/pull/228

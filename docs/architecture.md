@@ -64,7 +64,7 @@ branch / credentials / cache via the icechunk Python API.
 | `icechunk.IcechunkStore` (i.e. `session.store`) | `PySession.as_bytes()` → session cache (equal bytes reuse a live session; `Session::from_bytes` on a miss or when bypassed) → `AsyncIcechunkStore` |
 | `icechunk.Session` directly | same path; `session._session.as_bytes()` |
 | Local path to an icechunk repo (auto-detected) | `Repository::open` → `readonly_session` → `AsyncIcechunkStore` |
-| Local path to a plain Zarr v3 store | `RangedReads` over `LocalFileSystem` wrapped in `LiteralNames` (`zarrs_object_store::AsyncObjectStore` for every read but one of a single byte range) |
+| Local path to a plain Zarr v3 store | `RangedReads` over `LocalFileSystem` wrapped in `LiteralNames` (`zarrs_object_store::AsyncObjectStore` for every read but one of a whole value or of a single byte range) |
 | `s3://` URL to a plain Zarr v3 store | `RangedReads` over `AmazonS3` wrapped in `LiteralKeys` and, under a prefix, `object_store::prefix::PrefixStore` (as above) |
 
 The three icechunk rows read one snapshot and the two plain rows a store
@@ -166,9 +166,24 @@ holds the two pieces the walk uses instead:
   opens the root (`open_consolidated`) and then the group
   (`Group.__getitem__`). A root that is missing, does not parse, is not a
   Zarr v3 group, or that the store refuses for want of permission
-  (`access_denied`: `object_store`'s 403 and 401, a local file the process
-  may not open) has no map, and the group is read from the store as before;
-  any other storage error fails the open. The read is kept in a `RootCell`
+  (`access_denied`: `object_store`'s 403 and 401, a local file the
+  operating system refuses to open or to read) has no map, and the group is read from the store as before;
+  any other storage error fails the open. That refusal is told by its kind,
+  not its text (#211): `RangedReads::get` reads a whole value itself, with
+  the one `GET` `zarrs_object_store` sends, and gives a refusal of it, or
+  of its read of one byte range, as `StorageError::IOError` of kind
+  `PermissionDenied` with the same text
+  (`store::storage_error`), where `zarrs_object_store` hands every error on
+  as `StorageError::Other` text. Each store says what a refusal is
+  (`Refusals`): `object_store`'s `PermissionDenied` and `Unauthenticated`;
+  on the local store also a generic error caused by the operating system's
+  `PermissionDenied` (`EACCES` or `EPERM`) at any step, as
+  `LocalFileSystem` reports a file it may not open or read. Before #211
+  only an `EACCES` refusal of the open counted; a root refused with
+  `EPERM`, or one that opens but whose read is refused, failed the open.
+  An icechunk store's reads do not pass through `RangedReads`
+  (`zarrs_icechunk` hands errors on as text), and its root is never taken
+  as refused. The read is kept in a `RootCell`
   (a `tokio::sync::OnceCell`) of the Rust call, which a default
   `open_datatree(group=...)` makes once for the group and every ancestor
   it merges (the private `_ancestors=True`, #200; `walk_with_ancestors`):
@@ -1498,8 +1513,10 @@ pickled handle (`walk::open_array`, which reads `zarr.json` as zarrs's
   of it, so a partial shard read was four requests where zarr-python sends
   two. `RangedReads` (`src/store.rs`) sends a read of one byte range as one
   ranged `GET` instead (an offset and length, an offset, or a suffix, as
-  zarr-python sends them), with a missing object read as absent; every
-  other read goes through `zarrs_object_store`. On icechunk each byte range
+  zarr-python sends them), with a missing object read as absent, and a
+  read of a whole value as `zarrs_object_store` sends it (one `GET`), so
+  that a refused read keeps its kind (#211); every other read goes through
+  `zarrs_object_store`. On icechunk each byte range
   is one ranged read of the chunk's object (icechunk translates it into the
   object's own offsets).
 
