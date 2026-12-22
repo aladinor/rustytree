@@ -1206,6 +1206,36 @@ icechunk walk (`walk::build_var_meta_from_snapshot`) and the reopen of a
 pickled handle (`walk::open_array`, which reads `zarr.json` as zarrs's
 `Array::async_open` does, for `array::reopen_handle`).
 
+The arrays of one open also share a budget of listed chunks
+(`walk::ChunkBudget`, #226): 2**25 in total
+(`walk::MAX_LISTED_CHUNKS_PER_OPEN`), as arrays each within their own bound
+add up. Each array's count, which the check above returns, is added to an
+atomic counter before zarrs builds the array, and the array that would take
+the total over the budget is refused with `ValueError`
+(`GridRefusal::OverBudget`), before its list is allocated; the counter is
+shared by the threads that build an icechunk walk's groups, so there the
+array named may differ between opens. It counts the arrays one
+`walk_recursive` call builds, the ancestors a `group=` open merges included,
+and not those outside the group. An array on a grid built without a list
+counts nothing. The reopen of a pickled handle builds one array and has no
+budget. Growth of peak RSS over `open_datatree` of arrays of 2**25 chunks,
+without the budget (the same to 1 MiB in three fresh processes each, release
+build `.so` md5 `01a6e0d7d07872bc82386d2aa9035ff9`, 12-thread Intel
+i7-9750H, local disk):
+
+| Arrays | Regular in effect (a run of chunks of 1) | Not regular (half of 300, half of 301) |
+| --- | --- | --- |
+| 1 | 797 MiB | 2,337 MiB |
+| 1.5 (one of 2**25, one of 2**24) | not measured | 3,235 MiB |
+| 2 | 1,309 MiB | 4,389-4,390 MiB |
+| 2, opened with `group=` naming one's group | not measured | 2,338 MiB |
+
+Sizes that are not regular in effect are also reported to Python one by
+one, which is most of their cost. The budget was to be 2**26 if two arrays
+opened within 2 GB; those that are not regular do not, so it is 2**25. Two
+arrays of 2**25 chunks on a `regular` grid grow it by 30 MiB, as a small
+store does.
+
 `ZarrsArrayHandle` exposes:
 
 - `shape`, `dtype` (canonical NumPy string), `chunks`. A vlen `string`

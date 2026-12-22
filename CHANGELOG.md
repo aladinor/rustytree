@@ -13,6 +13,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- The arrays of one open now share a budget of 33,554,432 (2**25) listed
+  chunks ([#240], #226). zarrs lists every chunk a `rectilinear` (or zarrs's
+  `rectangular`) axis given by edges declares, and only each array's own
+  count was bounded (2**25, #219, which stays): a store of several such
+  arrays could still exhaust memory at open, with no Python error. The array
+  that would take the total over the budget is refused with `ValueError`
+  before zarrs lists its chunks, naming the array, its count, the total and
+  the budget, on plain, consolidated and icechunk stores. Arrays on
+  `regular` grids count nothing, and an open with `group=` counts the arrays
+  it opens (the ancestors' it merges included), so a store refused whole may
+  open group by group. Without the budget, `open_datatree` of two arrays of
+  2**25 chunks whose sizes are not regular in effect grew peak RSS by 4.3
+  GiB, and of one by 2.3 GiB; of two that are regular in effect, by 1.3 GiB
+  (three fresh processes each, release build `.so` md5
+  `01a6e0d7d07872bc82386d2aa9035ff9`, 12-thread Intel i7-9750H, local disk).
 - `docs/architecture.md` (*Concurrency*) no longer gives the timing of a
   small read delayed by decoding on the main runtime's workers, whose build
   was not recorded and whose measurement variant was never committed, nor
@@ -3099,3 +3114,4 @@ below.
 [#234]: https://github.com/aladinor/rustytree/pull/234
 [#235]: https://github.com/aladinor/rustytree/pull/235
 [#236]: https://github.com/aladinor/rustytree/pull/236
+[#240]: https://github.com/aladinor/rustytree/pull/240

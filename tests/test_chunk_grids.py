@@ -705,6 +705,33 @@ def test_a_grid_over_the_bound_raises(
     assert f"declares {count} chunks along axis {axis}" in message
 
 
+@pytest.mark.parametrize("opener", ["open_datatree", "open_groups"])
+@pytest.mark.parametrize("kind", ["vanilla", "consolidated"])
+def test_arrays_over_the_budget_of_one_open_raise(tmp_path: Path, kind: str, opener: str) -> None:
+    """Arrays each within `MAX_LISTED_CHUNKS` that together list more than
+    the budget of one open, 2**25 too, raise `ValueError` naming the array
+    that crosses it, the total and the budget (#226). An array of 2**40
+    chunks on a regular grid counts nothing. The first array lists 4 chunks
+    and the last, refused before zarrs lists them, 2**25. (An icechunk walk
+    may build them in either order:
+    ``an_icechunk_walk_refuses_an_array_that_crosses_the_budget`` in
+    `src/walk.rs`.)"""
+
+    def write(root: zarr.Group) -> None:
+        regular = {"name": "regular", "configuration": {"chunk_shape": [1]}}
+        _put_document(root, "a", [10], _rectilinear([[4, 3, 2, 1]]))
+        _put_document(root, "b", [2**40], regular)
+        _put_document(root, "c", [10], _rectilinear([[[1, MAX_LISTED_CHUNKS]]]))
+
+    source, _ = write_store("vanilla", tmp_path, write)
+    if kind == "consolidated":
+        _consolidate_by_hand(Path(source))
+    message = _refused_in_child(_OPEN_CHILD, source, opener, "")
+    assert f"array /c/v: its chunk grid declares {MAX_LISTED_CHUNKS} chunks" in message
+    assert f"{MAX_LISTED_CHUNKS + 4} with the arrays opened before it" in message
+    assert f"more than the {MAX_LISTED_CHUNKS} chunks" in message
+
+
 def test_a_grid_whose_chunks_end_past_u64_max_raises(tmp_path: Path) -> None:
     """zarrs adds the declared sizes into `u64` offsets, which wrap past
     2**64 - 1 in a release build, leaving its grid's offsets out of order,

@@ -525,7 +525,8 @@ shards (for a Zarr v2 store, see *Writing* below):
   whatever the zarr config; `engine="zarr"` opens them only under
   `zarr.config.set({"array.rectilinear_chunks": True})`. A grid that
   declares more than 33,554,432 chunks along its axes together is refused
-  with `ValueError` (see [Errors](#errors), #219).
+  with `ValueError`, and so is an open whose arrays on such grids declare
+  more than that together (see [Errors](#errors), #219, #226).
 
 The five keys come from zarr-python, which rustytree imports at the first
 open that has an array (an open already imports it when `icechunk` is
@@ -1152,6 +1153,7 @@ a remote cluster.
 | `consolidated=True` | `NotImplementedError`: omit the keyword to use a store's consolidated metadata, or pass `consolidated=False` to read the store |
 | Zarr v2 metadata (`.zgroup` / `.zarray`) reached by the walk | `NotImplementedError` naming the path |
 | An array whose `rectilinear` (or zarrs's `rectangular`) chunk grid declares more than 33,554,432 (2**25) chunks along its axes together, counting each chunk a run-length run declares, also past the array's shape; or chunks along an axis that end past 2**64 - 1 (#219) | `ValueError` at open naming the array, the axis and the count (the array and the axis for chunks ending past 2**64 - 1), such as `array /g/v: its rectilinear chunk grid declares 1099511627776 chunks along axis 0, more than the 33554432 chunks rustytree lets zarrs list for one array ...`. zarrs lists every declared chunk when it opens an array, and such a grid made the process abort; `engine="zarr"` lists them too and raises `MemoryError` on the largest |
+| Arrays that each pass the bound above but whose `rectilinear` (or `rectangular`) chunk grids declare more than 33,554,432 (2**25) chunks together, over all the arrays one open builds: those of the groups it opens and, with `group=`, of the ancestors it merges. A dimension given by one chunk size, and every `regular` grid, counts nothing (#226) | `ValueError` at open naming the array that crosses the total, such as `array /g/w: its chunk grid declares 20000000 chunks, 40000000 with the arrays opened before it, more than the 33554432 chunks rustytree lets zarrs list for all the arrays of one open ...`. Open a part of the store with `group=` instead. `engine="zarr"` has no such limit, and lists them all in memory |
 | `s3://` URL with malformed `storage_options` (unknown key) | `ValueError` |
 | `bytes` input that's not a valid icechunk session blob | `ValueError` |
 | Local or `s3://` plain Zarr store holding a group or array whose name has an ASCII control character (tab, newline, ...), without consolidated metadata at the root (or with `consolidated=False`) | `RuntimeError` at open, naming the name (a `group=` name that does not exist is a `KeyError`, as above) |
