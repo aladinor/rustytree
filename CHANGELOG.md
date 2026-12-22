@@ -652,6 +652,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   round-1 read finder, the vote, the default models and the shape of the
   result are unchanged. No code or test changes.
 
+- The rest of the test suite's hand-written store builders are the shared
+  ones ([#234], #196). The vanilla and icechunk builders of
+  `test_eager_fetch.py`, `test_string_arrays.py`, `test_tree_pickle.py`,
+  `test_decode_plan.py`, `test_encoding.py`, `test_open_threads.py`,
+  `test_pickle.py`, `test_special_names.py`, one of `test_partial_shards.py`
+  and the four store fixtures of `tests/conftest.py` go through `write_store`
+  or `write_icechunk`. `write_store` also takes `"zarr"` for a plain store,
+  the name some modules' test ids use. The last peak-memory child script, of
+  `test_consolidated_metadata.py`, runs through `peak_child_growth`, which
+  now takes the child's environment and a timeout; that test keeps its two
+  threads per pool and its 48 MiB bound. One comparison of
+  `test_partial_shards.py` uses `assert_same_array`, so it now checks shape
+  and dtype as well as the values. No bound changed, no assertion was
+  dropped, and the collected test ids are the same. Test-only.
+
 ### Fixed
 
 - Opening a store whose array declares a huge chunk grid no longer kills
@@ -3070,3 +3085,4 @@ below.
 [#231]: https://github.com/aladinor/rustytree/pull/231
 [#232]: https://github.com/aladinor/rustytree/pull/232
 [#233]: https://github.com/aladinor/rustytree/pull/233
+[#234]: https://github.com/aladinor/rustytree/pull/234

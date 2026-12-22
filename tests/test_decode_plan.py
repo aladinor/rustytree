@@ -52,7 +52,7 @@ import xarray as xr
 import zarr
 from xarray.core import indexing
 
-from conftest import DecodeCalls
+from conftest import DecodeCalls, write_store
 
 from rustytree import _decode_plan, _rustytree, backend
 
@@ -127,14 +127,7 @@ def tree_stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     """The tree as a Zarr v3 directory and as an icechunk repository: the
     walk builds the variables of each through its own code."""
     base = tmp_path_factory.mktemp("decode_plan")
-    zarr_path = base / "tree.zarr"
-    _write_tree(zarr.create_group(store=str(zarr_path), zarr_format=3))
-    repo_path = base / "repo"
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(repo_path)))
-    session = repo.writable_session("main")
-    _write_tree(zarr.create_group(store=session.store, zarr_format=3))
-    session.commit("init")
-    return {"zarr": zarr_path, "icechunk": repo_path}
+    return {kind: Path(write_store(kind, base, _write_tree)[0]) for kind in ("zarr", "icechunk")}
 
 
 def _source(stores: dict[str, Path], kind: str) -> Any:
