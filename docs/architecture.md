@@ -410,14 +410,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   `rustytree-decode`, built on the first read of several chunks or the
   first icechunk open of a group holding arrays, see above), and the
   calling thread only waits and collects (#97). The main runtime's workers never decode, so they stay free to poll
-  I/O. Decoded on them instead, a busy read delayed a small read on another
-  thread (measured on a 12-CPU laptop: a 2-chunk read timed while 64-chunk
-  reads of a local store run on another thread, p95 32 to 37 ms, build not
-  recorded, against 0.45 ms before #97 in a release build). Decoding on
-  tokio's blocking pool kept the workers free too, but spread the decodes
-  over every pool thread, and each
-  thread's allocator arena kept its last decode's buffers (measured on the
-  same laptop: reading 0.9 MB cut from 200 chunks of 480 KB grew peak RSS by
+  I/O. Decoding on tokio's blocking pool kept the workers free too, but
+  spread the decodes over every pool thread, and each thread's allocator
+  arena kept its last decode's buffers (measured on a
+  12-CPU laptop: reading 0.9 MB cut from 200 chunks of 480 KB grew peak RSS by
   60 to 89 MB); on the decode runtime they stay on a fixed set of
   threads. At most `READ_CONCURRENCY` (**32**, a constant) chunks of one
   read are in flight at once, fewer for a codec chain that zarrs decodes in
