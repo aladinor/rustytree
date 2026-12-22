@@ -13,6 +13,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- `docs/architecture.md` (*Concurrency*) no longer gives the timing of a
+  small read delayed by decoding on the main runtime's workers, whose build
+  was not recorded and whose measurement variant was never committed, nor
+  the sentence and comparison that rested on it ([#236], #188). Docs only.
 - A selection by a list of positions (`isel(t=[0, 63])`, a boolean mask,
   `.sel` with a list of labels) now reads only the chunks, and of a sharded
   array only the inner chunks, that hold a selected position, as
@@ -574,9 +578,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   0.11 ms per CF time variable and #169's per-dask-chunk cost, which are
   xarray's and dask's, carry their release-build re-measurement beside
   them. Network-bound figures on KLOT and MRMS whose build was not
-  recorded now say so, and so does the p95 of 32 to 37 ms in
-  `docs/architecture.md`, whose measurement variant was never committed.
-  No number was changed without a measurement.
+  recorded now say so. No number was changed without a measurement.
 - A root `zarr.json` the credentials may not read is told by the error's
   kind, not by its text ([#228], #211). A `group=` open of a plain store
   takes such a root as having no consolidated metadata (since [#207]); it
@@ -3096,3 +3098,4 @@ below.
 [#233]: https://github.com/aladinor/rustytree/pull/233
 [#234]: https://github.com/aladinor/rustytree/pull/234
 [#235]: https://github.com/aladinor/rustytree/pull/235
+[#236]: https://github.com/aladinor/rustytree/pull/236
