@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import pickle
 import subprocess
 import sys
 import warnings
@@ -40,7 +41,14 @@ import zarr
 from zarr.core.buffer import default_buffer_prototype
 from zarr.core.sync import sync
 
-from conftest import assert_same_array, measurement_env, same_value, write_store
+from conftest import (
+    assert_same_array,
+    measurement_env,
+    needs_proc_clear_refs,
+    peak_child_growth,
+    same_value,
+    write_store,
+)
 
 from rustytree import backend
 
@@ -761,3 +769,75 @@ def test_a_big_grid_under_the_bound_opens_as_before(tmp_path: Path, kind: str) -
             expected = xr.open_dataset(source, group="big", engine="zarr", consolidated=False)
         assert got.encoding["chunks"] == expected["v"].encoding["chunks"]
         assert got.encoding["preferred_chunks"] == expected["v"].encoding["preferred_chunks"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_pointwise_reads_equal_engine_zarr(stores: dict[str, Store], kind: str) -> None:
+    """Points read from every layout equal ``engine="zarr"``'s (#220): fewer
+    points than an axis has chunks, whose chunks are looked up, and more, for
+    which every chunk's start is listed. The indexers are 2-D, so an array of
+    one dimension is read by points too."""
+    expected = _variables(stores[kind], "zarr", config=True)
+    got = _variables(stores[kind], "rustytree", config=False)
+    rng = np.random.default_rng(220)
+    for layout, var in got.items():
+        if var.ndim == 0 or 0 in var.shape:
+            continue
+        for shape in ((1, 2), (4, 10)):
+            points = {
+                dim: xr.Variable(("a", "b"), rng.integers(0, size, shape))
+                for dim, size in var.sizes.items()
+            }
+            what = f"{layout}, {shape} points"
+            assert_same_array(var.isel(points).values, expected[layout].isel(points).values, what)
+
+
+#: Opens an array and reads five points of it through its handle's
+#: `read_subset`, as `RustyBackendArray` does. xarray is left out of the
+#: read: it makes an index array as long as each dimension before it asks
+#: the backend for points, which would hide what the backend holds.
+_PEAK_POINTS_PRELUDE = """
+import pickle
+import sys
+
+import numpy as np
+import xarray as xr
+
+tests, source, group = pickle.load(sys.stdin.buffer)
+sys.path.insert(0, tests)
+from conftest import handle_of
+
+array = xr.open_dataset(source, group=group, engine="rustytree", cache=False)["v"]
+handle = handle_of(array)
+rows = np.linspace(0, array.shape[0] - 1, 5).astype("uint64")
+
+
+class Points:
+    @property
+    def values(self):
+        return np.asarray(handle.read_subset([(0, array.shape[0])], points=[rows]))
+
+
+var = Points()
+"""
+
+#: Peak-memory growth allowed for five points of an axis of `BIG_RUN`
+#: chunks: a list of the chunks' starts takes 32 MiB.
+_PEAK_POINTS_LIMIT_MB = 8
+
+
+@needs_proc_clear_refs
+@pytest.mark.parametrize(
+    "chunk_grid",
+    [_rectilinear([[[3, BIG_RUN]]]), _rectilinear([3]), _regular_bounded([3])],
+    ids=["one_run", "bare_int", "regular_bounded"],
+)
+def test_a_few_points_of_many_chunks_take_little_memory(
+    tmp_path: Path, chunk_grid: dict[str, Any]
+) -> None:
+    """Reading a few points holds nothing per chunk of the axis (#220)."""
+    source = _write_store_with("vanilla", tmp_path, "big", [3 * BIG_RUN], chunk_grid)
+    stdin = pickle.dumps((str(Path(__file__).parent), source, "big"))
+    growth_mb, result_mb = peak_child_growth(_PEAK_POINTS_PRELUDE, stdin)
+    assert result_mb == 5 * 4 / 2**20
+    assert growth_mb < _PEAK_POINTS_LIMIT_MB, f"five points grew peak RSS by {growth_mb:.1f} MB"

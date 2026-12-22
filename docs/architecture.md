@@ -1281,6 +1281,19 @@ pickled handle (`walk::open_array`, which reads `zarr.json` as zarrs's
   zarr-python's `CoordinateIndexer` and its sharding codec's partial
   decode.
 
+  A point's chunk is its position divided by the chunk length on a
+  `regular` grid. On any other grid (`rectilinear`, zarrs's `rectangular`
+  and `zarrs.regular_bounded`) `AxisGrid` holds the start of chunks along
+  each point dim and searches them: of every chunk when the dim has no more
+  chunks than there are points, and otherwise only of the chunks that hold
+  a point, which zarrs finds (`axis_chunks`, the lookup lists of positions
+  use too). So what the lookup builds is bounded by the number of points,
+  not of the dim's chunks (#220). The grid's declaration is not parsed for this: doing it
+  on every read costs more than listing the chunks did where the dim is
+  given edge by edge. xarray itself still makes an index array as long as
+  each dim before it hands over the points of a lazy variable
+  (`_arrayize_vectorized_indexer`), with either engine.
+
   `read_selection` (`src/array.rs`, also used by the walk's eager
   pre-fetch) reads every chunk the selection touches whole, with one
   request each, and no other chunk (of a sharded array, see *Sharded
