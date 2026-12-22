@@ -21,7 +21,11 @@ import icechunk
 import numpy as np
 import pytest
 import xarray as xr
+import zarr
+from conftest import write_store
 from xarray.core.treenode import NodePath
+from zarr.core.buffer import default_buffer_prototype
+from zarr.core.sync import _collect_aiterator, sync
 from zarr.storage._utils import normalize_path
 
 from rustytree.backend import _normalize_literal_group
@@ -270,3 +274,55 @@ def test_literal_backslash_name_is_reached_through_the_tree(
                 opener(path, engine="zarr", group="a\\b", consolidated=False)
             with pytest.raises(KeyError, match="/a/b"):
                 opener(str(path), engine="rustytree", group="a\\b")
+
+
+def _write_backslash_store(root: zarr.Group, with_nested: bool) -> None:
+    """Write a group literally named `a\\b`, beside a nested `a/b` if asked.
+
+    zarr-python cannot create such a name, so the group is written as `x` and
+    its keys are moved through the store, which takes them as they are."""
+    paths = ["x", "a/b"] if with_nested else ["x"]
+    for value, path in enumerate(paths, start=1):
+        group = root.create_group(path)
+        group.create_array("v", shape=(1,), dtype="i4", dimension_names=["k"])[:] = value
+    for key in sync(_collect_aiterator(root.store.list_prefix("x/"))):
+        buffer = sync(root.store.get(key, default_buffer_prototype()))
+        sync(root.store.set("a\\b" + key.removeprefix("x"), buffer))
+    del root["x"]
+
+
+@pytest.mark.filterwarnings("ignore::zarr.errors.ZarrUserWarning")
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a backslash")
+@pytest.mark.parametrize("with_nested", [False, True], ids=["no-nested-a-b", "nested-a-b"])
+@pytest.mark.parametrize("kind", ["vanilla", "icechunk"])
+def test_literal_backslash_name_on_a_full_tree_open(
+    tmp_path: Path, kind: str, with_nested: bool
+) -> None:
+    """Without consolidated metadata a full-tree open lists a node named
+    `a\\b` under that name, where `engine="zarr"` leaves it out, or fails when
+    a nested `a/b` exists. The difference is kept on purpose (#183): the node
+    exists and its data is readable."""
+    path, zarr_source = write_store(
+        kind, tmp_path, lambda root: _write_backslash_store(root, with_nested)
+    )
+
+    dt = xr.open_datatree(path, engine="rustytree")
+    values = {node.path: node["v"].values.tolist() for node in dt.subtree if "v" in node}
+    expected = {"/a\\b": [1]}
+    if with_nested:
+        expected["/a/b"] = [2]
+    assert values == expected
+    assert sorted(dt.groups) == sorted(["/", *expected, *(["/a"] if with_nested else [])])
+
+    changed = (
+        'engine="zarr" no longer treats a backslash name as before: update this test '
+        "and the `group=` section of docs/usage.md (#183)"
+    )
+    try:
+        reference = xr.open_datatree(zarr_source, engine="zarr", consolidated=False)
+    except KeyError as error:
+        assert with_nested and error.args == ("b",), f"{changed}; it raised {error!r}"
+    else:
+        assert not with_nested and reference.groups == ("/",), (
+            f"{changed}; it opened {reference.groups}"
+        )

@@ -113,9 +113,26 @@ and `"/"` (`"\\"`, `"/\\"`, `"\\\\"`) opens the root, while on a store
 with consolidated metadata `engine="zarr"` raises `KeyError` for these
 (and for `"//"` in `open_dataset`) through a zarr-python lookup quirk.
 As a backslash is a separator, a node whose name holds one cannot be
-selected with `group=`. On a store without consolidated metadata it is still in the
-tree, and `group_filter=` matches it (`group_filter="/a\\b"`). On a store
-whose root holds consolidated metadata the tree is the map's, as with
+selected with `group=`.
+
+**A backslash in a node name.** zarr-python's group API cannot create one, so
+only a store written by another tool, or renamed on disk, holds one. On a
+store without consolidated metadata, a full-tree open with rustytree lists
+the node under its own name (`/a\b`) with its data, and `group_filter=`
+matches it (`group_filter="/a\\b"`). `engine="zarr"` differs, and on purpose
+rustytree does not copy it (#183):
+
+- with no nested `a/b` beside it, `engine="zarr"` leaves the node out, with
+  a warning;
+- with a nested `a/b` beside it, the whole open raises `KeyError: 'b'`.
+
+Do not write such a tree back with `to_zarr`: the backslash is read as a
+separator, so `/a\b` is saved as `/a/b`. If the tree also holds a real
+`/a/b`, only the real one's values are kept and those of `/a\b` are lost,
+with no error.
+
+On a store whose root
+holds consolidated metadata the tree is the map's, as with
 `engine="zarr"` (#199): for a group `x` renamed on disk to `a\b` beside a
 nested `a/b`, then consolidated with `zarr.consolidate_metadata`, both
 engines open `/`, `/a`, `/a/b` and a `/b` that only the map holds (before
