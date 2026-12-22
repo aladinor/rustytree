@@ -18,6 +18,38 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `engine="zarr"` leaves the node out or raises `KeyError`, and that writing
   such a tree back with `to_zarr` is not safe ([#238], #183). A test pins
   both engines. No behaviour change.
+- The last three figures of the #188 review ([#237], #188): in
+  `docs/architecture.md`, the KLOT glob speed-up ratio of the #25 bullet
+  (*Performance*), whose build was not named, is gone, and the 3 to 6
+  percent that decode plans cost an open where they save nothing (*Decode
+  plans*) now says its build was not recorded; `docs/contributing.md`
+  (*Measurements*) now exempts rough network-bound expectations, such as the
+  README's for an open of KLOT, from naming a build or machine. Docs only.
+- A `group=` that names a Zarr v3 array now raises
+  `ValueError: group '/a/v' is an array, not a group` from `open_datatree`,
+  `open_groups` and `open_dataset` on local, `s3://` and icechunk stores,
+  and so does opening a store whose root is one
+  (`group '/' is an array, not a group`), with or without `group_filter=`
+  ([#239], #191). **The exception type changes**: code that catches the old
+  one for this case must catch `ValueError`, the base class of zarr-python's
+  `ContainsArrayError`. Before, a plain store raised
+  `RuntimeError: failed to open group /a/v ...: error parsing metadata ...`
+  from all three; an icechunk store raised `RuntimeError` from
+  `open_datatree` and `open_groups` and `KeyError` (`not found in store`)
+  from `open_dataset`; an icechunk store whose root is an array raised
+  `RuntimeError: icechunk: arrays under / have no parent group` from all
+  three. On a plain store such an open sends one more request than before
+  (the array's `zarr.json` is read again, to tell it from an invalid one);
+  no other open does, except one that fails on a `zarr.json` that does not
+  parse as a group's. A missing `group=` stays a `KeyError`, and so does a
+  Zarr v2 array, named by `group=` or at the root. On a plain store the same
+  `ValueError`, naming the array, replaces that `RuntimeError` for any other
+  group an open reads that is a Zarr v3 array: one that a group's own
+  out-of-date consolidated metadata names as a group (`/g/h` in `/g`'s), from
+  `open_datatree` and `open_groups` of a group above `/g`; and an array `/v`
+  with a group stored below it, from `open_datatree(group="/v/x")`, which
+  reads the ancestors. `open_dataset` of `/`, `/g` or `/v/x` and
+  `open_groups(group="/v/x")` open as before.
 - `docs/architecture.md` (*Concurrency*) no longer gives the timing of a
   small read delayed by decoding on the main runtime's workers, whose build
   was not recorded and whose measurement variant was never committed, nor
@@ -743,7 +775,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   nodes inside the group, deleted nodes and nodes moved in or out of it
   show as before; `open_dataset(group=...)`, `group="/"` and
   `group_filter` open as before. A `group=` that names an array now
-  raises `RuntimeError: group '/a/v' is an array, not a group` from
+  raises `RuntimeError: group '/a/v' is an array, not a group` (a
+  `ValueError` since [#239]) from
   `open_datatree` and `open_groups` on any icechunk session, committed or
   not. Before, these two raised
   `RuntimeError: icechunk: arrays under /a have no parent group` when that
@@ -755,11 +788,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   session with an uncommitted array under a committed group outside it
   raised that `RuntimeError` from `open_datatree` and `open_groups`, and
   now raises `KeyError`, as `open_dataset` already did. Unchanged:
-  `open_dataset` raises `KeyError` for a `group=` that names an array
-  (#191 tracks aligning these errors), and a repository whose root node is
+  `open_dataset` raises `KeyError` for a `group=` that names an array,
+  and a repository whose root node is
   an array raises
   `RuntimeError: icechunk: arrays under / have no parent group` from every
-  opener. Read-only
+  opener (both the same `ValueError` since [#239], #191). Read-only
   sessions, and writable ones with no uncommitted node outside the group,
   send the same requests as before; one with uncommitted groups outside
   the group no longer fetches their coordinates. `open_groups` no longer
@@ -3105,3 +3138,5 @@ below.
 [#235]: https://github.com/aladinor/rustytree/pull/235
 [#236]: https://github.com/aladinor/rustytree/pull/236
 [#238]: https://github.com/aladinor/rustytree/pull/238
+[#237]: https://github.com/aladinor/rustytree/pull/237
+[#239]: https://github.com/aladinor/rustytree/pull/239
