@@ -520,6 +520,21 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   (153.0-153.3; 129.0-129.4)). Reads take as long as with `main` or less
   (zstd, 64 MiB of 1 MiB inner chunks: 41.2-42.9 ms against 51.0-52.3; the
   median of 15 reads in a fresh process, five runs).
+- The request-counting tests share one deep test store and one pair of
+  request counters, in `tests/conftest.py` beside `sent_requests` ([#225],
+  #209): `deep_tree` (over `group_dataset`), `rustytree_requests` (the
+  requests of one open on the S3 stand-in) and `zarr_python_gets` (every
+  key an `engine="zarr"` open reads, through a `LocalStore` counting `get`
+  and `get_sync`). `tests/test_metadata_reads.py` and
+  `tests/test_consolidated_metadata.py` each carried a copy, and
+  `tests/test_s3_plain_store.py` a third of the S3 counter; each module now
+  filters what it needs, so a change to how requests are counted is made
+  once. The two modules' values differed (`arange(4.0) * i` and
+  `* (i + 1)`), and each keeps its own. The three modules collect the same
+  197 tests, all passing, before and after, and no layout, bound or
+  assertion changed: dropping a request from the S3 counter fails the same
+  13 tests with the old copies and the shared helpers, and not counting
+  zarr-python's `get` the same 14.
 
 ### Fixed
 
@@ -2908,3 +2923,4 @@ below.
 [#222]: https://github.com/aladinor/rustytree/pull/222
 [#223]: https://github.com/aladinor/rustytree/pull/223
 [#224]: https://github.com/aladinor/rustytree/pull/224
+[#225]: https://github.com/aladinor/rustytree/pull/225
