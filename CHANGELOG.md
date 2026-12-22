@@ -528,14 +528,19 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   compile error. The plain stores' `RangedReads` now reads a whole value
   itself, with the same one `GET`, and on that read and on its read of one
   byte range gives `object_store`'s `PermissionDenied` (HTTP 403) and
-  `Unauthenticated` (HTTP 401), and on a local store a file the operating
-  system refuses to open (`io::ErrorKind::PermissionDenied`), as an I/O
-  error of that kind; the walk tests the kind. Opens are unchanged: the
-  same requests, the same error messages, an HTTP 403 or 401 or an
-  unreadable local root opens the group, any other error fails as before.
-  The one widening: a local root the system refuses with `EPERM`
-  ("Operation not permitted", such as a macOS privacy-protected folder)
-  now opens the group as `EACCES` did, where before it failed the open.
+  `Unauthenticated` (HTTP 401), and on a local store any error whose cause
+  is the operating system's refusal (`io::ErrorKind::PermissionDenied`),
+  as an I/O error of that kind; the walk tests the kind. The requests and
+  error messages are unchanged, an HTTP 403 or 401 still opens the group
+  and any other S3 error still fails it. A local root now counts as
+  refused, and opens the group, when the operating system refuses to open
+  it or to read it, with `EACCES` or `EPERM`; before, only an `EACCES`
+  refusal of the open did. That is two widenings, both of a root that
+  cannot be read either way: a root whose open is refused with `EPERM`
+  ("Operation not permitted", such as a macOS privacy-protected folder),
+  and a root that opens but whose read is refused with `EACCES` or `EPERM`
+  (a FUSE or network filesystem, an LSM or fanotify hook), each of which
+  failed the open before.
 
 ### Fixed
 

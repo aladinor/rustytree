@@ -711,12 +711,14 @@ trait Refusals {
 impl Refusals for LiteralKeys {}
 
 impl Refusals for LiteralNames {
-    /// `LocalFileSystem` reports a file the process may not open as a
-    /// generic error caused by the operating system's refusal
+    /// `LocalFileSystem` reports a file the operating system refuses to open
+    /// or to read as a generic error caused by that refusal
     /// (`io::ErrorKind::PermissionDenied`: `EACCES` or `EPERM`, Windows's
-    /// `ERROR_ACCESS_DENIED`). A generic error of another store could carry
-    /// such a cause from elsewhere (a connection the system refused), which
-    /// is why only this store looks for it.
+    /// `ERROR_ACCESS_DENIED`), whichever step it came from: a file that
+    /// opens but whose read is refused (a FUSE or network filesystem, an
+    /// LSM or fanotify hook) is a refusal too. A generic error of another
+    /// store could carry such a cause from elsewhere (a connection the
+    /// system refused), which is why only this store looks for it.
     fn refuses(err: &object_store::Error) -> bool {
         let object_store::Error::Generic { source, .. } = err else {
             return refused(err);
@@ -1722,11 +1724,15 @@ mod tests {
     impl Refusals for Arc<object_store::memory::InMemory> {}
 
     /// A read an `object_store` store refuses for want of permission or
-    /// credentials (HTTP 403 or 401, a local file the process may not open)
-    /// is told by its kind (`node_location::access_denied`), with the text
-    /// `zarrs_object_store` gives it; any other error is `Other`, as there.
-    /// A generic error is a refusal only of the local store: a remote
-    /// store's could carry an operating-system refusal from elsewhere.
+    /// credentials is told by its kind (`node_location::access_denied`),
+    /// with the text `zarrs_object_store` gives it; any other error is
+    /// `Other`, as there. A refusal is HTTP 403 or 401, and on the local
+    /// store a generic `LocalFileSystem` error with a `PermissionDenied`
+    /// cause from any step, the open or the read of a file that opened,
+    /// directly or below the step's own error (as `LocalFileSystem`'s
+    /// `UnableToOpenFile` and `UnableToReadBytes` hold it). A generic error
+    /// is a refusal only of the local store: a remote store's could carry an
+    /// operating-system refusal from elsewhere.
     #[test]
     fn access_denied_is_object_store_permission_errors() {
         use crate::node_location::access_denied;
@@ -1738,9 +1744,29 @@ mod tests {
                 source: Box::new(IoError::new(kind, "the cause")),
             }
         }
+        /// A step of `LocalFileSystem` that failed with `cause`, shaped as
+        /// its own error is: the step's text, the cause as its source.
+        #[derive(Debug)]
+        struct Step(&'static str, IoError);
+        impl std::fmt::Display for Step {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{} /x/zarr.json: {}", self.0, self.1)
+            }
+        }
+        impl std::error::Error for Step {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.1)
+            }
+        }
+        fn local(step: &'static str, cause: &'static str) -> object_store::Error {
+            object_store::Error::Generic {
+                store: "LocalFileSystem",
+                source: Box::new(Step(step, IoError::new(ErrorKind::PermissionDenied, cause))),
+            }
+        }
         /// An error, and whether the remote and the local store refuse it.
         type Case = (fn() -> object_store::Error, bool, bool);
-        let errors: [Case; 7] = [
+        let errors: [Case; 9] = [
             (
                 || object_store::Error::PermissionDenied {
                     path: "zarr.json".into(),
@@ -1763,6 +1789,23 @@ mod tests {
                 true,
             ),
             (|| generic("S3", ErrorKind::PermissionDenied), false, true),
+            // The open refused (`EACCES`), and the read of a file that
+            // opened refused (`EPERM`): both refusals of the local store.
+            (
+                || local("Unable to open file", "Permission denied (os error 13)"),
+                false,
+                true,
+            ),
+            (
+                || {
+                    local(
+                        "Unable to read data from file",
+                        "Operation not permitted (os error 1)",
+                    )
+                },
+                false,
+                true,
+            ),
             (
                 || generic("LocalFileSystem", ErrorKind::Other),
                 false,
@@ -1800,7 +1843,9 @@ mod tests {
     /// A local file the process may not open reads as a refusal
     /// (`node_location::access_denied`) with the text `zarrs_object_store`
     /// gives it, through the store `build_vanilla_local` makes. Skipped
-    /// where the process can open it anyway (as root).
+    /// where the process can open it anyway (as root). The directory, file
+    /// included, is removed when `tmp` is dropped: removing a file needs
+    /// write permission on its directory, not on the file.
     #[cfg(unix)]
     #[test]
     fn a_local_file_the_process_may_not_open_is_refused() {
@@ -1827,6 +1872,5 @@ mod tests {
             assert_eq!(err.to_string(), want.to_string());
             assert!(!crate::node_location::access_denied(&want));
         });
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("chmod");
     }
 }

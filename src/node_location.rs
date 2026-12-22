@@ -891,7 +891,8 @@ impl<'de> Visitor<'de> for Covered<'_> {
 /// Whether `err` is a store's refusal of a read for want of permission or
 /// credentials: an I/O error of kind `PermissionDenied`. A plain store's
 /// read gives one for `object_store`'s HTTP 403 and 401 and for a local
-/// file the process may not open (`store::storage_error`, #211), where
+/// file the operating system refuses to open or to read
+/// (`store::storage_error`, #211), where
 /// `zarrs_object_store` would hand the error on as text alone.
 pub(crate) fn access_denied(err: &StorageError) -> bool {
     matches!(err, StorageError::IOError(err) if err.kind() == std::io::ErrorKind::PermissionDenied)

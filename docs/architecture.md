@@ -166,8 +166,8 @@ holds the two pieces the walk uses instead:
   opens the root (`open_consolidated`) and then the group
   (`Group.__getitem__`). A root that is missing, does not parse, is not a
   Zarr v3 group, or that the store refuses for want of permission
-  (`access_denied`: `object_store`'s 403 and 401, a local file the process
-  may not open) has no map, and the group is read from the store as before;
+  (`access_denied`: `object_store`'s 403 and 401, a local file the
+  operating system refuses to open or to read) has no map, and the group is read from the store as before;
   any other storage error fails the open. That refusal is told by its kind,
   not its text (#211): `RangedReads::get` reads a whole value itself, with
   the one `GET` `zarrs_object_store` sends, and gives a refusal of it, or
@@ -177,7 +177,10 @@ holds the two pieces the walk uses instead:
   as `StorageError::Other` text. Each store says what a refusal is
   (`Refusals`): `object_store`'s `PermissionDenied` and `Unauthenticated`;
   on the local store also a generic error caused by the operating system's
-  `PermissionDenied`, as `LocalFileSystem` reports a file it may not open.
+  `PermissionDenied` (`EACCES` or `EPERM`) at any step, as
+  `LocalFileSystem` reports a file it may not open or read. Before #211
+  only an `EACCES` refusal of the open counted; a root refused with
+  `EPERM`, or one that opens but whose read is refused, failed the open.
   An icechunk store's reads do not pass through `RangedReads`
   (`zarrs_icechunk` hands errors on as text), and its root is never taken
   as refused. The read is kept in a `RootCell`
