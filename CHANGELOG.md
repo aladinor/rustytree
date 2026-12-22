@@ -13,6 +13,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- `docs/usage.md` now says how a full-tree open of a store without
+  consolidated metadata treats a node whose name holds a backslash, where
+  `engine="zarr"` leaves the node out or raises `KeyError`, and that writing
+  such a tree back with `to_zarr` is not safe ([#238], #183). A test pins
+  both engines. No behaviour change.
 - The last three figures of the #188 review ([#237], #188): in
   `docs/architecture.md`, the KLOT glob speed-up ratio of the #25 bullet
   (*Performance*), whose build was not named, is gone, and the 3 to 6
@@ -3132,5 +3137,6 @@ below.
 [#234]: https://github.com/aladinor/rustytree/pull/234
 [#235]: https://github.com/aladinor/rustytree/pull/235
 [#236]: https://github.com/aladinor/rustytree/pull/236
+[#238]: https://github.com/aladinor/rustytree/pull/238
 [#237]: https://github.com/aladinor/rustytree/pull/237
 [#239]: https://github.com/aladinor/rustytree/pull/239
