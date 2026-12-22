@@ -275,7 +275,9 @@ inherited, aligned or merged: no ancestor coordinates, so
 With `group_filter=` the keys are the groups `open_datatree` would keep,
 the matches and their ancestors, by absolute path; no match gives an empty
 `dict`. A missing `group=` raises `KeyError` as for the other entry points
-(`engine="zarr"` raises `GroupNotFoundError`).
+(`engine="zarr"` raises `GroupNotFoundError`, or `KeyError` on a plain store
+opened with its defaults), and one that names an array raises `ValueError`
+(see [Errors](#errors)).
 
 ```python
 groups = xr.open_groups(session.store, engine="rustytree")
@@ -1141,6 +1143,7 @@ a remote cluster.
 | Condition | Error |
 |---|---|
 | `group=` literal path not present in the store | `KeyError` |
+| `group=` literal path that names an array, or an open of the root (no `group=`, `"/"`, `group_filter=`) of a store whose root is an array, from every entry point on every kind of store (#191) | `ValueError: group '/a/v' is an array, not a group` (zarr-python's `ContainsArrayError` is a `ValueError` too) |
 | `group=` literal path not in the consolidated metadata of a store whose root has some (`consolidated` omitted) | `KeyError: group /g is not in the consolidated metadata of /; pass consolidated=False to read the store` |
 | A root `zarr.json` the store fails to serve for another reason than a missing key or a refused permission, on an open of a group below the root (`consolidated` omitted) | `RuntimeError: failed to read the consolidated metadata of /: ...` |
 | A key of the root's consolidated metadata holding an empty, `.` or `..` name (`g/..`), on an open that takes the children of the group it names a child of (`open_dataset`, `open_groups` or `open_datatree`, with or without ancestors, of `/g`; a tree or groups open of a group above it; `consolidated` omitted) | ``RuntimeError: failed to list arrays in /g: invalid node path invalid node name `..` in 'g/..'`` (`child groups` for a tree or groups open); other opens succeed |

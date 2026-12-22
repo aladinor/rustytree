@@ -13,6 +13,23 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- A `group=` that names an array now raises
+  `ValueError: group '/a/v' is an array, not a group` from `open_datatree`,
+  `open_groups` and `open_dataset` on every kind of store (local path,
+  `s3://`, icechunk), and so does opening a store whose root is an array
+  (`group '/' is an array, not a group`), with or without `group_filter=`
+  ([#239], #191). **The exception type changes**: code that catches the old
+  one for this case must catch `ValueError`, the base class of zarr-python's
+  `ContainsArrayError`. Before, a plain store raised
+  `RuntimeError: failed to open group /a/v ...: error parsing metadata ...`
+  from all three; an icechunk store raised `RuntimeError` from
+  `open_datatree` and `open_groups` and `KeyError` (`not found in store`)
+  from `open_dataset`; an icechunk store whose root is an array raised
+  `RuntimeError: icechunk: arrays under / have no parent group` from all
+  three. On a plain store such an open sends one more request than before
+  (the array's `zarr.json` is read again, to tell it from an invalid one);
+  no other open does, except one that fails on a `zarr.json` that does not
+  parse as a group's. A missing `group=` stays a `KeyError`.
 - `docs/architecture.md` (*Concurrency*) no longer gives the timing of a
   small read delayed by decoding on the main runtime's workers, whose build
   was not recorded and whose measurement variant was never committed, nor
@@ -751,7 +768,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   raised that `RuntimeError` from `open_datatree` and `open_groups`, and
   now raises `KeyError`, as `open_dataset` already did. Unchanged:
   `open_dataset` raises `KeyError` for a `group=` that names an array
-  (#191 tracks aligning these errors), and a repository whose root node is
+  (since aligned by [#239], #191), and a repository whose root node is
   an array raises
   `RuntimeError: icechunk: arrays under / have no parent group` from every
   opener. Read-only
@@ -3099,3 +3116,4 @@ below.
 [#234]: https://github.com/aladinor/rustytree/pull/234
 [#235]: https://github.com/aladinor/rustytree/pull/235
 [#236]: https://github.com/aladinor/rustytree/pull/236
+[#239]: https://github.com/aladinor/rustytree/pull/239
