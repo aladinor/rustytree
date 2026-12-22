@@ -1218,14 +1218,17 @@ pickled handle (`walk::open_array`, which reads `zarr.json` as zarrs's
   to `object`, and xarray's open-time check for cftime dates, which samples
   the first element of every `object`-dtype variable, never reads it.
 - `codec_metadata` (#128): the array's Zarr v3 metadata as a JSON string,
-  without attributes and dimension names, with the shape zeroed and, unless
-  the array is sharded, a unit chunk grid (a non-`regular` grid keeps the
-  real shape and grid). Arrays that share a codec setup share the string.
-  `_zarr_codec_encoding` replaces a non-`regular` grid by a regular
-  placeholder before the parse (`_placeholder_grid`), so the keys depend
-  neither on the grid nor on zarr-python's `array.rectilinear_chunks`
-  switch, and `_RustyDataStore.get_variables` sets `shards` from the
-  array's `chunk_sizes` (#204).
+  without attributes and dimension names, with the shape zeroed and a
+  `regular` placeholder for the chunk grid, whatever the array's own
+  (`placeholder_chunk_grid` in `src/array.rs`, #217): chunks of 1 for an
+  unsharded array; for a sharded one its own grid if that is `regular`
+  (zarr-python reads `shards` from it), else the sharding codec's inner
+  chunk shape. So arrays that share a codec setup share the string whatever
+  their grid, except that sharded arrays on `regular` grids share it only
+  with the same shard shape, and the keys depend neither on the grid nor on
+  zarr-python's `array.rectilinear_chunks` switch.
+  `_RustyDataStore.get_variables` sets the `shards` of an array on a
+  non-`regular` grid from its `chunk_sizes` (#204).
   `_RustyDataStore` uses it as a cache key: `_zarr_codec_encoding`, the one
   place that uses zarr-python classes outside its public API
   (`ArrayV3Metadata.from_dict`, `AsyncArray`, `StorePath`, `MemoryStore`),

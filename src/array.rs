@@ -2843,42 +2843,28 @@ pub(crate) const SHARDING_CODEC: &str = "sharding_indexed";
 /// `fill_value`, and `chunks` when sharded), as a JSON string of Zarr v3
 /// array metadata that zarr-python's `ArrayV3Metadata.from_dict` accepts.
 ///
-/// Attributes and dimension names are left out. With a `regular` chunk grid
-/// the shape is zeroed and, unless the array is sharded, the chunk shape is
-/// set to 1 along every dimension: those keys depend on neither (an
-/// unsharded array has no shards, and a sharded one keeps its inner chunk
-/// shape in the sharding codec). So arrays that share a codec setup share
-/// one string, whatever their shape and chunks, and zarr-python parses it
-/// once. Any other chunk grid keeps the real shape and grid. Map keys are
-/// not sorted: zarrs enables `serde_json`'s `preserve_order`, so the
+/// Attributes and dimension names are left out, the shape is zeroed and the
+/// chunk grid is a placeholder ([`placeholder_chunk_grid`]). So arrays that
+/// share a codec setup share one string, whatever their shape and chunks
+/// (a sharded array on a `regular` grid also keeps its shard shape), and
+/// zarr-python parses it once.
+///
+/// Map keys are not sorted: zarrs enables `serde_json`'s `preserve_order`, so the
 /// top-level keys keep the order inserted here and each configuration keeps
 /// the key order of the stored metadata. Two arrays whose metadata writes
 /// the same configuration with its keys in a different order therefore get
 /// two strings; both describe the same codecs, and the setup is parsed once
 /// per string.
 pub(crate) fn codec_metadata_json(metadata: &ArrayMetadataV3) -> serde_json::Result<String> {
-    let regular = metadata.chunk_grid.name() == "regular";
-    let sharded = metadata.codecs.iter().any(|c| c.name() == SHARDING_CODEC);
-    let ndim = metadata.shape.len();
-    let shape = if regular {
-        vec![0u64; ndim]
-    } else {
-        metadata.shape.clone()
-    };
-    let chunk_grid = if regular && !sharded {
-        serde_json::json!({"name": "regular", "configuration": {"chunk_shape": vec![1u64; ndim]}})
-    } else {
-        named_object(&metadata.chunk_grid)?
-    };
     let mut out = serde_json::Map::new();
     out.insert("zarr_format".into(), 3.into());
     out.insert("node_type".into(), "array".into());
-    out.insert("shape".into(), shape.into());
+    out.insert("shape".into(), vec![0u64; metadata.shape.len()].into());
     out.insert(
         "data_type".into(),
         serde_json::to_value(&metadata.data_type)?,
     );
-    out.insert("chunk_grid".into(), chunk_grid);
+    out.insert("chunk_grid".into(), placeholder_chunk_grid(metadata)?);
     out.insert(
         "chunk_key_encoding".into(),
         named_object(&metadata.chunk_key_encoding)?,
@@ -2895,6 +2881,30 @@ pub(crate) fn codec_metadata_json(metadata: &ArrayMetadataV3) -> serde_json::Res
         );
     }
     serde_json::to_string(&out)
+}
+
+/// The `regular` chunk grid [`codec_metadata_json`] writes for an array,
+/// whatever the array's own: one zarr-python parses without its
+/// `array.rectilinear_chunks` switch, and every codec accepts.
+///
+/// - Not sharded: chunks of 1 along every dimension, as no codec key depends
+///   on the grid.
+/// - Sharded, on a `regular` grid: that grid, since zarr-python reads the
+///   `shards` key from it.
+/// - Sharded, on any other grid: the inner chunk shape of the sharding codec
+///   (the outermost one, if they nest), a shard of one inner chunk. The
+///   Python side replaces the `shards` that gives by the array's own shard
+///   sizes (`VarMeta::chunk_sizes`).
+fn placeholder_chunk_grid(metadata: &ArrayMetadataV3) -> serde_json::Result<serde_json::Value> {
+    let sharding = metadata.codecs.iter().find(|c| c.name() == SHARDING_CODEC);
+    if sharding.is_some() && metadata.chunk_grid.name() == "regular" {
+        return named_object(&metadata.chunk_grid);
+    }
+    // zarrs builds no array whose sharding codec lacks a `chunk_shape`.
+    let chunk_shape = sharding
+        .and_then(|codec| codec.configuration()?.get("chunk_shape").cloned())
+        .unwrap_or_else(|| vec![1u64; metadata.shape.len()].into());
+    Ok(serde_json::json!({"name": "regular", "configuration": {"chunk_shape": chunk_shape}}))
 }
 
 /// `metadata` as a `{"name": ...}` object. zarrs writes an entry without a
@@ -4654,6 +4664,90 @@ mod tests {
             assert_ne!(a, c);
             let doc: Value = serde_json::from_str(&a).expect("JSON");
             assert_eq!(doc["chunk_grid"], regular(&[20]));
+        }
+
+        /// Every kind of chunk grid zarrs builds, but `regular`, for a 2-D
+        /// array of shape `[8, 4]`.
+        fn other_grids() -> [(&'static str, Value); 5] {
+            let grid = |name: &str, configuration: Value| json!({"name": name, "configuration": configuration});
+            let rectilinear = |chunk_shapes: Value| {
+                grid(
+                    "rectilinear",
+                    json!({"kind": "inline", "chunk_shapes": chunk_shapes}),
+                )
+            };
+            [
+                ("edges", rectilinear(json!([[2, 6], [4]]))),
+                ("runs", rectilinear(json!([[[2, 4]], [[2, 2]]]))),
+                ("one size", rectilinear(json!([2, 4]))),
+                (
+                    "rectangular",
+                    grid("rectangular", json!({"chunk_shape": [[2, 6], 4]})),
+                ),
+                (
+                    "regular_bounded",
+                    grid("zarrs.regular_bounded", json!({"chunk_shape": [6, 4]})),
+                ),
+            ]
+        }
+
+        /// A sharding codec of inner chunks of `chunk_shape`, around `codecs`.
+        fn sharding(chunk_shape: &[u64], codecs: &Value) -> Value {
+            json!({
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": chunk_shape,
+                    "codecs": codecs,
+                    "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_location": "end",
+                },
+            })
+        }
+
+        #[test]
+        fn every_grid_of_an_unsharded_array_gives_one_string() {
+            let on_regular = metadata(&[10, 4], &regular(&[5, 4]), &zstd(3), &json!({}));
+            for (what, grid) in other_grids() {
+                let on_grid = metadata(&[8, 4], &grid, &zstd(3), &json!({}));
+                assert_eq!(on_grid, on_regular, "{what}");
+            }
+            let doc: Value = serde_json::from_str(&on_regular).expect("JSON");
+            assert_eq!(doc["shape"], json!([0, 0]));
+            assert_eq!(doc["chunk_grid"], regular(&[1, 1]));
+        }
+
+        #[test]
+        fn a_sharded_array_off_a_regular_grid_gets_shards_of_one_inner_chunk() {
+            let nested = sharding(&[2, 4], &json!([sharding(&[1, 2], &zstd(3))]));
+            let transpose = json!({"name": "transpose", "configuration": {"order": [1, 0]}});
+            for codecs in [
+                json!([sharding(&[2, 4], &zstd(3))]),
+                json!([nested]),
+                json!([transpose, sharding(&[2, 4], &zstd(3))]),
+            ] {
+                // The shard of one inner chunk is a `regular` grid like any
+                // other: an array stored on it has the same string.
+                let expected = metadata(&[2, 4], &regular(&[2, 4]), &codecs, &json!({}));
+                let doc: Value = serde_json::from_str(&expected).expect("JSON");
+                assert_eq!(doc["shape"], json!([0, 0]));
+                assert_eq!(doc["chunk_grid"], regular(&[2, 4]));
+                for (what, grid) in other_grids() {
+                    let on_grid = metadata(&[8, 4], &grid, &codecs, &json!({}));
+                    assert_eq!(on_grid, expected, "{what}: {codecs}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_rectilinear_grid_of_no_dimensions_gets_an_empty_chunk_shape() {
+            let grid = json!({
+                "name": "rectilinear",
+                "configuration": {"kind": "inline", "chunk_shapes": []},
+            });
+            let doc: Value =
+                serde_json::from_str(&metadata(&[], &grid, &zstd(3), &json!({}))).expect("JSON");
+            assert_eq!(doc["shape"], json!([]));
+            assert_eq!(doc["chunk_grid"], regular(&[]));
         }
     }
 }
