@@ -21,12 +21,13 @@ from __future__ import annotations
 import sys
 import unicodedata
 from pathlib import Path
+from typing import Any
 
-import icechunk
 import numpy as np
 import pytest
 import xarray as xr
 import zarr
+from conftest import write_icechunk
 
 #: One name per class of character. `%C3%A9` is a literal name, not an
 #: encoded `é`; `x#1` is the form `LocalFileSystem` treats specially in file
@@ -104,12 +105,11 @@ def test_icechunk_repository_matches_engine_zarr(tmp_path: Path, name: str) -> N
     """Guard: icechunk keys never went through the local file mapping, and
     must keep reading these names."""
     tree = {"/": _dataset(), f"/{name}": _dataset(name)}
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path)))
-    session = repo.writable_session("main")
-    xr.DataTree.from_dict(tree).to_zarr(session.store, zarr_format=3, consolidated=False)
-    session.commit("names")
 
-    store = repo.readonly_session("main").store
+    def write(store: Any) -> None:
+        xr.DataTree.from_dict(tree).to_zarr(store, zarr_format=3, consolidated=False)
+
+    store = write_icechunk(tmp_path, write)
     expected = xr.open_datatree(store, engine="zarr", consolidated=False)
     actual = xr.open_datatree(str(tmp_path), engine="rustytree")
     xr.testing.assert_identical(actual.load(), expected.load())
@@ -229,11 +229,8 @@ def _write_any(tmp_path: Path, kind: str, write) -> tuple[object, object, dict]:
     """Write a store of `kind` by calling `write` with a zarr-python store
     or path; return what each engine opens."""
     if kind == "icechunk":
-        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path)))
-        session = repo.writable_session("main")
-        write(session.store, consolidated=False)
-        session.commit("reserved names")
-        return str(tmp_path), repo.readonly_session("main").store, {"consolidated": False}
+        store = write_icechunk(tmp_path, lambda s: write(s, consolidated=False))
+        return str(tmp_path), store, {"consolidated": False}
     path = tmp_path / "store.zarr"
     write(path, consolidated=kind == "consolidated")
     return str(path), path, {}

@@ -113,12 +113,13 @@ def write_icechunk(path: Path, write: Callable[[Any], object]) -> Any:
 def write_store(kind: str, path: Path, write: Callable[[zarr.Group], object]) -> tuple[str, Any]:
     """Write a store of ``kind`` under ``path``: ``write`` gets its root group.
 
-    ``kind`` is ``"vanilla"`` (a local Zarr v3 store, ``path/store.zarr``) or
-    ``"icechunk"`` (a local repository, ``path/repo``). Returns what rustytree
-    opens (the store's path) and what ``engine="zarr"`` opens (the same path,
-    or the store of a read-only session).
+    ``kind`` is ``"vanilla"``, or ``"zarr"`` for the modules whose test ids say
+    so (a local Zarr v3 store, ``path/store.zarr``), or ``"icechunk"`` (a local
+    repository, ``path/repo``). Returns what rustytree opens (the store's path)
+    and what ``engine="zarr"`` opens (the same path, or the store of a
+    read-only session).
     """
-    if kind == "vanilla":
+    if kind in ("vanilla", "zarr"):
         store = str(path / "store.zarr")
         write(zarr.create_group(store=store, zarr_format=3))
         return store, store
@@ -276,7 +277,13 @@ print((status_kb("VmHWM") - before) / 1024, values.nbytes / 2**20)
 """
 
 
-def peak_child_growth(prelude: str, stdin: bytes = b"") -> tuple[float, float]:
+def peak_child_growth(
+    prelude: str,
+    stdin: bytes = b"",
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> tuple[float, float]:
     """Run ``prelude`` in a fresh interpreter, then measure the read of the
     `var` it made: the growth of peak RSS over the read and the size of its
     result, in MiB.
@@ -284,14 +291,19 @@ def peak_child_growth(prelude: str, stdin: bytes = b"") -> tuple[float, float]:
     The child gets `measurement_env()`, so allocator settings left in this
     process (``dask.distributed`` sets ``MALLOC_TRIM_THRESHOLD_`` when it
     starts a cluster) cannot hide growth, and 4 rayon decode threads; it
-    reads ``stdin`` from its standard input. Most tests want
+    reads ``stdin`` from its standard input. A test that needs other thread
+    counts passes its whole environment as ``env``, made from
+    `measurement_env()`; ``timeout`` is in seconds. Most tests want
     `peak_read_growth`, which writes the prelude.
     """
+    if env is None:
+        env = {**measurement_env(), "RAYON_NUM_THREADS": _PEAK_READ_THREADS}
     result = subprocess.run(
         [sys.executable, "-c", prelude + _PEAK_CHILD_TAIL],
         input=stdin,
         capture_output=True,
-        env={**measurement_env(), "RAYON_NUM_THREADS": _PEAK_READ_THREADS},
+        env=env,
+        timeout=timeout,
     )
     # The child's traceback, which `check=True` would leave out of the report.
     assert result.returncode == 0, result.stderr.decode(errors="replace")
@@ -691,10 +703,7 @@ def _write_multilevel_layout(root: zarr.Group) -> None:
 @pytest.fixture
 def tiny_zarr_store(tmp_path: Path) -> Path:
     """Vanilla Zarr v3 store at ``tmp_path/store.zarr``."""
-    path = tmp_path / "store.zarr"
-    root = zarr.create_group(store=str(path), zarr_format=3)
-    _write_tiny_layout(root)
-    return path
+    return Path(write_store("vanilla", tmp_path, _write_tiny_layout)[0])
 
 
 @pytest.fixture
@@ -716,33 +725,16 @@ def multilevel_zarr_store(tmp_path: Path) -> Path:
     `/volume_a/sweep_1` (and the implicit array containers — those don't
     show up as groups). The walk should surface 4 group nodes.
     """
-    path = tmp_path / "store.zarr"
-    root = zarr.create_group(store=str(path), zarr_format=3)
-    _write_multilevel_layout(root)
-    return path
+    return Path(write_store("vanilla", tmp_path, _write_multilevel_layout)[0])
 
 
 @pytest.fixture
 def tiny_icechunk_repo(tmp_path: Path) -> Path:
     """Fresh icechunk repository with the same layout as ``tiny_zarr_store``."""
-    path = tmp_path / "repo"
-    storage = icechunk.local_filesystem_storage(str(path))
-    repo = icechunk.Repository.create(storage)
-    session = repo.writable_session("main")
-    root = zarr.create_group(store=session.store, zarr_format=3)
-    _write_tiny_layout(root)
-    session.commit("init")
-    return path
+    return Path(write_store("icechunk", tmp_path, _write_tiny_layout)[0])
 
 
 @pytest.fixture
 def multilevel_icechunk_repo(tmp_path: Path) -> Path:
     """Multilevel icechunk repo with the same layout as ``multilevel_zarr_store``."""
-    path = tmp_path / "repo"
-    storage = icechunk.local_filesystem_storage(str(path))
-    repo = icechunk.Repository.create(storage)
-    session = repo.writable_session("main")
-    root = zarr.create_group(store=session.store, zarr_format=3)
-    _write_multilevel_layout(root)
-    session.commit("init")
-    return path
+    return Path(write_store("icechunk", tmp_path, _write_multilevel_layout)[0])

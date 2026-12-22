@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import pickle
 from pathlib import Path
+from typing import Any
 
 import icechunk
 import numpy as np
 import pytest
 import xarray as xr
-from conftest import handle_of
+from conftest import handle_of, write_icechunk
 
 # These tests open with `chunks={}`, which routes through xarray's dask chunk
 # manager — so they need dask. dask is optional for rustytree (a runtime dep of
@@ -96,14 +97,13 @@ def reserved_icechunk_repo(tmp_path: Path) -> Path:
     the array `__values__`, xarray's `NONE_VAR_NAME`) at the root and in
     `/c`, each with its own values (#153)."""
     path = tmp_path / "repo"
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
     kwargs = {"zarr_format": 3, "consolidated": False}
-    xr.Dataset({None: ("x", [1.0, 2.0, 3.0])}).to_zarr(session.store, **kwargs)
-    xr.Dataset({None: ("x", [10.0, 20.0, 30.0])}).to_zarr(
-        session.store, group="c", mode="a", **kwargs
-    )
-    session.commit("none variables")
+
+    def write(store: Any) -> None:
+        xr.Dataset({None: ("x", [1.0, 2.0, 3.0])}).to_zarr(store, **kwargs)
+        xr.Dataset({None: ("x", [10.0, 20.0, 30.0])}).to_zarr(store, group="c", mode="a", **kwargs)
+
+    write_icechunk(path, write)
     return path
 
 

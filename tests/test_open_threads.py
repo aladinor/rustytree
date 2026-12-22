@@ -53,11 +53,11 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
-import icechunk
 import pytest
 import zarr
-from conftest import measurement_env
+from conftest import measurement_env, write_icechunk
 
 pytestmark = pytest.mark.skipif(not Path("/proc/self/task").exists(), reason="needs Linux /proc")
 
@@ -144,10 +144,11 @@ def _fill(root: zarr.Group, groups: int, names: tuple[str, ...], coords: bool) -
 def _repo(path: Path, groups: int) -> Path:
     """An icechunk repository with ``groups`` groups under the root, each
     holding two data variables and no coordinate arrays."""
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
-    session = repo.writable_session("main")
-    _fill(zarr.create_group(store=session.store, zarr_format=3), groups, ("v", "w"), coords=False)
-    session.commit("groups")
+
+    def write(store: Any) -> None:
+        _fill(zarr.create_group(store=store, zarr_format=3), groups, ("v", "w"), coords=False)
+
+    write_icechunk(path, write)
     return path
 
 
