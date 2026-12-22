@@ -487,31 +487,39 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   dimension's chunks with their offsets when it builds the array (72 to
   92 ms, a 231 MB peak and 155 MB kept for 1e7 chunks), so an open of such
   a run still grows with its number of chunks, outside rustytree.
-- In a read of several shards, a shard read whole and decoded inner chunk
-  by inner chunk ([#208]) no longer holds all of its decoded parts until
-  the last is ready when decoding grows it, as with a compressed shard:
-  each batch is copied into the output as soon as it is decoded ([#223],
-  #212). A shard that decoding grows by no more than the batches that can
-  wait to be copied, such as an uncompressed one, still sends its parts
-  together, as before: streamed, it peaked higher. The chunk tasks of a
-  read now send what they read to the calling thread through a channel of
-  at most 4 waiting values, instead of returning it when they end. Values
-  and requests are unchanged. Measured on release builds of this change
-  (`5215646`), of `main` (`2cc76dd`) and of `main` before #208
-  (`0d2c91d`) on a 12-thread laptop, from a local store, a shard of
-  `float32` plus one element, the growth of peak RSS over one read in a
-  fresh process, five runs each, builds alternating: zstd, 64 MiB of
-  1 MiB inner chunks 95.1-98.2 MiB (`main` 144.8; before #208
-  142.1-142.4), 64 MiB of 4 KiB inner chunks 106.3-108.9 (137.3-138.3;
-  130.9-131.6), 32 MiB of 512 KiB inner chunks 48.7-51.3 (74.6-74.7;
-  72.9-73.5); blosc lz4, 64 MiB of 1 MiB inner chunks 96.5-108.7 (154.3;
-  148.4-148.6); the #208 table's 32 MiB zstd shards plus one slot
-  47.5-50.4 against 71.7 MiB from a plain store and 52.0-55.4 against
-  76.5-76.6 from icechunk. Uncompressed shards peak as with `main`, still
-  above their figure before #208 (64 MiB of 1 MiB inner chunks 149.8-151.2
-  against 150.1-153.3 and 128.9-129.2). Reads take as long as with `main`
-  or less (zstd, 64 MiB of 1 MiB inner chunks: 42.7-43.4 ms against
-  51.3-53.5; the median of 15 reads in a fresh process, five runs).
+- In a read of several shards, a shard read whole and decoded inner chunk by
+  inner chunk ([#208]) no longer holds all of its decoded parts until the
+  last is ready when what the read takes from it outgrows the fetched shard:
+  each batch is then copied into the output as soon as it is decoded
+  ([#223], #212). The trade is sized by what the selection takes from each
+  inner chunk, not by the decoded inner chunks: a shard whose taken elements
+  exceed its encoded size by no more than the batches that can wait to be
+  copied, such as an uncompressed shard, or every 4th element or fewer of a
+  compressed one, still sends its parts together, as before: streamed, it
+  saved nothing and peaked higher. The chunk tasks of a read now send what
+  they read to the calling thread through a channel of at most 4 waiting
+  values, instead of returning it when they end. Values and requests are
+  unchanged. Measured on release builds of this change (`4c7a2d2`), of
+  `main` (`b5711c9`) and of `main` before #208 (`0d2c91d`) on a 12-thread
+  laptop, from a local store of `float32`, the growth of peak RSS over one
+  read in a fresh process, five runs each, builds alternating, this change
+  (`main`; before #208): a shard plus one element, zstd, 64 MiB of 1 MiB
+  inner chunks 94.7-103.4 (144.8; 142.2-142.5) MiB, 64 MiB of 4 KiB inner
+  chunks 104.9-112.9 (137.5-138.1; 131.3-131.5), 32 MiB of 512 KiB inner
+  chunks 50.5-51.6 (74.7; 72.9-73.4); blosc lz4, 64 MiB of 1 MiB inner
+  chunks 101.3-109.3 (154.2-154.3; 148.5-148.8); every 2nd element of two
+  such 64 MiB shards, zstd 112.3-118.4 (149.1-151.1; 265.5-267.2), blosc lz4
+  121.9-129.2 (153.6; 269.5-271.3); columns 0:512 of 1024 of two 64 MiB 2-D
+  shards, zstd 113.1-116.2 (149.2-152.1; 258.7-269.0), blosc lz4 115.9-124.6
+  (153.7; 268.6-274.1); the #208 table's 32 MiB zstd shards plus one slot
+  48.3-51.4 against 71.7 MiB from a plain store and 52.8-56.5 against
+  76.4-76.5 from icechunk. Every 4th, 8th, 16th or 64th element and columns
+  0:64 collect, as `main` does (zstd, every 8th element: 68.8-74.5
+  (67.6-75.5; 265.7-266.5)). Uncompressed shards peak as with `main`, still
+  above their figure before #208 (64 MiB of 1 MiB inner chunks 152.4-153.5
+  (153.0-153.3; 129.0-129.4)). Reads take as long as with `main` or less
+  (zstd, 64 MiB of 1 MiB inner chunks: 41.2-42.9 ms against 51.0-52.3; the
+  median of 15 reads in a fresh process, five runs).
 
 ### Fixed
 

@@ -2985,6 +2985,13 @@ mod tests {
         // Every 4th: 4 + 4, 4 and 2.
         let held = held_bytes::<f32, _>(&every(4), &batches).expect("held");
         assert_eq!(held, (14 * 4, 8 * 4));
+        // A cut of 10..40: 6 + 16, 8 and none of the last.
+        let cut = super::CutSelection {
+            request: subset(&[(10, 40)]),
+            axes: vec![AxisSelection::range(10, 40)],
+        };
+        let held = held_bytes::<f32, _>(&cut, &batches).expect("held");
+        assert_eq!(held, (30 * 4, 22 * 4));
     }
 
     /// The rule for a shard read whole (#208): decoded inner chunk by inner
