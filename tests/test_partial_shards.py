@@ -794,7 +794,7 @@ def test_issue_reproducer_reads_one_inner_chunk(tmp_path: Path, kind: str) -> No
     else:
         source = str(tmp_path / "repo")
         write_icechunk(
-            Path(source),
+            tmp_path / "repo",
             lambda s: ds.to_zarr(s, zarr_format=3, consolidated=False, encoding=encoding),
         )
     result = subprocess.run(

@@ -287,9 +287,9 @@ def test_eager_coords_data_keys_per_group(
     """The default and `eager_coords=True` keep the pinned set of
     eager-fetched vars in every group; `False` drops every self-named
     coord. Checked on both walkers."""
-    path, _ = write_store(walker, tmp_path, _write_mixed_layout)
+    source, _ = write_store(walker, tmp_path, _write_mixed_layout)
 
-    tree = open_datatree(str(path), **kwargs)
+    tree = open_datatree(source, **kwargs)
     got = {group: {v["name"] for v in node["vars"] if "data" in v} for group, node in tree.items()}
     assert got == expected
 
@@ -347,12 +347,12 @@ def test_dropped_variables_are_not_prefetched(
 ) -> None:
     """A var named in `drop_variables` is never pre-fetched, in any group, on
     both walkers; the others are, as without it."""
-    path, _ = write_store(walker, tmp_path, _write_mixed_layout)
+    source, _ = write_store(walker, tmp_path, _write_mixed_layout)
 
-    got = _prefetched(open_datatree(str(path), drop_variables=list(drop_variables)))
+    got = _prefetched(open_datatree(source, drop_variables=list(drop_variables)))
     assert got == {"/": set(), "/sweep_0": {"azimuth", "range"}}
     # Dropped vars are still listed: xarray drops them itself.
-    assert "x" in vars_by_name(open_datatree(str(path), drop_variables=["x"]))
+    assert "x" in vars_by_name(open_datatree(source, drop_variables=["x"]))
 
 
 # Each case makes its `drop_variables` afresh, so a one-shot iterable is new
@@ -454,9 +454,9 @@ def test_groups_the_filter_drops_are_not_prefetched(
     pattern or one with `?` or `[`)."""
     from rustytree.backend import _filter_by_glob
 
-    path, _ = write_store(walker, tmp_path, _write_glob_layout)
+    source, _ = write_store(walker, tmp_path, _write_glob_layout)
 
-    tree = open_datatree(str(path), glob=pattern)
+    tree = open_datatree(source, glob=pattern)
     kept = set(_filter_by_glob(tree, pattern))
     assert kept == {"/", "/A", "/A/sweep_0"}
     got = {p for p, names in _prefetched(tree).items() if names}

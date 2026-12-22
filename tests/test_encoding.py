@@ -18,7 +18,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import icechunk
 import numpy as np
 import pytest
 import xarray as xr
@@ -153,17 +152,15 @@ def matrix_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def matrix_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The matrix in a local icechunk repository."""
-    return Path(write_store("icechunk", tmp_path_factory.mktemp("encoding"), _write_matrix)[0])
+def matrix_repo(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """The matrix in a local icechunk repository, as a read-only session's
+    store."""
+    return write_store("icechunk", tmp_path_factory.mktemp("encoding"), _write_matrix)[1]
 
 
-def _source(kind: str, store: Path, repo: Path) -> Any:
+def _source(kind: str, store: Path, session_store: Any) -> Any:
     """What both engines open: the store path, or an icechunk session store."""
-    if kind == "zarr":
-        return str(store)
-    storage = icechunk.local_filesystem_storage(str(repo))
-    return icechunk.Repository.open(storage).readonly_session("main").store
+    return str(store) if kind == "zarr" else session_store
 
 
 def _own_variables(tree: xr.DataTree) -> dict[str, xr.Variable]:
@@ -178,7 +175,7 @@ def _own_variables(tree: xr.DataTree) -> dict[str, xr.Variable]:
 @pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy_indexes"])
 @pytest.mark.parametrize("kind", ["zarr", "icechunk"])
 def test_encoding_equals_engine_zarr(
-    matrix_store: Path, matrix_repo: Path, kind: str, lazy_indexes: bool
+    matrix_store: Path, matrix_repo: Any, kind: str, lazy_indexes: bool
 ) -> None:
     source = _source(kind, matrix_store, matrix_repo)
     expected = _own_variables(xr.open_datatree(source, engine="zarr", consolidated=False))
@@ -223,7 +220,7 @@ def _codec_documents(store: Any) -> dict[str, tuple[Any, ...]]:
 
 @pytest.mark.parametrize("kind", ["zarr", "icechunk"])
 def test_to_zarr_keeps_the_codecs(
-    matrix_store: Path, matrix_repo: Path, tmp_path: Path, kind: str
+    matrix_store: Path, matrix_repo: Any, tmp_path: Path, kind: str
 ) -> None:
     source = _source(kind, matrix_store, matrix_repo)
     out = tmp_path / "copy.zarr"

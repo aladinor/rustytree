@@ -45,7 +45,6 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-import icechunk
 import numpy as np
 import pytest
 import xarray as xr
@@ -123,18 +122,18 @@ def _write_tree(root: zarr.Group) -> None:
 
 
 @pytest.fixture(scope="module")
-def tree_stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+def tree_stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """The tree as a Zarr v3 directory and as an icechunk repository: the
-    walk builds the variables of each through its own code."""
+    walk builds the variables of each through its own code. ``"session"`` is
+    the store of a read-only session of the repository."""
     base = tmp_path_factory.mktemp("decode_plan")
-    return {kind: Path(write_store(kind, base, _write_tree)[0]) for kind in ("zarr", "icechunk")}
+    zarr_path, _ = write_store("zarr", base, _write_tree)
+    repo_path, session_store = write_store("icechunk", base, _write_tree)
+    return {"zarr": Path(zarr_path), "icechunk": Path(repo_path), "session": session_store}
 
 
-def _source(stores: dict[str, Path], kind: str) -> Any:
-    if kind == "zarr":
-        return str(stores["zarr"])
-    storage = icechunk.local_filesystem_storage(str(stores["icechunk"]))
-    return icechunk.Repository.open(storage).readonly_session("main").store
+def _source(stores: dict[str, Any], kind: str) -> Any:
+    return str(stores["zarr"]) if kind == "zarr" else stores["session"]
 
 
 def _wrapper_chain(data: Any) -> list[str]:
@@ -302,7 +301,7 @@ _OPTIONS: dict[str, dict[str, Any]] = {
 @pytest.mark.parametrize("kind", ["zarr", "icechunk"])
 @pytest.mark.parametrize("options", list(_OPTIONS))
 def test_open_matches_an_open_without_plans(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch, kind: str, options: str
+    tree_stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch, kind: str, options: str
 ) -> None:
     kwargs = _OPTIONS[options]
     counts = _Counts(monkeypatch)
@@ -328,7 +327,7 @@ def test_open_matches_an_open_without_plans(
         assert plan_counts.get("replayed", 0) >= 1, plan_counts
 
 
-def test_signatures_ignore_shape_only(tree_stores: dict[str, Path]) -> None:
+def test_signatures_ignore_shape_only(tree_stores: dict[str, Any]) -> None:
     """Both walks give each variable a signature: the same for the same
     metadata in groups of other shapes, different for other metadata."""
     for path in (tree_stores["zarr"], tree_stores["icechunk"]):
@@ -346,7 +345,7 @@ def test_signatures_ignore_shape_only(tree_stores: dict[str, Path]) -> None:
 
 @pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
 def test_group_matches_the_store_entrypoint(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch, lazy_indexes: bool
+    tree_stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch, lazy_indexes: bool
 ) -> None:
     """Every group of an open with plans is the Dataset xarray's store
     entrypoint builds from it, replayed groups included."""
@@ -388,7 +387,7 @@ def test_group_matches_the_store_entrypoint(
 
 
 def test_plans_do_not_outlive_their_open(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    tree_stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The caches are made per open and dropped with it: nothing from one
     open is kept for the next, so they need no size bound."""
@@ -414,7 +413,7 @@ def test_plans_do_not_outlive_their_open(
 
 
 def test_one_group_open_makes_no_plans(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    tree_stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A one-group open has no group to replay a plan for, so it records
     none: `open_dataset`, and `open_datatree` of a group without children
@@ -428,7 +427,7 @@ def test_one_group_open_makes_no_plans(
 
 
 def test_concurrent_opens_give_identical_trees(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    tree_stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Opens on several threads at once each give the tree of a lone open
     without plans, each replaying its own plans (CF time layouts included),
@@ -479,7 +478,7 @@ def test_concurrent_opens_give_identical_trees(
 
 @pytest.mark.parametrize("broken", ["_variable_plan", "_replay_variable", "short route"])
 def test_a_failing_plan_falls_back_to_xarray(
-    tree_stores: dict[str, Path],
+    tree_stores: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     broken: str,
@@ -553,7 +552,7 @@ def test_a_repeated_dimension_name_warns_as_with_the_dataset_constructor(
 
 
 def test_unknown_wrapper_is_left_to_xarray(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    tree_stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The "bool" layout decodes through `BoolTypeArray`, which no plan
     replays: each of its groups is decoded by xarray."""
@@ -566,7 +565,7 @@ def test_unknown_wrapper_is_left_to_xarray(
 
 
 def test_use_cftime_keyword_warning_is_issued_once_per_open_with_plans(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    tree_stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """rustytree issues xarray's `FutureWarning` for the deprecated
     ``use_cftime`` keyword itself, once per open and before any group is
@@ -661,7 +660,7 @@ _CF_PLANNED = {"recorded": 3, "replayed": 7, "unplannable": 1}
     ],
 )
 def test_xarray_without_a_name_the_plans_use(
-    tree_stores: dict[str, Path], module: str, name: str, expected: tuple | None
+    tree_stores: dict[str, Any], module: str, name: str, expected: tuple | None
 ) -> None:
     """Without `_ElementwiseFunctionArray`, importing rustytree still works,
     `ENABLED` is False and every group is decoded by xarray. Without one of
@@ -959,7 +958,7 @@ _OTHER_THREAD_SCRIPT = """
 
 
 def test_warnings_of_another_thread_are_not_lost_during_opens(
-    tree_stores: dict[str, Path],
+    tree_stores: dict[str, Any],
 ) -> None:
     """A thread that warns in a loop while opens record and replay plans has
     every warning shown: an open never diverts warnings away from the
@@ -977,7 +976,7 @@ def test_warnings_of_another_thread_are_not_lost_during_opens(
 
 @pytest.mark.parametrize("lazy_indexes", [False, True], ids=["default", "lazy"])
 def test_create_default_indexes_keeps_its_meaning(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch, lazy_indexes: bool
+    tree_stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch, lazy_indexes: bool
 ) -> None:
     """``create_default_indexes=False`` leaves a default open's dimension
     coordinates without an index, and True gives them a `PandasIndex`; a
@@ -1333,7 +1332,7 @@ class _DatetimeCoderSubclass(xr.coders.CFDatetimeCoder):
     ],
 )
 def test_options_the_plans_do_not_recognise_leave_every_group_to_xarray(
-    tree_stores: dict[str, Path], monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
+    tree_stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
 ) -> None:
     """A coder subclass may decode in its own way, and a per-variable
     mapping that is not a `dict` may answer differently each time it is
