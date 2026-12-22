@@ -382,7 +382,7 @@ def test_nodes_from_the_map_are_refused_as_their_open(tmp_path: Path) -> None:
     """A node taken from consolidated metadata is refused as its open
     refuses it: Zarr v2 metadata (`NotImplementedError` naming it), a field
     marked `must_understand` (the open's `RuntimeError`), and a `group=` that
-    names an array (its open, read from the store, as before)."""
+    names an array (its open, read from the store: `ValueError`, #191)."""
     path = _write(tmp_path / "store.zarr", _tree(), True)
 
     def in_map(key: str, change: Callable[[dict[str, Any]], object]) -> None:
@@ -413,7 +413,7 @@ def test_nodes_from_the_map_are_refused_as_their_open(tmp_path: Path) -> None:
 
     (path / "zarr.json").write_text(original)
     for open_ in (xr.open_datatree, xr.open_groups, xr.open_dataset):
-        with pytest.raises(RuntimeError, match="^failed to open group /g1/v0"):
+        with pytest.raises(ValueError, match="^group '/g1/v0' is an array, not a group$"):
             open_(str(path), engine="rustytree", group="/g1/v0")
 
 

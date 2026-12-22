@@ -144,8 +144,10 @@ FAILING_OPENS = {
     "/g1/nope": (None, KeyError, "/g1/nope", 3),
     "/nope/x": (None, KeyError, "/nope/x", 3),
     "/g1/h/nope": (None, KeyError, "/g1/h/nope", 3),
-    "/g1/v": (None, RuntimeError, "/g1/v", 2),
-    "/g1/h/w": (None, RuntimeError, "/g1/h/w", 2),
+    # An array: its `zarr.json` is read again, to tell it from an invalid
+    # one (#191); 2 requests before.
+    "/g1/v": (None, ValueError, "'/g1/v'", 3),
+    "/g1/h/w": (None, ValueError, "'/g1/h/w'", 3),
     # The parent is missing: the group's walk opens, the parent's fails.
     "/g1/h": ("g1/zarr.json", KeyError, "/g1", 6),
 }
@@ -154,8 +156,8 @@ FAILING_OPENS = {
 @pytest.mark.parametrize("group", list(FAILING_OPENS))
 def test_a_failing_group_open_costs_what_it_did(s3: S3Stub, tmp_path: Path, group: str) -> None:
     """A default `group=` open that fails (a group not found, an array, a
-    parent not found) sends the requests it sent before #200, however many
-    groups each ancestor holds: it fails where the walk of the group, or
+    parent not found) sends the requests it sent before #200 (one more for
+    an array, #191), however many groups each ancestor holds: it fails where the walk of the group, or
     of the ancestor, failed, before any other ancestor is listed."""
     removed, error, named, requests = FAILING_OPENS[group]
     for siblings in (2, 30):
