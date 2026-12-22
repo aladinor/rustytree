@@ -2,11 +2,13 @@
 
 Every entry point raises the same `ValueError` on every kind of store, as
 zarr-python's own error for it (`ContainsArrayError`) is a `ValueError`. A
-``group=`` that names no node stays a `KeyError`.
+``group=`` that names no node stays a `KeyError`, and so does one that names a
+Zarr v2 array.
 """
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -103,3 +105,54 @@ def test_a_missing_group_stays_a_key_error(
                 "icechunk": f"rustytree.{open_.__name__}: group {group!r} not found in store",
             }[kind],
         )
+
+
+@OPENERS
+@pytest.mark.parametrize("group", ["/v", "/"], ids=["nested", "root"])
+def test_a_zarr_v2_array_is_a_missing_group(
+    tmp_path: Path, open_: Callable[..., Any], group: str
+) -> None:
+    """The walk looks for a group's metadata (`zarr.json`, `.zgroup`), which a
+    Zarr v2 array does not have."""
+    path = tmp_path / "store.zarr"
+    if group == "/v":
+        write_store("vanilla", tmp_path, lambda root: None)
+    zarr.create_array(str(path), name=group.strip("/") or None, zarr_format=2, shape=2, dtype="i4")
+    with pytest.raises(KeyError) as raised:
+        open_(str(path), engine="rustytree", group=group)
+    assert raised.value.args == (f"not found: group {group} not found in store",)
+
+
+def _stale_map(root: zarr.Group) -> None:
+    """`/g`'s own consolidated metadata names `/g/h` as a group; the store
+    holds an array there."""
+    root.create_group("g").create_group("h")
+    zarr.consolidate_metadata(root.store, path="g")
+    root.create_array("g/h", overwrite=True, **ARRAY)
+
+
+@pytest.mark.filterwarnings("ignore::zarr.errors.ZarrUserWarning")
+def test_an_array_a_stale_map_names_as_a_group(tmp_path: Path) -> None:
+    """A tree or groups open from above `/g` reads `/g/h` as a group and says
+    what it is. `open_dataset` reads no child group, and an open of `/g` takes
+    the subtree from the map."""
+    source, _ = write_store("vanilla", tmp_path, _stale_map)
+    for open_ in (xr.open_datatree, xr.open_groups):
+        with pytest.raises(ValueError, match="^group '/g/h' is an array, not a group$"):
+            open_(source, engine="rustytree")
+        open_(source, engine="rustytree", group="/g")
+    xr.open_dataset(source, engine="rustytree")
+
+
+def test_a_group_stored_below_an_array(tmp_path: Path) -> None:
+    """zarr-python refuses to write `/v/x` below the array `/v`; where a store
+    holds it, only the ancestor merge of `open_datatree` reads `/v`."""
+    source, _ = write_store("vanilla", tmp_path, lambda root: root.create_array("v", **ARRAY))
+    below = Path(source) / "v" / "x"
+    below.mkdir()
+    shutil.copy(Path(source) / "zarr.json", below)
+    with pytest.raises(ValueError, match="^group '/v' is an array, not a group$"):
+        xr.open_datatree(source, engine="rustytree", group="/v/x")
+    xr.open_datatree(source, engine="rustytree", group="/v/x", include_ancestor_coords=False)
+    xr.open_groups(source, engine="rustytree", group="/v/x")
+    xr.open_dataset(source, engine="rustytree", group="/v/x")
