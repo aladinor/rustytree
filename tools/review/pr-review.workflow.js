@@ -19,7 +19,7 @@ export const meta = {
 //         models: { finder, verifier, finder_overrides: { <area key>: model } },
 //           from tools/review/models.json, the one place models are set
 //         prs: [{ number, branch, intent, issue, files: [...], unsafeFiles: [...], prFiles: [...], round,
-//                 securityFiles: [...], gates: { path, sha } }] }
+//                 gates: { path, sha } }] }
 // round: 1 (default) for a PR's first review, 2+ for reviews of fix commits.
 // issue: optional, the body of the issue the PR closes (`gh issue view N --json body --jq .body`).
 //   The verifiers judge `in_scope` and `needs_decision` against its rules and "Out of
@@ -39,10 +39,6 @@ export const meta = {
 //   the tier and the finders' scope. The verifiers are told the files the PR changes (the
 //   allowed set for in_scope when the issue lists none) from `prFiles` when it is
 //   given, and from `files` otherwise.
-// securityFiles: optional, round 1 only, the changed files whose changed lines mention
-//   credentials, sessions, storage options or pickling (the command is in docs/contributing.md).
-//   Only the ones in `files` count. Any of them runs the `security` finder. Without
-//   it, a changed file of SECURITY_IF_UNCHECKED runs that finder too.
 // gates: optional, { path, sha }: the absolute path of a file that holds the output of
 //   the test gates, already run at the PR head, and that head's commit sha. Finders and
 //   verifiers read it instead of running full suites again. The script cannot check the
@@ -100,30 +96,23 @@ const READ_PATH = [
   /^src\/(array|shards|chunk_tasks|store|icechunk_store|dtype_dispatch)\.rs$/,
   /^python\/rustytree\/_array\.py$/,
 ]
-// Security: in round 1 the `security` finder runs only when one of these changes.
+// Security: in every round the `security` finder runs only when one of these changes.
+// Pickling or credential code that shares a file with other code counts by its file.
 // The last pattern goes by name, so a new credential, session or pickle module,
 // or its tests, is covered before anyone adds it here.
 const SECURITY = [
   /^src\/(store|icechunk_store|lib|url)\.rs$/,  // stores, sessions, ReopenSpec, storage options, URLs
   /^python\/rustytree\/backend\.py$/,          // session bytes and storage_options from the caller
+  /^src\/array\.rs$/, /^python\/rustytree\/_index\.py$/,  // `__reduce__`
   ...BUILD,
   /^(src|python|tests|benchmarks|tools|scripts)\/.*(cred|secret|token|auth|session|pickle|storage|logging)/i,
 ]
-// Mostly other code, with a `__reduce__` in it: these run the finder unless
-// `securityFiles` was given, which then says whether that part changed.
-const SECURITY_IF_UNCHECKED = [/^src\/array\.rs$/, /^python\/rustytree\/_index\.py$/]
 const touches = (files, paths) => files.some(f => paths.some(re => re.test(f)))
-function securityRelevant(pr) {
-  if (touches(pr.files, SECURITY)) return true
-  if (pr.securityFiles == null) return touches(pr.files, SECURITY_IF_UNCHECKED)
-  return pr.securityFiles.some(f => pr.files.includes(f))
-}
 function areasFor(pr) {
   const skip = {}  // area key: why it does not run
-  if (pr.round === 1) {
-    if (!securityRelevant(pr)) skip.security = 'no security-relevant path changed'
-  } else {
-    for (const key of ['security', 'interop', ...SKILL_AREAS.map(a => a.key)]) skip[key] = 'round 1 only'
+  if (!touches(pr.files, SECURITY)) skip.security = 'no security-relevant path changed'
+  if (pr.round !== 1) {
+    for (const key of ['interop', ...SKILL_AREAS.map(a => a.key)]) skip[key] = 'round 1 only'
     if (!touches(pr.files, READ_PATH)) skip.read = 'the fix commits touch no read-path file'
   }
   const areas = (AREAS[pr.tier] || AREAS.standard).concat(SKILL_AREAS)
@@ -133,7 +122,6 @@ function areasFor(pr) {
 }
 
 for (const pr of args.prs) {
-  if (pr.securityFiles != null && !Array.isArray(pr.securityFiles)) throw new Error(`PR #${pr.number}: securityFiles must be a list of paths`)
   if (pr.gates != null && !(/^\//.test(pr.gates.path || '') && /^[0-9a-f]{7,40}$/.test(pr.gates.sha || ''))) {
     throw new Error(`PR #${pr.number}: gates must be { path: <absolute path>, sha: <commit sha of the PR head> }`)
   }

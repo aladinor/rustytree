@@ -93,7 +93,6 @@ like these (the args are documented at the top of the script):
     "intent": "fix: read stepped slices of sharded arrays as engine=\"zarr\" does",
     "files": ["CHANGELOG.md", "src/shards.rs", "tests/test_stepped_reads.py"],
     "unsafeFiles": [],
-    "securityFiles": [],
     "gates": {"path": "/home/me/gates-123.txt", "sha": "<head commit of the PR>"},
     "issue": "<the body of the issue the PR closes>",
     "round": 1
@@ -108,16 +107,6 @@ like these (the args are documented at the top of the script):
   workflow keeps the files in `files`, and accepts git grep's
   `origin/<branch>:` prefix). Without it, a changed Rust file that holds
   `unsafe` cannot raise the tier, and the workflow logs that.
-- `securityFiles` (optional, round 1): the files whose changed lines mention
-  credentials, sessions, storage options or pickling. Without it, a change
-  to `src/array.rs` or `python/rustytree/_index.py` always runs the security
-  finder:
-
-  ```sh
-  git diff --name-only -G'[Cc]redential|[Ss]ecret|[Pp]assword|[Tt]oken|[Ss]torage_options|__reduce__|[Pp]ickle|ReopenSpec|reopen|[Ss]ession|[^a-z_]spec[^a-z]' \
-    origin/main...origin/<branch> -- src python benchmarks
-  ```
-
 - `gates` (optional): `path`, a file with the output of the test gates above,
   run once at the PR head, and `sha`, that commit. Reviewers rely on it
   instead of running full suites again.
