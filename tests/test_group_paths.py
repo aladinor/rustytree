@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import itertools
 import sys
+import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -25,7 +26,8 @@ import zarr
 from conftest import write_store
 from xarray.core.treenode import NodePath
 from zarr.core.buffer import default_buffer_prototype
-from zarr.core.sync import _collect_aiterator, sync
+from zarr.core.sync import sync
+from zarr.errors import ZarrUserWarning
 from zarr.storage._utils import normalize_path
 
 from rustytree.backend import _normalize_literal_group
@@ -285,13 +287,12 @@ def _write_backslash_store(root: zarr.Group, with_nested: bool) -> None:
     for value, path in enumerate(paths, start=1):
         group = root.create_group(path)
         group.create_array("v", shape=(1,), dtype="i4", dimension_names=["k"])[:] = value
-    for key in sync(_collect_aiterator(root.store.list_prefix("x/"))):
-        buffer = sync(root.store.get(key, default_buffer_prototype()))
-        sync(root.store.set("a\\b" + key.removeprefix("x"), buffer))
+    for key in ("zarr.json", "v/zarr.json", "v/c/0"):
+        buffer = sync(root.store.get(f"x/{key}", default_buffer_prototype()))
+        sync(root.store.set(f"a\\b/{key}", buffer))
     del root["x"]
 
 
-@pytest.mark.filterwarnings("ignore::zarr.errors.ZarrUserWarning")
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a backslash")
 @pytest.mark.parametrize("with_nested", [False, True], ids=["no-nested-a-b", "nested-a-b"])
 @pytest.mark.parametrize("kind", ["vanilla", "icechunk"])
@@ -307,22 +308,25 @@ def test_literal_backslash_name_on_a_full_tree_open(
     )
 
     dt = xr.open_datatree(path, engine="rustytree")
-    values = {node.path: node["v"].values.tolist() for node in dt.subtree if "v" in node}
-    expected = {"/a\\b": [1]}
-    if with_nested:
-        expected["/a/b"] = [2]
-    assert values == expected
-    assert sorted(dt.groups) == sorted(["/", *expected, *(["/a"] if with_nested else [])])
+    values = {n.path: n["v"].values.tolist() if "v" in n else None for n in dt.subtree}
+    nested = {"/a": None, "/a/b": [2]} if with_nested else {}
+    assert values == {"/": None, "/a\\b": [1], **nested}
 
     changed = (
         'engine="zarr" no longer treats a backslash name as before: update this test '
         "and the `group=` section of docs/usage.md (#183)"
     )
-    try:
-        reference = xr.open_datatree(zarr_source, engine="zarr", consolidated=False)
-    except KeyError as error:
-        assert with_nested and error.args == ("b",), f"{changed}; it raised {error!r}"
-    else:
-        assert not with_nested and reference.groups == ("/",), (
-            f"{changed}; it opened {reference.groups}"
-        )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            reference = xr.open_datatree(zarr_source, engine="zarr", consolidated=False)
+        except KeyError as error:
+            assert with_nested and error.args == ("b",), f"{changed}; it raised {error!r}"
+            return
+    assert not with_nested and reference.groups == ("/",), (
+        f"{changed}; it opened {reference.groups}"
+    )
+    messages = [str(w.message) for w in caught if issubclass(w.category, ZarrUserWarning)]
+    assert any("is not recognized as a component of a Zarr hierarchy" in m for m in messages), (
+        f"{changed}; it warned {messages}"
+    )

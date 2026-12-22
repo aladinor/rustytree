@@ -128,8 +128,12 @@ rustytree does not copy it (#183):
 
 Do not write such a tree back with `to_zarr`: the backslash is read as a
 separator, so `/a\b` is saved as `/a/b`. If the tree also holds a real
-`/a/b`, only the real one's values are kept and those of `/a\b` are lost,
-with no error.
+`/a/b`, both are written into that one group, which keeps the real node's
+attributes. With no error, a variable of the same name keeps only the real
+node's values, and one that only `/a\b` holds ends up in `/a/b`. If the two
+nodes give a dimension different sizes, `to_zarr` raises `ValueError` when
+they also share a variable name along it; otherwise it succeeds, and the
+written store then fails to open.
 
 On a store whose root
 holds consolidated metadata the tree is the map's, as with
