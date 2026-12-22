@@ -972,8 +972,10 @@ open builds. The 13.9 GB is unexplained.
 
 To estimate the cost before opening, add up, over every variable, its number
 of dask chunks along each dimension (a sum over dimensions, not a product).
-Per unit of that sum the open takes about 0.15 to 0.2 µs and the process
-holds about 48 bytes once the open returns, the same with `engine="zarr"`.
+Per unit of that sum the open takes about 0.15 to 0.2 µs (0.125 to 0.138 µs
+in a release build on local disk, see below; the range above is from the run
+whose build was not recorded) and the process holds about 48 bytes once the
+open returns, the same with `engine="zarr"`.
 That is the memory held, not a bound on the peak: on small stores (1.6
 million dask chunks, 84 MB) the process peak during the open was no higher
 than what it held, but at KLOT's size the peak was not measured and can be
