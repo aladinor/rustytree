@@ -7,7 +7,8 @@
 //! The `From<RustytreeError> for PyErr` impl maps:
 //!   - I/O failures   -> `OSError`
 //!   - missing keys, and groups missing from consolidated metadata -> `KeyError`
-//!   - bad input, and a chunk grid refused before zarrs builds it -> `ValueError`
+//!   - bad input, a `group=` that names an array, and a chunk grid refused
+//!     before zarrs builds it -> `ValueError`
 //!   - Zarr v2 metadata found in the store -> `NotImplementedError`
 //!   - everything else (catch-all upstream errors) -> `RuntimeError`
 //!
@@ -44,6 +45,12 @@ pub(crate) enum RustytreeError {
          the store"
     )]
     NotInConsolidated(String),
+
+    /// The node (its absolute path) to open as a group is an array (#191):
+    /// what `group=` names, or the store's root. A `ValueError`, as
+    /// zarr-python's `ContainsArrayError` is.
+    #[error("group '{0}' is an array, not a group")]
+    GroupIsArray(String),
 
     /// Caller-supplied input was rejected (malformed URL, invalid kwargs, etc.).
     #[error("invalid input: {0}")]
@@ -100,13 +107,15 @@ impl From<RustytreeError> for PyErr {
                 PyKeyError::new_err(msg)
             }
             // `InvalidInput` (caller-supplied kwargs),
-            // `IcechunkSession` (caller-supplied bytes blob) and
+            // `IcechunkSession` (caller-supplied bytes blob),
+            // `GroupIsArray` (a `group=` that names an array, #191) and
             // `ChunkGrid` (a refused chunk grid in the store's metadata,
             // #219) all surface as `ValueError` — identical body intentional;
             // grouped to silence clippy::match_same_arms while keeping
             // the variants explicit at the call site.
             RustytreeError::InvalidInput(_)
             | RustytreeError::IcechunkSession(_)
+            | RustytreeError::GroupIsArray(_)
             | RustytreeError::ChunkGrid { .. } => PyValueError::new_err(msg),
             RustytreeError::ZarrV2 { .. } => PyNotImplementedError::new_err(msg),
             RustytreeError::Other(_) => PyRuntimeError::new_err(msg),
@@ -132,6 +141,12 @@ mod tests {
     fn display_not_found() {
         let err = RustytreeError::NotFound("/data/missing".into());
         assert_eq!(err.to_string(), "not found: /data/missing");
+    }
+
+    #[test]
+    fn display_group_is_array() {
+        let err = RustytreeError::GroupIsArray("/a/v".into());
+        assert_eq!(err.to_string(), "group '/a/v' is an array, not a group");
     }
 
     #[test]

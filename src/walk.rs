@@ -41,7 +41,9 @@ use zarrs::group::{Group, GroupCreateError, GroupMetadata};
 use zarrs::metadata::v3::AdditionalFieldsV3;
 use zarrs::node::{NodeCreateError, NodeMetadata, NodePath, meta_key_v3};
 use zarrs::plugin::ExtensionAliasesV3;
-use zarrs_storage::{AsyncReadableListableStorage, AsyncReadableListableStorageTraits};
+use zarrs_storage::{
+    AsyncReadableListableStorage, AsyncReadableListableStorageTraits, StorageError,
+};
 
 use crate::array::{
     codec_metadata_json, read_selection, zarrs_dtype_to_numpy_str, zarrs_dtype_zarr_name,
@@ -120,9 +122,25 @@ pub(crate) fn group_not_found_message(path: &str) -> String {
     format!("group {path} not found in store")
 }
 
-/// The [`RustytreeError::Other`] message for a `group=` that names an array.
-fn group_is_array_message(path: &str) -> String {
-    format!("group '{path}' is an array, not a group")
+/// The part of a `zarr.json` that tells an array from a group.
+#[derive(serde::Deserialize)]
+struct NodeKind {
+    node_type: String,
+}
+
+/// Whether `err`, the failure to open a group of `store`, is that its
+/// `zarr.json` holds an array (#191). zarrs reports metadata that does not
+/// parse as a group's by its key alone, so the key is read again: one more
+/// request, made only by an open that has failed. If that read fails too,
+/// the answer is no and the caller reports `err` itself.
+async fn is_array(store: &AsyncReadableListableStorage, err: &GroupCreateError) -> bool {
+    let GroupCreateError::StorageError(StorageError::InvalidMetadata(key, _)) = err else {
+        return false;
+    };
+    matches!(
+        parsed::<NodeKind>(store, key.clone()).await,
+        Ok(Some(kind)) if kind.node_type == "array"
+    )
 }
 
 /// Refuse a group whose metadata zarrs read from Zarr v2 keys
@@ -184,16 +202,21 @@ fn unsupported_field(fields: &AdditionalFieldsV3) -> Option<AdditionalFieldUnsup
 }
 
 /// Open the group at `path`, reading its metadata, and refuse it if it is
-/// Zarr v2. `ctx` is the suffix of [`map_group_open_err`].
+/// Zarr v2 or an array ([`RustytreeError::GroupIsArray`]). `ctx` is the
+/// suffix of [`map_group_open_err`].
 async fn open_group(
     store: &AsyncReadableListableStorage,
     path: &str,
     ctx: &str,
 ) -> Result<VanillaGroup> {
     let (group_store, group_path) = locate(store, path);
-    let group = Group::async_open(group_store, group_path)
-        .await
-        .map_err(|err| map_group_open_err(path, ctx, err))?;
+    let group = match Group::async_open(Arc::clone(&group_store), group_path).await {
+        Ok(group) => group,
+        Err(err) if is_array(&group_store, &err).await => {
+            return Err(RustytreeError::GroupIsArray(path.to_string()));
+        }
+        Err(err) => return Err(map_group_open_err(path, ctx, err)),
+    };
     refuse_v2_group(&group, path)?;
     Ok(group)
 }
@@ -1126,18 +1149,11 @@ async fn walk_icechunk_session_snapshot(
             }
             IceNodeData::Array { .. } => {
                 let array_path = ice_path_to_string(&snap.path);
-                // `list_nodes(root)` also returns the node at `root`. When
-                // `group=` names an array, a recursive walk fails with
-                // `RuntimeError` saying so, whether the array is committed
-                // or not; the `recursive=false` walk of `open_dataset`
-                // drops it (`KeyError` in Python) (#191). A store whose
-                // root node is an array is left to the checks below, as
-                // before #178: its parent is `/` itself, which every walk
-                // keeps, and the attach loop raises.
-                if recursive && root_normalized != "/" && array_path == root_normalized {
-                    return Err(RustytreeError::Other(group_is_array_message(
-                        &root_normalized,
-                    )));
+                // `list_nodes(root)` also returns the node at `root`: an
+                // array there, committed or not, is what `group=` names, or
+                // the store's root node (#191).
+                if array_path == root_normalized {
+                    return Err(RustytreeError::GroupIsArray(array_path));
                 }
                 if !keeps_group(&parent_of(&array_path)) {
                     continue;
@@ -2185,8 +2201,8 @@ mod tests {
     use super::{
         ChunkBudget, GridRefusal, MAX_LISTED_CHUNKS, RootCell, Run, ancestors_of, axis_chunk_sizes,
         check_chunk_grid, eager_phase, edge_run, failed_walk, grid_chunk_sizes,
-        group_is_array_message, group_not_found_message, in_subtree, listed_chunk_sizes,
-        map_group_open_err, normalize_path, open_array, parent_of, should_eager_fetch, uniform,
+        group_not_found_message, in_subtree, listed_chunk_sizes, map_group_open_err,
+        normalize_path, open_array, open_group, parent_of, should_eager_fetch, uniform,
         var_signature, walk_icechunk_session_snapshot, walk_icechunk_with_ancestors,
         walk_recursive, walk_with_ancestors,
     };
@@ -2493,6 +2509,47 @@ mod tests {
         );
         assert!(matches!(err, RustytreeError::Other(_)));
         assert!(err.to_string().contains("during walk"));
+    }
+
+    /// Only a `zarr.json` that says it is an array makes the open
+    /// [`RustytreeError::GroupIsArray`] (#191), also of a node with a name
+    /// zarrs reserves; one that does not parse stays `Other`.
+    #[test]
+    fn open_group_says_when_the_node_is_an_array() {
+        crate::runtime::handle().block_on(async {
+            let recording = Recording::new();
+            recording
+                .put("v/zarr.json", &array_json().to_string())
+                .await;
+            recording
+                .put("__v/zarr.json", &array_json().to_string())
+                .await;
+            recording.put("bad/zarr.json", "{not json").await;
+            recording
+                .put(
+                    "group/zarr.json",
+                    r#"{"zarr_format": 3, "node_type": "group", "attributes": 1}"#,
+                )
+                .await;
+            let store: AsyncReadableListableStorage = recording.clone();
+            for path in ["/v", "/__v"] {
+                let err = open_group(&store, path, "")
+                    .await
+                    .map(drop)
+                    .expect_err("an array");
+                assert!(
+                    matches!(&err, RustytreeError::GroupIsArray(named) if named == path),
+                    "{path}: {err}"
+                );
+            }
+            for path in ["/bad", "/group"] {
+                let err = open_group(&store, path, "")
+                    .await
+                    .map(drop)
+                    .expect_err("invalid");
+                assert!(matches!(err, RustytreeError::Other(_)), "{path}: {err}");
+            }
+        });
     }
 
     #[test]
@@ -3130,20 +3187,18 @@ mod tests {
         Ok(walked(&nodes))
     }
 
-    /// A `group=` naming an array, committed or not: the recursive walk
-    /// raises `Other` (a `RuntimeError`) saying what the node is; the
-    /// `recursive=false` walk of `open_dataset` returns no group, which
-    /// Python turns into `KeyError` (#191).
+    /// A walk that starts at an array, committed or not, recursive or not
+    /// (`open_dataset`), says what the node is (#191).
     async fn assert_array_root_errors(session: &Arc<RwLock<Session>>, array: &str) {
-        let err = walk_session(session, array, true)
-            .await
-            .expect_err("an array is not a group");
-        assert!(matches!(err, RustytreeError::Other(_)), "{err}");
-        assert_eq!(err.to_string(), group_is_array_message(array));
-        assert_eq!(
-            walk_session(session, array, false).await.expect("walk"),
-            Vec::<(String, Vec<String>)>::new()
-        );
+        for recursive in [true, false] {
+            let err = walk_session(session, array, recursive)
+                .await
+                .expect_err("an array is not a group");
+            assert!(
+                matches!(&err, RustytreeError::GroupIsArray(path) if path == array),
+                "recursive={recursive}: {err}"
+            );
+        }
     }
 
     fn tree(expected: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
@@ -3259,10 +3314,10 @@ mod tests {
         });
     }
 
-    /// A repository whose root node is an array is not a named `group=`:
-    /// every walk of `/` fails as before #178, in the attach loop.
+    /// A repository whose root node is an array fails every walk of `/` as
+    /// a `group=` naming an array does (#191).
     #[test]
-    fn icechunk_walk_of_a_root_array_fails_as_before() {
+    fn icechunk_walk_of_a_root_array_says_so() {
         let dir = unique_temp_dir("walk-root-array");
         crate::runtime::handle().block_on(async {
             let storage = new_local_filesystem_storage(&dir)
@@ -3278,18 +3333,7 @@ mod tests {
                     .expect("writable session"),
             );
             put_icechunk_nodes(&store, &[], &["/"]).await;
-            let session = store.session();
-            for recursive in [true, false] {
-                let err = walk_session(&session, "/", recursive)
-                    .await
-                    .expect_err("an array at the root");
-                assert!(matches!(err, RustytreeError::Other(_)), "{err}");
-                assert_eq!(
-                    err.to_string(),
-                    "icechunk: arrays under / have no parent group",
-                    "recursive={recursive}"
-                );
-            }
+            assert_array_root_errors(&store.session(), "/").await;
         });
     }
 
@@ -3504,7 +3548,7 @@ mod tests {
     /// other node has metadata in the store, and `/g/a` is named only by a
     /// flat key (its group's entry holds an empty map). The glob still
     /// prunes; a group the map does not hold is not found; one it names as
-    /// an array is opened, failing as before.
+    /// an array is opened, and refused as one.
     #[test]
     fn a_consolidated_start_reads_only_the_root_zarr_json() {
         crate::runtime::handle().block_on(async {
@@ -3577,20 +3621,22 @@ mod tests {
                 );
                 assert_eq!(recording.take(), ["get zarr.json"], "{missing}");
             }
-            // A `group=` naming an array: its open fails, as it did before.
+            // A `group=` naming an array: its open fails, and the second read
+            // of its metadata says why (#191).
             recording.put("x/zarr.json", &array.to_string()).await;
-            let opened = Group::async_open(store.clone(), "/x")
-                .await
-                .map(drop)
-                .map_err(|err| map_group_open_err("/x", " during walk", err).to_string());
             recording.take();
-            let walk = walk_fresh(&store, "/x", &semaphore, true, true, None)
+            let err = walk_fresh(&store, "/x", &semaphore, true, true, None)
                 .await
                 .map(drop)
-                .map_err(|err| err.to_string());
-            assert!(walk.is_err(), "{walk:?}");
-            assert_eq!(walk, opened);
-            assert_eq!(recording.take(), ["get zarr.json", "get x/zarr.json"]);
+                .expect_err("an array");
+            assert!(
+                matches!(&err, RustytreeError::GroupIsArray(path) if path == "/x"),
+                "{err}"
+            );
+            assert_eq!(
+                recording.take(),
+                ["get zarr.json", "get x/zarr.json", "get x/zarr.json"]
+            );
         });
     }
 
