@@ -1270,7 +1270,9 @@ fn build_var_meta_from_snapshot(
 /// `read_dtype`, which follows from the stored data type in the codec
 /// setup), the decoded `_FillValue` (attributes and dtype), the codec keys
 /// of `encoding` (codec setup) and everything xarray's CF decoding reads
-/// (attributes, dtype, dimension names). `None` when the codec setup cannot
+/// (attributes, dtype, dimension names). A sharded array on a `regular` grid
+/// keeps its shard shape in the codec setup, which `shards` is read from.
+/// `None` when the codec setup cannot
 /// be described: Zarr v2 metadata, or a setup that does not serialise.
 fn var_signature(
     array: &Array<dyn AsyncReadableListableStorageTraits>,

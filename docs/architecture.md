@@ -642,7 +642,8 @@ options alone (the variable names, and each variable's dtype, dimension
 names, attributes and codec setup), except where xarray infers a CF time
 dtype from the stored values. The walk gives every variable a signature
 string holding those (`var_signature` in `src/walk.rs`, built off the GIL;
-the shape and chunk shape are left out). An `open_datatree` or `open_groups`
+the shape and chunk shape are left out, except that a sharded array on a
+`regular` grid keeps its shard shape). An `open_datatree` or `open_groups`
 of more than one group makes one `OpenPlans` (`python/rustytree/_decode_plan.py`) and drops
 it with the open:
 

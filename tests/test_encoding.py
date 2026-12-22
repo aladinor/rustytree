@@ -25,7 +25,7 @@ import xarray as xr
 import zarr
 from zarr.codecs import BloscCodec, BytesCodec, GzipCodec, TransposeCodec, ZstdCodec
 
-from conftest import same_value
+from conftest import DecodeCalls, same_value
 
 from rustytree import backend
 from rustytree._rustytree import open_datatree as rust_open
@@ -325,14 +325,17 @@ def test_arrays_on_any_chunk_grid_share_one_parse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Arrays that differ only in their chunk grid share one entry of the
-    codec cache (#217), and each still reports its own chunks and shards: the
-    grid is no part of what the open reuses between them. A sharded array on
-    a ``regular`` grid has an entry of its own, which holds its ``shards``."""
+    codec cache and one CF decode plan (#217), and each still reports its own
+    chunks and shards: the grid is no part of what the open reuses between
+    them. A sharded array on a ``regular`` grid has an entry of its own, which
+    holds its ``shards``."""
     path = tmp_path / "s.zarr"
     root = zarr.create_group(store=str(path), zarr_format=3)
     for name, (grid, configuration, _) in GRIDS.items():
         group = root.create_group(name)
-        # CF-encoded, so the open decodes the first group and replays the rest.
+        # CF-encoded, so the open decodes the `regular` group (whose sharded
+        # array keeps its shard shape in the signature) and the first group on
+        # another grid, and replays that one's decode for the other grids.
         kwargs = {
             "shape": (10, 4),
             "dtype": "i2",
@@ -347,7 +350,10 @@ def test_arrays_on_any_chunk_grid_share_one_parse(
             document["chunk_grid"] = {"name": grid, "configuration": configuration}
             document_path.write_text(json.dumps(document))
     monkeypatch.setattr(backend, "_CODEC_ENCODING_CACHE", {})
+    decodes = DecodeCalls(monkeypatch)
     tree = xr.open_datatree(str(path), engine="rustytree")
+    # The root, the `regular` group, and one for the five other grids.
+    assert decodes.count == 3
     # The unsharded arrays, the sharded ones, and the sharded `regular` one.
     assert len(backend._CODEC_ENCODING_CACHE) == 3
     for name, (_, _, sizes) in GRIDS.items():
