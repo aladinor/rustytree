@@ -43,6 +43,7 @@ from zarr.core.sync import sync
 
 from conftest import (
     assert_same_array,
+    handle_of,
     measurement_env,
     needs_proc_clear_refs,
     peak_child_growth,
@@ -61,15 +62,17 @@ RECTILINEAR = {"array.rectilinear_chunks": True}
 DTYPE = "int32"
 
 
+def _values(shape: tuple[int, ...]) -> np.ndarray:
+    """What an array of ``shape`` holds: at each position, its own number."""
+    return np.arange(int(np.prod(shape)), dtype=DTYPE).reshape(shape)
+
+
 def _write(
     group: zarr.Group, name: str, shape: tuple[int, ...], dims: list[str], **kw: Any
 ) -> None:
-    """One array of `np.arange` values, in its own group: arrays with
-    different shapes along one dimension name cannot share a group."""
-    array = group.create_group(name).create_array(
-        "v", shape=shape, dtype=DTYPE, dimension_names=dims, **kw
-    )
-    array[...] = np.arange(int(np.prod(shape)), dtype=DTYPE).reshape(shape)
+    """One array, in its own group: arrays with different shapes along one
+    dimension name cannot share a group. `_write_grids` writes its values."""
+    group.create_group(name).create_array("v", shape=shape, dtype=DTYPE, dimension_names=dims, **kw)
 
 
 def _rectilinear(chunk_shapes: list) -> dict[str, Any]:
@@ -151,6 +154,12 @@ def _write_grids(root: zarr.Group) -> None:
         _put_document(root, "bare_int", [10], _rectilinear([4]))
         _put_document(root, "bare_int_past_end", [3], _rectilinear([5]))
         _put_document(root, "bare_int_mixed", [10, 4], _rectilinear([[4, 3, 1, 1, 1], 4]))
+    # The values: zarr-python also writes the chunks of an array it opens on
+    # a grid it does not create so spelt.
+    with zarr.config.set(RECTILINEAR):
+        for _, group in root.groups():
+            array = group["v"]
+            array[...] = _values(array.shape)
 
 
 #: The groups `_write_grids` writes on every kind of store, each with one
@@ -773,29 +782,43 @@ def test_a_big_grid_under_the_bound_opens_as_before(tmp_path: Path, kind: str) -
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_pointwise_reads_equal_engine_zarr(stores: dict[str, Store], kind: str) -> None:
-    """Points read from every layout equal ``engine="zarr"``'s (#220): fewer
-    points than an axis has chunks, whose chunks are looked up, and more, for
-    which every chunk's start is listed. The indexers are 2-D, so an array of
-    one dimension is read by points too."""
+    """Points read from every layout that has an element and a dimension
+    equal ``engine="zarr"``'s (#220), each element holding its own number.
+    The last element alone and two points are fewer than most axes have
+    chunks, so their chunks are looked up; for 40, every chunk's start is
+    listed. Points along one dimension only reach Rust as a list of
+    positions when xarray asks for them, so each selection is also read
+    through the handle's ``read_subset(points=)``, as points on every
+    layout."""
     expected = _variables(stores[kind], "zarr", config=True)
     got = _variables(stores[kind], "rustytree", config=False)
     rng = np.random.default_rng(220)
     for layout, var in got.items():
         if var.ndim == 0 or 0 in var.shape:
             continue
-        for shape in ((1, 2), (4, 10)):
-            points = {
-                dim: xr.Variable(("a", "b"), rng.integers(0, size, shape))
-                for dim, size in var.sizes.items()
+        assert_same_array(expected[layout].values, _values(var.shape), layout)
+        handle = handle_of(xr.DataArray(var, name=layout))
+        last = [np.array([size - 1]) for size in var.shape]
+        few, many = ([rng.integers(0, size, n) for size in var.shape] for n in (2, 40))
+        for points in (last, few, many):
+            what = f"{layout}, points {points}"
+            selection = {
+                dim: xr.Variable("p", index) for dim, index in zip(var.dims, points, strict=True)
             }
-            what = f"{layout}, {shape} points"
-            assert_same_array(var.isel(points).values, expected[layout].isel(points).values, what)
+            want = expected[layout].isel(selection).values
+            assert_same_array(var.isel(selection).values, want, what)
+            flat = handle.read_subset(
+                [(0, size) for size in var.shape],
+                points=[index.astype("uint64") for index in points],
+            )
+            assert_same_array(flat, want, f"{what}, through the handle")
 
 
 #: Opens an array and reads five points of it through its handle's
-#: `read_subset`, as `RustyBackendArray` does. xarray is left out of the
-#: read: it makes an index array as long as each dimension before it asks
-#: the backend for points, which would hide what the backend holds.
+#: `read_subset`, as `RustyBackendArray` reads points. xarray is left out of
+#: the read: it asks for points along one dimension as a list of positions,
+#: and for any others it first makes an index array as long as each
+#: dimension, which would hide what the backend holds.
 _PEAK_POINTS_PRELUDE = """
 import pickle
 import sys
