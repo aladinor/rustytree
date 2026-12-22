@@ -620,6 +620,19 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   xarray makes an index array as long as each dimension, with either engine,
   before it hands over the points.
 
+- The multi-agent PR review of `REVIEW.md` runs fewer agents ([#233]), after
+  an audit of its first 53 runs. From round 2 on, the deep tier no longer
+  runs the security and interop finders, and runs the read-correctness finder
+  only when the fix commits touch the read path. In round 1 the security
+  finder runs only when a security-relevant path changed. Two verifiers vote
+  on each finding, and the third only where its vote could change the
+  outcome. `tools/review/pr-review.workflow.js` takes two new optional
+  inputs: `securityFiles`, the files whose changed lines mention credentials,
+  sessions, storage options or pickling, and `gates`, the output of test
+  gates already run, which reviewers use instead of running full suites
+  again. The tiers, the round-1 read finder, the vote, the models and the
+  shape of the result are unchanged. No code or test changes.
+
 ### Fixed
 
 - Opening a store whose array declares a huge chunk grid no longer kills
@@ -3036,3 +3049,4 @@ below.
 [#228]: https://github.com/aladinor/rustytree/pull/228
 [#230]: https://github.com/aladinor/rustytree/pull/230
 [#231]: https://github.com/aladinor/rustytree/pull/231
+[#233]: https://github.com/aladinor/rustytree/pull/233
