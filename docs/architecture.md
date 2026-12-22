@@ -334,9 +334,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   and tokio's blocking pool started a thread for nearly every group: 236
   threads in the process right after an open of a 185-group remote tree,
   on a 12-CPU laptop. On a local 200-group icechunk repository opened by
-  path (1200 arrays, same laptop, medians of 8 fresh processes) the peak
-  during the first open went from 261 to 82 threads; the walk took 9 ms
-  instead of 12 ms, and the open as a whole (0.37 to 0.38 s) did not
+  path (1200 arrays, same laptop, release builds, medians of 8 fresh
+  processes) the peak during the first open went from 261 to 82 threads;
+  the walk took 9 ms instead of 12 ms, and the open as a whole (0.37 to
+  0.38 s) did not
   change. On a local store the eager pre-fetch still starts blocking
   threads (16 to 71 `rustytree-tokio` threads in that case, 12 of them the
   workers): `object_store`'s `LocalFileSystem` runs every file read on
@@ -396,9 +397,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   calling thread only waits and collects (#97). The main runtime's workers never decode, so they stay free to poll
   I/O. Decoded on them instead, a busy read delayed a small read on another
   thread (measured on a 12-CPU laptop: a 2-chunk read timed while 64-chunk
-  reads of a local store run on another thread, p95 32 to 37 ms, against
-  0.45 ms before #97). Decoding on tokio's blocking pool kept the workers
-  free too, but spread the decodes over every pool thread, and each
+  reads of a local store run on another thread, p95 32 to 37 ms, build not
+  recorded, against 0.45 ms before #97 in a release build). Decoding on
+  tokio's blocking pool kept the workers free too, but spread the decodes
+  over every pool thread, and each
   thread's allocator arena kept its last decode's buffers (measured on the
   same laptop: reading 0.9 MB cut from 200 chunks of 480 KB grew peak RSS by
   60 to 89 MB); on the decode runtime they stay on a fixed set of
@@ -811,8 +813,10 @@ every node comes out as on a default open; with
 `create_default_indexes=False` it stays unread, and a selection or dask
 chunk of it reads only its own range. The check
 looks up each indexed name of each group's ancestors among the group's
-variables: about 0.5 ms on a 205-group tree with 2005 variables, 0.8 ms with
-one clash to put back.
+variables: about 0.6 ms on a 205-group tree with 2,338 variables
+(coordinates included), 0.9 ms with one clash to put back (release build of
+96ce70b, 12-thread i7-9750H, local disk, medians of 30 opens after a
+warm-up in each of 3 fresh processes: 0.62 to 0.63 ms and 0.93 to 0.94 ms).
 `open_dataset` builds no tree and needs no such step.
 
 Besides a shadowed coordinate (read by xarray's pass, so only with
@@ -1021,8 +1025,12 @@ Headline measurements against `s3://nexrad-arco/KLOT` (anonymous
 radar DataTree; measured when the tree had 107 nodes, and the store
 keeps growing: 185 nodes as of 2026-11-29) via the public-API entrypoint
 `xr.open_datatree(session.store, engine="rustytree", ...)`. Cold-
-cache from a US-East home connection unless noted. To reproduce an
-open timing, run `benchmarks/open_store.py` (see `benchmarks/README.md`);
+cache from a US-East home connection unless noted. These figures are
+network-bound. The full-tree ~2.0 s is from a release build (PR #19);
+the builds behind the glob and single-Dataset figures (PRs #25 and #22)
+were not recorded, and the `engine="zarr"` column runs no rustytree
+code. To reproduce an open timing, run `benchmarks/open_store.py` (see
+`benchmarks/README.md`);
 set `RUSTYTREE_TIMING=1` for the per-span breakdown.
 
 | Workload | `engine="rustytree"` | `engine="zarr"` | Speedup |
@@ -1041,7 +1049,8 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
 
 - **Cross-group parallelism** ([#12]): xarray opens the groups (107
   when measured) sequentially through `IcechunkStore`'s `SyncMixin`,
-  paying ~470 ms per group. The recursive walk fans them out through
+  paying ~470 ms per group (xarray's own cost over the network; no
+  rustytree build involved). The recursive walk fans them out through
   one tokio runtime with `try_join_all` and a 32-permit semaphore.
 - **Probe pipelining** ([#13]): the icechunk-vs-vanilla auto-detect
   HEAD on `<prefix>/repo` races alongside `Repository::open` rather
@@ -1081,7 +1090,7 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
   metadata is read from the session's snapshot (fetched on a new
   session's first `list_nodes`, in memory on a cached one) rather than via
   per-node `Group::async_open` / `Array::async_open` round-trips —
-  ~1.5 s → ~350 ms on KLOT.
+  ~1.5 s → ~350 ms on KLOT (release build, network-bound).
 - **Non-recursive walk for `open_dataset(group=literal)`** ([#22]):
   skip walking siblings/descendants when the user wants only one
   group as a flat Dataset.
