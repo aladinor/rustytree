@@ -11,6 +11,7 @@
 //! and collects.
 //!
 //! - [`run_chunk_tasks`] runs the tasks, at most [`READ_CONCURRENCY`] at once,
+//!   hands what they send ([`Parts`]) to the calling future as it arrives,
 //!   and turns the first failure into the read's result.
 //! - [`Decoder`] runs their decodes on [`decode_runtime`], at most one per
 //!   logical CPU at once, and never more than [`MAX_DECODERS`]. The icechunk
@@ -22,9 +23,10 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{JoinError, JoinSet};
 use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::ArrayError;
@@ -40,9 +42,55 @@ use zarrs::array::ArrayError;
 /// 32 is the value measured for #97.
 pub(crate) const READ_CONCURRENCY: usize = 32;
 
-/// Run `task(item)` for every item of `items` as a runtime task, at most
-/// `limit` at once, and hand each task's result to `consume`, in the order
-/// the tasks finish.
+/// How many values the chunk tasks of one read may have sent to it and not
+/// yet had consumed ([`Parts`]). A task that finds them all taken waits to
+/// send, and starts no decode meanwhile (decode slots already granted to its
+/// queued decodes stay unused until it goes on).
+///
+/// When the calling thread copies more slowly than the decode threads decode,
+/// the values waiting here and in the tasks are what a read holds besides its
+/// output and the fetched shards ([`Decoder::most_parts_waiting`]). On a #212
+/// experiment build, 1, 2 and 4 gave a 64 MiB shard of zstd inner chunks the
+/// same peak and 16 a higher one, at the same read time.
+const PARTS_IN_FLIGHT: usize = 4;
+
+/// Where a chunk task of [`run_chunk_tasks`] sends what it reads, as it reads
+/// it: each value reaches the read's `consume` on the calling future while
+/// the task goes on (#212).
+pub(crate) struct Parts<T>(mpsc::Sender<T>);
+
+impl<T> Parts<T> {
+    /// Send `value` to the read, waiting while [`PARTS_IN_FLIGHT`] values are
+    /// waiting to be consumed.
+    pub(crate) async fn send(&self, value: T) -> Result<(), ArrayError> {
+        // The receiver lives until `run_chunk_tasks` returns, and no task
+        // outlives that call, so this fails only if the read has already
+        // ended (a runtime shutting down).
+        self.0.send(value).await.map_err(|_| outlived_read())
+    }
+}
+
+/// The error of a chunk task found still running, or still holding the
+/// read's output, after its read has ended. `run_chunk_tasks` awaits every
+/// task before it returns, so this is reported rather than expected.
+pub(crate) fn outlived_read() -> ArrayError {
+    ArrayError::Other("rustytree: a chunk task outlived its read".to_owned())
+}
+
+/// What [`run_chunk_tasks`] waits for next.
+enum Event<T> {
+    /// A value a task sent.
+    Sent(T),
+    /// A task returned, or did not (it panicked or was cancelled).
+    Joined(Result<Result<(), ArrayError>, JoinError>),
+    /// No task is left.
+    Done,
+}
+
+/// Run `task(item, parts)` for every item of `items` as a runtime task, at
+/// most `limit` at once, and hand each value a task sends to `parts` to
+/// `consume`, on the calling future, as it arrives: while the tasks run, not
+/// once they have finished (#212).
 ///
 /// The first error, from a task or from `consume`, ends the read: the tasks
 /// still running are aborted and awaited, so none outlives this call, and the
@@ -51,29 +99,54 @@ pub(crate) const READ_CONCURRENCY: usize = 32;
 /// see [`Decoder`].) A task that panics is awaited the same way and its
 /// panic is resumed here, on the calling thread, so it reaches Python as a
 /// `PanicException`, as a panic in a read on the calling thread always has.
-/// Nothing is returned as a success unless every task succeeded.
+/// Nothing is returned as a success unless every task succeeded and every
+/// value they sent was consumed.
+///
+/// A task may also deliver nothing through `parts` and write its result
+/// elsewhere, as `read_whole_chunks` decodes into a shared [`OutputBytes`].
 ///
 /// Must run inside the runtime (under `block_on` or in a task): the tasks
 /// are spawned on the current runtime.
 pub(crate) async fn run_chunk_tasks<I, T, Fut>(
     items: impl IntoIterator<Item = I>,
     limit: usize,
-    mut task: impl FnMut(I) -> Fut,
+    mut task: impl FnMut(I, Parts<T>) -> Fut,
     mut consume: impl FnMut(T) -> Result<(), ArrayError>,
 ) -> Result<(), ArrayError>
 where
-    Fut: Future<Output = Result<T, ArrayError>> + Send + 'static,
+    Fut: Future<Output = Result<(), ArrayError>> + Send + 'static,
     T: Send + 'static,
 {
+    let (sender, mut sent) = mpsc::channel(PARTS_IN_FLIGHT);
     let mut items = items.into_iter();
     let mut tasks = JoinSet::new();
     for item in items.by_ref().take(limit.max(1)) {
-        tasks.spawn(task(item));
+        tasks.spawn(task(item, Parts(sender.clone())));
     }
-    while let Some(joined) = tasks.join_next().await {
-        let outcome = match joined {
-            Ok(result) => result.and_then(&mut consume),
-            Err(err) => Err(task_failure(err, &mut tasks).await),
+    loop {
+        // A task that returned first, so the next one starts at once even
+        // while values keep arriving faster than they are consumed; what it
+        // sent stays queued. `sent` never ends here: `sender` is held until
+        // this call returns.
+        let event = std::future::poll_fn(|cx| match tasks.poll_join_next(cx) {
+            Poll::Ready(Some(joined)) => Poll::Ready(Event::Joined(joined)),
+            Poll::Ready(None) => Poll::Ready(Event::Done),
+            Poll::Pending => sent.poll_recv(cx).map(|value| match value {
+                Some(value) => Event::Sent(value),
+                // Unreachable while `sender` is held; wait for the tasks.
+                None => Event::Done,
+            }),
+        })
+        .await;
+        let outcome = match event {
+            Event::Sent(value) => consume(value),
+            Event::Done => break,
+            Event::Joined(Ok(result)) => result.map(|()| {
+                if let Some(item) = items.next() {
+                    tasks.spawn(task(item, Parts(sender.clone())));
+                }
+            }),
+            Event::Joined(Err(err)) => Err(task_failure(err, &mut tasks).await),
         };
         if let Err(err) = outcome {
             tasks.abort_all();
@@ -82,9 +155,10 @@ where
             }
             return Err(err);
         }
-        if let Some(item) = items.next() {
-            tasks.spawn(task(item));
-        }
+    }
+    // Every task has returned, so all it sent is waiting here.
+    while let Ok(value) = sent.try_recv() {
+        consume(value)?;
     }
     Ok(())
 }
@@ -93,10 +167,7 @@ where
 /// report it cancelled. Only this module aborts a task, after the read has
 /// already failed, so a cancelled task here means the runtime is shutting
 /// down.
-async fn task_failure<T: 'static>(
-    err: JoinError,
-    tasks: &mut JoinSet<Result<T, ArrayError>>,
-) -> ArrayError {
+async fn task_failure(err: JoinError, tasks: &mut JoinSet<Result<(), ArrayError>>) -> ArrayError {
     if err.is_panic() {
         tasks.abort_all();
         drain(tasks).await;
@@ -107,8 +178,8 @@ async fn task_failure<T: 'static>(
 
 /// Await every task left in `tasks`, discarding results, and return the
 /// payload of the first that panicked, if any.
-async fn drain<T: 'static>(
-    tasks: &mut JoinSet<Result<T, ArrayError>>,
+async fn drain(
+    tasks: &mut JoinSet<Result<(), ArrayError>>,
 ) -> Option<Box<dyn std::any::Any + Send>> {
     let mut panic = None;
     while let Some(joined) = tasks.join_next().await {
@@ -190,6 +261,8 @@ fn decode_runtime() -> &'static Runtime {
 #[derive(Clone)]
 pub(crate) struct Decoder {
     slots: Arc<Semaphore>,
+    /// The slots `slots` started with.
+    limit: usize,
 }
 
 impl Decoder {
@@ -200,9 +273,20 @@ impl Decoder {
     }
 
     fn with_limit(limit: usize) -> Self {
+        let limit = limit.max(1);
         Self {
-            slots: Arc::new(Semaphore::new(limit.max(1))),
+            slots: Arc::new(Semaphore::new(limit)),
+            limit,
         }
+    }
+
+    /// The most decoded values a task of [`run_chunk_tasks`] decoding with
+    /// this decoder can hold, not yet consumed, while it sends them one by
+    /// one: those waiting in the channel ([`PARTS_IN_FLIGHT`]), the one it
+    /// is waiting to send, and one a slot for the decodes that finish
+    /// meanwhile.
+    pub(crate) fn most_parts_waiting(&self) -> usize {
+        PARTS_IN_FLIGHT + 1 + self.limit
     }
 
     /// Run `decode` on [`decode_runtime`] once a slot is free, and wait for
@@ -308,7 +392,9 @@ mod tests {
 
     use zarrs::array::ArrayError;
 
-    use super::{Decoder, MAX_DECODERS, OutputBytes, decoder_count, run_chunk_tasks};
+    use super::{
+        Decoder, MAX_DECODERS, OutputBytes, PARTS_IN_FLIGHT, Parts, decoder_count, run_chunk_tasks,
+    };
 
     fn failed(what: &str) -> ArrayError {
         ArrayError::Other(what.to_owned())
@@ -325,14 +411,14 @@ mod tests {
             run_chunk_tasks(
                 0..40_u32,
                 3,
-                |item| {
+                |item, parts| {
                     let (running, peak) = (running.clone(), peak.clone());
                     async move {
                         let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
                         tokio::task::yield_now().await;
                         running.fetch_sub(1, Ordering::SeqCst);
-                        Ok(item)
+                        parts.send(item).await
                     }
                 },
                 |item| {
@@ -373,7 +459,7 @@ mod tests {
             let err = run_chunk_tasks(
                 0..8_u32,
                 8,
-                |item| {
+                |item, _: Parts<()>| {
                     let guard = Alive::new(&alive);
                     async move {
                         let _guard = guard;
@@ -394,6 +480,103 @@ mod tests {
         });
     }
 
+    /// What a task sends is consumed while the task is still running, not
+    /// once it returns (#212): each task sends a value, then waits until
+    /// `consume` has seen it. Collected until the task returned instead, the
+    /// read would never end, so the read runs on a thread of its own and the
+    /// test fails after a timeout.
+    #[test]
+    fn what_a_task_sends_is_consumed_before_it_returns() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::runtime::handle().block_on(async {
+                let seen: Vec<Arc<tokio::sync::Notify>> = (0..4)
+                    .map(|_| Arc::new(tokio::sync::Notify::new()))
+                    .collect();
+                let mut consumed = Vec::new();
+                run_chunk_tasks(
+                    0..4_usize,
+                    4,
+                    |item, parts| {
+                        let seen = Arc::clone(&seen[item]);
+                        async move {
+                            parts.send(item).await?;
+                            seen.notified().await;
+                            Ok(())
+                        }
+                    },
+                    |item| {
+                        // `notify_one` stores a permit when the task is not
+                        // waiting yet.
+                        seen[item].notify_one();
+                        consumed.push(item);
+                        Ok(())
+                    },
+                )
+                .await
+                .map(|()| consumed)
+            });
+            let _ = done.send(result);
+        });
+        let mut consumed = finished
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the read ends: each value is consumed while its task waits")
+            .expect("all succeed");
+        consumed.sort_unstable();
+        assert_eq!(consumed, vec![0, 1, 2, 3]);
+    }
+
+    /// A task may send more values than wait at once: it waits for room, and
+    /// every value is consumed exactly once.
+    #[test]
+    fn a_task_sends_more_than_the_channel_holds() {
+        let sends = 4 * PARTS_IN_FLIGHT;
+        crate::runtime::handle().block_on(async {
+            let mut consumed = Vec::new();
+            run_chunk_tasks(
+                0..3_usize,
+                2,
+                |item, parts| async move {
+                    for k in 0..sends {
+                        parts.send((item, k)).await?;
+                    }
+                    Ok(())
+                },
+                |value| {
+                    consumed.push(value);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("all succeed");
+            consumed.sort_unstable();
+            let expected: Vec<_> = (0..3)
+                .flat_map(|item| (0..sends).map(move |k| (item, k)))
+                .collect();
+            assert_eq!(consumed, expected);
+        });
+    }
+
+    /// A task that fails after sending values fails the read, even though
+    /// what it sent was consumed.
+    #[test]
+    fn a_task_that_fails_after_sending_fails_the_read() {
+        crate::runtime::handle().block_on(async {
+            let err = run_chunk_tasks(
+                0..1_u32,
+                1,
+                |item, parts| async move {
+                    parts.send(item).await?;
+                    Err(failed("after a part"))
+                },
+                |_| Ok(()),
+            )
+            .await
+            .expect_err("the task fails");
+            assert_eq!(err.to_string(), "after a part");
+        });
+    }
+
     /// A failure in `consume` ends the read the same way.
     #[test]
     fn a_consume_failure_is_the_result() {
@@ -401,7 +584,7 @@ mod tests {
             let err = run_chunk_tasks(
                 0..4_u32,
                 2,
-                |item| async move { Ok(item) },
+                |item, parts| async move { parts.send(item).await },
                 |_| Err(failed("copy")),
             )
             .await
@@ -418,7 +601,7 @@ mod tests {
                 run_chunk_tasks(
                     0..4_u32,
                     4,
-                    |item| async move {
+                    |item, _: Parts<()>| async move {
                         assert!(item != 2, "chunk task panicked");
                         Ok(())
                     },
@@ -442,7 +625,7 @@ mod tests {
             run_chunk_tasks(
                 std::iter::empty::<u32>(),
                 4,
-                |_| async { Ok(()) },
+                |_, _: Parts<()>| async { Ok(()) },
                 |()| Ok(()),
             )
             .await
@@ -479,7 +662,7 @@ mod tests {
             run_chunk_tasks(
                 0..12_u32,
                 12,
-                |_| {
+                |_, _: Parts<()>| {
                     let (decoder, running, peak) = (decoder.clone(), running.clone(), peak.clone());
                     async move {
                         decoder
