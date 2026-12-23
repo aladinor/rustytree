@@ -32,7 +32,7 @@ html_theme = "pydata_sphinx_theme"
 html_title = "rustytree"
 # The address of the published page, for search engines; set on Read the Docs only.
 html_baseurl = os.environ.get("READTHEDOCS_CANONICAL_URL", "")
-# Only "Usage" has pages below it; the others would show an empty left sidebar.
+# Only the user guide (usage.md) has pages below it; the others would show an empty left sidebar.
 html_sidebars = {
     page: []
     for page in [
@@ -53,4 +53,6 @@ html_theme_options = {
         "alt_text": "rustytree",
     },
     "github_url": "https://github.com/aladinor/rustytree",
+    # The top bar holds the first pages of index.md's toctrees; the rest go under "More".
+    "header_links_before_dropdown": 4,
 }
