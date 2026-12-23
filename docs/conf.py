@@ -20,8 +20,12 @@ extensions = [
     "sphinx.ext.intersphinx",
     "sphinx.ext.napoleon",
     "sphinx_copybutton",
+    "sphinx_design",
 ]
 exclude_patterns = ["_build"]
+
+# `:::` fences, for the cards and tabs of sphinx-design.
+myst_enable_extensions = ["colon_fence"]
 
 # Give headings the anchors GitHub gives them, so `getting-started.md#inputs` works in both.
 myst_heading_anchors = 4

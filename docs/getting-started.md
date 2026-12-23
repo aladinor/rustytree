@@ -5,22 +5,50 @@
 Install from PyPI (the distribution is `rustytree-xarray`, the import
 name is `rustytree`):
 
+::::{tab-set}
+:sync-group: installer
+
+:::{tab-item} pip
+:sync: pip
+
 ```bash
 pip install rustytree-xarray
-# or, with uv
+```
+:::
+
+:::{tab-item} uv
+:sync: uv
+
+```bash
 uv add rustytree-xarray          # in a uv project
 uv pip install rustytree-xarray  # into an existing environment
 ```
+:::
+::::
 
 icechunk is not a dependency. To open icechunk repositories, install it
 too:
 
+::::{tab-set}
+:sync-group: installer
+
+:::{tab-item} pip
+:sync: pip
+
 ```bash
 pip install rustytree-xarray "icechunk>=2.5,<2.6"
-# or, with uv
+```
+:::
+
+:::{tab-item} uv
+:sync: uv
+
+```bash
 uv add rustytree-xarray "icechunk>=2.5,<2.6"          # in a uv project
 uv pip install rustytree-xarray "icechunk>=2.5,<2.6"  # into an existing environment
 ```
+:::
+::::
 
 To build from source or run the test suite, see
 [Local setup](contributing.md#local-setup).
@@ -180,7 +208,9 @@ A plain (non-icechunk) Zarr store opens only from a local path (bare or
 `https://`, raise `ValueError: unsupported URL scheme`. An icechunk
 repository on another cloud opens through [`session.store`](#sessionstore).
 
-### Local path
+::::{tab-set}
+:::{tab-item} Local path
+:name: local-path
 
 A plain Zarr v3 store:
 
@@ -199,8 +229,10 @@ import xarray as xr
 
 tree = xr.open_datatree("/path/to/repo", engine="rustytree", branch="main")
 ```
+:::
 
-### `s3://` URL
+:::{tab-item} `s3://` URL
+:name: s3-url
 
 ```python
 import xarray as xr
@@ -208,6 +240,18 @@ import xarray as xr
 tree = xr.open_datatree("s3://bucket/store.zarr", engine="rustytree",
                         storage_options={"region": "us-east-1"})
 ```
+:::
+
+:::{tab-item} `file://` URL
+:name: file-url
+
+```python
+import xarray as xr
+
+tree = xr.open_datatree("file:///path/to/store.zarr", engine="rustytree")
+```
+:::
+::::
 
 The path of an `s3://` URL is the store's key prefix in the bucket, used
 literally: `s3://bucket/a/é.zarr` reads the keys under `a/é.zarr/`.
@@ -230,14 +274,6 @@ can also come from the environment (`AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` or
 `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`); `storage_options` overrides
 them. `AWS_PROFILE` and the `~/.aws` files are not read.
-
-### `file://` URL
-
-```python
-import xarray as xr
-
-tree = xr.open_datatree("file:///path/to/store.zarr", engine="rustytree")
-```
 
 ### `session.store`
 
