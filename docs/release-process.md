@@ -129,6 +129,10 @@ Jobs get a read-only token (`contents: read`) unless they declare more:
 `pypi-publish` has `id-token: write`, for trusted publishing. A dry run
 does not exercise those two.
 
+Every action in the workflows is pinned to a full commit SHA, with its tag in
+a comment. Dependabot opens a weekly PR that updates both; it is merged by
+hand.
+
 ## Enable PyPI publishing
 
 Done: the `pypi-publish` job in `release.yml` is live, and every
