@@ -1,10 +1,11 @@
 """Sphinx configuration of the documentation site (build command: docs/contributing.md)."""
 
-import base64
 import logging
 import os
 import sys
 from pathlib import Path
+
+from sphinx.locale import __
 
 # The API page documents this checkout. `import rustytree` does not load the
 # Rust extension, so the docs need no compiled package and no mock of it.
@@ -50,7 +51,9 @@ def _keep_build_without_inventory(record):
     ``suppress_warnings`` could name. Without the inventory, the names that
     would link to that project are plain text.
     """
-    if str(record.msg).startswith("failed to reach any of the inventories"):
+    # Sphinx translates the message to the console's language, so compare the translation.
+    unreachable = __("failed to reach any of the inventories with the following issues:\n%s")
+    if str(record.msg) == str(unreachable):
         record.levelno, record.levelname = logging.INFO, "INFO"
     return True
 
@@ -61,23 +64,8 @@ html_theme = "pydata_sphinx_theme"
 html_title = "rustytree"
 
 
-def _square_favicon():
-    """Write the favicon, ``assets/logo.png`` centred in a square, and return its path.
-
-    The logo is 345 x 648 pixels, and a browser may stretch a tab icon to a square.
-    """
-    logo = base64.b64encode((Path(__file__).parents[1] / "assets" / "logo.png").read_bytes())
-    path = Path(__file__).parent / "_build" / "favicon.svg"
-    path.parent.mkdir(exist_ok=True)
-    path.write_text(
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 648 648">'
-        '<image x="151.5" width="345" height="648" '
-        f'href="data:image/png;base64,{logo.decode()}"/></svg>'
-    )
-    return str(path)
-
-
-html_favicon = _square_favicon()
+# assets/logo.png centred in a 180 x 180 square, so that no browser stretches it.
+html_favicon = "../assets/favicon.png"
 # The source of each page, for the "Edit on GitHub" link. changelog.md only
 # includes CHANGELOG.md, so its link goes to that file.
 html_context = {
