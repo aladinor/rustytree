@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::iter::once;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use futures::future::try_join_all;
@@ -508,7 +509,11 @@ impl ListedGroup {
     /// The group's [`NodeData`], with no request: each array is built from
     /// the metadata the listing read (#177) or consolidated metadata gave
     /// (#199). A Zarr v2 array is refused before any array is built.
-    fn into_node(self, store: &AsyncReadableListableStorage) -> Result<NodeData> {
+    fn into_node(
+        self,
+        store: &AsyncReadableListableStorage,
+        budget: &ChunkBudget,
+    ) -> Result<NodeData> {
         if let Some((path, _)) = self
             .arrays
             .iter()
@@ -522,7 +527,7 @@ impl ListedGroup {
         let vars = self
             .arrays
             .into_iter()
-            .map(|(path, metadata)| array_from_metadata(store, path, metadata))
+            .map(|(path, metadata)| array_from_metadata(store, path, metadata, budget))
             .collect::<Result<Vec<_>>>()?;
         Ok(NodeData {
             path: self.path,
@@ -750,6 +755,9 @@ fn consolidated(map: &Arc<Consolidated>, groups: Vec<(String, At)>) -> Vec<(Stri
 /// A vanilla walk reads the store's root `zarr.json` at most once per call
 /// ([`RootCell`]), for every walk of the call.
 ///
+/// Every array the call builds, the ancestors' too, draws on one
+/// [`ChunkBudget`] (#226).
+///
 /// With `RUSTYTREE_TIMING` set, prints the `walk (metadata)` and
 /// `eager phase` spans (see [`crate::runtime::timing`]).
 #[expect(
@@ -769,11 +777,19 @@ pub(crate) async fn walk_recursive(
     drop_variables: &BTreeSet<String>,
 ) -> Result<Vec<NodeData>> {
     let semaphore = Arc::new(Semaphore::new(max_concurrency.unwrap_or(32).max(1)));
+    let budget = ChunkBudget::default();
     let walk_start = Instant::now();
     let mut nodes = match source {
         WalkSource::Icechunk(bundle) if ancestors => {
-            walk_icechunk_with_ancestors(&bundle.session, &bundle.store, root_path, recursive, glob)
-                .await?
+            walk_icechunk_with_ancestors(
+                &bundle.session,
+                &bundle.store,
+                root_path,
+                recursive,
+                glob,
+                &budget,
+            )
+            .await?
         }
         WalkSource::Icechunk(bundle) => {
             // Snapshot fast-path: read group + array metadata directly
@@ -787,6 +803,7 @@ pub(crate) async fn walk_recursive(
                 root_path,
                 recursive,
                 glob,
+                &budget,
             )
             .await?
         }
@@ -800,6 +817,7 @@ pub(crate) async fn walk_recursive(
                 ancestors,
                 glob,
                 &RootCell::default(),
+                &budget,
             )
             .await?
         }
@@ -872,6 +890,7 @@ async fn walk_with_ancestors(
     ancestors: bool,
     glob: Option<&GlobPredicate>,
     root: &RootCell,
+    budget: &ChunkBudget,
 ) -> Result<Vec<NodeData>> {
     let paths = if ancestors {
         ancestors_of(root_path)
@@ -884,11 +903,19 @@ async fn walk_with_ancestors(
     } else {
         read_start(store, root_path, &mut origin, None, recursive).await?
     };
-    let mut nodes = walk_from(store, root_path, origin, semaphore, recursive, glob, root).await?;
+    let mut nodes = walk_from(
+        store, root_path, origin, semaphore, recursive, glob, root, budget,
+    )
+    .await?;
     for ancestor in paths.into_iter().rev() {
         let mut origin = start(store, &ancestor, consolidated, false, root).await?;
         below = read_start(store, &ancestor, &mut origin, below, false).await?;
-        nodes.extend(walk_from(store, &ancestor, origin, semaphore, false, None, root).await?);
+        nodes.extend(
+            walk_from(
+                store, &ancestor, origin, semaphore, false, None, root, budget,
+            )
+            .await?,
+        );
     }
     Ok(nodes)
 }
@@ -950,6 +977,10 @@ pub(crate) fn failed_walk(err: &RustytreeError, root_path: &str, ancestors: bool
 
 /// The walk of [`walk_with_ancestors`] from the group at `root_path`, once
 /// [`start`] has found where to take it from (`origin`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a walk's options and what the walks of one call share (`walk_with_ancestors`)"
+)]
 async fn walk_from(
     store: &AsyncReadableListableStorage,
     root_path: &str,
@@ -958,11 +989,12 @@ async fn walk_from(
     recursive: bool,
     glob: Option<&GlobPredicate>,
     root: &RootCell,
+    budget: &ChunkBudget,
 ) -> Result<Vec<NodeData>> {
     if !recursive {
         // The group and its arrays; its child groups are skipped.
         let (listed, _groups) = visit(store, root_path.to_string(), origin, false, root).await?;
-        return Ok(vec![listed.into_node(store)?]);
+        return Ok(vec![listed.into_node(store, budget)?]);
     }
     let mut groups = Vec::new();
     discover_groups(
@@ -981,7 +1013,7 @@ async fn walk_from(
     // no request.
     groups
         .into_iter()
-        .map(|group| group.into_node(store))
+        .map(|group| group.into_node(store, budget))
         .collect()
 }
 
@@ -1001,15 +1033,17 @@ async fn walk_icechunk_with_ancestors(
     root_path: &str,
     recursive: bool,
     glob: Option<&GlobPredicate>,
+    budget: &ChunkBudget,
 ) -> Result<Vec<NodeData>> {
     let mut nodes =
-        walk_icechunk_session_snapshot(session, store, root_path, recursive, glob).await?;
+        walk_icechunk_session_snapshot(session, store, root_path, recursive, glob, budget).await?;
     let group = normalize_path(root_path);
     if !nodes.iter().any(|node| node.path == group) {
         return Ok(nodes);
     }
     for ancestor in ancestors_of(&group).iter().rev() {
-        let found = walk_icechunk_session_snapshot(session, store, ancestor, false, None).await?;
+        let found =
+            walk_icechunk_session_snapshot(session, store, ancestor, false, None, budget).await?;
         if found.is_empty() {
             break;
         }
@@ -1043,6 +1077,7 @@ async fn walk_icechunk_session_snapshot(
     root_path: &str,
     recursive: bool,
     glob: Option<&GlobPredicate>,
+    budget: &ChunkBudget,
 ) -> Result<Vec<NodeData>> {
     let parent = IcePath::new(root_path).map_err(|err| {
         RustytreeError::InvalidInput(format!("icechunk: invalid root path {root_path:?}: {err}"))
@@ -1156,11 +1191,17 @@ async fn walk_icechunk_session_snapshot(
     let group_jobs: Vec<(String, Vec<VarMeta>)> =
         try_join_all(by_parent.into_iter().map(|(parent_path, snaps)| {
             let store = store.clone();
+            let budget = budget.clone();
             decoder.run(move || -> Result<(String, Vec<VarMeta>)> {
                 let mut vars = Vec::with_capacity(snaps.len());
                 for snap in snaps {
                     let array_path = ice_path_to_string(&snap.path);
-                    vars.push(build_var_meta_from_snapshot(&snap, &array_path, &store)?);
+                    vars.push(build_var_meta_from_snapshot(
+                        &snap,
+                        &array_path,
+                        &store,
+                        &budget,
+                    )?);
                 }
                 Ok((parent_path, vars))
             })
@@ -1258,13 +1299,14 @@ fn build_var_meta_from_snapshot(
     snap: &icechunk::format::snapshot::NodeSnapshot,
     array_path: &str,
     store: &AsyncReadableListableStorage,
+    budget: &ChunkBudget,
 ) -> Result<VarMeta> {
     let metadata: ArrayMetadata = serde_json::from_slice(&snap.user_data).map_err(|err| {
         RustytreeError::Other(format!(
             "icechunk: failed to parse array zarr.json at {array_path}: {err}"
         ))
     })?;
-    refuse_chunk_grid(&metadata, array_path)?;
+    budget.admit(&metadata, array_path)?;
 
     let (array_store, at) = locate(store, array_path);
     let array = Array::new_with_metadata(array_store, at, metadata).map_err(|err| {
@@ -1388,30 +1430,31 @@ fn clone_attrs(
 /// into a `VarMeta`. It fails as
 /// `Array::async_open` would have on the same metadata, with the same
 /// error: the path is checked first, then `must_understand` fields, then
-/// the array is built.
+/// the array is built, if its chunk grid and `budget` allow it.
 fn array_from_metadata(
     store: &AsyncReadableListableStorage,
     array_path: String,
     metadata: ArrayMetadata,
+    budget: &ChunkBudget,
 ) -> Result<VarMeta> {
     let (array_store, at) = locate(store, &array_path);
     NodePath::new(at)
         .map_err(ArrayCreateError::from)
         .and_then(|_| validate_array_metadata(&metadata))
         .map_err(|err| array_open_err(&array_path, &err))?;
-    refuse_chunk_grid(&metadata, &array_path)?;
+    budget.admit(&metadata, &array_path)?;
     let array = Array::new_with_metadata(array_store, at, metadata)
         .map_err(|err| array_open_err(&array_path, &err))?;
     var_meta_of(array_path, array)
 }
 
-/// [`check_chunk_grid`] of the array at `path` (its absolute path in the
-/// store), as the error the open raises.
-fn refuse_chunk_grid(metadata: &ArrayMetadata, path: &str) -> Result<()> {
-    check_chunk_grid(metadata).map_err(|refusal| RustytreeError::ChunkGrid {
+/// The error an open raises for the array at `path` (its absolute path in
+/// the store), whose chunk grid is refused.
+fn chunk_grid_err(path: &str, refusal: GridRefusal) -> RustytreeError {
+    RustytreeError::ChunkGrid {
         path: path.to_string(),
         refusal,
-    })
+    }
 }
 
 /// Open the array at `path` of `store` as zarrs's `Array::async_open` does,
@@ -1440,7 +1483,8 @@ pub(crate) async fn open_array(
     };
     let metadata = ArrayMetadata::V3(metadata);
     validate_array_metadata(&metadata).map_err(&on_error)?;
-    refuse_chunk_grid(&metadata, path)?;
+    // One array: its own bound alone, with no budget to draw on.
+    check_chunk_grid(&metadata).map_err(|refusal| chunk_grid_err(path, refusal))?;
     Array::new_with_metadata(store, at, metadata).map_err(on_error)
 }
 
@@ -1646,8 +1690,82 @@ fn regular_size(clipped: &[(u64, u64)]) -> Option<u64> {
 /// 1e7 chunks along an axis (#221), under a third of the bound.
 const MAX_LISTED_CHUNKS: u128 = 1 << 25;
 
+/// The most chunks zarrs may list for all the arrays of one open together:
+/// 2**25, 33,554,432, as many as for one (#226).
+///
+/// Arrays each within [`MAX_LISTED_CHUNKS`] add up. An array whose chunk
+/// sizes are not regular in effect costs most: each size is also reported
+/// to Python, as an `int` of its own past 256. The open of one such array
+/// of 2**25 chunks (of 300, then 301) grew peak RSS by 2.3 GiB, of one and
+/// a half by 3.2 GiB and of two by 4.3 GiB; of one or two arrays of 2**25
+/// chunks regular in effect, by 0.8 and 1.3 GiB. Those are
+/// `open_datatree`, the same to 1 MiB in three fresh processes each,
+/// release build (`.so` md5 `01a6e0d7d07872bc82386d2aa9035ff9`), 12-thread
+/// Intel i7-9750H, local disk. Two arrays were to open within 2 GB for a
+/// budget of 2**26.
+const MAX_LISTED_CHUNKS_PER_OPEN: u64 = 1 << 25;
+
+/// What one call of [`walk_recursive`] may still have zarrs list (#226):
+/// the chunks listed for the arrays built so far, against
+/// [`MAX_LISTED_CHUNKS_PER_OPEN`]. An array draws on it before zarrs builds
+/// it ([`ChunkBudget::admit`]), so the one that would cross it is refused
+/// before its list is allocated.
+///
+/// A clone shares the count: the icechunk walk builds its groups on several
+/// threads. Which array crosses the budget may then differ between opens
+/// of the same store, but not whether one does: the counts add up to the
+/// same total in any order.
+#[derive(Clone)]
+struct ChunkBudget {
+    limit: u64,
+    listed: Arc<AtomicU64>,
+}
+
+impl Default for ChunkBudget {
+    fn default() -> Self {
+        Self::new(MAX_LISTED_CHUNKS_PER_OPEN)
+    }
+}
+
+impl ChunkBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            listed: Arc::default(),
+        }
+    }
+
+    /// Let zarrs build the array at `path` from `metadata`: its chunk grid
+    /// passes [`check_chunk_grid`] and the chunks zarrs will list for it fit
+    /// in the budget, which they are taken from.
+    fn admit(&self, metadata: &ArrayMetadata, path: &str) -> Result<()> {
+        check_chunk_grid(metadata)
+            .and_then(|count| self.take(count))
+            .map_err(|refusal| chunk_grid_err(path, refusal))
+    }
+
+    /// Count the `count` chunks zarrs is about to list for an array, or
+    /// refuse it, counting nothing, if they would take the total over the
+    /// limit. An array zarrs lists no chunk of always passes.
+    fn take(&self, count: u64) -> std::result::Result<(), GridRefusal> {
+        // Relaxed: the count is all the threads share.
+        self.listed
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |listed| {
+                listed
+                    .checked_add(count)
+                    .filter(|&total| total <= self.limit)
+            })
+            .map(drop)
+            .map_err(|listed| GridRefusal::OverBudget {
+                count,
+                total: listed.saturating_add(count),
+                budget: self.limit,
+            })
+    }
+}
+
 /// Why the chunk grid of an array is refused before zarrs builds it
-/// ([`check_chunk_grid`]).
+/// ([`check_chunk_grid`], [`ChunkBudget::take`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GridRefusal {
     /// zarrs would list more than [`MAX_LISTED_CHUNKS`] chunks: `count`
@@ -1661,6 +1779,9 @@ pub(crate) enum GridRefusal {
     /// The chunks declared along `axis` end past `u64::MAX`, where zarrs's
     /// chunk offsets wrap (or panic, in a debug build).
     EndsPastU64 { grid: &'static str, axis: usize },
+    /// The array's `count` listed chunks would take those of its open to
+    /// `total`, over the `budget` ([`ChunkBudget`]).
+    OverBudget { count: u64, total: u64, budget: u64 },
 }
 
 impl std::fmt::Display for GridRefusal {
@@ -1691,6 +1812,17 @@ impl std::fmt::Display for GridRefusal {
                  largest offset zarrs can hold",
                 u64::MAX
             ),
+            Self::OverBudget {
+                count,
+                total,
+                budget,
+            } => write!(
+                f,
+                "its chunk grid declares {count} chunks, {total} with the arrays opened before \
+                 it, more than the {budget} chunks rustytree lets zarrs list for all the arrays \
+                 of one open (zarrs lists every declared chunk when it opens an array; `group=` \
+                 opens fewer arrays, if they are in different groups)"
+            ),
         }
     }
 }
@@ -1708,15 +1840,18 @@ impl std::fmt::Display for GridRefusal {
 /// A configuration that does not parse passes, for zarrs to report as it
 /// does. The check takes as long as the declaration has runs, with nothing
 /// per declared chunk. Zarr v2 metadata has a regular grid.
-pub(crate) fn check_chunk_grid(metadata: &ArrayMetadata) -> std::result::Result<(), GridRefusal> {
+///
+/// Returns how many chunks zarrs will list: none for a grid built without a
+/// list.
+pub(crate) fn check_chunk_grid(metadata: &ArrayMetadata) -> std::result::Result<u64, GridRefusal> {
     let ArrayMetadata::V3(metadata) = metadata else {
-        return Ok(());
+        return Ok(0);
     };
     let grid = &metadata.chunk_grid;
     let name = grid.name();
     if RectilinearChunkGrid::matches_name_v3(name) {
         let Ok(config) = grid.to_typed_configuration::<RectilinearChunkGridConfiguration>() else {
-            return Ok(());
+            return Ok(0);
         };
         let RectilinearChunkGridConfiguration::Inline { chunk_shapes } = config;
         listed_chunks(
@@ -1728,7 +1863,7 @@ pub(crate) fn check_chunk_grid(metadata: &ArrayMetadata) -> std::result::Result<
         )
     } else if RectangularChunkGrid::matches_name_v3(name) {
         let Ok(config) = grid.to_typed_configuration::<RectangularChunkGridConfiguration>() else {
-            return Ok(());
+            return Ok(0);
         };
         listed_chunks(
             "rectangular",
@@ -1740,7 +1875,7 @@ pub(crate) fn check_chunk_grid(metadata: &ArrayMetadata) -> std::result::Result<
             }),
         )
     } else {
-        Ok(())
+        Ok(0)
     }
 }
 
@@ -1751,7 +1886,7 @@ pub(crate) fn check_chunk_grid(metadata: &ArrayMetadata) -> std::result::Result<
 fn listed_chunks<R: IntoIterator<Item = Run>>(
     grid: &'static str,
     axes: impl IntoIterator<Item = Option<R>>,
-) -> std::result::Result<(), GridRefusal> {
+) -> std::result::Result<u64, GridRefusal> {
     let mut total: u128 = 0;
     for (axis, runs) in axes.into_iter().enumerate() {
         let Some(runs) = runs else { continue };
@@ -1774,7 +1909,8 @@ fn listed_chunks<R: IntoIterator<Item = Run>>(
             return Err(GridRefusal::EndsPastU64 { grid, axis });
         }
     }
-    Ok(())
+    // At most `MAX_LISTED_CHUNKS`, as checked at each listed axis.
+    Ok(u64::try_from(total).unwrap_or(u64::MAX))
 }
 
 /// Project an array's metadata into a `VarMeta`. The array is kept alive
@@ -2060,9 +2196,10 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroU64;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use super::{
-        GridRefusal, MAX_LISTED_CHUNKS, RootCell, Run, ancestors_of, axis_chunk_sizes,
+        ChunkBudget, GridRefusal, MAX_LISTED_CHUNKS, RootCell, Run, ancestors_of, axis_chunk_sizes,
         check_chunk_grid, eager_phase, edge_run, failed_walk, grid_chunk_sizes,
         group_not_found_message, in_subtree, listed_chunk_sizes, map_group_open_err,
         normalize_path, open_array, open_group, parent_of, should_eager_fetch, uniform,
@@ -2706,13 +2843,13 @@ mod tests {
 
     /// The `check_chunk_grid` of an int32 array of `shape` on a
     /// `rectilinear` grid of `chunk_shapes` (JSON).
-    fn check_rectilinear(shape: &[u64], chunk_shapes: &str) -> Result<(), GridRefusal> {
+    fn check_rectilinear(shape: &[u64], chunk_shapes: &str) -> Result<u64, GridRefusal> {
         check_chunk_grid(&metadata_on(shape, &rectilinear_grid(chunk_shapes)))
     }
 
     /// The `check_chunk_grid` of an int32 array of `shape` on a
     /// `rectangular` grid of `chunk_shape` (JSON).
-    fn check_rectangular(shape: &[u64], chunk_shape: &str) -> Result<(), GridRefusal> {
+    fn check_rectangular(shape: &[u64], chunk_shape: &str) -> Result<u64, GridRefusal> {
         check_chunk_grid(&metadata_on(
             shape,
             &format!(
@@ -2734,11 +2871,13 @@ mod tests {
     /// expanded, whatever the shape. A grid it would list more than
     /// `MAX_LISTED_CHUNKS` chunks of, along all axes together, is refused
     /// before zarrs builds it; one of exactly that many passes. An axis given
-    /// by one size is not listed, so it never counts.
+    /// by one size is not listed, so it never counts. A grid that passes gives
+    /// its count.
     #[test]
     fn a_grid_zarrs_would_list_too_many_chunks_of_is_refused() {
         let max = MAX_LISTED_CHUNKS;
         let half = max / 2;
+        let all = Ok(1 << 25);
         // The issue's grid, and the same declared to match the shape.
         assert_eq!(
             check_rectilinear(&[10], "[[[1, 1099511627776]]]"),
@@ -2748,7 +2887,7 @@ mod tests {
             check_rectilinear(&[1 << 40], "[[[1, 1099511627776]]]"),
             Err(too_many("rectilinear", 0, 1 << 40, 1 << 40))
         );
-        assert_eq!(check_rectilinear(&[10], &format!("[[[1, {max}]]]")), Ok(()));
+        assert_eq!(check_rectilinear(&[10], &format!("[[[1, {max}]]]")), all);
         assert_eq!(
             check_rectilinear(&[10], &format!("[[[1, {max}], 2]]")),
             Err(too_many("rectilinear", 0, max + 1, max + 1))
@@ -2756,11 +2895,11 @@ mod tests {
         // Runs and edges add up along an axis, and axes add up.
         assert_eq!(
             check_rectilinear(&[10], &format!("[[[1, {half}], 3, [2, {}]]]", half - 1)),
-            Ok(())
+            all
         );
         assert_eq!(
             check_rectilinear(&[10, 10], &format!("[[[1, {half}]], [[1, {half}]]]")),
-            Ok(())
+            all
         );
         assert_eq!(
             check_rectilinear(&[10, 10], &format!("[[[1, {half}]], [[1, {half}], 1]]")),
@@ -2769,9 +2908,9 @@ mod tests {
         // Axes given by one size: no list, whatever the shape.
         assert_eq!(
             check_rectilinear(&[u64::MAX, u64::MAX], &format!("[1, [[1, {max}]]]")),
-            Ok(())
+            all
         );
-        assert_eq!(check_rectangular(&[u64::MAX, 7], "[1, [3, 4]]"), Ok(()));
+        assert_eq!(check_rectangular(&[u64::MAX, 7], "[1, [3, 4]]"), Ok(2));
         // Counts past `u64::MAX` along an axis are counted exactly.
         let u64_max = u128::from(u64::MAX);
         assert_eq!(
@@ -2790,10 +2929,10 @@ mod tests {
         let past = |grid, axis| Err(GridRefusal::EndsPastU64 { grid, axis });
         let max = u64::MAX;
         let half = 1u64 << 63;
-        assert_eq!(check_rectilinear(&[10], &format!("[[{max}]]")), Ok(()));
+        assert_eq!(check_rectilinear(&[10], &format!("[[{max}]]")), Ok(1));
         assert_eq!(
             check_rectilinear(&[10], &format!("[[{half}, {}]]", half - 1)),
-            Ok(())
+            Ok(2)
         );
         assert_eq!(
             check_rectilinear(&[10], &format!("[[{max}, 1]]")),
@@ -2817,8 +2956,8 @@ mod tests {
             past("rectangular", 1)
         );
         // An axis given by one size has no end of its own.
-        assert_eq!(check_rectilinear(&[10], &format!("[{max}]")), Ok(()));
-        assert_eq!(check_rectangular(&[10], &format!("[{max}]")), Ok(()));
+        assert_eq!(check_rectilinear(&[10], &format!("[{max}]")), Ok(0));
+        assert_eq!(check_rectangular(&[10], &format!("[{max}]")), Ok(0));
         // Too many chunks is reported first.
         assert_eq!(
             check_rectilinear(&[10], &format!("[[[{half}, 1099511627776]]]")),
@@ -2828,7 +2967,8 @@ mod tests {
 
     /// Grids zarrs builds without a list pass whatever their shape, as do a
     /// configuration zarrs refuses itself (it reports it as before) and
-    /// Zarr v2 metadata. Every grid the walk's own tests build passes.
+    /// Zarr v2 metadata: they list no chunk. Every grid the walk's own tests
+    /// build passes.
     #[test]
     fn grids_zarrs_builds_without_a_list_pass() {
         let huge = [u64::MAX, u64::MAX];
@@ -2839,11 +2979,7 @@ mod tests {
             r#"{"name": "rectangular", "configuration": {"chunk_shape": "no"}}"#,
             r#"{"name": "no-such-grid", "configuration": {}}"#,
         ] {
-            assert_eq!(
-                check_chunk_grid(&metadata_on(&huge, grid)),
-                Ok(()),
-                "{grid}"
-            );
+            assert_eq!(check_chunk_grid(&metadata_on(&huge, grid)), Ok(0), "{grid}");
         }
         let v2: ArrayMetadata = serde_json::from_str(
             r#"{"zarr_format": 2, "shape": [18446744073709551615], "chunks": [1],
@@ -2851,14 +2987,14 @@ mod tests {
                 "filters": null}"#,
         )
         .expect("v2 metadata");
-        assert_eq!(check_chunk_grid(&v2), Ok(()));
+        assert_eq!(check_chunk_grid(&v2), Ok(0));
         assert_eq!(
             check_rectilinear(&[10, 4], "[[[2, 3], 1, [1, 3]], [[2, 2]]]"),
-            Ok(())
+            Ok(9)
         );
-        assert_eq!(check_rectilinear(&[0], "[[4]]"), Ok(()));
-        assert_eq!(check_rectilinear(&[], "[]"), Ok(()));
-        assert_eq!(check_rectangular(&[10, 4], "[[4, 3, 3], 4]"), Ok(()));
+        assert_eq!(check_rectilinear(&[0], "[[4]]"), Ok(1));
+        assert_eq!(check_rectilinear(&[], "[]"), Ok(0));
+        assert_eq!(check_rectangular(&[10, 4], "[[4, 3, 3], 4]"), Ok(3));
     }
 
     /// The error names the grid, the axis and its count, and the count along
@@ -2890,6 +3026,19 @@ mod tests {
             "its rectangular chunk grid declares chunks along axis 1 that end past \
              18446744073709551615, the largest offset zarrs can hold"
         );
+        let budget = ChunkBudget::new(10);
+        budget.take(6).expect("within the budget");
+        let refusal = budget.take(5).expect_err("over the budget");
+        assert_eq!(
+            refusal.to_string(),
+            "its chunk grid declares 5 chunks, 11 with the arrays opened before it, \
+             more than the 10 chunks rustytree lets zarrs list for all the arrays of one open \
+             (zarrs lists every declared chunk when it opens an array; `group=` opens fewer \
+             arrays, if they are in different groups)"
+        );
+        // A refused array counts nothing: one that still fits passes.
+        budget.take(4).expect("fills the budget");
+        budget.take(0).expect("nothing to list");
     }
 
     #[test]
@@ -3026,7 +3175,15 @@ mod tests {
     ) -> crate::error::Result<Vec<(String, Vec<String>)>> {
         let store: AsyncReadableListableStorage =
             Arc::new(AsyncIcechunkStore::from(session.clone()));
-        let nodes = walk_icechunk_session_snapshot(session, &store, root, recursive, None).await?;
+        let nodes = walk_icechunk_session_snapshot(
+            session,
+            &store,
+            root,
+            recursive,
+            None,
+            &ChunkBudget::default(),
+        )
+        .await?;
         Ok(walked(&nodes))
     }
 
@@ -3234,6 +3391,7 @@ mod tests {
             false,
             glob,
             root,
+            &ChunkBudget::default(),
         )
         .await
     }
@@ -4132,6 +4290,153 @@ mod tests {
         });
     }
 
+    /// Arrays by path for the tests of the budget of one open (#226): `/v`
+    /// and `/g/v` list 4 chunks each, `/g/h/v` 5, and `/g/r`, on a regular
+    /// grid of 2**40 chunks, none.
+    fn budget_arrays() -> [(&'static str, serde_json::Value); 4] {
+        let on = |shape: u64, grid: &str| {
+            serde_json::to_value(metadata_on(&[shape], grid)).expect("array metadata")
+        };
+        let four = on(10, &rectilinear_grid("[[4, [2, 3]]]"));
+        let regular = r#"{"name": "regular", "configuration": {"chunk_shape": [1]}}"#;
+        [
+            ("v", four.clone()),
+            ("g/v", four),
+            ("g/r", on(1 << 40, regular)),
+            ("g/h/v", on(10, &rectilinear_grid("[[[2, 5]]]"))),
+        ]
+    }
+
+    /// Check opens of a store of `budget_arrays` against the chunks each
+    /// lists: of `(root, recursive, ancestors)`, the open passes with a
+    /// budget of exactly that many and fails with one less, with an error
+    /// giving the total and the budget. `walk` opens the store with a budget.
+    /// Returns the arrays the failed opens named.
+    async fn assert_opens_count(
+        walk: impl AsyncFn(&str, bool, bool, &ChunkBudget) -> crate::error::Result<Vec<NodeData>>,
+    ) -> Vec<String> {
+        let mut named = Vec::new();
+        for (root, recursive, ancestors, listed) in [
+            ("/", true, false, 13),
+            // A part of the store counts what it opens, ancestors included.
+            ("/g", true, false, 9),
+            ("/g", false, false, 4),
+            ("/g/h", true, false, 5),
+            ("/g/h", true, true, 13),
+        ] {
+            let case = format!("{root} recursive={recursive} ancestors={ancestors}");
+            let budget = ChunkBudget::new(listed);
+            if let Err(err) = walk(root, recursive, ancestors, &budget).await {
+                panic!("{case}: {err}");
+            }
+            assert_eq!(budget.listed.load(Ordering::Relaxed), listed, "{case}");
+            let err = walk(root, recursive, ancestors, &ChunkBudget::new(listed - 1))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{case}: opened over the budget"));
+            let RustytreeError::ChunkGrid {
+                path,
+                refusal: GridRefusal::OverBudget { total, budget, .. },
+            } = err
+            else {
+                panic!("{case}: {err}");
+            };
+            assert_eq!((total, budget), (listed, listed - 1), "{case}");
+            named.push(path);
+        }
+        named
+    }
+
+    /// #226: the arrays of one open, each within `MAX_LISTED_CHUNKS`, share
+    /// a budget of listed chunks: the one that crosses it is refused, from a
+    /// listing or from consolidated metadata. A regular grid takes none of
+    /// it, however many chunks it has.
+    #[test]
+    fn a_walk_refuses_the_array_that_crosses_the_budget() {
+        crate::runtime::handle().block_on(async {
+            let semaphore = Arc::new(Semaphore::new(2));
+            let group: serde_json::Value = serde_json::from_str(GROUP_ZARR_JSON).expect("group");
+            let mut nodes = vec![("g", group.clone()), ("g/h", group)];
+            nodes.extend(budget_arrays());
+            let listing = Recording::new();
+            listing.put("zarr.json", GROUP_ZARR_JSON).await;
+            for (path, metadata) in &nodes {
+                listing
+                    .put(&format!("{path}/zarr.json"), &metadata.to_string())
+                    .await;
+            }
+            let consolidated = Recording::new();
+            consolidated
+                .put("zarr.json", &consolidated_root(&nodes))
+                .await;
+            for (store, trust) in [(listing, false), (consolidated, true)] {
+                let store: AsyncReadableListableStorage = store;
+                let named = assert_opens_count(async |root, recursive, ancestors, budget| {
+                    walk_with_ancestors(
+                        &store,
+                        root,
+                        &semaphore,
+                        recursive,
+                        trust,
+                        ancestors,
+                        None,
+                        &RootCell::default(),
+                        budget,
+                    )
+                    .await
+                })
+                .await;
+                // The walk builds in a fixed order: the last array crosses.
+                assert_eq!(named, ["/g/h/v", "/g/h/v", "/g/v", "/g/h/v", "/v"]);
+            }
+        });
+    }
+
+    /// #226, on an icechunk repository, whose walk builds the groups on
+    /// several threads: whichever array crosses the budget, the open fails
+    /// with the same total.
+    #[test]
+    fn an_icechunk_walk_refuses_an_array_that_crosses_the_budget() {
+        let dir = unique_temp_dir("walk-budget");
+        crate::runtime::handle().block_on(async {
+            let storage = new_local_filesystem_storage(&dir)
+                .await
+                .expect("create local storage");
+            let repo = Repository::create(storage)
+                .execute()
+                .await
+                .expect("create repository");
+            let store = AsyncIcechunkStore::new(
+                repo.writable_session("main")
+                    .await
+                    .expect("writable session"),
+            );
+            put_icechunk_nodes(&store, &["/", "/g", "/g/h"], &[]).await;
+            for (path, metadata) in budget_arrays() {
+                store
+                    .set(
+                        &zarr_json_key(&format!("/{path}")),
+                        metadata.to_string().into_bytes().into(),
+                    )
+                    .await
+                    .expect("store the array");
+            }
+            let session = store.session();
+            let store: AsyncReadableListableStorage =
+                Arc::new(AsyncIcechunkStore::from(session.clone()));
+            assert_opens_count(async |root, recursive, ancestors, budget| {
+                if ancestors {
+                    walk_icechunk_with_ancestors(&session, &store, root, recursive, None, budget)
+                        .await
+                } else {
+                    walk_icechunk_session_snapshot(&session, &store, root, recursive, None, budget)
+                        .await
+                }
+            })
+            .await;
+        });
+    }
+
     /// `open_array`, the open of a pickled array handle, opens an array as
     /// zarrs's `Array::async_open` does, with the same requests, the same
     /// metadata and the same errors, and refuses a grid zarrs would list
@@ -4455,7 +4760,15 @@ mod tests {
                         let calls_before = counted(&before_calls);
                         let root = RootCell::default();
                         let after = walk_with_ancestors(
-                            &store, path, &semaphore, true, trust, true, None, &root,
+                            &store,
+                            path,
+                            &semaphore,
+                            true,
+                            trust,
+                            true,
+                            None,
+                            &root,
+                            &ChunkBudget::default(),
                         )
                         .await
                         .map(|nodes| described(&nodes))
@@ -4493,10 +4806,19 @@ mod tests {
             let store: AsyncReadableListableStorage = recording.clone();
             for trust in [true, false] {
                 let root = RootCell::default();
-                let nodes =
-                    walk_with_ancestors(&store, "/g/h", &semaphore, true, trust, true, None, &root)
-                        .await
-                        .expect("walk");
+                let nodes = walk_with_ancestors(
+                    &store,
+                    "/g/h",
+                    &semaphore,
+                    true,
+                    trust,
+                    true,
+                    None,
+                    &root,
+                    &ChunkBudget::default(),
+                )
+                .await
+                .expect("walk");
                 assert_eq!(
                     walked(&nodes),
                     tree(&[
@@ -4615,6 +4937,7 @@ mod tests {
     #[test]
     fn icechunk_walk_with_ancestors_is_the_walks_it_replaces() {
         let dir = unique_temp_dir("walk-ancestors");
+        let budget = &ChunkBudget::default();
         crate::runtime::handle().block_on(async {
             let storage = new_local_filesystem_storage(&dir)
                 .await
@@ -4652,32 +4975,35 @@ mod tests {
             let store: AsyncReadableListableStorage =
                 Arc::new(AsyncIcechunkStore::from(session.clone()));
             for path in ["/g", "/g/h", "/g/h/k", "/nope", "/g/a", "/n/m", "/n"] {
-                let mut before = walk_icechunk_session_snapshot(&session, &store, path, true, None)
-                    .await
-                    .map(|nodes| walked(&nodes))
-                    .map_err(|err| format!("{err:?}"));
+                let mut before =
+                    walk_icechunk_session_snapshot(&session, &store, path, true, None, budget)
+                        .await
+                        .map(|nodes| walked(&nodes))
+                        .map_err(|err| format!("{err:?}"));
                 if let Ok(nodes) = &mut before
                     && nodes.iter().any(|(node, _)| node == path)
                 {
                     for ancestor in ancestors_of(path).iter().rev() {
-                        let found =
-                            walk_icechunk_session_snapshot(&session, &store, ancestor, false, None)
-                                .await
-                                .expect("ancestor");
+                        let found = walk_icechunk_session_snapshot(
+                            &session, &store, ancestor, false, None, budget,
+                        )
+                        .await
+                        .expect("ancestor");
                         if found.is_empty() {
                             break;
                         }
                         nodes.extend(walked(&found));
                     }
                 }
-                let after = walk_icechunk_with_ancestors(&session, &store, path, true, None)
-                    .await
-                    .map(|nodes| walked(&nodes))
-                    .map_err(|err| format!("{err:?}"));
+                let after =
+                    walk_icechunk_with_ancestors(&session, &store, path, true, None, budget)
+                        .await
+                        .map(|nodes| walked(&nodes))
+                        .map_err(|err| format!("{err:?}"));
                 assert_eq!(after, before, "{path}");
             }
             assert_eq!(
-                walk_icechunk_with_ancestors(&session, &store, "/g/h", true, None)
+                walk_icechunk_with_ancestors(&session, &store, "/g/h", true, None, budget)
                     .await
                     .map(|nodes| walked(&nodes))
                     .expect("walk"),
