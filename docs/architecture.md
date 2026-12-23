@@ -311,6 +311,7 @@ rustytree/
 │   ├── url.rs                # Parse `s3://` / path inputs
 │   ├── walk.rs               # Async hierarchy walk + glob prune
 │   ├── node_location.rs      # Reading nodes whose names start with `__`
+│   ├── positions.rs          # The listed positions of a read, 2 bytes each
 │   ├── node.rs               # NodeData / VarMeta: per-group metadata snapshot
 │   ├── array.rs              # ZarrsArrayHandle: lazy chunk reads via zarrs
 │   ├── chunk_tasks.rs        # Chunks of one read as tasks; the decode runtime
@@ -1320,8 +1321,9 @@ store does.
   given, is one entry per dim: `None`, or a contiguous 1-D `uint64` NumPy
   array of strictly increasing positions inside the dim, which stands in
   for that dim's range and step (#162). It is taken as a read-only borrow
-  (`PyReadonlyArray1<u64>`) and copied once into an `Arc<[u64]>`, with no
-  Python object per position. Each dim becomes an `AxisSelection`
+  (`PyReadonlyArray1<u64>`) and copied once into a `Positions`
+  (`src/positions.rs`, 2 bytes per position, #216), with no Python object
+  per position. Each dim becomes an `AxisSelection`
   (`src/shards.rs`): `Stepped { start, stop, step }`, or `Positions` for a
   dim with positions. Runs
   `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &axes))`
@@ -1664,10 +1666,10 @@ indexing protocol to the handle:
 - Memory of a read of positions (#206). xarray holds the positions of a
   boolean mask as an `int64` array (8 bytes each) from the `isel` on,
   before any read. A read of an uneven list then adds, at its peak, the
-  copy of the positions in the Rust `AxisSelection::Positions` (8 bytes
-  each, held through the read: the chunk tasks run on the decode threads
-  without the GIL, so they cannot borrow NumPy's array without `unsafe`)
-  and the result (its itemsize per position); before it, the check that
+  copy of the positions in the Rust `AxisSelection::Positions` (2 bytes
+  each, 8 before #216, held through the read: the chunk tasks run on the
+  decode threads without the GIL, so they cannot borrow NumPy's array
+  without `unsafe`) and the result (its itemsize per position); before it, the check that
   the positions ascend takes 1 byte each and is freed before Rust is
   entered. An evenly spaced list is read as a step: the result, and that
   check. A first read in a fresh process also starts its decode threads, a
@@ -1677,7 +1679,7 @@ indexing protocol to the handle:
   even spacing then had the differences of the whole key taken (9 bytes
   per position).
   `tests/test_stepped_reads.py::test_stepped_read_memory_follows_the_selection`
-  bounds it. Measured on release builds (`maturin develop --release` of
+  bounds it. #206, measured on release builds (`maturin develop --release` of
   #215 and of the `main` it was based on) on a 12-thread Intel i7-9750H
   laptop, from local-disk stores, plain Zarr v3 and icechunk, of 2,000,000
   `int8` in chunks of 100,000: peak memory as the growth of peak RSS over
@@ -1697,6 +1699,77 @@ indexing protocol to the handle:
 
   `engine="zarr"` grows 14.2-14.9 MiB on the half mask and 14.4-15.1 MiB
   on the list.
+- How the copy of the positions is held (#216, `src/positions.rs`). The
+  axis is cut into blocks of 65,536 elements, whatever the chunk grid, and
+  each position is held as its `u16` offset in its block, beside one
+  16-byte entry (origin, index of the first position) per block that holds
+  a position. A chunk's positions are a run of that list, found by two
+  binary searches, one over the blocks and one in a block. It costs more
+  than 8 bytes per position only when positions lie over 24,000 elements
+  apart on average, where the chunks that hold them cost far more.
+  Alternatives considered: `u32` positions save 4 of the 8 bytes and need a
+  second form for a dimension of 2**32 elements or more; a bitmap of the
+  axis (built and measured, build named below) saves all but 0.3 bytes per
+  position of a half mask, but setting two million bits takes longer than
+  copying the positions, and the dense-mask read of `int8` took 7.3-7.4 ms
+  against 5.4-5.5 on `main`, and it needs a second form for sparse lists;
+  borrowing NumPy's array needs `unsafe`.
+  A chunk's selected elements are gathered by walking each axis in order,
+  block by block (`copy_axes` in `src/array.rs`), so no position is
+  searched for on its own, on a leading axis as on the last.
+  Measured on release builds of `main` at 24d5a86 (v0.8.0, `.so` md5
+  `0999ab0e`) and of #216 (`40bead32`), on the laptop above: 4,000,000
+  elements in chunks of 100,000 (sharded: ten to a shard), peak memory as
+  the growth of peak RSS over the first read in a fresh process, read time
+  as the median of the reads after it (15 to 100 of them); range and
+  median of 5 processes per build, the builds alternated, all with
+  `RAYON_NUM_THREADS=4`. The copy of these positions takes 15.3 MiB at 8
+  bytes each and 3.8 at 2.
+
+  | Half mask of 4,000,000 (1,999,159 positions) | Peak growth, `main` (MiB) | #216 (MiB) | Read, `main` (ms) | #216 (ms) |
+  | --- | --- | --- | --- | --- |
+  | int8, plain, unsharded | 25.9-27.1 (26.2) | 14.0-15.4 (15.1) | 5.60-7.11 (6.35) | 5.28-6.84 (6.23) |
+  | int8, plain, sharded | 26.9-27.1 (27.0) | 15.2-15.5 (15.5) | 5.45-5.79 (5.56) | 5.37-5.90 (5.43) |
+  | int8, icechunk, unsharded | 26.7-27.7 (27.2) | 15.6-16.6 (16.0) | 9.10-9.58 (9.53) | 9.02-9.84 (9.09) |
+  | int8, icechunk, sharded | 29.2-30.0 (29.9) | 16.4-18.3 (17.3) | 7.02-7.77 (7.10) | 6.86-7.06 (6.95) |
+  | float64, plain, unsharded | 62.5-64.1 (63.8) | 52.3-53.8 (52.7) | 16.86-19.51 (17.59) | 16.73-18.30 (17.82) |
+  | float64, plain, sharded | 67.0-68.6 (68.1) | 57.0-57.5 (57.0) | 17.16-17.84 (17.68) | 16.93-17.77 (17.49) |
+  | float64, icechunk, unsharded | 62.6-68.0 (66.5) | 52.6-55.9 (54.5) | 20.27-23.33 (20.39) | 20.43-25.70 (22.12) |
+  | float64, icechunk, sharded | 71.7-75.3 (73.9) | 59.9-62.5 (61.4) | 20.38-22.03 (20.69) | 20.05-22.66 (21.08) |
+
+  A mask of the rows of an array of two columns, `int8`, uncompressed, on a
+  plain store, where a chunk of 100,000 rows or more holds several blocks:
+
+  | Half mask of the rows: rows by rows a chunk, columns read | Peak growth, `main` (MiB) | #216 (MiB) | Read, `main` (ms) | #216 (ms) |
+  | --- | --- | --- | --- | --- |
+  | 4,000,000 by 2,000,000, one | 35.5-35.5 (35.5) | 23.8-24.1 (24.1) | 13.82-14.87 (14.29) | 6.62-7.46 (7.07) |
+  | 4,000,000 by 2,000,000, both | 39.1-39.3 (39.3) | 27.6-27.9 (27.9) | 15.23-17.31 (15.64) | 12.44-20.82 (15.55) |
+  | 8,000,000 by 8,000,000, one | 65.4-65.4 (65.4) | 42.2-42.5 (42.5) | 47.04-55.04 (47.76) | 15.20-16.69 (16.23) |
+  | 8,000,000 by 8,000,000, both | 69.2-69.2 (69.2) | 46.0-46.3 (46.3) | 45.39-49.53 (47.05) | 34.88-39.12 (37.65) |
+  | 8,000,000 by 1,000,000, one | 70.1-70.1 (70.1) | 45.2-47.1 (46.8) | 19.47-20.52 (20.26) | 12.72-14.40 (13.16) |
+  | 8,000,000 by 1,000,000, both | 77.7-77.8 (77.7) | 54.5-54.8 (54.5) | 19.53-20.03 (19.61) | 17.37-17.82 (17.54) |
+  | 8,000,000 by 100,000, one | 50.0-52.6 (51.8) | 28.3-29.1 (28.9) | 17.01-20.10 (18.34) | 10.68-13.16 (11.25) |
+  | 8,000,000 by 100,000, both | 56.3-58.8 (57.2) | 33.8-35.1 (34.1) | 16.90-20.65 (17.49) | 15.13-16.92 (16.10) |
+
+  No cell was worse, in peak or in time, "worse" and "better" meaning that
+  the ranges do not overlap. Of 24 cells of such tall arrays (these, on
+  icechunk too, and `float64` for the first and third), 24 peaks and 12
+  times were better. Of 64 others (the stores of the first table, and a 3%
+  mask, a sorted list of 2,000, a million unsorted positions with repeats,
+  a mask beside a slice, an integer or a whole axis, and 500,000 points),
+  11 peaks and 2 times were better. Ranges that overlap can hide a small
+  difference, so six of the cells whose medians rose were run again in 20
+  alternated pairs each. #216 was slower in 8 (`int8`, plain, unsharded, the
+  unsorted positions), 11 (`int8`, plain, sharded, a mask beside an
+  integer), 10 (the same on icechunk) and 16 (`float64`, icechunk,
+  unsharded, the half mask) of 20; and, measured in the review of #255 with
+  the same builds, in 5 (`int8`, icechunk, unsharded, the unsorted
+  positions) and 11 (`int8`, icechunk, sharded, the points). The `float64`
+  half mask stayed slower in 25 of 40 further pairs, by 0.22 ms of 21 (1%)
+  at the median; the same read on the plain store was slower in 15 of 40.
+  The bitmap's figures above are those of a build of its own (`7e6e2295`) in
+  3 processes, on the plain unsharded `int8` store; its peak was 11.3-11.8
+  MiB.
 - Slices can arrive with any step: `explicit_indexing_adapter` passes
   a `BasicIndexer`'s slices through with their step
   (`isel(t=slice(None, None, 2))`, `thin`, and dask's fused chunk reads

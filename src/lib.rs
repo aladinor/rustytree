@@ -26,6 +26,7 @@ mod icechunk_store;
 mod logging;
 mod node;
 mod node_location;
+mod positions;
 // No direct callers: the `#[typetag::serde]` impls in this module register
 // themselves into `inventory` at link time so icechunk's `Session` deserializer
 // can resolve arraylake/Earthmover credential fetchers. Declaring the module is

@@ -42,6 +42,7 @@ use crate::chunk_tasks::{
     Decoder, OutputBytes, Parts, READ_CONCURRENCY, outlived_read, run_chunk_tasks,
 };
 use crate::dtype_dispatch::for_each_supported_dtype;
+use crate::positions::Run;
 use crate::shards::{
     AxisSelection, RANGE_CONCURRENCY, ShardIndex, Shards, coalesce, decode_checked,
     decode_into_checked, out_of_bounds, row_major, with_cells,
@@ -200,7 +201,8 @@ fn read_failed(err: &ArrayError) -> PyErr {
 /// along any other, the range of `ranges` stepped by `steps` (already
 /// checked, one per dimension). Each array of positions must be contiguous,
 /// strictly increasing and inside the dimension (`shape`). Its values are
-/// copied once, with no Python object per position.
+/// copied once, in 2 bytes each ([`AxisSelection::listed`]), with no Python
+/// object per position.
 fn selection_axes(
     shape: &[u64],
     ranges: &[(u64, u64)],
@@ -242,7 +244,7 @@ fn selection_axes(
                     shape[i]
                 )));
             }
-            Ok(AxisSelection::Positions(listed.into()))
+            Ok(AxisSelection::listed(listed))
         })
         .collect()
 }
@@ -1100,7 +1102,7 @@ impl AxisGrid {
             let mut positions = coords.to_vec();
             positions.sort_unstable();
             positions.dedup();
-            axis_chunks(array, axis, &AxisSelection::Positions(positions.into()))?
+            axis_chunks(array, axis, &AxisSelection::listed(&positions))?
         };
         let starts = chunks
             .into_iter()
@@ -1461,10 +1463,10 @@ struct Pick<'a> {
 enum Source<'a> {
     /// `first, first + step, ...`.
     Stepped { first: u64, step: u64 },
-    /// `positions[j] - origin` for the `j`-th element: the positions of a
+    /// `run.get(j) - origin` for the `j`-th element: the positions of a
     /// [`AxisSelection::Positions`] that fall in the chunk, which starts at
     /// `origin` along the axis.
-    Positions { positions: &'a [u64], origin: u64 },
+    Positions { run: Run<'a>, origin: u64 },
 }
 
 impl Pick<'_> {
@@ -1478,9 +1480,31 @@ impl Pick<'_> {
     fn offset(&self, j: usize) -> usize {
         let offset = match self.source {
             Source::Stepped { first, step } => first + j as u64 * step,
-            Source::Positions { positions, origin } => positions[j] - origin,
+            Source::Positions { ref run, origin } => run.get(j) - origin,
         };
         usize::try_from(offset).expect("indexes an allocated buffer")
+    }
+
+    /// Call `f(j, offset)` for each selected element in order: `j` counts
+    /// them, and `offset` is [`Pick::offset`] of `j`, with nothing searched
+    /// for each one.
+    fn for_each(&self, mut f: impl FnMut(usize, usize)) {
+        let as_usize = |n: u64| usize::try_from(n).expect("indexes an allocated buffer");
+        match &self.source {
+            &Source::Stepped { first, step } => {
+                let (first, step) = (as_usize(first), as_usize(step));
+                for j in 0..as_usize(self.count) {
+                    f(j, first + j * step);
+                }
+            }
+            Source::Positions { run, origin } => {
+                for (at, block, offsets) in run.parts() {
+                    for (j, &offset) in offsets.iter().enumerate() {
+                        f(at + j, as_usize(block + u64::from(offset) - origin));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1492,8 +1516,7 @@ impl Pick<'_> {
 /// selected and where they go. Trailing unit-step axes are copied as one
 /// contiguous run per position of the leading axes, as far back as the
 /// trailing axes are whole in both buffers (the same runs
-/// [`copy_overlap`] copies); a stepped last axis, or one of listed
-/// positions, is gathered element by element.
+/// [`copy_overlap`] copies); the other axes are walked by [`copy_axes`].
 fn copy_stepped<E: Clone>(
     chunk: &[E],
     chunk_shape: &[u64],
@@ -1516,54 +1539,40 @@ fn copy_stepped<E: Clone>(
             break;
         }
     }
-    // With a stepped or listed last axis there is no run: the last axis is
-    // gathered by the inner loop, and the leading axes are walked around it.
-    let gathered = inner == picks.len();
-    let outer = if gathered { inner - 1 } else { inner };
-    let offset = |axis: usize, j: usize| {
+    // Where the run starts in both buffers.
+    let (src, dst) = (inner..picks.len()).fold((0, 0), |(src, dst), axis| {
         let pick = &picks[axis];
         (
-            pick.offset(j) * src_strides[axis],
-            (as_usize(pick.out_start) + j) * dst_strides[axis],
+            src + pick.offset(0) * src_strides[axis],
+            dst + as_usize(pick.out_start) * dst_strides[axis],
         )
-    };
-    // Where the run starts in both buffers (nothing to add for a gathered
-    // last axis, whose every element the inner loop places itself).
-    let (src_base, dst_base) = (inner..picks.len()).fold((0, 0), |(s, d), axis| {
-        let (ds, dd) = offset(axis, 0);
-        (s + ds, d + dd)
     });
-    let outer_counts: Vec<usize> = picks[..outer].iter().map(|p| as_usize(p.count)).collect();
-    for flat in 0..outer_counts.iter().product() {
-        let (mut src, mut dst) = (src_base, dst_base);
-        let mut rest = flat;
-        for axis in (0..outer).rev() {
-            let (ds, dd) = offset(axis, rest % outer_counts[axis]);
-            rest /= outer_counts[axis];
-            src += ds;
-            dst += dd;
-        }
-        if gathered {
-            // The source is matched once per row, not once per element.
-            let last = &picks[outer];
-            let dst = dst + as_usize(last.out_start) * dst_strides[outer];
-            let stride = src_strides[outer];
-            match last.source {
-                Source::Stepped { first, step } => {
-                    let (src, stride) = (src + as_usize(first) * stride, as_usize(step) * stride);
-                    for j in 0..as_usize(last.count) {
-                        out[dst + j].clone_from(&chunk[src + j * stride]);
-                    }
-                }
-                Source::Positions { positions, origin } => {
-                    for (j, &p) in positions.iter().enumerate() {
-                        out[dst + j].clone_from(&chunk[src + as_usize(p - origin) * stride]);
-                    }
-                }
-            }
-        } else {
-            out[dst..dst + run].clone_from_slice(&chunk[src..src + run]);
-        }
+    let axes: Vec<_> = (0..inner)
+        .map(|axis| (&picks[axis], src_strides[axis], dst_strides[axis]))
+        .collect();
+    copy_axes(&axes, run, &chunk[src..], &mut out[dst..]);
+}
+
+/// Copy `run` consecutive elements for every combination of one selected
+/// element per axis of `axes`, each a pick with its strides in `chunk` and in
+/// `out`, the first axis outermost. Each axis is walked in order, so an
+/// element costs no search and no division whatever the number of axes.
+fn copy_axes<E: Clone>(axes: &[(&Pick<'_>, usize, usize)], run: usize, chunk: &[E], out: &mut [E]) {
+    let Some((&(pick, src_stride, dst_stride), rest)) = axes.split_first() else {
+        out[..run].clone_from_slice(&chunk[..run]);
+        return;
+    };
+    let start = usize::try_from(pick.out_start).expect("indexes an allocated buffer") * dst_stride;
+    if rest.is_empty() && run == 1 {
+        // Element by element, with no slice made for each.
+        pick.for_each(|j, offset| {
+            out[start + j * dst_stride].clone_from(&chunk[offset * src_stride]);
+        });
+    } else {
+        pick.for_each(|j, offset| {
+            let out = &mut out[start + j * dst_stride..];
+            copy_axes(rest, run, &chunk[offset * src_stride..], out);
+        });
     }
 }
 
@@ -1772,24 +1781,19 @@ fn pick(axis: &AxisSelection, start: u64, end: u64) -> Pick<'_> {
         // to the last before `end`. Consecutive ones (a block of a boolean
         // mask) are picked as a step of 1, so they are copied in runs.
         AxisSelection::Positions(ref positions) => {
-            let low = positions.partition_point(|&p| p < start);
-            let high = positions.partition_point(|&p| p < end);
-            let listed = &positions[low..high];
-            let source = match (listed.first(), listed.last()) {
-                (Some(&first), Some(&last)) if last - first == (high - low - 1) as u64 => {
-                    Source::Stepped {
-                        first: first - start,
-                        step: 1,
-                    }
-                }
-                _ => Source::Positions {
-                    positions: listed,
-                    origin: start,
+            let run = positions.between(start, end);
+            let (out_start, count) = (run.rank() as u64, run.len() as u64);
+            let first = (count > 0).then(|| run.get(0));
+            let source = match first {
+                Some(first) if run.get(run.len() - 1) - first == count - 1 => Source::Stepped {
+                    first: first - start,
+                    step: 1,
                 },
+                _ => Source::Positions { run, origin: start },
             };
             Pick {
-                out_start: low as u64,
-                count: (high - low) as u64,
+                out_start,
+                count,
                 source,
             }
         }
@@ -4266,6 +4270,7 @@ mod tests {
             copy_stepped, read_axes, read_points_output, read_stepped_selection, stepped_axes,
         };
         use super::subset;
+        use crate::positions::Positions;
         use crate::shards::Shards;
 
         type Counted = PerformanceMetricsStorageAdapter<AsyncMemoryStore>;
@@ -4461,36 +4466,40 @@ mod tests {
             }
         }
 
-        /// The listed `positions` of a chunk starting at `origin`, to
+        /// `positions`, all in a chunk starting at `origin`, to
         /// `out_start, out_start + 1, ...`.
-        fn listed(positions: &[u64], origin: u64, out_start: u64) -> Pick<'_> {
+        fn listed(positions: &Positions, origin: u64, out_start: u64) -> Pick<'_> {
             Pick {
                 out_start,
                 count: positions.len() as u64,
-                source: Source::Positions { positions, origin },
+                source: Source::Positions {
+                    run: positions.between(origin, u64::MAX),
+                    origin,
+                },
             }
         }
 
         #[test]
         fn gathers_listed_positions() {
+            let at = |positions: &[u64]| Positions::from(positions);
             // Rows 0 and 2 (as positions 10 and 12 of a chunk at 10),
             // columns 0, 1 and 3 (positions 4, 5, 7 of a chunk at 4).
             assert_eq!(
                 copied(
-                    &[listed(&[10, 12], 10, 0), listed(&[4, 5, 7], 4, 0)],
+                    &[listed(&at(&[10, 12]), 10, 0), listed(&at(&[4, 5, 7]), 4, 0)],
                     &[2, 3]
                 ),
                 vec![0, 1, 3, 8, 9, 11]
             );
             // Listed rows, whole: two runs of four, at an offset.
             assert_eq!(
-                copied(&[listed(&[1, 2], 0, 1), pick(0, 0, 4, 1)], &[3, 4]),
+                copied(&[listed(&at(&[1, 2]), 0, 1), pick(0, 0, 4, 1)], &[3, 4]),
                 vec![-1, -1, -1, -1, 4, 5, 6, 7, 8, 9, 10, 11]
             );
             // Every row, listed columns 1 and 2 into columns 1..3 of a 3x3
             // output.
             assert_eq!(
-                copied(&[pick(0, 0, 3, 1), listed(&[1, 2], 0, 1)], &[3, 3]),
+                copied(&[pick(0, 0, 3, 1), listed(&at(&[1, 2]), 0, 1)], &[3, 3]),
                 vec![-1, 1, 2, -1, 5, 6, -1, 9, 10]
             );
         }
@@ -4501,10 +4510,13 @@ mod tests {
         /// positions are picked as a run.
         #[test]
         fn picks_the_listed_positions_in_a_chunk() {
-            let axis = AxisSelection::Positions([0, 7, 8, 15, 30, 40, 41, 42].into());
+            let axis = AxisSelection::listed(&[0, 7, 8, 15, 30, 40, 41, 42]);
             let picked = |start: u64, end: u64| {
                 let p = super::super::pick(&axis, start, end);
                 let offsets: Vec<usize> = (0..as_usize(p.count)).map(|j| p.offset(j)).collect();
+                let mut walked = Vec::new();
+                p.for_each(|j, offset| walked.push((j, offset)));
+                assert!(walked.into_iter().eq(offsets.iter().copied().enumerate()));
                 (p.out_start, offsets, p.is_unit())
             };
             // Chunks of 8: the first and last element of a chunk.
@@ -4514,6 +4526,50 @@ mod tests {
             assert_eq!(picked(16, 24), (4, vec![], false));
             assert_eq!(picked(24, 32), (4, vec![6], true));
             assert_eq!(picked(40, 48), (5, vec![0, 1, 2], true));
+            // Past the last; two of the three, up to the chunk's end.
+            assert_eq!(picked(48, 56), (8, vec![], false));
+            assert_eq!(picked(38, 42), (5, vec![2, 3], true));
+        }
+
+        /// Uneven positions on both sides of a block of 65,536 elements
+        /// (#216), in chunks that lie across it, that end or start at it,
+        /// and that hold several blocks: gathered along the only axis, along
+        /// the first of two (every column, one, and two apart), along the
+        /// last of two, and along two axes ahead of a third, where the
+        /// second is gone over again for each row of the first.
+        #[test]
+        fn positions_across_blocks_are_read_from_any_chunk() {
+            crate::runtime::handle().block_on(async {
+                let n = 140_000;
+                let mut rows: Vec<u64> = (65_500..65_570).filter(|p| p % 3 != 1).collect();
+                rows.extend([0, 131_071, 131_072, 131_075, n - 1]);
+                rows.sort_unstable();
+                let listed = || AxisSelection::listed(&rows);
+                let whole = |n: u64| AxisSelection::range(0, n);
+                let few = |p: &[u64]| AxisSelection::listed(p);
+                for chunk in [1000, 65_536, 100_000, n] {
+                    for (shape, chunks, axes) in [
+                        (vec![n], vec![chunk], vec![listed()]),
+                        (vec![n, 2], vec![chunk, 2], vec![listed(), whole(2)]),
+                        (vec![n, 2], vec![chunk, 2], vec![listed(), few(&[1])]),
+                        (vec![n, 3], vec![chunk, 3], vec![listed(), few(&[0, 2])]),
+                        (vec![2, n], vec![2, chunk], vec![whole(2), listed()]),
+                        (
+                            vec![4, n, 2],
+                            vec![4, chunk, 2],
+                            vec![few(&[0, 1, 3]), listed(), whole(2)],
+                        ),
+                    ] {
+                        let (_, array) = array(&shape, &chunks).await;
+                        let actual = read_axes::<i32>(&array, &axes).await.expect("read");
+                        assert_eq!(
+                            actual,
+                            expected_axes(&shape, &axes),
+                            "{shape:?} by {chunks:?}"
+                        );
+                    }
+                }
+            });
         }
 
         /// A list of positions fetches exactly the chunks that hold one, and
@@ -4526,7 +4582,8 @@ mod tests {
                 let shape = [60, 9, 7];
                 let (store, array) = array(&shape, &[1, 4, 3]).await;
                 let whole = |n: u64| AxisSelection::range(0, n);
-                let list = |p: &[u64]| AxisSelection::Positions(p.into());
+                let list = |p: &[u64]| AxisSelection::listed(p);
+                let uneven: Vec<u64> = (0..60).filter(|p| p % 3 != 1).collect();
                 for (axes, chunks) in [
                     // Rows 0, 3, 59 of 60 one-row chunks: three of 60.
                     (vec![list(&[0, 3, 59]), whole(9), whole(7)], 3 * 3 * 3),
@@ -4547,6 +4604,15 @@ mod tests {
                             list(&[6]),
                         ],
                         3,
+                    ),
+                    // Many to a chunk: on each axis alone, the last one
+                    // beside single positions, and on all three.
+                    (vec![list(&uneven), whole(9), whole(7)], 40 * 3 * 3),
+                    (vec![list(&[5]), list(&[4]), list(&[0, 2, 3, 5, 6])], 3),
+                    (vec![whole(60), whole(9), list(&[0, 2, 3, 5])], 60 * 3 * 2),
+                    (
+                        vec![list(&uneven), list(&[0, 1, 3, 8]), list(&[0, 2, 4, 5])],
+                        40 * 2 * 2,
                     ),
                 ] {
                     store.reset();
@@ -4776,8 +4842,14 @@ mod tests {
                     // Points on the first and last axes, positions 1 and 8
                     // (chunks 0 and 2) along the middle one.
                     (
-                        vec![whole(60), AxisSelection::Positions([1, 8].into()), whole(7)],
+                        vec![whole(60), AxisSelection::listed(&[1, 8]), whole(7)],
                         points(&[0, 2], &[&[2, 40], &[6, 0]]),
+                        2 * 2,
+                    ),
+                    // The same beside two positions in one chunk.
+                    (
+                        vec![whole(60), AxisSelection::listed(&[0, 2, 8]), whole(7)],
+                        points(&[0, 2], &[&[2, 40, 2], &[6, 0, 6]]),
                         2 * 2,
                     ),
                     // A stepped middle axis selecting one position, and two
