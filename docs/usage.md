@@ -1157,10 +1157,10 @@ Two requirements for a remote cluster:
 
 - **Workers must use the `spawn` start-method** (the `dask.distributed` default).
   rustytree's threads are not fork-safe, so no read is safe in a process
-  forked after an open. Forked right after the open, every read tried hung,
-  also on a local store: several chunks, one chunk, and a shard read inner
-  chunk by inner chunk or decoded whole. Which reads hang depends on when the
-  fork comes and what the parent read before it (some small reads returned when
+  forked after an open. Forked right after the open, every read tried on a
+  local store hung: several chunks, one chunk, and a shard read inner chunk by
+  inner chunk or decoded whole. Which reads hang depends on when the fork
+  comes and what the parent read before it (some small reads returned when
   forked 15 s later), so do not rely on any of them. Fork after an open is
   unsupported.
 - **Workers need `rustytree` and a matching `icechunk` installed** — the same

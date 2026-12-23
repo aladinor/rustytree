@@ -15,22 +15,18 @@
 //!
 //! Initialised on first access via `OnceLock`; never torn down.
 //!
-//! **Not fork-safe.** A tokio runtime's worker/IO-driver threads do not survive
-//! `fork()`, so a process that inherited an already-built runtime can hang on
-//! `block_on`. No read is safe in a process forked after an open. Forked right
-//! after it, every read tried hung, also on a local store: several chunks, one
-//! chunk, and a shard read inner chunk by inner chunk or decoded whole. Which
-//! reads hang depends on when the fork comes and what the parent read before it
-//! (some small reads returned when forked 15 s later), so do not rely on any of
-//! them. `dask.distributed` uses the `spawn` start-method by default (a
-//! fresh interpreter per worker), which sidesteps this entirely and is the
-//! supported path for issue #44. Fork-based multiprocessing (e.g.
-//! `multiprocessing` / `ProcessPoolExecutor` with the Linux-default `fork`
-//! start-method) after a store has been opened is unsupported. Making the
-//! runtimes survive fork (rebuild both this runtime and
-//! `chunk_tasks::decode_runtime` on a PID change, and route `read_subset`
-//! through `handle()` instead of a cached `Handle`) is tracked as a
-//! follow-up.
+//! **Not fork-safe.** A tokio runtime's worker/IO-driver threads do not
+//! survive `fork()`, so a process that inherited an already-built runtime can
+//! hang on `block_on`. No read is safe in a process forked after an open. What
+//! was measured is in `docs/usage.md`, under the remote cluster requirements.
+//! `dask.distributed` uses the `spawn` start-method by default (a fresh
+//! interpreter per worker), which sidesteps this entirely and is the supported
+//! path for issue #44. Fork-based multiprocessing (e.g. `multiprocessing` /
+//! `ProcessPoolExecutor` with the Linux-default `fork` start-method) after a
+//! store has been opened is unsupported. Making the runtimes survive fork
+//! (rebuild both this runtime and `chunk_tasks::decode_runtime` on a PID
+//! change, and route `read_subset` through `handle()` instead of a cached
+//! `Handle`) is tracked as a follow-up.
 
 use std::io::Write;
 use std::sync::OnceLock;
