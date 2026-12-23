@@ -13,6 +13,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- A read by a boolean mask or an uneven list of positions holds its copy of
+  the positions in 2 bytes each instead of 8 ([#255], #216). A read by a
+  mask of half of 4,000,000 `int8` grows peak memory by 14 to 18 MiB
+  instead of 26 to 30. No measured read is slower beyond the spread of its
+  runs (the ranges of five runs overlap `main`'s or are better); one, a half
+  mask of `float64` on an unsharded icechunk store, may be about 1% slower.
+  One column of a mask of the rows of a tall `int8` array reads up to nearly
+  three times faster. Values are unchanged. Figures are from release builds;
+  the measurements are in `docs/architecture.md`, under the memory of a read
+  of positions.
 - The fork warning in `docs/usage.md` and in `src/runtime.rs` now says that no
   read is safe in a process forked after an open ([#253], #244). Forked right
   after the open, every read tried hung on a local store, a read of one chunk
@@ -3271,3 +3281,4 @@ below.
 [#252]: https://github.com/aladinor/rustytree/pull/252
 [#253]: https://github.com/aladinor/rustytree/pull/253
 [#254]: https://github.com/aladinor/rustytree/pull/254
+[#255]: https://github.com/aladinor/rustytree/pull/255

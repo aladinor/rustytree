@@ -41,6 +41,7 @@ use zarrs_storage::byte_range::ByteRange;
 use zarrs_storage::{AsyncReadableListableStorageTraits, AsyncReadableStorage, StorageHandle};
 
 use crate::array::SHARDING_CODEC;
+use crate::positions::Positions;
 use crate::store::Snapshot;
 
 /// Two inner chunks of a shard whose byte ranges are at most this many bytes
@@ -84,10 +85,15 @@ pub(crate) enum AxisSelection {
     Stepped { start: u64, stop: u64, step: u64 },
     /// These positions, strictly increasing (#162): a list of positions,
     /// such as `isel(t=[0, 63])`, that is not evenly spaced.
-    Positions(Arc<[u64]>),
+    Positions(Positions),
 }
 
 impl AxisSelection {
+    /// The strictly increasing `positions`.
+    pub(crate) fn listed(positions: &[u64]) -> Self {
+        Self::Positions(positions.into())
+    }
+
     /// The positions `start..stop`, every one of them.
     pub(crate) fn range(start: u64, stop: u64) -> Self {
         Self::Stepped {
@@ -135,9 +141,7 @@ impl AxisSelection {
                 };
                 (first < stop).then_some(first)
             }
-            Self::Positions(ref positions) => positions
-                .get(positions.partition_point(|&p| p < position))
-                .copied(),
+            Self::Positions(ref positions) => positions.first_from(position),
         }
     }
 }
@@ -1144,7 +1148,7 @@ mod tests {
     }
 
     fn positions(positions: &[u64]) -> AxisSelection {
-        AxisSelection::Positions(positions.into())
+        AxisSelection::listed(positions)
     }
 
     #[test]
@@ -1998,10 +2002,7 @@ mod reads {
         rows: &[u64],
         columns: &[u64],
     ) -> Vec<Request> {
-        let axes = [
-            AxisSelection::Positions(rows.into()),
-            AxisSelection::Positions(columns.into()),
-        ];
+        let axes = [AxisSelection::listed(rows), AxisSelection::listed(columns)];
         read_axes_checked(store, array, shards, &axes)
     }
 
