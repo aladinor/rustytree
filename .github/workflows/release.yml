@@ -144,7 +144,7 @@ jobs:
   #     `rustytree-xarray` (atmoscale org), pointing at this workflow
   #     file and the `pypi` environment.
   #   - GitHub repo Settings → Environments → `pypi` (with
-  #     deployment-tag rule `v*.*.*` for safety).
+  #     deployment-tag rule `v*` for safety).
   # Both done; flipping the job on means every `vX.Y.Z` tag
   # publishes both a GitHub Release and a PyPI release.
   pypi-publish:

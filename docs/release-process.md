@@ -88,11 +88,22 @@ The first job of a tag run, `tag matches Cargo.toml`, runs
 [`tools/check_release_tag.py`](../tools/check_release_tag.py) on the
 tagged commit. When the tag names another version, or no version at all,
 the job fails and every other job is skipped: nothing is built, and no
-GitHub Release or PyPI version is created. No version number is used up,
-so the fix is to push the right tag: `vX.Y.Z` on the commit whose
-`Cargo.toml` says `X.Y.Z`. As nothing was released from it, the wrong tag
-can be deleted (`git push origin :refs/tags/<tag>` and `git tag -d <tag>`),
-unlike the tag of a published release.
+GitHub Release or PyPI version is created. No version number is used up.
+To fix it:
+
+1. Delete the wrong tag, on the remote and locally. Nothing was released
+   from it, so this is safe, unlike for the tag of a published release. It
+   is required when the tag's name was right and its commit wrong: the
+   right tag then has the same name.
+   ```bash
+   git push origin :refs/tags/<wrong-tag>
+   git tag -d <wrong-tag>
+   ```
+2. Tag the commit whose `Cargo.toml` says `X.Y.Z` as `vX.Y.Z` and push
+   it, as in step 5 above.
+
+The job also fails when `pyproject.toml` has a static `version`, because
+maturin would build that one instead of `Cargo.toml`'s.
 
 ## What the workflow builds
 
@@ -140,7 +151,11 @@ For a `0.x.y → 0.x.(y+1)` hotfix:
    `main`), apply the fix, follow the cut-a-release flow above.
    A tag run uses the `release.yml` of the tagged commit, and 0.7.0 and
    older have no tag check: bring `main`'s `release.yml` and
-   `tools/check_release_tag.py` onto the branch first.
+   `tools/check_release_tag.py` onto the branch first. On such a branch
+   `pyproject.toml` also has a static `version`, which maturin builds
+   instead of `Cargo.toml`'s: replace it with `dynamic = ["version"]`, as
+   on `main`, and set `__version__` in `python/rustytree/__init__.py`,
+   which is written by hand there, to the new version.
 2. Cherry-pick the fix back onto `main` if it's not already there.
 
 ## After a release

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -14,13 +15,15 @@ _ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT = _ROOT / "tools" / "check_release_tag.py"
 
 
-def _run(ref_name: str | None, *args: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    ref_name: str | None, *args: str, script: Path = _SCRIPT
+) -> subprocess.CompletedProcess[str]:
     """Run the script as the workflow does: the tag in `GITHUB_REF_NAME`."""
     env = {k: v for k, v in os.environ.items() if k != "GITHUB_REF_NAME"}
     if ref_name is not None:
         env["GITHUB_REF_NAME"] = ref_name
     return subprocess.run(
-        [sys.executable, str(_SCRIPT), *args], env=env, capture_output=True, text=True
+        [sys.executable, str(script), *args], env=env, capture_output=True, text=True
     )
 
 
@@ -92,3 +95,37 @@ def test_script_fails_without_a_traceback(ref_name: str | None) -> None:
     assert result.returncode == 1
     assert result.stderr.startswith("error: ")
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("pyproject", "error"),
+    [
+        ('[project]\nname = "x"\ndynamic = ["version"]\n', None),
+        # maturin takes the version from Cargo.toml in these two as well.
+        ('[build-system]\nrequires = ["maturin"]\n', None),
+        (None, None),
+        # A hotfix branch from v0.7.0: the wheels would carry 0.7.0.
+        ('[project]\nname = "x"\nversion = "0.7.0"\n', "has a static version '0.7.0'"),
+        # Refused even when equal: the next bump would miss it.
+        ('[project]\nname = "x"\nversion = "0.7.1"\n', "has a static version '0.7.1'"),
+        ('[project]\nname = "x"\n', 'needs `dynamic = ["version"]`'),
+    ],
+)
+def test_script_checks_where_the_version_comes_from(
+    tmp_path: Path, pyproject: str | None, error: str | None
+) -> None:
+    script = tmp_path / "tools" / _SCRIPT.name
+    script.parent.mkdir()
+    shutil.copy(_SCRIPT, script)
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.7.1"\n')
+    if pyproject is not None:
+        (tmp_path / "pyproject.toml").write_text(pyproject)
+
+    result = _run("v0.7.1", script=script)
+
+    if error is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1
+        assert result.stderr.startswith("error: pyproject.toml ")
+        assert error in result.stderr
