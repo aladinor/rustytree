@@ -1,0 +1,9 @@
+# Packages that build the documentation site; not needed to use rustytree.
+# The tools are pinned exactly: the build treats warnings as errors, so a new
+# release of one could fail the docs check of an unrelated PR.
+sphinx==9.2.0
+myst-parser==5.2.1
+pydata-sphinx-theme==0.25.0
+# The API page imports `rustytree`, which imports xarray (and numpy and pandas
+# with it). Keep the bound of `dependencies` in pyproject.toml.
+xarray>=2026.12.0

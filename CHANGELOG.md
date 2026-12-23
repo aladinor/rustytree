@@ -11,6 +11,14 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Added
+
+- Docs: `docs/` now builds as a website with Sphinx, with an API page that
+  lists every keyword of the three open functions ([#256], #250). The build
+  command is in `docs/contributing.md`, and CI runs it with warnings as
+  errors. Read the Docs will host it (`.readthedocs.yaml`), once the project
+  is set up there: the steps are in `docs/release-process.md`.
+
 ### Changed
 
 - A read by a boolean mask or an uneven list of positions holds its copy of
@@ -3282,3 +3290,4 @@ below.
 [#253]: https://github.com/aladinor/rustytree/pull/253
 [#254]: https://github.com/aladinor/rustytree/pull/254
 [#255]: https://github.com/aladinor/rustytree/pull/255
+[#256]: https://github.com/aladinor/rustytree/pull/256

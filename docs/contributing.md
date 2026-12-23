@@ -51,8 +51,22 @@ cargo test
 ```
 
 CI runs the same chain on every push to `main` and every pull request
-([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) against Python
+([`.github/workflows/ci.yml`](https://github.com/aladinor/rustytree/blob/main/.github/workflows/ci.yml)) against Python
 3.12 and 3.14.
+
+## Documentation site
+
+The pages of `docs/` are also built as a website, with Sphinx. Build it from
+the root of the repo, then open `docs/_build/html/index.html`:
+
+```bash
+uvx --python 3.13 --from sphinx --with-requirements docs/requirements.txt \
+  sphinx-build -W --keep-going -b html docs docs/_build/html
+```
+
+This needs no Rust build. `-W` makes every warning an error. In `docs/`, link to
+another page by its file name (`usage.md#inputs`), and to a file outside
+`docs/` by its full GitHub URL, so that links work on GitHub and on the site.
 
 ## Measurements
 
@@ -101,11 +115,11 @@ A missing audit comment is a request-changes item on substantive Rust PRs.
 
 ## Review process
 
-PRs are reviewed with the multi-agent process in [`REVIEW.md`](../REVIEW.md):
+PRs are reviewed with the multi-agent process in [`REVIEW.md`](https://github.com/aladinor/rustytree/blob/main/REVIEW.md):
 what a failure looks like in this repo, what is always flagged, which paths a
 person must approve, and how rounds, merge gates and follow-ups work. It runs
 in a Claude Code session with the Workflow tool, on the script
-[`tools/review/pr-review.workflow.js`](../tools/review/pr-review.workflow.js).
+[`tools/review/pr-review.workflow.js`](https://github.com/aladinor/rustytree/blob/main/tools/review/pr-review.workflow.js).
 The Workflow tool loads a script only from the session's working directory,
 so start the session in a checkout that holds the script (any checkout of
 `main`), and run `git fetch origin` there first: reviewers read the PR with
@@ -135,9 +149,9 @@ like these (the args are documented at the top of the script):
 ```
 
 - `models`: the object in
-  [`tools/review/models.json`](../tools/review/models.json), as is, or its
+  [`tools/review/models.json`](https://github.com/aladinor/rustytree/blob/main/tools/review/models.json), as is, or its
   `profiles.light` object for a Markdown-only PR (see "Choosing models" in
-  [`REVIEW.md`](../REVIEW.md)).
+  [`REVIEW.md`](https://github.com/aladinor/rustytree/blob/main/REVIEW.md)).
 - `files`: `gh pr diff N --name-only`; with `unsafeFiles` it sets the tier.
 - `unsafeFiles`: `git grep -l -w unsafe origin/<branch> -- '*.rs'` (the
   workflow keeps the files in `files`, and accepts git grep's
@@ -158,7 +172,7 @@ The workflow returns a report per PR and posts nothing to GitHub.
 ## CHANGELOG
 
 Every PR appends an entry under `[Unreleased]` in
-[`CHANGELOG.md`](../CHANGELOG.md) using
+[`CHANGELOG.md`](https://github.com/aladinor/rustytree/blob/main/CHANGELOG.md) using
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) subsections
 (`Added` / `Changed` / `Deprecated` / `Removed` / `Fixed` / `Security`).
 A missing entry is a request-changes item.
