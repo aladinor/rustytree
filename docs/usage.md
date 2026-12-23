@@ -1,84 +1,47 @@
-# Usage
+<a id="usage"></a>
+
+# User guide
 
 `rustytree` registers as a backend for `xr.open_datatree`,
 `xr.open_groups` and `xr.open_dataset` via xarray's plugin discovery.
 After install, `engine="rustytree"` is available with no further
 configuration.
 
-This page links to the pages that hold each subject. Start with
+Find your task below. New to rustytree? Start with
 [Getting started](getting-started.md).
 
-## Install
+## Set up and open
 
-See [Install in Getting started](getting-started.md#install).
+- <a id="install"></a>Install rustytree: [Install](getting-started.md#install)
+- <a id="inputs"></a>Pass a path, a URL or an Icechunk session: [Inputs](getting-started.md#inputs)
+- <a id="data-types"></a>Check which data types are read: [Data types](getting-started.md#data-types)
 
-## Inputs
+## Choose groups
 
-See [Inputs in Getting started](getting-started.md#inputs).
+- <a id="group-and-group-filter"></a><a id="group-and-group_filter"></a>Open one group, or only the groups that match a pattern: [`group=` and `group_filter=`](usage/groups.md#group-and-group_filter)
+- <a id="open-groups"></a><a id="open_groups"></a>Get one Dataset per group: [`open_groups`](usage/groups.md#open_groups)
+- <a id="consolidated-metadata"></a>Open a store that has consolidated metadata: [Consolidated metadata](usage/consolidated.md)
 
-## Data types
+## Read data
 
-See [Data types in Getting started](getting-started.md#data-types).
+- <a id="lazy-reads"></a>See when data is read: [Lazy reads](usage/lazy.md#lazy-reads)
+- <a id="cf-time-decoding"></a>Decode CF times: [CF time decoding](usage/times.md#cf-time-decoding)
+- <a id="encoding"></a>See each variable's `encoding`: [Encoding](usage/times.md#encoding)
+- <a id="lazy-indexes-lazy-indexes-true"></a><a id="lazy-indexes-lazy_indexestrue"></a>Read dimension coordinates on first use: [Lazy indexes (`lazy_indexes=True`)](usage/lazy.md#lazy-indexes-lazy_indexestrue)
+- <a id="session-cache"></a>Open the same Icechunk session again: [Session cache](performance.md#session-cache)
 
-## `group=` and `group_filter=`
+## Use Dask
 
-See [Groups and trees](usage/groups.md#group-and-group_filter).
+- <a id="dask-and-chunks"></a>Open with Dask arrays: [Dask and `chunks`](usage/dask.md#dask-and-chunks)
+- <a id="distributed-compute-dask-distributed-coiled"></a><a id="distributed-compute-daskdistributed--coiled"></a>Compute on a cluster: [Distributed compute (`dask.distributed` / Coiled)](usage/dask.md#distributed-compute-daskdistributed--coiled)
+- <a id="credentials-don-t-ship-secrets-to-workers"></a><a id="credentials--dont-ship-secrets-to-workers"></a>Keep secrets away from workers: [Credentials](usage/dask.md#credentials--dont-ship-secrets-to-workers)
 
-## Consolidated metadata
+## Errors and performance
 
-See [Consolidated metadata](usage/consolidated.md).
-
-## `open_groups`
-
-See [Groups and trees](usage/groups.md#open_groups).
-
-## Lazy reads
-
-See [Lazy reads and indexes](usage/lazy.md#lazy-reads).
-
-## CF time decoding
-
-See [CF times and encoding](usage/times.md#cf-time-decoding).
-
-## Encoding
-
-See [CF times and encoding](usage/times.md#encoding).
-
-## Lazy indexes (`lazy_indexes=True`)
-
-See [Lazy reads and indexes](usage/lazy.md#lazy-indexes-lazy_indexestrue).
-
-## Session cache
-
-See [Session cache in Performance](performance.md#session-cache).
-
-## Dask and `chunks`
-
-See [Dask and clusters](usage/dask.md#dask-and-chunks).
-
-## Distributed compute (`dask.distributed` / Coiled)
-
-See [Dask and clusters](usage/dask.md#distributed-compute-daskdistributed--coiled).
-
-### Credentials — don't ship secrets to workers
-
-See [Credentials in Dask and clusters](usage/dask.md#credentials--dont-ship-secrets-to-workers).
-
-## Errors
-
-See [Errors](usage/errors.md).
-
-## Performance
-
-See [Performance](performance.md).
-
-### Timing an open (`RUSTYTREE_TIMING`)
-
-See [Timing an open in Performance](performance.md#timing-an-open-rustytree_timing).
-
-### Logging Icechunk requests (`RUSTYTREE_LOG`)
-
-See [Logging Icechunk requests in Performance](performance.md#logging-icechunk-requests-rustytree_log).
+- <a id="errors"></a>Look up an error: [Errors](usage/errors.md)
+- <a id="performance"></a>See the measurements: [Performance](performance.md)
+- <a id="timing-an-open-rustytree-timing"></a><a id="timing-an-open-rustytree_timing"></a>Time an open: [Timing an open (`RUSTYTREE_TIMING`)](performance.md#timing-an-open-rustytree_timing)
+- <a id="logging-icechunk-requests-rustytree-log"></a><a id="logging-icechunk-requests-rustytree_log"></a>Log Icechunk requests: [Logging Icechunk requests (`RUSTYTREE_LOG`)](performance.md#logging-icechunk-requests-rustytree_log)
 
 ```{toctree}
 :hidden:
