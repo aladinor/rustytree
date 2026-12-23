@@ -23,6 +23,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   Names from xarray, icechunk and Python on the API page link to their
   documentation, and that page has an example and more links from its keyword
   table to the user guide ([#279], #270).
+- Docs: the start page has cards that link to the main sections, and the
+  install commands (pip or uv) and the plain Zarr store variants (local path,
+  `s3://`, `file://`) are in tabs (new docs dependency: `sphinx-design`). The
+  old anchors still work ([#280], #271).
 
 ### Changed
 
@@ -3331,5 +3335,6 @@ below.
 [#260]: https://github.com/aladinor/rustytree/pull/260
 [#275]: https://github.com/aladinor/rustytree/pull/275
 [#276]: https://github.com/aladinor/rustytree/pull/276
-[#279]: https://github.com/aladinor/rustytree/pull/279
 [#278]: https://github.com/aladinor/rustytree/pull/278
+[#279]: https://github.com/aladinor/rustytree/pull/279
+[#280]: https://github.com/aladinor/rustytree/pull/280

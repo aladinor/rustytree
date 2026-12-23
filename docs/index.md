@@ -4,12 +4,26 @@
 and [Icechunk](https://icechunk.io) stores with many groups. You call xarray
 as usual and pass `engine="rustytree"`.
 
+::::{tab-set}
+:sync-group: installer
+
+:::{tab-item} pip
+:sync: pip
+
 ```bash
 pip install rustytree-xarray
-# or, with uv
+```
+:::
+
+:::{tab-item} uv
+:sync: uv
+
+```bash
 uv add rustytree-xarray          # in a uv project
 uv pip install rustytree-xarray  # into an existing environment
 ```
+:::
+::::
 
 To open Icechunk repositories, as the example below does, install icechunk
 too: [Install](getting-started.md#install) gives the version.
@@ -63,6 +77,47 @@ for the `storage_options` keys.
 
 The [User guide](usage.md) lists more tasks.
 
+## Documentation
+
+::::{grid} 1 1 2 2
+:gutter: 3
+
+:::{grid-item-card} Getting started
+:link: getting-started
+:link-type: doc
+
+Install rustytree and open a store.
+:::
+
+:::{grid-item-card} User guide
+:link: usage
+:link-type: doc
+
+Find your task and the page that covers it.
+:::
+
+:::{grid-item-card} Performance
+:link: performance
+:link-type: doc
+
+Measurements, and which workloads gain.
+:::
+
+:::{grid-item-card} API
+:link: api
+:link-type: doc
+
+The open functions and their keywords.
+:::
+
+:::{grid-item-card} Architecture
+:link: architecture
+:link-type: doc
+
+Why the backend is in Rust, and how it works.
+:::
+::::
+
 ## About
 
 The [README](https://github.com/aladinor/rustytree/blob/main/README.md) says when to use it
@@ -76,6 +131,7 @@ them, start with the first release after 0.8.0. The
 ```{toctree}
 :caption: Documentation
 :maxdepth: 1
+:hidden:
 
 getting-started
 usage
@@ -86,6 +142,7 @@ api
 ```{toctree}
 :caption: Development
 :maxdepth: 1
+:hidden:
 
 architecture
 contributing
