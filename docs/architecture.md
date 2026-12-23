@@ -1314,8 +1314,9 @@ store does.
   given, is one entry per dim: `None`, or a contiguous 1-D `uint64` NumPy
   array of strictly increasing positions inside the dim, which stands in
   for that dim's range and step (#162). It is taken as a read-only borrow
-  (`PyReadonlyArray1<u64>`) and copied once into an `Arc<[u64]>`, with no
-  Python object per position. Each dim becomes an `AxisSelection`
+  (`PyReadonlyArray1<u64>`) and copied once into a `Positions`
+  (`src/positions.rs`, 2 bytes per position, #216), with no Python object
+  per position. Each dim becomes an `AxisSelection`
   (`src/shards.rs`): `Stepped { start, stop, step }`, or `Positions` for a
   dim with positions. Runs
   `runtime.block_on(read_stepped_selection_with::<T>(&array, shards, &axes))`
@@ -1658,10 +1659,10 @@ indexing protocol to the handle:
 - Memory of a read of positions (#206). xarray holds the positions of a
   boolean mask as an `int64` array (8 bytes each) from the `isel` on,
   before any read. A read of an uneven list then adds, at its peak, the
-  copy of the positions in the Rust `AxisSelection::Positions` (8 bytes
-  each, held through the read: the chunk tasks run on the decode threads
-  without the GIL, so they cannot borrow NumPy's array without `unsafe`)
-  and the result (its itemsize per position); before it, the check that
+  copy of the positions in the Rust `AxisSelection::Positions` (2 bytes
+  each, 8 before #216, held through the read: the chunk tasks run on the
+  decode threads without the GIL, so they cannot borrow NumPy's array
+  without `unsafe`) and the result (its itemsize per position); before it, the check that
   the positions ascend takes 1 byte each and is freed before Rust is
   entered. An evenly spaced list is read as a step: the result, and that
   check. A first read in a fresh process also starts its decode threads, a
@@ -1671,7 +1672,7 @@ indexing protocol to the handle:
   even spacing then had the differences of the whole key taken (9 bytes
   per position).
   `tests/test_stepped_reads.py::test_stepped_read_memory_follows_the_selection`
-  bounds it. Measured on release builds (`maturin develop --release` of
+  bounds it. #206, measured on release builds (`maturin develop --release` of
   #215 and of the `main` it was based on) on a 12-thread Intel i7-9750H
   laptop, from local-disk stores, plain Zarr v3 and icechunk, of 2,000,000
   `int8` in chunks of 100,000: peak memory as the growth of peak RSS over
@@ -1691,6 +1692,22 @@ indexing protocol to the handle:
 
   `engine="zarr"` grows 14.2-14.9 MiB on the half mask and 14.4-15.1 MiB
   on the list.
+- How the copy of the positions is held (#216, `src/positions.rs`). The
+  axis is cut into blocks of 65,536 elements, whatever the chunk grid, and
+  each position is held as its `u16` offset in its block, beside one
+  16-byte entry (origin, index of the first position) per block that holds
+  a position. A chunk's positions are a run of that list, found by two
+  binary searches, one over the blocks and one in a block. It costs more
+  than 8 bytes per position only when positions lie over 24,000 elements
+  apart on average, where the chunks that hold them cost far more.
+  Alternatives considered: `u32` positions save 4 of the 8 bytes and need a
+  second form for a dimension of 2**32 elements or more; a bitmap of the
+  axis (built and measured, build named below) saves all but 0.3 bytes per
+  position of a half mask, but setting two million bits takes longer than
+  copying the positions, and the dense-mask read of `int8` took 7.3-7.4 ms
+  against 5.4-5.5 on `main`, and it needs a second form for sparse lists;
+  borrowing NumPy's array needs `unsafe`.
+@@TABLE@@
 - Slices can arrive with any step: `explicit_indexing_adapter` passes
   a `BasicIndexer`'s slices through with their step
   (`isel(t=slice(None, None, 2))`, `thin`, and dask's fused chunk reads

@@ -467,6 +467,62 @@ def test_outer_keys_reach_the_raw_method_whole(
     assert all(isinstance(key[1], slice) and key[1].step < 0 for key in seen), seen
 
 
+#: Positions along an axis of `n` for `test_uneven_positions_match_zarr_engine`,
+#: with a stretch of the axis (more than 512 elements of a long one) that holds
+#: none.
+_UNEVEN: dict[str, Callable[[int], Any]] = {
+    "mask": lambda n: (
+        (np.random.default_rng(n).random(n) < 0.5) & (abs(np.arange(n) - n / 2) > 300)
+    ),
+    "unsorted, repeated, negative": lambda n: (
+        np.random.default_rng(n).integers(-n // 5, n // 5, n) - n // 7
+    ),
+    "far apart": lambda n: np.arange(12) ** 2 * (n // 130) + 1,
+}
+
+
+@pytest.mark.parametrize("positions", _UNEVEN.values(), ids=_UNEVEN.keys())
+@pytest.mark.parametrize("shards", [None, (600, 80)], ids=["chunks", "shards"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_uneven_positions_match_zarr_engine(
+    tmp_path: Path, kind: str, shards: tuple[int, int] | None, positions: Callable[[int], Any]
+) -> None:
+    """Uneven positions over many chunks, whose edges fall anywhere among
+    them, read as `engine="zarr"` reads them: along either axis or both,
+    beside an integer, a slice of any step, and points on the other axis;
+    on an array with unwritten chunks."""
+
+    def write(root: zarr.Group) -> None:
+        arr = root.create_array(
+            "v",
+            shape=(2003, 1501),
+            chunks=(150, 40),
+            shards=shards,
+            dtype="int32",
+            fill_value=-1,
+            dimension_names=("r", "c"),
+        )
+        arr[:1200] = np.arange(1200 * 1501).reshape(1200, 1501)
+
+    source, zarr_store = write_store(kind, tmp_path, write)
+    actual = xr.open_dataset(source, engine="rustytree", cache=False)["v"]
+    reference = xr.open_dataset(zarr_store, engine="zarr", consolidated=False)["v"].load()
+    rows, columns = positions(2003), positions(1501)
+    points = xr.DataArray([3, 1100, 3, 2002], dims="p")
+    selections: list[dict[str, Any]] = [
+        {"r": rows},
+        {"c": columns},
+        {"r": rows, "c": columns},
+        {"r": rows, "c": 7},
+        {"r": 1199, "c": columns},
+        {"r": rows, "c": slice(3, 1400, 7)},
+        {"r": slice(None, None, -300), "c": columns},
+        {"r": points, "c": xr.DataArray(np.arange(1501)[columns], dims="q")},
+    ]
+    for sel in selections:
+        xr.testing.assert_identical(actual.isel(sel).load(), reference.isel(sel))
+
+
 def test_even_spacing_is_checked_across_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Positions are read as a step only when every gap between them is
     that step. A step of 1 is read off the ends (`n` strictly increasing
@@ -583,14 +639,14 @@ _FLAT_LENGTH = 4_000_000
 #: every other one, read as a step. Each with the bytes per selected
 #: position its read holds at its peak (#206), measured from a clean child.
 #: The positions, xarray's `int64` array, exist before the read. An uneven
-#: list holds the copy of them the Rust read keeps (8 bytes each: its chunk
-#: tasks run on other threads, so they cannot borrow NumPy's array) and the
-#: result (1 byte each). A step holds the result, and before the read the
+#: list holds the copy of them the Rust read keeps (its chunk tasks run on
+#: other threads, so they cannot borrow NumPy's array; 2 bytes each, 8 before
+#: #216) and the result (1 byte each). A step holds the result, and before the read the
 #: check that the positions ascend (1 byte each, freed before the result is
 #: allocated). What a read held before #206 is in docs/architecture.md (the
 #: memory of a read of positions).
 _MASK_READS: dict[str, tuple[Callable[[], np.ndarray], int]] = {
-    "mask": (lambda: np.random.default_rng(0).random(_FLAT_LENGTH) < 0.5, 9),
+    "mask": (lambda: np.random.default_rng(0).random(_FLAT_LENGTH) < 0.5, 3),
     "full mask": (lambda: np.ones(_FLAT_LENGTH, dtype=bool), 2),
     "alternate mask": (lambda: np.arange(_FLAT_LENGTH) % 2 == 0, 2),
 }
@@ -601,8 +657,9 @@ _MASK_READS: dict[str, tuple[Callable[[], np.ndarray], int]] = {
 #: clean child, 3 runs of each case on a 12-CPU laptop, the growth less
 #: those bytes per position was at most 6.3 MiB on release builds and 9.4
 #: on debug builds (both the uneven mask). Past a bound, on both builds:
-#: one more copy of the uneven mask's positions held through the read (37
-#: to 42 MiB against its bound of 30.2), or the alternate mask's
+#: one more copy of the uneven mask's positions held through the read, or
+#: the copy at 8 bytes each (21.6 to 23.9 MiB on a release build of main
+#: before #216, against the bound of 18.7), or the alternate mask's
 #: differences taken whole (20 to 26 MiB against 16.8).
 _FIRST_READ_MB = 13
 

@@ -11,6 +11,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Changed
+
+- A read by a boolean mask or an uneven list of positions holds its copy of
+  the positions in 2 bytes each instead of 8 ([#PR], #216): @@CHG@@
+  Values and requests are unchanged. The measurements are in
+  `docs/architecture.md`, under the memory of a read of positions.
+
 ## [0.8.0] - 2026-12-23
 
 A minor release. These changes can affect existing code; each is described
