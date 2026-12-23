@@ -19,6 +19,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   included; a few small reads returned when forked 15 s later. It said only
   that a read of more than one chunk hangs. Fork after an open stays
   unsupported; no code changed.
+- Docs: the README is rewritten for new users: what rustytree is, install, an
+  example, and when to use `engine="zarr"` instead ([#254], #248). Its links
+  and images are absolute, so they work on PyPI. The source build moves from
+  the README and `docs/usage.md` to `docs/contributing.md`. `docs/usage.md`
+  now lists the data types that rustytree reads.
 
 ### Fixed
 
@@ -3265,3 +3270,4 @@ below.
 [#242]: https://github.com/aladinor/rustytree/pull/242
 [#252]: https://github.com/aladinor/rustytree/pull/252
 [#253]: https://github.com/aladinor/rustytree/pull/253
+[#254]: https://github.com/aladinor/rustytree/pull/254
