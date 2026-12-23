@@ -27,7 +27,7 @@ Find your task below. New to rustytree? Start with
 - <a id="lazy-reads"></a>See when data is read: [Lazy reads](usage/lazy.md#lazy-reads)
 - <a id="cf-time-decoding"></a>Decode CF times: [CF time decoding](usage/times.md#cf-time-decoding)
 - <a id="encoding"></a>See each variable's `encoding`: [Encoding](usage/times.md#encoding)
-- <a id="lazy-indexes-lazy-indexes-true"></a><a id="lazy-indexes-lazy_indexestrue"></a>Read dimension coordinates on first use: [Lazy indexes (`lazy_indexes=True`)](usage/lazy.md#lazy-indexes-lazy_indexestrue)
+- <a id="lazy-indexes-lazy-indexes-true"></a><a id="lazy-indexes-lazy_indexestrue"></a>Read most dimension coordinates on first use: [Lazy indexes (`lazy_indexes=True`)](usage/lazy.md#lazy-indexes-lazy_indexestrue)
 - <a id="session-cache"></a>Open the same Icechunk session again: [Session cache](performance.md#session-cache)
 
 ## Use Dask

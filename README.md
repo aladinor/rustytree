@@ -120,7 +120,7 @@ platforms.
 
 ## Documentation
 
-- [Usage](https://rustytree.readthedocs.io/en/latest/usage.html):
+- [User guide](https://rustytree.readthedocs.io/en/latest/usage.html):
   inputs, groups, lazy reads, Dask, errors.
 - [Architecture](https://rustytree.readthedocs.io/en/latest/architecture.html):
   how it works inside.
