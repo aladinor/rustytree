@@ -53,7 +53,10 @@ updates:
       pyo3:
         patterns: ["pyo3", "numpy"]
       # Everything else: fold minor/patch into one PR; majors get their own.
+      # Exclude every name listed in a group above: Dependabot ranks a group
+      # with no `patterns` over a wildcard like "zarrs*", whatever the order.
       cargo-minor:
+        exclude-patterns: ["zarrs*", "pyo3", "numpy"]
         update-types: ["minor", "patch"]
     ignore:
       - dependency-name: "icechunk"  # FFI lockstep — bump by hand (see header)
