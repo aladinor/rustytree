@@ -4,6 +4,7 @@
 sphinx==9.2.0
 myst-parser==5.2.1
 pydata-sphinx-theme==0.25.0
+sphinx-copybutton==0.5.2
 # The API page imports `rustytree`, which imports xarray (and numpy and pandas
 # with it). Keep the bound of `dependencies` in pyproject.toml.
 xarray>=2026.12.0
