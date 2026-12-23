@@ -26,6 +26,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   tag or branch moved upstream no longer changes what CI and the release
   workflow run. No action changes its major version, and the wheels build
   with the same Rust toolchain.
+- Docs: `docs/usage.md` is split into pages of the documentation site:
+  Getting started, Usage (six pages) and Performance, which takes the KLOT
+  table from `docs/architecture.md` ([#260], #251). `docs/usage.md` stays as a
+  short page that links to them. Most of the history of older versions that
+  this file already records is gone from the user pages. The README links point to the
+  site, and `pyproject.toml` has its `Documentation` URL; PyPI shows both
+  after the next release.
 - `REVIEW.md` and the review workflow name `src/positions.rs` with the other
   read-path files ([#257], #216): a change to it is reviewed at the deep tier,
   and a person must approve it.
@@ -3301,3 +3308,4 @@ below.
 [#256]: https://github.com/aladinor/rustytree/pull/256
 [#257]: https://github.com/aladinor/rustytree/pull/257
 [#261]: https://github.com/aladinor/rustytree/pull/261
+[#260]: https://github.com/aladinor/rustytree/pull/260

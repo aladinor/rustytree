@@ -61,11 +61,11 @@ lazy = xr.open_datatree(session.store, engine="rustytree", lazy_indexes=True)
 ```
 
 The last one has some limits: see
-[Lazy indexes](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#lazy-indexes-lazy_indexestrue).
+[Lazy indexes](https://rustytree.readthedocs.io/en/latest/usage/lazy.html#lazy-indexes-lazy-indexes-true).
 
 A plain Zarr v3 store needs no session: pass its local path or `s3://` URL in
 place of `session.store`. See
-[Inputs](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#inputs)
+[Inputs](https://rustytree.readthedocs.io/en/latest/getting-started.html#inputs)
 for the `storage_options` keys.
 
 ## When to use it
@@ -73,7 +73,7 @@ for the `storage_options` keys.
 Use `engine="rustytree"` to read trees with many groups, above all from object
 storage. `engine="zarr"` opens the groups one after the other; rustytree reads
 their metadata at the same time. The gain depends on the store and on your network:
-[Performance](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#performance)
+[Performance](https://rustytree.readthedocs.io/en/latest/performance.html)
 has the measurements.
 
 Use `engine="zarr"` for:
@@ -82,7 +82,7 @@ Use `engine="zarr"` for:
 - Plain Zarr stores on `gs://`, `az://` or `https://`. Icechunk repositories
   on other clouds do work with rustytree, through `session.store`.
 - Icechunk versions other than 2.5.
-- [Data types](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#data-types)
+- [Data types](https://rustytree.readthedocs.io/en/latest/getting-started.html#data-types)
   other than bool, integers, `float32`, `float64` and strings. CF times stored
   as numbers do work.
 
@@ -90,16 +90,16 @@ rustytree does not write. To write, use xarray's `to_zarr` or Icechunk.
 
 ## Differences from `engine="zarr"`
 
-- [CF times](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#cf-time-decoding):
+- [CF times](https://rustytree.readthedocs.io/en/latest/usage/times.html#cf-time-decoding):
   by default, the dtype of a time variable comes from its metadata, not from
   its first and last values.
-- [`group=`](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#group-and-group_filter)
+- [`group=`](https://rustytree.readthedocs.io/en/latest/usage/groups.html#group-and-group-filter)
   in `open_datatree` also brings in the variables of the parent groups that fit.
   Pass `include_ancestor_coords=False` to leave them out.
-- [Consolidated metadata](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#consolidated-metadata)
+- [Consolidated metadata](https://rustytree.readthedocs.io/en/latest/usage/consolidated.html)
   is used when the store has it, but `consolidated=True` raises an error: omit
   it.
-- [`storage_options`](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#inputs)
+- [`storage_options`](https://rustytree.readthedocs.io/en/latest/getting-started.html#inputs)
   takes its own short list of keys. Of the s3fs names, only `anon` works.
 
 ## Compatibility
@@ -118,13 +118,13 @@ platforms.
 
 ## Documentation
 
-- [Usage](https://github.com/aladinor/rustytree/blob/main/docs/usage.md):
+- [Usage](https://rustytree.readthedocs.io/en/latest/usage.html):
   inputs, groups, lazy reads, Dask, errors.
-- [Architecture](https://github.com/aladinor/rustytree/blob/main/docs/architecture.md):
+- [Architecture](https://rustytree.readthedocs.io/en/latest/architecture.html):
   how it works inside.
 - [Demo notebook](https://github.com/aladinor/rustytree/blob/main/notebooks/klot_demo.ipynb):
   the radar archive opened with both engines.
-- [Contributing](https://github.com/aladinor/rustytree/blob/main/docs/contributing.md):
+- [Contributing](https://rustytree.readthedocs.io/en/latest/contributing.html):
   build from source, run the tests, open a pull request.
 
 ## License

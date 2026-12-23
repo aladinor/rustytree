@@ -50,7 +50,7 @@ the snapshot, and the open also pays one-off process costs such as starting
 rustytree's runtime. The script takes one read-only session before the loop
 and passes its `session.store` to every open, so opens 2 to N hand rustytree
 equal session bytes and reuse the cached live session (see "Session cache" in
-`docs/usage.md`): they are warm, with no snapshot fetch and the session's
+`docs/performance.md`): they are warm, with no snapshot fetch and the session's
 connections already open. To make every open cold, set
 `RUSTYTREE_NO_SESSION_CACHE=1`: each open then builds a new session and
 fetches the snapshot again, though the one-off process costs are still paid

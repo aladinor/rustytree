@@ -333,7 +333,7 @@ def test_open_groups_of_one_layout_decode_once(
 
 
 def _chunk_as_stored(ds: xr.Dataset) -> xr.Dataset:
-    """The workaround `docs/usage.md` prints (`chunk_as_stored`), as ruff formats it."""
+    """The workaround `docs/usage/groups.md` prints (`chunk_as_stored`), as ruff formats it."""
     return ds.assign(
         {
             name: var.chunk(var.encoding.get("preferred_chunks", {}))
@@ -344,7 +344,7 @@ def _chunk_as_stored(ds: xr.Dataset) -> xr.Dataset:
 
 def test_documented_chunk_workaround_matches_open_groups_chunks(tmp_path: Path) -> None:
     """The workaround for xarray's `open_groups(chunks=...)` naming
-    same-named variables of different groups alike (docs/usage.md): each data
+    same-named variables of different groups alike (docs/usage/groups.md): each data
     variable gets the dask chunks `engine="zarr"`'s `open_groups(chunks={})`
     gives it, a whole-stored dimension coordinate listed after a chunked
     variable included, and the arrays of two groups compute apart."""

@@ -180,7 +180,7 @@ _KIND_OPEN_KWARGS: dict[str, dict[str, Any]] = {
 # Kinds whose kind of dates depends on cftime.
 _CFTIME_KINDS = {"cf-datetime-old-reference", "cf-datetime-past-2262"}
 # Kinds whose dtype before the read is a prediction that differs from a default
-# open's (``docs/usage.md``, *Lazy indexes*).
+# open's (``docs/usage/lazy.md``, *Lazy indexes*).
 _PREDICTED_KINDS = {"cf-timedelta-coarse-unit", "cf-datetime-coarse-unit"}
 _POSITIONAL_KINDS = ["float64", "fixed-width-str", "vlen-str", "big-vlen-str"]
 
@@ -371,7 +371,7 @@ def test_reading_the_values_reads_the_coordinate_but_builds_no_index(
     multilevel_zarr_store: Path, track_raw_indexing_calls: list[tuple]
 ) -> None:
     # `loaded` says whether the index was built, not whether the coordinate was
-    # read (docs/usage.md, *Lazy indexes*).
+    # read (docs/usage/lazy.md, *Lazy indexes*).
     ds = _open_lazy(multilevel_zarr_store)["volume_a"].to_dataset()
     ds["x"].values
     assert _reads(track_raw_indexing_calls, X_SHAPE) == [(X_SHAPE, np.dtype("float64"))]
@@ -2465,7 +2465,7 @@ def test_no_shadowing_keeps_every_index_lazy(
 @pytest.mark.xfail(
     strict=True,
     reason="xarray: map_over_datasets drops a child variable named like an inherited "
-    "index coordinate, on every engine; see docs/usage.md",
+    "index coordinate, on every engine; see docs/usage/lazy.md",
 )
 def test_xarray_map_over_datasets_keeps_a_shadowed_child_variable() -> None:
     root = xr.Dataset(coords={"t": ("t", np.arange(3))})
@@ -2481,7 +2481,7 @@ def test_xarray_map_over_datasets_keeps_a_shadowed_child_variable() -> None:
     strict=True,
     reason="xarray: chunks= at open rebuilds the tree from each node's dataset view "
     "(DataTree.from_dict), which drops a child variable named like an inherited "
-    "index coordinate, engine='zarr' included; see docs/usage.md",
+    "index coordinate, engine='zarr' included; see docs/usage/lazy.md",
 )
 def test_xarray_chunked_open_keeps_a_shadowed_child_variable(tmp_path: Path) -> None:
     path = _shadow_store(tmp_path, "int", "child-1d")

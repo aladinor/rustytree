@@ -65,7 +65,7 @@ uvx --python 3.13 --from sphinx --with-requirements docs/requirements.txt \
 ```
 
 This needs no Rust build. `-W` makes every warning an error. In `docs/`, link to
-another page by its file name (`usage.md#inputs`), and to a file outside
+another page by its file name (`getting-started.md#inputs`), and to a file outside
 `docs/` by its full GitHub URL, so that links work on GitHub and on the site.
 
 ## Measurements

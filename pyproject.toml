@@ -76,6 +76,7 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/aladinor/rustytree"
 Repository = "https://github.com/aladinor/rustytree"
+Documentation = "https://rustytree.readthedocs.io/"
 
 # xarray plugin discovery hook. With this, `xr.open_datatree(url, engine="rustytree")`
 # will resolve to RustytreeBackendEntrypoint via importlib.metadata.entry_points.
