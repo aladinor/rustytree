@@ -14,10 +14,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Changed
 
 - The fork warning in `docs/usage.md` and in `src/runtime.rs` now also names a
-  read of a shard inner chunk by inner chunk ([#PR], #244): in a process forked
+  read of a shard inner chunk by inner chunk ([#253], #244): in a process forked
   after the parent has made such a read, or a read of several chunks, it hangs,
   also when it touches one inner chunk of one shard. Fork after an open stays
   unsupported; no code changed.
+
+### Fixed
+
+- Docs: wrong statements in the README and `docs/` ([#252], #246). The
+  install instructions now say that icechunk is installed separately, the
+  glob keyword is `group_filter=`, the `storage_options` keys and the URL
+  schemes of plain stores are listed, and the demo notebook command,
+  the module map and the KLOT `chunks` warning are corrected or added.
 
 ## [0.8.0] - 2026-12-23
 
@@ -3254,3 +3262,5 @@ below.
 [#240]: https://github.com/aladinor/rustytree/pull/240
 [#241]: https://github.com/aladinor/rustytree/pull/241
 [#242]: https://github.com/aladinor/rustytree/pull/242
+[#252]: https://github.com/aladinor/rustytree/pull/252
+[#253]: https://github.com/aladinor/rustytree/pull/253
