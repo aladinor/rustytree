@@ -455,8 +455,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   a decoded shard when the shard's inner chunks hold at least 4 KiB
   decoded each (#193, #208): a shard whose inner chunks it all touches is
   then decoded inner chunk by inner chunk. A shard of smaller inner chunks
-  is still decoded whole, as is a shard read alone, each shard of a read of
-  exactly whole shards, a shard of an array with a codec around
+  is still decoded whole, as is a shard read alone and exactly, one read
+  alone in part that would not hold less by inner chunk (#210, below), each
+  shard of a read of exactly whole shards, a shard of an array with a codec
+  around
   `sharding_indexed`, and each shard of a whole-chunk read of a
   variable-length (`string`) dtype. A chunk that lies wholly inside a by-chunk read is copied into the
   output from its decoded buffer, not gathered into a new one first. The
@@ -502,7 +504,30 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   inner chunks 76.6 to 77.9 (77.4 to 77.8; 66.4 to 66.7). Decoding the inner
   chunks straight into the output, as `read_whole_chunks` decodes whole
   chunks, would leave no parts and no per-inner-chunk buffers, but needs a
-  shared output and new `unsafe` (not done). Every 16th row of two
+  shared output and new `unsafe` (not done). A read of part of one shard
+  that touches its every inner chunk is decoded the same way when that is
+  estimated to hold at least 2 MiB less than zarrs's whole decode
+  (`LoneShard`, `LONE_SHARD_MARGIN`; #210). The whole decode holds the
+  decoded shard and, beside it, the larger of the fetched shard and a
+  converted copy; by inner chunk, the read holds what it takes of the shard,
+  the fetched shard and the parts that wait to be copied, or, where those are
+  not streamed, all of them. So a compressed shard, or a share of an
+  uncompressed one, is read by inner chunk, and nearly all of an uncompressed
+  shard, or any part of a shard of about 1 MiB or less, is decoded whole. So
+  is a shard of strings of which the read takes over half: the estimate
+  leaves their text out, and all but one of 2,097,152 strings peaked higher by
+  inner chunk.
+  Measured (release builds of this change and of `main` at `df1da1a`,
+  `float32` in a plain store on local disk, 12-thread Intel i7-9750H laptop
+  also running other work, five runs each, the builds alternating), the growth
+  of peak RSS over one read in a fresh process, this change (`main`), in MiB:
+  all but the last element of a shard, zstd, 64 MiB of 1 MiB inner chunks 95.5
+  to 97.9 (139.2 to 139.7), 32 MiB of 512 KiB 49.7 to 53.1 (70.2 to 70.7), 64
+  MiB of 4 KiB 106.0 to 110.3 (129.1 to 129.6); blosc lz4 with shuffle, 64 MiB
+  of 1 MiB 105.1 to 110.1 (145.0 to 145.4); every 8th element, 64 MiB of 1
+  MiB, zstd 50.1 to 56.1 (139.5 to 139.7), lz4 58.1 to 58.3 (144.6 to 145.3),
+  uncompressed 95.9 to 96.6 (128.2 to 128.3); every 2nd, uncompressed, 112.5
+  to 116.0 (127.9 to 128.3). Every 16th row of two
   32 MiB shards grows 24 to 26 MiB instead of
   132 to 134 (release builds, 12-CPU laptop, three to five runs each). On icechunk, a
   chunk or shard stored in more than 12 MiB is held twice while it is
@@ -1433,10 +1458,14 @@ store does.
   process, three runs, on release builds of this change and of the commit
   before it on a 12-thread Intel i7-9750H laptop: by inner chunk, batched,
   was as fast or faster from 4 KiB up, and up to 3 times slower at 256 B
-  and below. When it is the read's only shard (whether the read covers it
-  exactly or not), when the read is exactly a set of whole shards, and for
-  any read of an array with a codec around `sharding_indexed`, zarrs
-  decodes each shard whole, as before, and the same check now runs first,
+  and below. A shard that is the read's only one, touched in every inner
+  chunk but not covered, is fetched on the calling thread and its inner
+  chunks are decoded as above when that holds less memory by the estimate of
+  `LoneShard` (`read_lone_shard`, #210; measured in the memory notes above).
+  When it does not, when the read covers its only shard exactly, when the
+  read is exactly a set of whole shards, and for any read of an array with a codec around
+  `sharding_indexed`, zarrs decodes each shard whole, as before, and the same
+  check now runs first,
   in the task that decodes it (`decode_checked` and `decode_into_checked`
   in `src/shards.rs`, #210): every whole decode of a chunk goes through
   them, and they check the index whenever the array-to-bytes codec is

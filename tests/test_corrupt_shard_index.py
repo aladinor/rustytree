@@ -12,7 +12,8 @@ a shard to zarrs's whole decode now checks it too, and fails with the
 - a read of exactly whole shards (``read_whole_chunks``), or of a
   variable-length dtype (``read_whole_vlen_chunks``);
 - a read that touches every inner chunk of its one shard, by a cut, a step
-  or points (``fetch_chunks_into`` with one chunk);
+  or points (``fetch_chunks_into`` with one chunk), decoded whole or, where
+  that holds less, inner chunk by inner chunk (the wide layouts);
 - any read of an array with a codec around ``sharding_indexed`` (a
   compressor after it, a transpose before it), whose shards are never read
   in part. The compressor is decoded first to reach the index, once;
@@ -82,10 +83,10 @@ def _sharding(
 #: Inner shards of (2, 2), each of inner chunks of (1, 1).
 _INNER = _sharding((1, 1), [BytesCodec()])
 
-#: name: (dtype, serializer, filters, compressors). Every array is (16, 4)
-#: in shards of (8, 4), mostly of inner chunks of (2, 2): a few inner chunks
-#: a shard, too few to be decoded one by one, so zarrs decodes a shard whole
-#: wherever the read takes it all.
+#: name: (dtype, serializer, filters, compressors). Every array but the wide
+#: ones is (16, 4) in shards of (8, 4), mostly of inner chunks of (2, 2): a
+#: few inner chunks a shard, too small to be decoded one by one, so zarrs
+#: decodes a shard whole wherever the read takes it all.
 LAYOUTS: dict[str, tuple[str, ShardingCodec, list, list]] = {
     "sharded": ("int32", _sharding((2, 2), [BytesCodec()]), [], []),
     "index_at_start": ("int32", _sharding((2, 2), [BytesCodec()], "start"), [], []),
@@ -117,10 +118,30 @@ LAYOUTS: dict[str, tuple[str, ShardingCodec, list, list]] = {
         [],
         [],
     ),
+    # Shards of 8 MiB (`int32`) and 262,144 strings, in inner chunks of
+    # (2, 1024): large enough for a shard that is the read's only one to be
+    # decoded inner chunk by inner chunk ("one shard stepped"), which a cut
+    # that takes nearly all of an uncompressed shard, or of a shard of
+    # strings, is not (#210).
+    "wide": ("int32", _sharding((2, 1024), [BytesCodec()]), [], []),
+    "wide_index_at_start": ("int32", _sharding((2, 1024), [BytesCodec()], "start"), [], []),
+    "wide_strings": (
+        "string",
+        _sharding((2, 1024), [VLenUTF8Codec(), ZstdCodec(level=1)]),
+        [],
+        [],
+    ),
 }
 
+
+def _shapes(name: str) -> tuple[tuple[int, int], tuple[int, int]]:
+    """The array and shard shapes of a layout."""
+    columns = {"wide": 2**18, "wide_index_at_start": 2**18, "wide_strings": 2**15}.get(name, 4)
+    return (16, columns), (8, columns)
+
+
 #: label: the read, as `isel` arguments; each touches every inner chunk of
-#: shard (0, 0).
+#: shard (0, 0) of all but the wide layouts, which only `WIDE_READS` read.
 READS: dict[str, dict[str, Any]] = {
     "one shard": {"r": slice(0, 8)},
     "one shard cut": {"r": slice(0, 7)},
@@ -141,20 +162,35 @@ HEALTHY_READS: dict[str, dict[str, Any]] = {
     "one element": {"r": slice(3, 4), "c": slice(1, 2)},
 }
 
+#: The reads of the wide layouts: one that decodes the shard inner chunk by
+#: inner chunk, and one that has zarrs decode it whole where uncompressed.
+WIDE_READS = ("one shard stepped", "one shard cut")
 
-def _values(dtype: str) -> np.ndarray:
-    values = np.arange(64).reshape(16, 4)
+
+def _cases(reads: dict[str, dict[str, Any]]) -> list[tuple[str, str]]:
+    """Each layout with each of ``reads`` it is read with."""
+    return [
+        (name, read)
+        for name in LAYOUTS
+        for read in reads
+        if not name.startswith("wide") or read in WIDE_READS
+    ]
+
+
+def _values(dtype: str, shape: tuple[int, int]) -> np.ndarray:
+    values = np.arange(math.prod(shape)).reshape(shape)
     if dtype == "string":
-        return np.array([f"s{v}" for v in values.ravel()], dtype=object).reshape(16, 4)
+        return np.array([f"s{v}" for v in values.ravel()], dtype=object).reshape(shape)
     return values.astype(dtype)
 
 
 def _write(root: zarr.Group, name: str) -> zarr.Array:
     dtype, serializer, filters, compressors = LAYOUTS[name]
+    shape, shard = _shapes(name)
     arr = root.create_array(
         name,
-        shape=(16, 4),
-        chunks=(8, 4),
+        shape=shape,
+        chunks=shard,
         dtype=dtype,
         fill_value="" if dtype == "string" else -1,
         dimension_names=(f"{name}_r", f"{name}_c"),
@@ -162,7 +198,7 @@ def _write(root: zarr.Group, name: str) -> zarr.Array:
         compressors=compressors,
         serializer=serializer,
     )
-    arr[...] = _values(dtype)
+    arr[...] = _values(dtype, shape)
     return arr
 
 
@@ -220,7 +256,7 @@ def _corrupt(path: Path, name: str) -> None:
     data = shard.read_bytes()
     if compressors:
         data = numcodecs.Zstd().decode(data)
-    data = _edit(data, serializer, _transposed((8, 4), filters))
+    data = _edit(data, serializer, _transposed(_shapes(name)[1], filters))
     if compressors:
         data = numcodecs.Zstd(level=1).encode(data)
     shard.write_bytes(data)
@@ -242,8 +278,7 @@ def corrupt(tmp_path_factory: pytest.TempPathFactory) -> xr.Dataset:
     return _open(str(path), "rustytree")
 
 
-@pytest.mark.parametrize("read", READS)
-@pytest.mark.parametrize("name", LAYOUTS)
+@pytest.mark.parametrize(("name", "read"), _cases(READS))
 def test_a_wrapping_index_entry_fails_a_whole_shard_read(
     corrupt: xr.Dataset, name: str, read: str
 ) -> None:
@@ -257,6 +292,21 @@ def test_a_wrapping_index_entry_fails_a_whole_shard_read(
         variable.isel(sel).values
 
 
+@pytest.mark.parametrize("name", [name for name in LAYOUTS if name.startswith("wide")])
+def test_which_way_a_large_lone_shard_is_decoded(corrupt: xr.Dataset, name: str) -> None:
+    """Every 2nd row of a large shard is decoded inner chunk by inner chunk,
+    all rows but one whole by zarrs: of an uncompressed shard because it
+    would hold no less, of strings because the read takes over half of it
+    (#210). The error tells: rustytree's own names the inner chunk."""
+    for read, error in [
+        ("one shard stepped", "an invalid byte range"),
+        ("one shard cut", "out-of-bounds bytes"),
+    ]:
+        sel = {f"{name}_{dim}": value for dim, value in READS[read].items()}
+        with pytest.raises(ValueError, match=error):
+            corrupt[name].isel(sel).values
+
+
 @pytest.fixture(scope="module", params=["vanilla", "icechunk"])
 def healthy(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
     """Every layout, healthy, as rustytree and ``engine="zarr"`` open it."""
@@ -268,8 +318,7 @@ def healthy(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFac
     return _open(source, "rustytree"), _open(store, "zarr")
 
 
-@pytest.mark.parametrize("read", HEALTHY_READS)
-@pytest.mark.parametrize("name", LAYOUTS)
+@pytest.mark.parametrize(("name", "read"), _cases(HEALTHY_READS))
 def test_healthy_shards_read_as_with_the_zarr_engine(healthy: tuple, name: str, read: str) -> None:
     """Checking the index changes no value: every read returns the bytes
     ``engine="zarr"`` returns."""

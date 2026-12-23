@@ -280,6 +280,11 @@ impl Decoder {
         }
     }
 
+    /// How many decodes of this decoder run at once, at most.
+    pub(crate) fn slots(&self) -> usize {
+        self.limit
+    }
+
     /// The most decoded values a task of [`run_chunk_tasks`] decoding with
     /// this decoder can hold, not yet consumed, while it sends them one by
     /// one: those waiting in the channel ([`PARTS_IN_FLIGHT`]), the one it

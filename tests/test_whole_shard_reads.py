@@ -202,10 +202,11 @@ def _points(positions: list[int]) -> xr.DataArray:
 
 
 #: Selections by (rows, columns). Each touches every inner chunk of at least
-#: one shard without being a set of whole shards, except the last two, which
-#: are whole shards (guards on the whole-chunk path): two of them, and shard
-#: 1 alone, which the arrays with gaps never wrote (#210: a read of exactly
-#: one such shard of strings is the fill value).
+#: one shard without being a set of whole shards (some of one shard alone),
+#: except the last two, which are whole shards (guards on the whole-chunk
+#: path): two of them, and shard 1 alone, which the arrays with gaps never
+#: wrote (#210: a read of exactly one such shard of strings is the fill
+#: value).
 SELECTIONS: dict[str, tuple[Any, Any]] = {
     # Shard 0 whole and a row of shard 1.
     "shard_and_a_row": (slice(0, 5), slice(None)),
@@ -222,6 +223,14 @@ SELECTIONS: dict[str, tuple[Any, Any]] = {
     "listed_rows": ([0, 1, 2, 3, 6], slice(None)),
     # Points, one in every inner chunk of shard 0, and one in shard 1.
     "points": (_points([0, 0, 1, 1, 2, 2, 3, 3, 5]), _points([0, 5, 1, 4, 2, 3, 0, 5, 4])),
+    # Shard 0 alone, every inner chunk touched, none whole: shards this
+    # small are decoded whole (large ones: `LONE_ARRAYS`, #210).
+    "one_shard_cut": (slice(0, 4), slice(1, None)),
+    "one_shard_stepped": (slice(0, 4), slice(None, None, 2)),
+    "one_shard_points": (_points([0, 0, 1, 1, 2, 2, 3, 3]), _points([0, 5, 1, 4, 2, 3, 0, 5])),
+    # Shard 1 alone, every inner chunk cut: never written in the arrays
+    # with gaps, so the read is the fill value.
+    "one_unwritten_shard_cut": (slice(4, 8), slice(1, None)),
     "two_whole_shards": (slice(0, 8), slice(None)),
     "one_whole_shard": (slice(4, 8), slice(None)),
 }
@@ -284,6 +293,79 @@ def test_tiny_inner_chunks_and_edge_crossing_inner_chunks(stores: tuple) -> None
         assert_same_array(
             actual[name].isel(sel).values, reference[name].isel(sel).values, f"{name}[{sel}]"
         )
+
+
+#: name: (dtype, columns, extra arguments of `create_array`, with gaps). Each
+#: is (16, columns) in two shards of 8 rows, 4 MiB or more decoded, of inner
+#: chunks of 1 x 4096, large enough for a shard that is a read's only one to
+#: be decoded inner chunk by inner chunk where that holds less (#210).
+LONE_ARRAYS: dict[str, tuple[str, int, dict[str, Any], bool]] = {
+    "zstd": ("float32", 2**18, {}, False),
+    "raw": ("int16", 2**19, {"compressors": None, "serializer": BytesCodec(endian="big")}, False),
+    "bool": ("bool", 2**20, {}, False),
+    "gaps": ("float64", 2**17, {}, True),
+    "strings": ("string", 2**15, {}, True),
+}
+
+#: Selections of shard 0 or 1 alone that touch its every inner chunk and do
+#: not cover it: nearly all of it, a share of it, and a point an inner chunk
+#: in no order, one of them twice.
+LONE_READS = ("cut", "stepped", "listed", "points", "unwritten")
+
+
+def _write_lone(root: zarr.Group) -> None:
+    for name, (dtype, columns, extra, gaps) in LONE_ARRAYS.items():
+        fill = _fill(dtype)
+        arr = root.create_array(
+            name,
+            shape=(16, columns),
+            chunks=(1, 4096),
+            shards=(8, columns),
+            dtype=dtype,
+            fill_value=fill,
+            dimension_names=(f"{name}_r", f"{name}_c"),
+            **extra,
+        )
+        # The same 1,000 values over and over, so that zstd compresses them.
+        values = np.resize(_values(name, dtype, (1, 1000)), (16, columns))
+        if gaps:
+            values[1, :4096] = fill
+            values[8:] = fill
+        arr[...] = values
+        if gaps:
+            assert _unwritten_inner_chunks(arr, "0/0") == [columns // 4096], name
+
+
+@pytest.fixture(scope="module", params=["vanilla", "icechunk"])
+def lone_stores(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[Any, Any]:
+    """`LONE_ARRAYS`, as rustytree and as ``engine="zarr"`` open them."""
+    return write_store(request.param, tmp_path_factory.mktemp("lone"), _write_lone)
+
+
+@pytest.mark.parametrize("read", LONE_READS)
+@pytest.mark.parametrize("name", LONE_ARRAYS)
+def test_a_large_lone_shard_matches_zarr_engine(
+    lone_stores: tuple[Any, Any], name: str, read: str
+) -> None:
+    """A read of part of one large shard, decoded inner chunk by inner chunk
+    or whole, returns the bytes ``engine="zarr"`` returns."""
+    source, zarr_store = lone_stores
+    columns = LONE_ARRAYS[name][1]
+    rows, starts = np.divmod(np.random.default_rng(210).permutation(8 * columns // 4096), 8)[::-1]
+    points = np.append(rows, rows[0]), np.append(starts, starts[0]) * 4096 + 17
+    sel: dict[str, tuple[Any, Any]] = {
+        "cut": (slice(0, 8), slice(1, None)),
+        "stepped": (slice(0, 8), slice(3, None, 8)),
+        "listed": (slice(0, 8), np.sort(np.r_[0:columns:4096, 5:columns:4096])),
+        "points": (_points(points[0]), _points(points[1])),
+        "unwritten": (slice(8, 16), slice(3, None, 8)),
+    }
+    dims = (f"{name}_r", f"{name}_c")
+    isel = dict(zip(dims, sel[read], strict=True))
+    actual = _open(source, "rustytree")[name].isel(isel).values
+    assert_same_array(actual, _open(zarr_store, "zarr")[name].isel(isel).values, f"{name}[{read}]")
 
 
 def _write_large_layout(root: zarr.Group) -> None:
@@ -355,8 +437,15 @@ def _write_big_inner_chunks(root: zarr.Group) -> None:
     arr[...] = np.arange(_BIG_SHARD + _BIG_INNER, dtype=np.float32) % 1000
 
 
+@pytest.fixture(scope="module")
+def big_inner_chunks(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """The array of `_write_big_inner_chunks`, in a plain store."""
+    source, _ = write_store("vanilla", tmp_path_factory.mktemp("big"), _write_big_inner_chunks)
+    return source
+
+
 @needs_proc_clear_refs
-def test_a_whole_shard_is_copied_out_as_it_is_decoded(tmp_path: Path) -> None:
+def test_a_whole_shard_is_copied_out_as_it_is_decoded(big_inner_chunks: Any) -> None:
     """A 64 MiB shard of 1 MiB inner chunks plus one element of the next:
     the parts of each batch of inner chunks are copied into the output as
     they are decoded (#212), so the read holds its output (64 MiB), the
@@ -374,13 +463,41 @@ def test_a_whole_shard_is_copied_out_as_it_is_decoded(tmp_path: Path) -> None:
     `measurement_env()`, so allocator settings left in this process cannot
     hide growth, and `RAYON_NUM_THREADS=4`.
     """
-    source, _ = write_store("vanilla", tmp_path, _write_big_inner_chunks)
     growth_mb, result_mb = peak_read_growth(
-        source, "big", {"t": slice(0, _BIG_SHARD + 1)}, mask_and_scale=False
+        big_inner_chunks, "big", {"t": slice(0, _BIG_SHARD + 1)}, mask_and_scale=False
     )
     assert result_mb == pytest.approx(64, abs=0.01)
     assert growth_mb < 112, (
         f"reading a 64 MiB shard of 1 MiB inner chunks plus one element grew peak RSS by "
+        f"{growth_mb:.0f} MiB"
+    )
+
+
+@needs_proc_clear_refs
+def test_a_lone_shard_is_decoded_inner_chunk_by_inner_chunk(big_inner_chunks: Any) -> None:
+    """The 64 MiB shard above less its last element: the read's only shard,
+    every inner chunk touched, none of the next. Its inner chunks are
+    decoded one by one and copied into the output as they are decoded
+    (#210), as for a read of several shards, so the read holds its output
+    (64 MiB), the fetched shard (about 17 MiB) and the few parts not yet
+    copied. zarrs's whole decode of the shard, on the calling thread, held
+    the decoded shard, a converted copy of it and the output.
+    Measured with `RAYON_NUM_THREADS=4` on a 12-CPU laptop, release builds,
+    five runs each: 76.9 to 87.9 MiB here, against 132.9 to 133.1 on `main` at
+    `df1da1a`.
+    The bound, 112 MiB, is the output and the encoded shard with about
+    30 MiB to spare, as above.
+
+    The read is measured by `peak_read_growth`: a fresh child with
+    `measurement_env()`, so allocator settings left in this process cannot
+    hide growth, and `RAYON_NUM_THREADS=4`.
+    """
+    growth_mb, result_mb = peak_read_growth(
+        big_inner_chunks, "big", {"t": slice(0, _BIG_SHARD - 1)}, mask_and_scale=False
+    )
+    assert result_mb == pytest.approx(64, abs=0.01)
+    assert growth_mb < 112, (
+        f"reading a 64 MiB shard of 1 MiB inner chunks less one element grew peak RSS by "
         f"{growth_mb:.0f} MiB"
     )
 
