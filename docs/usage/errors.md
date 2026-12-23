@@ -22,7 +22,7 @@
 | Local or `s3://` plain Zarr store holding a group or array whose name has an ASCII control character (tab, newline, ...), without consolidated metadata at the root (or with `consolidated=False`) | `RuntimeError` at open, naming the name (a `group=` name that does not exist is a `KeyError`, as above) |
 | The same, with consolidated metadata at the root, and the node is or holds a dimension coordinate of its own (its 1-D self-named coordinate, read at open) | `ValueError` at open, naming the key the store cannot address; with `lazy_indexes=True` the open succeeds and the `ValueError` comes at load |
 | The same, with consolidated metadata at the root, and no such coordinate | The open succeeds (the tree is `engine="zarr"`'s); reading the node's values raises `ValueError` naming the key |
-| A read that needs an inner chunk which the index of its shard puts outside the shard (a corrupt shard) | `ValueError: zarrs read failed: ...`, naming the shard index or the byte range. A read of part of the shard that touches only other inner chunks succeeds, as with `engine="zarr"` |
+| A read that needs an inner chunk which the index of its shard puts outside the shard (a corrupt shard) | `ValueError: zarrs read failed: ...`, naming the shard index or the byte range. A read of part of the shard that touches only other inner chunks succeeds, as with `engine="zarr"`, unless another codec comes before or after the sharding codec: then every read needs the whole shard |
 | Filesystem / network I/O failure | `OSError` |
 | Other Rust-side failure (catch-all) | `RuntimeError` |
 

@@ -21,6 +21,22 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- Bump the locked `zarrs` from 0.23.14 to 0.23.15 and `zarrs_storage` from
+  0.4.5 to 0.4.6, with the crates that move with them ([#281]):
+  `zarrs_chunk_grid`, `zarrs_chunk_key_encoding`, `zarrs_codec`,
+  `zarrs_data_type`, `zarrs_filesystem`, `zarrs_metadata`,
+  `zarrs_metadata_ext`, `zarrs_plugin` and `blusc`, and the new `zrip`,
+  `zrip-core`, `zrip-decode`, `zrip-encode` and `fearless_simd`.
+  `Cargo.toml` asks for `zarrs` 0.23.15 at least, since that version checks a
+  shard index for an entry whose end wraps `u64` where earlier ones panicked;
+  rustytree's own check before every whole decode of a shard (#210, [#222])
+  is removed, so such a shard's index is decoded once instead of twice. The
+  read still fails with `ValueError`; for such an entry zarrs's message is
+  now `the shard index references overflowing or out-of-bounds bytes`. zarrs
+  0.23.15 also refuses that index for a read that touches only other inner
+  chunks of the shard; rustytree decodes the index of a partial read itself,
+  so that read still succeeds, as with `engine="zarr"`. The requests of a
+  read are unchanged.
 - Docs: the site's `usage.md` page is now a "User guide" index, one line per
   task with a link, and the links to its old section headings still work. The
   start page has an install line, the other ways to open a store and a short
@@ -71,6 +87,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- An array with the `numcodecs.fixedscaleoffset` filter reads the values
+  `engine="zarr"` reads ([#281], fixed in zarrs 0.23.15). The offset and
+  scale were held as 32-bit floats, so a `float64` array with an offset of
+  273.15 read 280.1299939 for 280.13, and a `float32` one could differ in the
+  last digit. A filter stored as a one-byte type (`|u1`), which failed to
+  open, now opens.
 - Docs: wrong statements in the README and `docs/` ([#252], #246). The
   install instructions now say that icechunk is installed separately, the
   glob keyword is `group_filter=`, the `storage_options` keys and the URL
@@ -3322,3 +3344,4 @@ below.
 [#260]: https://github.com/aladinor/rustytree/pull/260
 [#275]: https://github.com/aladinor/rustytree/pull/275
 [#276]: https://github.com/aladinor/rustytree/pull/276
+[#281]: https://github.com/aladinor/rustytree/pull/281
