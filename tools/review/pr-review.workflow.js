@@ -66,7 +66,7 @@ const BUILD = [/^Cargo\.(toml|lock)$/, /^pyproject\.toml$/, /^rust-toolchain\.to
 // credential or breaks a wire format. Changed Rust files that contain
 // `unsafe` are added per PR from `unsafeFiles`.
 const DEEP = [
-  /^src\/(array|shards|chunk_tasks|store|icechunk_store|py_credentials|dtype_dispatch|runtime|logging|lib)\.rs$/,
+  /^src\/(array|shards|positions|chunk_tasks|store|icechunk_store|py_credentials|dtype_dispatch|runtime|logging|lib)\.rs$/,
   /^python\/rustytree\/(_array|_decode_plan|backend)\.py$/,
   ...BUILD, /(^|\/)LICENSE$/,
 ]
@@ -94,7 +94,7 @@ function tierFor(pr) {
 // Read path: the code that turns stored bytes into the values a read returns.
 // From round 2 on the `read` finder runs only when the fix commits touch it.
 const READ_PATH = [
-  /^src\/(array|shards|chunk_tasks|store|icechunk_store|dtype_dispatch)\.rs$/,
+  /^src\/(array|shards|positions|chunk_tasks|store|icechunk_store|dtype_dispatch)\.rs$/,
   /^python\/rustytree\/_array\.py$/,
 ]
 // Security: in every round the `security` finder runs only when one of these changes.
