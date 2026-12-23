@@ -13,6 +13,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- A tag run of the release workflow now fails before it builds anything
+  when the tag is not `v` plus the version in `Cargo.toml` ([#241], #197).
+  Before, a tag on the wrong commit, or with a typo, published whatever
+  version that commit's `Cargo.toml` had. A pre-release tag may be written
+  in semver or in PEP 440 form (`v0.8.0-rc.1`, `v0.8.0rc1`). The run also
+  fails when `pyproject.toml` has a static `version`, which maturin would
+  build instead of `Cargo.toml`'s. The check is
+  `tools/check_release_tag.py`, which can also be run before pushing a tag.
+- The release workflow's build jobs no longer hold a token that can write
+  to the repository or request an OIDC token ([#241], #186). The default is
+  now `contents: read`; only the `release` job has `contents: write`, and
+  only `pypi-publish` has `id-token: write`.
 - The arrays of one open now share a budget of 33,554,432 (2**25) listed
   chunks ([#240], #226). zarrs lists every chunk a `rectilinear` (or zarrs's
   `rectangular`) axis given by edges declares, and only each array's own
@@ -3163,3 +3175,4 @@ below.
 [#238]: https://github.com/aladinor/rustytree/pull/238
 [#239]: https://github.com/aladinor/rustytree/pull/239
 [#240]: https://github.com/aladinor/rustytree/pull/240
+[#241]: https://github.com/aladinor/rustytree/pull/241
