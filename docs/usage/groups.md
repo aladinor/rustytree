@@ -6,6 +6,9 @@
 `group_filter=` applies a glob pattern across the whole hierarchy. The
 two are **mutually exclusive** — passing both raises `ValueError`.
 
+Here `session` is the icechunk session of the public KLOT store, as in
+[Getting started](../getting-started.md#open-a-store):
+
 ```python
 # Literal subtree — Rust skips walking siblings/descendants outside
 # this path. Leading slash is optional (we normalise). `group=` is an

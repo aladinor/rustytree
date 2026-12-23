@@ -203,7 +203,7 @@ so the guidance is icechunk's own:
 For a remote cluster, open the session with `from_env` (and make sure the
 workers have credentials — forwarded env vars, an instance role, or a
 refreshable callback), **not** static keys. `my-bucket` stands for your own
-private repository, here one with the layout of the KLOT store:
+private repository, and `VCP-212/sweep_0` for one of its groups:
 
 ```python
 import icechunk

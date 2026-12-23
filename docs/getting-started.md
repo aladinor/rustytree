@@ -166,6 +166,20 @@ session = icechunk.Repository.open(storage).readonly_session("main")
 tree = xr.open_datatree(session, engine="rustytree")
 ```
 
+### Plain Zarr stores
+
+On a vanilla Zarr v3 store (path or `s3://` URL), Zarr v2 metadata the walk
+reaches is refused at open with `NotImplementedError` (a store whose root is a
+bare v2 array raises `KeyError` instead); use `engine="zarr"`. Node names are
+read as the keys zarr-python writes, names starting with `__` included: as
+with `engine="zarr"`, the array `__values__` (xarray's name for a variable
+named None) reads as the variable None.
+
+A plain (non-icechunk) Zarr store opens only from a local path (bare or
+`file://`) or an `s3://` URL. Other schemes, such as `gs://`, `az://` and
+`https://`, raise `ValueError: unsupported URL scheme`. An icechunk
+repository on another cloud opens through [`session.store`](#sessionstore).
+
 ### Local path
 
 A plain Zarr v3 store:
@@ -185,18 +199,6 @@ import xarray as xr
 
 tree = xr.open_datatree("/path/to/repo", engine="rustytree", branch="main")
 ```
-
-On a vanilla Zarr v3 store (path or `s3://` URL), Zarr v2 metadata the walk
-reaches is refused at open with `NotImplementedError` (a store whose root is a
-bare v2 array raises `KeyError` instead); use `engine="zarr"`. Node names are
-read as the keys zarr-python writes, names starting with `__` included: as
-with `engine="zarr"`, the array `__values__` (xarray's name for a variable
-named None) reads as the variable None.
-
-A plain (non-icechunk) Zarr store opens only from a local path (bare or
-`file://`) or an `s3://` URL. Other schemes, such as `gs://`, `az://` and
-`https://`, raise `ValueError: unsupported URL scheme`. An icechunk
-repository on another cloud opens through [`session.store`](#sessionstore).
 
 ### `s3://` URL
 
