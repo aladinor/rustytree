@@ -21,6 +21,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- Docs: the site's `usage.md` page is now a "User guide" index, one line per
+  task with a link, and the links to its old section headings still work. The
+  start page has an install line, the other ways to open a store and a short
+  list of common tasks, and says when `stable` starts to exist. The top menu
+  is Getting started, User guide, Performance and API; the changelog moved
+  under "More" ([#276], #266). The install commands there, in Getting
+  started and in the README also show `uv` ([#276], #266).
 - CI: Dependabot puts the `zarrs*` crates in their own PR, as the `zarrs` group
   in `.github/dependabot.yml` intended, and no longer in the general
   `cargo-minor` PR ([#275]). `pyo3` and `numpy`, which could land there too,
@@ -3314,3 +3321,4 @@ below.
 [#261]: https://github.com/aladinor/rustytree/pull/261
 [#260]: https://github.com/aladinor/rustytree/pull/260
 [#275]: https://github.com/aladinor/rustytree/pull/275
+[#276]: https://github.com/aladinor/rustytree/pull/276
