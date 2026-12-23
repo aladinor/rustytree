@@ -24,8 +24,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 - Docs: `docs/usage.md` is split into pages of the documentation site:
   Getting started, Usage (six pages) and Performance, which takes the KLOT
   table from `docs/architecture.md` ([#260], #251). `docs/usage.md` stays as a
-  short page that links to them. The history of older versions that this file
-  already records is gone from the user pages. The README links point to the
+  short page that links to them. Most of the history of older versions that
+  this file already records is gone from the user pages. The README links point to the
   site, and `pyproject.toml` has its `Documentation` URL; PyPI shows both
   after the next release.
 - `REVIEW.md` and the review workflow name `src/positions.rs` with the other

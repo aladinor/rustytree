@@ -696,7 +696,7 @@ it with the open:
 - `_node_to_dataset` resolves the group's decoding options as without plans
   (`_time_decoding`: default time decoding becomes
   `CFDatetimeCoder(infer_dtype="metadata")`, see *CF time decoding* in
-  `docs/usage.md`) and asks `_decode_plan.replay` for the group, keyed by
+  `docs/usage/times.md`) and asks `_decode_plan.replay` for the group, keyed by
   its layout and its `coordinates` attribute. For a group of a planned layout
   it gets the group rebuilt from the plan around its own arrays, attributes
   and encoding. Otherwise it decodes the group itself through
