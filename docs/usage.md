@@ -21,29 +21,12 @@ too:
 pip install rustytree-xarray "icechunk>=2.5,<2.6"
 ```
 
-To build from source, use `uv sync` from a clone:
+To build from source, see [Local setup](contributing.md#local-setup).
+
+Check that xarray finds the engine:
 
 ```bash
-git clone https://github.com/aladinor/rustytree
-cd rustytree
-uv sync --extra dev
-```
-
-`uv sync` runs maturin's PEP 517 hook to compile the Rust extension
-and installs the Python deps in one step. Requirements: Rust 1.95+
-(matches `Cargo.toml` `rust-version`), Python 3.12+.
-
-For development iterations on the Rust core, rebuild in-place after
-edits:
-
-```bash
-.venv/bin/maturin develop --release
-```
-
-Verify the plugin registered:
-
-```bash
-.venv/bin/python -c "import xarray as xr; assert 'rustytree' in xr.backends.list_engines()"
+python -c "import xarray as xr; assert 'rustytree' in xr.backends.list_engines()"
 ```
 
 ## Inputs

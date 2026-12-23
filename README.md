@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-banner-dark.png">
-  <img src="assets/logo-banner-light.png" alt="rustytree — Rust-backed xarray DataTree backend" width="720">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/aladinor/rustytree/main/assets/logo-banner-dark.png">
+  <img src="https://raw.githubusercontent.com/aladinor/rustytree/main/assets/logo-banner-light.png" alt="rustytree: Rust-backed xarray DataTree backend" width="720">
 </picture>
 
 [![CI](https://github.com/aladinor/rustytree/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aladinor/rustytree/actions/workflows/ci.yml)
@@ -8,159 +8,130 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/rustytree-xarray.svg)](https://pypi.org/project/rustytree-xarray/)
 [![License](https://img.shields.io/pypi/l/rustytree-xarray.svg)](https://github.com/aladinor/rustytree/blob/main/LICENSE)
 
-`rustytree` registers as `xr.open_datatree(engine="rustytree")` and walks Zarr
-v3 hierarchies — both icechunk-backed and vanilla — concurrently in async
-across one FFI crossing. The goal is a drop-in faster replacement for
-`xr.open_datatree(engine="zarr")`, especially on icechunk repos served from
-object storage where xarray's current per-group sequential decoding is the
-dominant cost.
+`rustytree` is a read-only xarray engine, written in Rust, that opens Zarr v3
+and [Icechunk](https://icechunk.io) stores with many groups. You call xarray
+as usual and pass `engine="rustytree"` instead of `engine="zarr"`.
 
-## Status
-
-**Alpha.** `xr.open_datatree(..., engine="rustytree")` works end-to-end
-against both icechunk repositories (pass `session.store`) and vanilla
-Zarr v3 stores (path or `s3://` URL). Lazy chunk reads via
-`RustyBackendArray`, CF decoding (incl. metadata-only datetime dtype
-inference through xarray's `CFDatetimeCoder(infer_dtype="metadata")`), the
-recursive multi-node walk, glob `group_filter=` filtering, and non-recursive
-single-Dataset opens are all in. See
-[`CHANGELOG.md`](CHANGELOG.md) for the per-PR breakdown.
-
-## Compatibility
-
-| Surface | Supported | Not supported |
-|---|---|---|
-| **Zarr format** | v3 only | v2 — a store with Zarr v2 metadata (a `.zgroup` or `.zarray` the walk reaches) is detected at open and refused with `NotImplementedError` naming the path, as is passing `zarr_format=2` or `consolidated=True`; use stock `engine="zarr"` for v2 stores |
-| **icechunk** | `icechunk>=2.5,<2.6` — icechunk-python must share a minor with the icechunk crate the wheel links, because the session-bytes format is version-coupled | other icechunk minors |
-| **Python** | 3.12, 3.13, 3.14 | older versions |
-| **xarray** | `xarray>=2026.12.0` | older versions |
-| **Platforms** | manylinux x86_64, manylinux aarch64, macOS arm64 (wheels); other platforms via sdist | Windows / macOS Intel / linux musl wheels (build from source via sdist) |
+The project is in alpha: behaviour can still change between releases. The
+[changelog](https://github.com/aladinor/rustytree/blob/main/CHANGELOG.md)
+lists every change.
 
 ## Install
-
-Install from PyPI (the import name stays `rustytree`; the
-distribution name on PyPI is `rustytree-xarray` because `rustytree`
-collides with an unrelated dormant package):
-
-```bash
-pip install rustytree-xarray
-```
-
-icechunk is not a dependency. To open icechunk repositories, as the
-example below does, install it too:
 
 ```bash
 pip install rustytree-xarray "icechunk>=2.5,<2.6"
 ```
 
-Or install from source per **Quick start** below.
+If you do not use Icechunk, `pip install rustytree-xarray` is enough. The
+import name is `rustytree`, but you do not need to import it: xarray finds the
+engine by itself.
 
 ## Example
 
-Open the public anonymous NEXRAD KLOT icechunk repo on S3:
+This opens a public weather radar archive on S3. It needs no AWS account.
 
 ```python
 import icechunk
 import xarray as xr
 
 storage = icechunk.s3_storage(
-    bucket="nexrad-arco", prefix="KLOT",
-    region="us-east-1", anonymous=True,
+    bucket="nexrad-arco", prefix="KLOT", region="us-east-1", anonymous=True
 )
 session = icechunk.Repository.open(storage).readonly_session("main")
 
-# Open the full DataTree (every VCP × sweep combination).
-dt = xr.open_datatree(session.store, engine="rustytree")
+tree = xr.open_datatree(session.store, engine="rustytree")
+print(tree["VCP-12/sweep_0"])
+```
 
-# Or grab one specific sweep as a flat Dataset (skips walking siblings):
-ds = xr.open_dataset(session.store, engine="rustytree",
-                     group="/VCP-12/sweep_0")
+Data variables are read only when you use them. With the same `session`, you
+can also open a part of the store:
 
-# Or apply a glob pattern. "Give me sweep_0 from every VCP" is the
-# canonical radar workflow — returns a tree filtered to those matches,
-# with the VCP container groups auto-included as ancestors.
-sweeps_0 = xr.open_datatree(session.store, engine="rustytree",
-                            group_filter="/*/sweep_0")
+```python
+# One group, as a Dataset
+ds = xr.open_dataset(session.store, engine="rustytree", group="/VCP-12/sweep_0")
 
-# Or one Dataset per group, for groups that do not align into a tree.
+# Only the groups that match a pattern, and their parents
+sweeps = xr.open_datatree(session.store, engine="rustytree", group_filter="/*/sweep_0")
+
+# A dict with one Dataset per group, for groups that do not fit in one tree
 groups = xr.open_groups(session.store, engine="rustytree")
+
+# Read most dimension coordinates on first use, not at open
+lazy = xr.open_datatree(session.store, engine="rustytree", lazy_indexes=True)
 ```
 
-`engine="rustytree"` is a drop-in replacement for `engine="zarr"` —
-same `xr.open_datatree` / `xr.open_groups` / `xr.open_dataset` entry points, same
-`decode_*` kwargs. For an `s3://` URL, `storage_options` takes a smaller set of
-keys; of the s3fs names only `anon` is accepted (see
-[`docs/usage.md`](docs/usage.md#inputs)). One default differs: CF time
-variables have their dtype inferred from metadata
-(`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="metadata")`) instead
-of from their first and last values, so an open reads none of them; pass
-`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data")` for xarray's
-default (see [`docs/usage.md`](docs/usage.md#cf-time-decoding)). The full demo (with side-by-side
-timings against `engine="zarr"`) is in
-[`notebooks/klot_demo.ipynb`](notebooks/klot_demo.ipynb).
+The last one has some limits: see
+[Lazy indexes](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#lazy-indexes-lazy_indexestrue).
 
-Pass `lazy_indexes=True` to open without reading the dimension coordinates
-(on a tree open two kinds are still read at open: a child group's own copy
-of an ancestor's coordinate, and, with the default
-`create_default_indexes=True`, an ancestor's coordinate shadowed by a
-descendant's own variable of the same name on other dimensions):
-each index then reads its coordinate on first use (see
-[`docs/usage.md`](docs/usage.md#lazy-indexes-lazy_indexestrue) for the
-alignment and `reindex` limitations, read-only coordinates (read-only
-labels under pandas >= 3 only, as in xarray) and
-`rustytree.to_pandas_indexes`).
+A plain Zarr v3 store needs no session: pass its local path or `s3://` URL in
+place of `session.store`. See
+[Inputs](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#inputs)
+for the `storage_options` keys.
 
-## Quick start
+## When to use it
 
-`rustytree` is a Rust extension built via [maturin](https://www.maturin.rs/);
-[`uv sync`](https://docs.astral.sh/uv/) handles the venv, Python deps,
-and the Rust build (via maturin's PEP 517 hook) in one command.
+Use `engine="rustytree"` to read trees with many groups, above all from object
+storage. `engine="zarr"` opens the groups one after the other; rustytree reads
+their metadata at the same time. The gain depends on the store and on your network:
+[Performance](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#performance)
+has the measurements.
 
-```bash
-# Clone + enter the repo
-git clone https://github.com/aladinor/rustytree.git
-cd rustytree
+Use `engine="zarr"` for:
 
-# Install everything: venv, deps, and the compiled Rust extension.
-uv sync --extra dev
+- Zarr v2 stores.
+- Plain Zarr stores on `gs://`, `az://` or `https://`. Icechunk repositories
+  on other clouds do work with rustytree, through `session.store`.
+- Icechunk versions other than 2.5.
 
-# Confirm the install
-.venv/bin/pytest tests/
+rustytree does not write. To write, use xarray's `to_zarr` or Icechunk.
 
-# Launch Jupyter and open the demo notebook. Jupyter and xradar (which
-# the notebook imports) are not in the `dev` extra.
-uv pip install jupyterlab xradar
-.venv/bin/jupyter lab notebooks/klot_demo.ipynb
-```
+## Differences from `engine="zarr"`
 
-The notebooks and tests don't require AWS credentials — KLOT is read
-anonymously via icechunk's anonymous S3 path. Network speed determines
-cold-cache timings (expect ~1–3 s for `engine="rustytree"` on KLOT
-from a home connection; ~50 s for `engine="zarr"` on the same).
+- [CF times](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#cf-time-decoding):
+  by default, the dtype of a time variable comes from its metadata, not from
+  its first and last values.
+- [`group=`](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#group-and-group_filter)
+  in `open_datatree` also brings in the variables of the parent groups that fit.
+  Pass `include_ancestor_coords=False` to leave them out.
+- [Consolidated metadata](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#consolidated-metadata)
+  is used when the store has it, but `consolidated=True` raises an error: omit
+  it.
+- [`storage_options`](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#inputs)
+  takes its own short list of keys. Of the s3fs names, only `anon` works.
+
+## Compatibility
+
+| | Supported |
+|---|---|
+| Python | 3.12, 3.13, 3.14 |
+| xarray | 2026.12.0 or newer |
+| Zarr format | v3 |
+| Icechunk | 2.5 (`icechunk>=2.5,<2.6`) |
+| Wheels | Linux x86_64 and aarch64 (glibc), macOS arm64 |
+
+There are no wheels for Windows, Intel Macs or musl Linux. There, `pip` builds
+the package from source, which needs Rust 1.95 or newer. We do not test these
+platforms.
 
 ## Documentation
 
-- [`docs/architecture.md`](docs/architecture.md) — what the project is and why
-  the Rust backend wins.
-- [`docs/usage.md`](docs/usage.md) — how to install, run the test suite, and
-  the API surface (inputs, `group=` / `group_filter=`, lazy reads, errors).
-- [`docs/contributing.md`](docs/contributing.md) — branching, commit
-  conventions, validation gates, per-PR audit.
-- [`docs/release-process.md`](docs/release-process.md) — versioning, tag,
-  CHANGELOG roll.
+- [Usage](https://github.com/aladinor/rustytree/blob/main/docs/usage.md):
+  inputs, groups, lazy reads, Dask, errors.
+- [Architecture](https://github.com/aladinor/rustytree/blob/main/docs/architecture.md):
+  how it works inside.
+- [Demo notebook](https://github.com/aladinor/rustytree/blob/main/notebooks/klot_demo.ipynb):
+  the radar archive opened with both engines.
+- [Contributing](https://github.com/aladinor/rustytree/blob/main/docs/contributing.md):
+  build from source, run the tests, open a pull request.
 
 ## License
 
-[Apache License 2.0](LICENSE) (Apache-2.0).
+[Apache License 2.0](https://github.com/aladinor/rustytree/blob/main/LICENSE).
 
 ## Acknowledgements
 
-Built on [`zarrs`](https://github.com/zarrs/zarrs) +
-[`zarrs_icechunk`](https://github.com/zarrs/zarrs_icechunk) +
-[`icechunk`](https://github.com/earth-mover/icechunk).
-Sibling project [`radish`](https://github.com/aladinor/radish) proved the
-PyO3 + xarray-backend pattern. The bottlenecks this project sets out to
-collapse are tracked in xarray PRs
-[#10742](https://github.com/pydata/xarray/pull/10742),
-[#11304](https://github.com/pydata/xarray/pull/11304), and
-[#11302](https://github.com/pydata/xarray/pull/11302).
+Built on [zarrs](https://github.com/zarrs/zarrs),
+[zarrs_icechunk](https://github.com/zarrs/zarrs_icechunk) and
+[icechunk](https://github.com/earth-mover/icechunk). The sibling project
+[radish](https://github.com/aladinor/radish) first tried the same mix of PyO3
+and an xarray backend.

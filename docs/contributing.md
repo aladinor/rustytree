@@ -5,7 +5,34 @@ first if you're planning a non-trivial change.
 
 ## Local setup
 
-See [`usage.md`](usage.md) for build prerequisites and the install commands.
+You need Rust 1.95+ (`rust-version` in `Cargo.toml`), Python 3.12+ and
+[uv](https://docs.astral.sh/uv/). `uv sync` makes the venv, installs the
+Python dependencies and compiles the Rust extension (through
+[maturin](https://www.maturin.rs/)'s PEP 517 hook):
+
+```bash
+git clone https://github.com/aladinor/rustytree.git
+cd rustytree
+uv sync --extra dev
+.venv/bin/pytest tests/
+```
+
+After an edit to the Rust code, rebuild in place:
+
+```bash
+.venv/bin/maturin develop --release
+```
+
+To run the demo notebook, install Jupyter and xradar (which the notebook
+imports) first; they are not in the `dev` extra:
+
+```bash
+uv pip install jupyterlab xradar
+.venv/bin/jupyter lab notebooks/klot_demo.ipynb
+```
+
+Neither needs AWS credentials: the notebook reads the public KLOT store
+anonymously.
 
 ## Validation gates
 
@@ -31,9 +58,8 @@ Timing and throughput figures added or changed in `docs/`, `README.md`,
 figures that name no build are pre-existing: report them, do not block on
 them (#188 went through the ones known when the rule was added). An
 expectation for a network-bound open (a rough range that depends on the
-reader's connection, such as the README's for KLOT) is not a measurement
-of a build and needs no build or machine. The `maturin develop` of the
-gates above is a dev build, whose unoptimised Rust code can be several
+reader's connection) is not a measurement of a build and needs no build or
+machine. The `maturin develop` of the gates above is a dev build, whose unoptimised Rust code can be several
 times slower: a read of one slot of a 16.8 MB local shard before #161 took
 78 ms in a dev build and 11 to 12 ms in a release build (#180). Time
 nothing right after the gates without rebuilding with `--release` first. A
