@@ -43,8 +43,8 @@ tree = xr.open_datatree(session.store, engine="rustytree")
 print(tree["VCP-12/sweep_0"])
 ```
 
-Data variables are read only when you use them. With the same `session`, you
-can also open a part of the store:
+Data variables are read only when you use them. With the same `session`, there
+are other ways to open it:
 
 ```python
 # One group, as a Dataset
@@ -82,6 +82,9 @@ Use `engine="zarr"` for:
 - Plain Zarr stores on `gs://`, `az://` or `https://`. Icechunk repositories
   on other clouds do work with rustytree, through `session.store`.
 - Icechunk versions other than 2.5.
+- [Data types](https://github.com/aladinor/rustytree/blob/main/docs/usage.md#data-types)
+  other than bool, integers, `float32`, `float64` and strings. CF times stored
+  as numbers do work.
 
 rustytree does not write. To write, use xarray's `to_zarr` or Icechunk.
 

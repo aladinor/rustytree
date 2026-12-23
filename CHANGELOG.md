@@ -16,7 +16,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 - Docs: the README is rewritten for new users: what rustytree is, install, an
   example, and when to use `engine="zarr"` instead ([#254], #248). Its links
   and images are absolute, so they work on PyPI. The source build moves from
-  the README and `docs/usage.md` to `docs/contributing.md`.
+  the README and `docs/usage.md` to `docs/contributing.md`. `docs/usage.md`
+  now lists the data types that rustytree reads.
 
 ### Fixed
 

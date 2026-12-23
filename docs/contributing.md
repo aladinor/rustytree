@@ -17,9 +17,12 @@ uv sync --extra dev
 .venv/bin/pytest tests/
 ```
 
-After an edit to the Rust code, rebuild in place:
+After an edit to the Rust code, rebuild in place. maturin is not in the `dev`
+extra, so install it first (and again after a later `uv sync`, which removes
+it):
 
 ```bash
+uv pip install --python .venv/bin/python maturin
 .venv/bin/maturin develop --release
 ```
 
@@ -36,7 +39,8 @@ anonymously.
 
 ## Validation gates
 
-Every PR must pass these before review:
+Every PR must pass these before review (install maturin first, see
+[Local setup](#local-setup)):
 
 ```bash
 cargo fmt --check
@@ -59,14 +63,15 @@ figures that name no build are pre-existing: report them, do not block on
 them (#188 went through the ones known when the rule was added). An
 expectation for a network-bound open (a rough range that depends on the
 reader's connection) is not a measurement of a build and needs no build or
-machine. The `maturin develop` of the gates above is a dev build, whose unoptimised Rust code can be several
-times slower: a read of one slot of a 16.8 MB local shard before #161 took
-78 ms in a dev build and 11 to 12 ms in a release build (#180). Time
-nothing right after the gates without rebuilding with `--release` first. A
-figure that could only be taken on a dev build says so next to it. Byte
-counts and request counts do not depend on the build. State the machine,
-the store (local disk or object storage) and how the figure was taken
-(median or minimum of how many runs, fresh process or not).
+machine. The `maturin develop` of the gates above is a dev build, whose
+unoptimised Rust code can be several times slower: a read of one slot of a
+16.8 MB local shard before #161 took 78 ms in a dev build and 11 to 12 ms in
+a release build (#180). Time nothing right after the gates without
+rebuilding with `--release` first. A figure that could only be taken on a
+dev build says so next to it. Byte counts and request counts do not depend
+on the build. State the machine, the store (local disk or object storage)
+and how the figure was taken (median or minimum of how many runs, fresh
+process or not).
 
 ## Branching and PR workflow
 
