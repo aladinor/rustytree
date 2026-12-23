@@ -22,7 +22,7 @@ for I/O (plus a second one that only decodes chunks, see *Concurrency
 model*), one FFI crossing with the GIL released, and `try_join_all` over async
 store operations under the hood. The recursive multi-node walk, lazy
 chunk reads via `RustyBackendArray`, the icechunk snapshot fast-path,
-glob `group=` filtering with pre-discovery prune, and non-recursive
+glob `group_filter=` filtering with pre-discovery prune, and non-recursive
 single-Dataset opens are all shipped — see [`CHANGELOG.md`](../CHANGELOG.md)
 for the per-PR breakdown.
 
@@ -293,7 +293,7 @@ extraction can't reach across cdylibs, so the bytes path is the only
 way to hand a live Session from icechunk-python to rustytree without
 re-opening the repo.
 
-## Module map (target layout)
+## Module map
 
 ```
 rustytree/
@@ -310,15 +310,21 @@ rustytree/
 │   ├── icechunk_store.rs     # icechunk dispatch: unwrap Python Session, Repository::open
 │   ├── url.rs                # Parse `s3://` / path inputs
 │   ├── walk.rs               # Async hierarchy walk + glob prune
+│   ├── node_location.rs      # Reading nodes whose names start with `__`
 │   ├── node.rs               # NodeData / VarMeta: per-group metadata snapshot
 │   ├── array.rs              # ZarrsArrayHandle: lazy chunk reads via zarrs
-│   ├── glob.rs               # group= glob predicate (pre-discovery prune)
+│   ├── chunk_tasks.rs        # Chunks of one read as tasks; the decode runtime
+│   ├── shards.rs             # Reads of part of a shard
+│   ├── py_credentials.rs     # Refreshable credentials of icechunk-python sessions
+│   ├── glob.rs               # group_filter= glob predicate (pre-discovery prune)
 │   ├── dtype_dispatch.rs     # for_each_supported_dtype! macro
-│   └── error.rs              # RustytreeError (thiserror) + impl From → PyErr
+│   ├── error.rs              # RustytreeError (thiserror) + impl From → PyErr
+│   └── test_support.rs       # Helpers shared by the unit tests
 ├── python/rustytree/         # Python package
 │   ├── __init__.py
 │   ├── backend.py            # RustytreeBackendEntrypoint + _RustyDataStore shim
 │   ├── _decode_plan.py       # per-open decode plans (one decode per group layout)
+│   ├── _index.py             # LazyIndex (lazy_indexes=True) and to_pandas_indexes
 │   └── _array.py             # RustyBackendArray (xarray BackendArray adapter)
 ├── tests/
 └── notebooks/                # KLOT demo + future tutorials
@@ -1082,7 +1088,7 @@ passed to `reindex` get a `PandasIndex`).
 [`usage.md`](usage.md#lazy-indexes-lazy_indexestrue) lists the operations
 this affects and the way out (`to_pandas_indexes`).
 
-## Glob `group=` filtering
+## Glob `group_filter=` filtering
 
 Globs come only through `group_filter=` (xarray PR #11302's keyword);
 `group=` is always a literal path, metacharacters included. Matching uses
@@ -1180,7 +1186,7 @@ The S3 win has multiple stacked drivers, each shipped as its own PR
 - **Non-recursive walk for `open_dataset(group=literal)`** ([#22]):
   skip walking siblings/descendants when the user wants only one
   group as a flat Dataset.
-- **Glob pre-discovery prune** ([#25]): glob `group=` patterns
+- **Glob pre-discovery prune** ([#25]): glob `group_filter=` patterns
   compile to a conservative prefix predicate; subtrees that can't
   match are skipped before they are listed (vanilla) or built with
   `Array::new_with_metadata` (icechunk).

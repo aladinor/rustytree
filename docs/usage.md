@@ -7,7 +7,21 @@ configuration.
 
 ## Install
 
-The simplest path while we're pre-PyPI is `uv sync` from a clone:
+Install from PyPI (the distribution is `rustytree-xarray`, the import
+name is `rustytree`):
+
+```bash
+pip install rustytree-xarray
+```
+
+icechunk is not a dependency. To open icechunk repositories, install it
+too:
+
+```bash
+pip install rustytree-xarray "icechunk>=2.5,<2.6"
+```
+
+To build from source, use `uv sync` from a clone:
 
 ```bash
 git clone https://github.com/aladinor/rustytree
@@ -74,6 +88,28 @@ For remote icechunk repos (S3, GCS, Azure), construct the
 as in (a). rustytree does **not** auto-detect remote icechunk URLs —
 the user controls the credentials, branch, and cache config via
 icechunk's own API.
+
+A plain (non-icechunk) Zarr store opens only from a local path (bare or
+`file://`) or an `s3://` URL. Other schemes, such as `gs://`, `az://` and
+`https://`, raise `ValueError: unsupported URL scheme`. An icechunk
+repository on another cloud opens through `session.store`.
+
+For an `s3://` URL, `storage_options` takes these keys and no others:
+
+| Key | Value |
+|---|---|
+| `region` | AWS region |
+| `endpoint` | endpoint URL of an S3-compatible service |
+| `access_key_id` | access key |
+| `secret_access_key` | secret key |
+| `session_token` | token of temporary credentials |
+| `allow_http` | boolean; allow a plain `http://` endpoint |
+| `skip_signature` (alias `anon`) | boolean; unsigned (anonymous) requests |
+
+The s3fs names, such as `key`, `secret` and `client_kwargs`, raise
+`ValueError: unknown s3 storage option`. The `AWS_*` environment
+variables, such as `AWS_REGION` and `AWS_ACCESS_KEY_ID`, are read too;
+`storage_options` overrides them.
 
 ## `group=` and `group_filter=`
 
@@ -1072,6 +1108,11 @@ dt = xr.open_datatree(
 dbzh = dt["VCP-212/sweep_0"]["DBZH"]
 last = dbzh.isel(vcp_time=-1).compute()
 ```
+
+On KLOT, xarray warns at this open: `The specified chunks separate the
+stored chunks along dimension "vcp_time"`. The scan variables store one
+scan per chunk, but the `vcp_time` coordinate itself has a stored chunk of
+1,000,000, which `{"vcp_time": 24}` splits. The read is correct.
 
 N trades task-graph size against memory per task: a larger N gives fewer
 dask chunks, so a smaller graph and a cheaper open, and more memory for a
