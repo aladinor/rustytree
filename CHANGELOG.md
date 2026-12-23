@@ -30,6 +30,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- Docs: the usage pages for groups, consolidated metadata, CF times, lazy reads
+  and Dask each start with a short answer and a snippet, followed by the existing
+  text with rare cases later and the warnings set apart ([#282], #268).
 - Docs: the site's `usage.md` page is now a "User guide" index, one line per
   task with a link, and the links to its old section headings still work. The
   start page has an install line, the other ways to open a store and a short
@@ -3338,3 +3341,4 @@ below.
 [#278]: https://github.com/aladinor/rustytree/pull/278
 [#279]: https://github.com/aladinor/rustytree/pull/279
 [#280]: https://github.com/aladinor/rustytree/pull/280
+[#282]: https://github.com/aladinor/rustytree/pull/282
