@@ -1,5 +1,23 @@
 # CF times and encoding
 
+CF times are decoded by xarray's own coders, as with `engine="zarr"`, except that by default
+the dtype is inferred from metadata: an open reads no chunk of an ordinary time variable.
+Where metadata cannot decide, xarray reads the first and last values; a value that needs
+another dtype than the inferred one raises `ValueError`. Each variable's `encoding` holds
+what `engine="zarr"` reports, so `to_zarr` to a Zarr v3 store writes the source's codecs,
+fill values and shards ([exceptions](#encoding)). `session` is as in
+[Getting started](../getting-started.md#open-a-store).
+
+```python
+tree = xr.open_datatree(session.store, engine="rustytree")
+# To get xarray's default inference back, which reads the first and last
+# values of each time variable at open:
+tree = xr.open_datatree(
+    session.store, engine="rustytree",
+    decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data"),
+)
+```
+
 ## CF time decoding
 
 CF times are decoded by xarray's own coders, as with `engine="zarr"`, with
@@ -13,6 +31,8 @@ so an open reads no chunk of an ordinary time variable; on a remote tree
 with hundreds of time variables those reads were most of an open's time.
 This is why rustytree needs xarray 2026.12.0 or later, the first release
 with `infer_dtype`.
+
+### What rustytree passes to xarray
 
 What rustytree passes to xarray for each form of `decode_times`:
 
@@ -51,6 +71,8 @@ What rustytree passes to xarray for each form of `decode_times`:
   `CFDatetimeCoder(time_unit="s")` reads the first and last values of each
   time variable at open; add `infer_dtype="metadata"` to avoid that.
 
+### Edge cases
+
 **Where metadata cannot decide**, xarray reads the first and last values,
 as with `"data"`: with `use_cftime` unset and a standard calendar, when
 dates near the reference date need cftime (a reference date
@@ -66,6 +88,21 @@ with `days since 0001-01-01`). Pass
 `decode_times=xr.coders.CFDatetimeCoder(use_cftime=True,
 infer_dtype="metadata")`, which decodes every CF time variable to cftime
 dates, or `decode_times=False`.
+
+**Values that need another dtype** than the one inferred raise
+`ValueError` when they are decoded (`time values with units 'days since
+2000-01-01' decode to object, not to datetime64[ns] as inferred from
+metadata. Open the dataset with
+decode_times=CFDatetimeCoder(infer_dtype='data'), ...`): a date that does
+not fit `datetime64[ns]` after a reference date that does (`days since
+2000-01-01` with a value of 400000, a date in 3095, which xarray's default
+inference decodes to cftime dates), or, with a coarser `time_unit` and
+`infer_dtype="metadata"` in a coder you pass, float values with fractions
+finer than it. A dimension coordinate is decoded when a default open
+builds its index, so the open raises; with `lazy_indexes=True`, and for
+every other variable, the first read raises. Open such data with
+`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data")`, or with
+`use_cftime=True` or a coarser `time_unit` in the coder.
 
 **Warnings for an ambiguous reference date.** For a reference date such as
 `days since 1-1-1`, which xarray reads as year 1 and warns about
@@ -109,21 +146,6 @@ a group Dataset is constructed (such as xarray's "Duplicate dimension names")
 still come for every group (see *Decode plans* in
 `docs/architecture.md`).
 
-**Values that need another dtype** than the one inferred raise
-`ValueError` when they are decoded (`time values with units 'days since
-2000-01-01' decode to object, not to datetime64[ns] as inferred from
-metadata. Open the dataset with
-decode_times=CFDatetimeCoder(infer_dtype='data'), ...`): a date that does
-not fit `datetime64[ns]` after a reference date that does (`days since
-2000-01-01` with a value of 400000, a date in 3095, which xarray's default
-inference decodes to cftime dates), or, with a coarser `time_unit` and
-`infer_dtype="metadata"` in a coder you pass, float values with fractions
-finer than it. A dimension coordinate is decoded when a default open
-builds its index, so the open raises; with `lazy_indexes=True`, and for
-every other variable, the first read raises. Open such data with
-`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data")`, or with
-`use_cftime=True` or a coarser `time_unit` in the coder.
-
 ## Encoding
 
 Each variable's `encoding` holds what `engine="zarr"` reports for it, so
@@ -141,6 +163,34 @@ shards (for a Zarr v2 store, see *Writing* below):
   shard shape, as with `engine="zarr"`.  `preferred_chunks` stays the shard shape, so
   `chunks={}` gives one dask chunk per shard, as
   `engine="zarr"` does.
+
+**Writing.** With these keys a write behaves as it does after an
+`engine="zarr"` open, in these cases too (measured with xarray 2026.12 and
+zarr-python 3.4.2):
+
+- `to_zarr(..., zarr_format=2)`, of a Dataset or a DataTree, raises
+  `ValueError` (for example ``Zarr format 2 arrays do not support
+  `serializer` `` or, for a sharded array, ``Zarr format 2 arrays can only
+  be created with `shard_shape` set to `None` ``), because Zarr v2 arrays
+  cannot take v3 codecs. So does `to_zarr(..., mode="a")` when it adds a new
+  variable to an existing Zarr v2 store.  Drop the encoding first: `ds.drop_encoding()` for a
+  Dataset, and for a DataTree
+  `tree.map_over_datasets(lambda ds: ds.drop_encoding())`, which drops it on
+  every node. (To keep the other keys, remove `compressors`, `filters`,
+  `serializer`, `shards` and `fill_value` from each variable's `encoding`
+  instead.)
+- An `encoding=` argument of `to_zarr` replaces the whole encoding of each
+  variable it names, as xarray always does, so those variables are written
+  with the keys given there and xarray's defaults for the rest; every other
+  variable is written with its source's codecs.
+- `to_zarr` with `append_dim`, or `region`, onto an existing store keeps
+  writing with the codecs that store already has.
+- `to_netcdf` (`netcdf4`, `h5netcdf` and `scipy` engines) ignores the five
+  keys and the sharded `chunks`: the files are the same as
+  after an `engine="zarr"` open.
+
+### Edge cases: rectilinear grids and keys that cannot be described
+
 - For an array whose chunk grid is not regular (a `rectilinear` grid,
   whose chunks along a dimension have different sizes), `chunks`,
   `preferred_chunks` and `shards` give per dimension an `int` where the
@@ -179,28 +229,3 @@ The open succeeds and reads work in both cases. `to_zarr` then writes that
 variable with xarray's defaults, unless you set its `encoding` yourself. A
 Dataset or DataTree that holds the codec objects pickles like one opened
 with `engine="zarr"`: unpickling it needs zarr-python.
-
-**Writing.** With these keys a write behaves as it does after an
-`engine="zarr"` open, in these cases too (measured with xarray 2026.12 and
-zarr-python 3.4.2):
-
-- `to_zarr(..., zarr_format=2)`, of a Dataset or a DataTree, raises
-  `ValueError` (for example ``Zarr format 2 arrays do not support
-  `serializer` `` or, for a sharded array, ``Zarr format 2 arrays can only
-  be created with `shard_shape` set to `None` ``), because Zarr v2 arrays
-  cannot take v3 codecs. So does `to_zarr(..., mode="a")` when it adds a new
-  variable to an existing Zarr v2 store.  Drop the encoding first: `ds.drop_encoding()` for a
-  Dataset, and for a DataTree
-  `tree.map_over_datasets(lambda ds: ds.drop_encoding())`, which drops it on
-  every node. (To keep the other keys, remove `compressors`, `filters`,
-  `serializer`, `shards` and `fill_value` from each variable's `encoding`
-  instead.)
-- An `encoding=` argument of `to_zarr` replaces the whole encoding of each
-  variable it names, as xarray always does, so those variables are written
-  with the keys given there and xarray's defaults for the rest; every other
-  variable is written with its source's codecs.
-- `to_zarr` with `append_dim`, or `region`, onto an existing store keeps
-  writing with the codecs that store already has.
-- `to_netcdf` (`netcdf4`, `h5netcdf` and `scipy` engines) ignores the five
-  keys and the sharded `chunks`: the files are the same as
-  after an `engine="zarr"` open.
