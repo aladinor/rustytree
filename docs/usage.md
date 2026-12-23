@@ -48,8 +48,9 @@ Verify the plugin registered:
 
 ## Inputs
 
-`engine="rustytree"` accepts the same `filename_or_obj` shapes as
-`engine="zarr"`, plus the icechunk Session/Store handoff:
+`engine="rustytree"` accepts these `filename_or_obj` shapes: a local path
+(`str` or `pathlib.Path`) or `file://` URL, an `s3://` URL, an icechunk
+`Session`, its `session.store`, or the serialized session `bytes`.
 
 ```python
 import icechunk
@@ -106,10 +107,12 @@ For an `s3://` URL, `storage_options` takes these keys and no others:
 | `allow_http` | boolean; allow a plain `http://` endpoint |
 | `skip_signature` (alias `anon`) | boolean; unsigned (anonymous) requests |
 
-The s3fs names, such as `key`, `secret` and `client_kwargs`, raise
-`ValueError: unknown s3 storage option`. The `AWS_*` environment
-variables, such as `AWS_REGION` and `AWS_ACCESS_KEY_ID`, are read too;
-`storage_options` overrides them.
+Other s3fs names, such as `key`, `secret` and `client_kwargs`, raise
+`ValueError: unknown s3 storage option`. Credentials, region and endpoint
+can also come from the environment (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` or
+`AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`); `storage_options` overrides
+them. `AWS_PROFILE` and the `~/.aws` files are not read.
 
 ## `group=` and `group_filter=`
 
