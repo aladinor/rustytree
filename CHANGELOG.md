@@ -21,6 +21,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- CI: every GitHub Action in the workflows is pinned to a full commit SHA,
+  with its tag in a comment that Dependabot keeps updated ([#261], #186). A
+  tag or branch moved upstream no longer changes what CI and the release
+  workflow run. No action changes its major version, and the wheels build
+  with the same Rust toolchain.
 - `REVIEW.md` and the review workflow name `src/positions.rs` with the other
   read-path files ([#257], #216): a change to it is reviewed at the deep tier,
   and a person must approve it.
@@ -3295,3 +3300,4 @@ below.
 [#255]: https://github.com/aladinor/rustytree/pull/255
 [#257]: https://github.com/aladinor/rustytree/pull/257
 [#256]: https://github.com/aladinor/rustytree/pull/256
+[#261]: https://github.com/aladinor/rustytree/pull/261
