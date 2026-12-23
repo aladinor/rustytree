@@ -17,6 +17,9 @@ htmlcov/
 build/
 dist/
 
+# Documentation site
+docs/_build/
+
 # Maturin / extension artifacts inside the source tree
 python/rustytree/*.so
 python/rustytree/*.dylib
