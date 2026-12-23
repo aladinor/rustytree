@@ -22,7 +22,7 @@ against both icechunk repositories (pass `session.store`) and vanilla
 Zarr v3 stores (path or `s3://` URL). Lazy chunk reads via
 `RustyBackendArray`, CF decoding (incl. metadata-only datetime dtype
 inference through xarray's `CFDatetimeCoder(infer_dtype="metadata")`), the
-recursive multi-node walk, glob `group=` filtering, and non-recursive
+recursive multi-node walk, glob `group_filter=` filtering, and non-recursive
 single-Dataset opens are all in. See
 [`CHANGELOG.md`](CHANGELOG.md) for the per-PR breakdown.
 
@@ -44,6 +44,13 @@ collides with an unrelated dormant package):
 
 ```bash
 pip install rustytree-xarray
+```
+
+icechunk is not a dependency. To open icechunk repositories, as the
+example below does, install it too:
+
+```bash
+pip install rustytree-xarray "icechunk>=2.5,<2.6"
 ```
 
 Or install from source per **Quick start** below.
@@ -81,7 +88,9 @@ groups = xr.open_groups(session.store, engine="rustytree")
 
 `engine="rustytree"` is a drop-in replacement for `engine="zarr"` —
 same `xr.open_datatree` / `xr.open_groups` / `xr.open_dataset` entry points, same
-`storage_options` / `decode_*` kwargs. One default differs: CF time
+`decode_*` kwargs. For an `s3://` URL, `storage_options` takes a smaller set of
+keys; of the s3fs names only `anon` is accepted (see
+[`docs/usage.md`](docs/usage.md#inputs)). One default differs: CF time
 variables have their dtype inferred from metadata
 (`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="metadata")`) instead
 of from their first and last values, so an open reads none of them; pass
@@ -118,7 +127,9 @@ uv sync --extra dev
 # Confirm the install
 .venv/bin/pytest tests/
 
-# Launch Jupyter and open the demo notebook
+# Launch Jupyter and open the demo notebook. Jupyter and xradar (which
+# the notebook imports) are not in the `dev` extra.
+uv pip install jupyterlab xradar
 .venv/bin/jupyter lab notebooks/klot_demo.ipynb
 ```
 
@@ -132,7 +143,7 @@ from a home connection; ~50 s for `engine="zarr"` on the same).
 - [`docs/architecture.md`](docs/architecture.md) — what the project is and why
   the Rust backend wins.
 - [`docs/usage.md`](docs/usage.md) — how to install, run the test suite, and
-  the API surface (inputs, `group=` patterns, lazy reads, errors).
+  the API surface (inputs, `group=` / `group_filter=`, lazy reads, errors).
 - [`docs/contributing.md`](docs/contributing.md) — branching, commit
   conventions, validation gates, per-PR audit.
 - [`docs/release-process.md`](docs/release-process.md) — versioning, tag,
