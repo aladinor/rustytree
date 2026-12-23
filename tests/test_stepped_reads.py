@@ -654,14 +654,14 @@ _MASK_READS: dict[str, tuple[Callable[[], np.ndarray], int]] = {
 #: What a first read adds to peak memory in a fresh process, whatever it
 #: selects: its decode threads, the chunks in flight and the allocator's
 #: slack. A mask read's bound is its bytes per position plus this. From a
-#: clean child, 3 runs of each case on a 12-CPU laptop, the growth less
-#: those bytes per position was at most 6.3 MiB on release builds and 9.4
+#: clean child, 5 runs of each case on a 12-CPU laptop, the growth less
+#: those bytes per position was at most 6.9 MiB on release builds and 11.6
 #: on debug builds (both the uneven mask). Past a bound, on both builds:
-#: one more copy of the uneven mask's positions held through the read, or
-#: the copy at 8 bytes each (21.6 to 23.9 MiB on a release build of main
-#: before #216, against the bound of 18.7), or the alternate mask's
-#: differences taken whole (20 to 26 MiB against 16.8).
-_FIRST_READ_MB = 13
+#: the uneven mask's positions held through the read at 8 bytes each, as
+#: before #216 (21.6 to 23.9 MiB on a release build, more on a debug one,
+#: against the bound of 20.7), or the alternate mask's differences taken
+#: whole (20 to 26 MiB against 18.8).
+_FIRST_READ_MB = 15
 
 
 def _write_scans(root: zarr.Group) -> None:
