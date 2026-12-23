@@ -562,6 +562,44 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   dimension's chunks with their offsets when it builds the array (72 to
   92 ms, a 231 MB peak and 155 MB kept for 1e7 chunks), so an open of such
   a run still grows with its number of chunks, outside rustytree.
+- A read of part of one shard that touches its every inner chunk (all but an
+  element, a stepped slice, some columns, points) decodes the shard inner
+  chunk by inner chunk, as a read of several shards does ([#208], [#223]),
+  when that is estimated to hold at least 2 MiB less than zarrs's decode of
+  the whole shard ([#242], #210). The estimate takes the shard's decoded and
+  stored sizes, what the selection takes from it, and the inner chunks that
+  are decoded or wait to be copied at once, whose number follows the CPU
+  count: a shard must be large next to its inner chunks. On 12 CPUs, of zstd
+  shards stored in 27 to 30% of their size, all but the last element of
+  a shard is read by inner chunk from 64 MiB of 1 MiB inner chunks, 32 MiB of
+  512 KiB, 16 MiB of 64 KiB and 8 MiB of 64 KiB, but decoded whole, as before,
+  from 32 or 16 MiB of 1 MiB, 8 MiB of 256 KiB and 4 MiB of 64 or 256 KiB;
+  every 8th element is read by inner chunk from 32 MiB of 1 MiB, 8 MiB of 256
+  KiB and 4 MiB of 64 KiB, and decoded whole from 16 MiB of 1 MiB and 4 MiB of
+  256 KiB. On 4 CPUs all but the last element of 32 MiB of 1 MiB, and every
+  8th element of any of these, is read by inner chunk. Decoded whole on any
+  host: nearly all of an uncompressed shard, and over half of a shard of
+  strings, which by inner chunk held more; a shard of about 1 MiB or less; one
+  of inner chunks under 4 KiB; a read of exactly one shard or of exactly whole
+  shards, which for a numeric dtype already holds only its output and the
+  stored shards; and a shard of an array with a codec around
+  `sharding_indexed`. Values and requests are unchanged. Measured on release
+  builds of this change and of `main` at `df1da1a`, `float32` in a plain store
+  on local disk, 12-thread Intel i7-9750H laptop also running other work, five
+  runs each, the builds alternating: the growth of peak RSS over one read in a
+  fresh process, this change (`main`), in MiB: all but the last element of a
+  shard, zstd, 64 MiB of 1 MiB inner chunks 95.5 to 97.9 (139.2 to 139.7), 32
+  MiB of 512 KiB 49.7 to 53.1 (70.2 to 70.7), 64 MiB of 4 KiB 106.0 to 110.3
+  (129.1 to 129.6); blosc lz4 with shuffle, 64 MiB of 1 MiB 105.1 to 110.1
+  (145.0 to 145.4); every 8th element, 64 MiB of 1 MiB, zstd 50.1 to 56.1
+  (139.5 to 139.7), lz4 58.1 to 58.3 (144.6 to 145.3), uncompressed 95.9 to
+  96.6 (128.2 to 128.3); every 2nd, uncompressed, 112.5 to 116.0 (127.9 to
+  128.3). The median time of 15 such reads, in ms: all but the last element of
+  a shard, zstd, 64 MiB of 1 MiB inner chunks 36 to 40 (74 to 78), 32 MiB of
+  512 KiB 18 to 21 (38 to 45), 64 MiB of 4 KiB 51 to 54 (81 to 101); blosc lz4
+  with shuffle, 64 MiB of 1 MiB 31 to 34 (67 to 72); every 8th element, 64 MiB
+  of 1 MiB, zstd 28 to 30 (56 to 70), lz4 19 to 21 (51 to 56), uncompressed 48
+  to 51 (73 to 80); every 2nd, uncompressed, 60 to 62 (84 to 94).
 - In a read of several shards, a shard read whole and decoded inner chunk by
   inner chunk ([#208]) no longer holds all of its decoded parts until the
   last is ready when what the read takes from it outgrows the fetched shard:
@@ -936,7 +974,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   strings peaked 3.9 against 3.4 MiB, in the same time. Exactly two shards
   of strings: 7.3 against 7.8 ms. A read of one shard that touches every
   inner chunk without covering it is still decoded whole by zarrs on the
-  calling thread (#210).
+  calling thread, until [#242] (#210, under Changed).
 
 ## [0.7.0] - 2026-12-19
 
@@ -3176,3 +3214,4 @@ below.
 [#239]: https://github.com/aladinor/rustytree/pull/239
 [#240]: https://github.com/aladinor/rustytree/pull/240
 [#241]: https://github.com/aladinor/rustytree/pull/241
+[#242]: https://github.com/aladinor/rustytree/pull/242

@@ -211,9 +211,15 @@ fn decoder_count(cpus: usize) -> usize {
 }
 
 /// [`decoder_count`] for this host. Logical CPUs come from
-/// `available_parallelism()`, which follows cgroup CPU quotas.
+/// `available_parallelism()`, which follows cgroup CPU quotas. Asked once a
+/// process: the answer takes several file reads on Linux, too many for every
+/// small read, and [`decode_runtime`] keeps the thread count it started with
+/// anyway.
 fn decoders() -> usize {
-    decoder_count(std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
+    static DECODERS: OnceLock<usize> = OnceLock::new();
+    *DECODERS.get_or_init(|| {
+        decoder_count(std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
+    })
 }
 
 /// The threads every chunk decode runs on: a runtime of its own, with one
@@ -278,6 +284,11 @@ impl Decoder {
             slots: Arc::new(Semaphore::new(limit)),
             limit,
         }
+    }
+
+    /// How many decodes of this decoder run at once, at most.
+    pub(crate) fn slots(&self) -> usize {
+        self.limit
     }
 
     /// The most decoded values a task of [`run_chunk_tasks`] decoding with
