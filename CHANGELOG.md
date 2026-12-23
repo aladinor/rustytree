@@ -28,6 +28,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   ([#262], #259). The same holds where a pickled array is reopened, as on a
   Dask worker. The text of icechunk's own error is the `__cause__`. The crate
   version is also in `rustytree._rustytree.ICECHUNK_VERSION`.
+- CI: every GitHub Action in the workflows is pinned to a full commit SHA,
+  with its tag in a comment that Dependabot keeps updated ([#261], #186). A
+  tag or branch moved upstream no longer changes what CI and the release
+  workflow run. No action changes its major version, and the wheels build
+  with the same Rust toolchain.
 - Docs: `docs/usage.md` is split into pages of the documentation site:
   Getting started, Usage (six pages) and Performance, which takes the KLOT
   table from `docs/architecture.md` ([#260], #251). `docs/usage.md` stays as a
@@ -3311,7 +3316,8 @@ below.
 [#253]: https://github.com/aladinor/rustytree/pull/253
 [#254]: https://github.com/aladinor/rustytree/pull/254
 [#255]: https://github.com/aladinor/rustytree/pull/255
-[#257]: https://github.com/aladinor/rustytree/pull/257
 [#256]: https://github.com/aladinor/rustytree/pull/256
+[#257]: https://github.com/aladinor/rustytree/pull/257
 [#260]: https://github.com/aladinor/rustytree/pull/260
+[#261]: https://github.com/aladinor/rustytree/pull/261
 [#262]: https://github.com/aladinor/rustytree/pull/262

@@ -12,15 +12,18 @@
 #   - ruff: pinned in pyproject AND hardcoded in ci.yml (`uvx ruff@0.15.8`),
 #     which Dependabot can't edit; a solo bump desyncs the lint gate and can
 #     churn formatting. Bump pyproject + both ci.yml literals together.
-#   - dtolnay/rust-toolchain@stable (release.yml), pypa/gh-action-pypi-publish
-#     @release/v1: branch refs, not semver tags — Dependabot leaves them alone
-#     (no rule needed). The Rust toolchain itself is pinned in
-#     rust-toolchain.toml and updated by the `rust-toolchain` entry below.
+#
+# Every action in .github/workflows/* is pinned to a full commit SHA with its
+# tag in a comment (`@<sha> # v7.0.1`); the `github-actions` entry below
+# updates both. dtolnay/rust-toolchain has one tag, `v1`, which moves with its
+# master branch, so its comment stays `# v1` and only the SHA changes. That
+# SHA pins the action, not the compiler: the Rust toolchain is pinned in
+# rust-toolchain.toml and updated by the `rust-toolchain` entry below.
 version: 2
 
 updates:
-  # GitHub Actions — the `uses:` version pins in .github/workflows/* (exactly
-  # the manual toil of #54). One grouped PR per run.
+  # GitHub Actions — the `uses:` SHA pins in .github/workflows/* and their
+  # version comments (exactly the manual toil of #54). One grouped PR per run.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
