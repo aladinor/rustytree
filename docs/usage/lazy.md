@@ -4,9 +4,9 @@ Variables come back lazy: chunks are not fetched until xarray asks for them, exc
 1-D self-named dimension coordinates are read at open. Pass `lazy_indexes=True` to read
 those on first use instead (two exceptions on a tree open are described below), and
 `create_default_indexes=False` with it, which gives the same tree unless a coordinate is
-shadowed. With or without `lazy_indexes=True`, a time variable is read at open where metadata cannot decide
-its dtype, or where a `CFDatetimeCoder` you pass infers it from the values
-([CF time decoding](times.md#cf-time-decoding)). `session` is as in
+shadowed. With or without `lazy_indexes=True`, a time variable is read at open where
+metadata cannot decide its dtype, or where a `CFDatetimeCoder` you pass infers it from the
+values ([CF time decoding](times.md#cf-time-decoding)). `session` is as in
 [Getting started](../getting-started.md#open-a-store).
 
 ```python

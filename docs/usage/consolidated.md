@@ -4,9 +4,8 @@ Where a plain Zarr v3 store's root holds consolidated metadata, rustytree uses i
 `engine="zarr"` does: with `consolidated` omitted, an open of the root reads the root's
 `zarr.json` and nothing else but the chunks it pre-fetches. Metadata older than the store is
 trusted, so after writing to the store in place pass `consolidated=False` to read what the
-store holds (a group
-below the opened one with consolidated metadata of its own still uses it).
-`consolidated=True` raises `NotImplementedError`, on an icechunk store too; icechunk stores
+store holds (a group below the opened one with consolidated metadata of its own still uses
+it). `consolidated=True` raises `NotImplementedError`, on an icechunk store too; icechunk stores
 otherwise ignore `consolidated`.
 
 ```python
