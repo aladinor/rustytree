@@ -11,6 +11,14 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Fixed
+
+- Docs: wrong statements in the README and `docs/` ([#252], #246). The
+  install instructions now say that icechunk is installed separately, the
+  glob keyword is `group_filter=`, the `storage_options` keys and the URL
+  schemes of plain stores are listed, and the demo notebook command,
+  the module map and the KLOT `chunks` warning are corrected or added.
+
 ## [0.8.0] - 2026-12-23
 
 A minor release. These changes can affect existing code; each is described
@@ -3246,3 +3254,4 @@ below.
 [#240]: https://github.com/aladinor/rustytree/pull/240
 [#241]: https://github.com/aladinor/rustytree/pull/241
 [#242]: https://github.com/aladinor/rustytree/pull/242
+[#252]: https://github.com/aladinor/rustytree/pull/252
