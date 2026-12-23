@@ -154,8 +154,9 @@ For a `0.x.y → 0.x.(y+1)` hotfix:
    `tools/check_release_tag.py` onto the branch first. On such a branch
    `pyproject.toml` also has a static `version`, which maturin builds
    instead of `Cargo.toml`'s: replace it with `dynamic = ["version"]`, as
-   on `main`, and set `__version__` in `python/rustytree/__init__.py`,
-   which is written by hand there, to the new version.
+   on `main`, and set the two copies written by hand there to the new
+   version: `__version__` in `python/rustytree/__init__.py` and the
+   assert in `tests/test_phase1_scaffold.py`.
 2. Cherry-pick the fix back onto `main` if it's not already there.
 
 ## After a release
