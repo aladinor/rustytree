@@ -13,6 +13,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- `REVIEW.md` and the review workflow name `src/positions.rs` with the other
+  read-path files ([#257], #216): a change to it is reviewed at the deep tier,
+  and a person must approve it.
 - A read by a boolean mask or an uneven list of positions holds its copy of
   the positions in 2 bytes each instead of 8 ([#255], #216). A read by a
   mask of half of 4,000,000 `int8` grows peak memory by 14 to 18 MiB
@@ -3282,3 +3285,4 @@ below.
 [#253]: https://github.com/aladinor/rustytree/pull/253
 [#254]: https://github.com/aladinor/rustytree/pull/254
 [#255]: https://github.com/aladinor/rustytree/pull/255
+[#257]: https://github.com/aladinor/rustytree/pull/257
