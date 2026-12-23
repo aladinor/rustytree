@@ -18,6 +18,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   command is in `docs/contributing.md`, and CI runs it with warnings as
   errors. Read the Docs will host it (`.readthedocs.yaml`), once the project
   is set up there: the steps are in `docs/release-process.md`.
+- Docs: the site has a favicon, an "Edit on GitHub" link on each page and a
+  copy button on code blocks (new docs dependency: `sphinx-copybutton`).
+  Names from xarray, icechunk and Python on the API page link to their
+  documentation, and that page has an example and more links from its keyword
+  table to the user guide ([#279], #270).
 
 ### Changed
 
@@ -30,13 +35,15 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   `Cargo.toml` asks for `zarrs` 0.23.15 at least, since that version checks a
   shard index for an entry whose end wraps `u64` where earlier ones panicked;
   rustytree's own check before every whole decode of a shard (#210, [#222])
-  is removed, so such a shard's index is decoded once instead of twice. The
-  read still fails with `ValueError`; for such an entry zarrs's message is
+  is removed, so a shard decoded whole has its index decoded once instead of
+  twice. A read of such a shard still fails with `ValueError`; for such an entry zarrs's message is
   now `the shard index references overflowing or out-of-bounds bytes`. zarrs
   0.23.15 also refuses that index for a read that touches only other inner
   chunks of the shard; rustytree decodes the index of a partial read itself,
   so that read still succeeds, as with `engine="zarr"`. The requests of a
-  read are unchanged.
+  read are unchanged, and no measured read is slower beyond the spread of its
+  runs. Peak memory grows by 0.05 to 0.14 MiB on the smallest reads, and by
+  1 to 1.6 MiB (median, ranges overlap) on partial reads of `zstd` shards.
 - Docs: the site's `usage.md` page is now a "User guide" index, one line per
   task with a link, and the links to its old section headings still work. The
   start page has an install line, the other ways to open a store and a short
@@ -44,6 +51,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   is Getting started, User guide, Performance and API; the changelog moved
   under "More" ([#276], #266). The install commands there, in Getting
   started and in the README also show `uv` ([#276], #266).
+- Docs: Getting started is now one runnable story (install, open the public
+  KLOT store, its output, one group, one selection), followed by one block per
+  input. Snippets use `tree` for the tree and say where `session` comes from
+  ([#278], #267).
 - CI: Dependabot puts the `zarrs*` crates in their own PR, as the `zarrs` group
   in `.github/dependabot.yml` intended, and no longer in the general
   `cargo-minor` PR ([#275]). `pyo3` and `numpy`, which could land there too,
@@ -3344,4 +3355,6 @@ below.
 [#260]: https://github.com/aladinor/rustytree/pull/260
 [#275]: https://github.com/aladinor/rustytree/pull/275
 [#276]: https://github.com/aladinor/rustytree/pull/276
+[#278]: https://github.com/aladinor/rustytree/pull/278
+[#279]: https://github.com/aladinor/rustytree/pull/279
 [#281]: https://github.com/aladinor/rustytree/pull/281

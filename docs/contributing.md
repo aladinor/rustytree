@@ -64,7 +64,10 @@ uvx --python 3.13 --from sphinx --with-requirements docs/requirements.txt \
   sphinx-build -W --keep-going -b html docs docs/_build/html
 ```
 
-This needs no Rust build. `-W` makes every warning an error. In `docs/`, link to
+This needs no Rust build. `-W` makes every warning an error. Links to other
+projects (`intersphinx_mapping` in `docs/conf.py`) need the network; a site that
+cannot be reached leaves its names as plain text and does not fail the build.
+In `docs/`, link to
 another page by its file name (`getting-started.md#inputs`), and to a file outside
 `docs/` by its full GitHub URL, so that links work on GitHub and on the site.
 
