@@ -18,6 +18,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   command is in `docs/contributing.md`, and CI runs it with warnings as
   errors. Read the Docs will host it (`.readthedocs.yaml`), once the project
   is set up there: the steps are in `docs/release-process.md`.
+- Docs: the site has a favicon, an "Edit on GitHub" link on each page and a
+  copy button on code blocks (new docs dependency: `sphinx-copybutton`).
+  Names from xarray, icechunk and Python on the API page link to their
+  documentation, and that page has an example and more links from its keyword
+  table to the user guide ([#279], #270).
 
 ### Changed
 
@@ -35,6 +40,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   is Getting started, User guide, Performance and API; the changelog moved
   under "More" ([#276], #266). The install commands there, in Getting
   started and in the README also show `uv` ([#276], #266).
+- Docs: Getting started is now one runnable story (install, open the public
+  KLOT store, its output, one group, one selection), followed by one block per
+  input. Snippets use `tree` for the tree and say where `session` comes from
+  ([#278], #267).
 - CI: Dependabot puts the `zarrs*` crates in their own PR, as the `zarrs` group
   in `.github/dependabot.yml` intended, and no longer in the general
   `cargo-minor` PR ([#275]). `pyo3` and `numpy`, which could land there too,
@@ -3336,3 +3345,5 @@ below.
 [#262]: https://github.com/aladinor/rustytree/pull/262
 [#275]: https://github.com/aladinor/rustytree/pull/275
 [#276]: https://github.com/aladinor/rustytree/pull/276
+[#279]: https://github.com/aladinor/rustytree/pull/279
+[#278]: https://github.com/aladinor/rustytree/pull/278

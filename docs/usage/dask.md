@@ -85,16 +85,18 @@ Two ways to use dask on such a store:
 **Select, then chunk.** Open without `chunks`, select what you need, and
 call `.chunk()` on the selection. The dask arrays are then built for the
 selection only.
+Here, and in the next snippet, `session` is the KLOT session of
+[Getting started](../getting-started.md#open-a-store).
 
 ```python
 import xarray as xr
 
 # No `chunks`: no dask arrays, and no variable is read yet.
-dt = xr.open_datatree(session.store, engine="rustytree")
+tree = xr.open_datatree(session.store, engine="rustytree")
 
 # The last 288 scans of every node with a `vcp_time` dimension, as dask
 # arrays of 24 scans per dask chunk.
-recent = dt.isel(vcp_time=slice(-288, None)).chunk({"vcp_time": 24})
+recent = tree.isel(vcp_time=slice(-288, None)).chunk({"vcp_time": 24})
 ```
 
 On the full KLOT tree with xarray 2026.9.0 (2026-11-30, same laptop; build
@@ -116,7 +118,7 @@ import xarray as xr
 
 # 24 stored chunks per dask chunk along `vcp_time`. `lazy_indexes=True`
 # matches the measured runs above.
-dt = xr.open_datatree(
+tree = xr.open_datatree(
     session.store,
     engine="rustytree",
     lazy_indexes=True,
@@ -125,7 +127,7 @@ dt = xr.open_datatree(
 
 # Fetches one stored chunk (one scan, 5 MB on KLOT), not the 24 scans of
 # its dask chunk.
-dbzh = dt["VCP-212/sweep_0"]["DBZH"]
+dbzh = tree["VCP-212/sweep_0"]["DBZH"]
 last = dbzh.isel(vcp_time=-1).compute()
 ```
 
@@ -200,7 +202,8 @@ so the guidance is icechunk's own:
 
 For a remote cluster, open the session with `from_env` (and make sure the
 workers have credentials — forwarded env vars, an instance role, or a
-refreshable callback), **not** static keys:
+refreshable callback), **not** static keys. `my-bucket` stands for your own
+private repository, and `VCP-212/sweep_0` for one of its groups:
 
 ```python
 import icechunk
@@ -210,10 +213,10 @@ import xarray as xr
 storage = icechunk.s3_storage(bucket="my-bucket", prefix="",
                               region="us-east-1", from_env=True)
 session = icechunk.Repository.open(storage).readonly_session("main")
-dt = xr.open_datatree(session.store, engine="rustytree", chunks={})
+tree = xr.open_datatree(session.store, engine="rustytree", chunks={})
 
 # On a Coiled / distributed cluster this ships NO secret in the graph:
-dt["VOL_A/sweep_0"].DBZH.mean().compute()
+tree["VCP-212/sweep_0"].DBZH.mean().compute()
 ```
 
 On a store with many small chunks along one dimension, use
