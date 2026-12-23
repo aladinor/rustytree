@@ -19,6 +19,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   instead of 26 to 30, and no measured read is slower. Values are
   unchanged. The measurements are in
   `docs/architecture.md`, under the memory of a read of positions.
+- The fork warning in `docs/usage.md` and in `src/runtime.rs` now says that no
+  read is safe in a process forked after an open ([#253], #244). Forked right
+  after the open, every read tried hung on a local store, a read of one chunk
+  included; a few small reads returned when forked 15 s later. It said only
+  that a read of more than one chunk hangs. Fork after an open stays
+  unsupported; no code changed.
 - Docs: the README is rewritten for new users: what rustytree is, install, an
   example, and when to use `engine="zarr"` instead ([#254], #248). Its links
   and images are absolute, so they work on PyPI. The source build moves from
@@ -3269,5 +3275,6 @@ below.
 [#241]: https://github.com/aladinor/rustytree/pull/241
 [#242]: https://github.com/aladinor/rustytree/pull/242
 [#252]: https://github.com/aladinor/rustytree/pull/252
+[#253]: https://github.com/aladinor/rustytree/pull/253
 [#254]: https://github.com/aladinor/rustytree/pull/254
 [#255]: https://github.com/aladinor/rustytree/pull/255
