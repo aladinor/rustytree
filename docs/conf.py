@@ -23,7 +23,7 @@ myst_heading_anchors = 4
 
 # Docstrings put plain names in single backticks.
 default_role = "code"
-# The docstrings and the keyword table give the types.
+# Keep signatures short: the keyword table of api.md and the docstrings give the types.
 autodoc_typehints = "none"
 # A method without a docstring would show the one xarray gives backend authors.
 autodoc_inherit_docstrings = False
