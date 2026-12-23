@@ -1480,7 +1480,10 @@ store does.
   `sharding_coalesce_max_gap_bytes` and `sharding_coalesce_max_bytes`), and
   up to 10 such requests of a shard run at once. Each inner chunk is
   decoded on the decode runtime with the inner codec chain, and only its
-  selected elements come back. An inner chunk the index marks as never
+  selected elements come back. The index is decoded here
+  (`Shards::decode_index`), not by zarrs, which refuses all of it for one
+  entry whose end wraps `u64`: as in zarr-python, a corrupt entry fails
+  only a read of its own inner chunk. An inner chunk the index marks as never
   written, a shard with no index (never written) and a shard that is gone
   by the time its inner chunks are read all read as the fill value. Before
   #160 a read of one 0.26 MB inner chunk of a 16.8 MB shard read the whole
