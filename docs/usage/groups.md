@@ -3,7 +3,8 @@
 Pass `group=` to select an exact path (the tree is re-rooted there), or
 `group_filter=` to keep the groups that match a glob, with their ancestors; passing both
 raises `ValueError`. By default `open_datatree(group=)` also merges the ancestors' variables
-onto the new root, except those that cannot sit beside the ones kept. `open_dataset` accepts
+onto the new root, except those that cannot sit beside the ones kept
+(`include_ancestor_coords=False` turns that off). `open_dataset` accepts
 only a literal `group=`. For groups that do not align into a DataTree, `xr.open_groups`
 returns one Dataset per group. `session` is as in [Getting started](../getting-started.md#open-a-store).
 

@@ -4,8 +4,9 @@ Open without `chunks`, select what you need and call `.chunk()` on the selection
 chunk at open on a store with very many small chunks along one dimension, pass
 `chunks={"<dim>": N}`, not `chunks={}`. On a remote cluster, arrays of an icechunk session
 compute under `dask.distributed`; workers need the `spawn` start-method and `rustytree`
-with a matching `icechunk`, and `from_env` credentials keep the secret out of the task
-graph. `session` is as in [Getting started](../getting-started.md#open-a-store).
+with a matching `icechunk`; a fork after an open is unsupported. Open the session with
+`from_env` credentials, not static keys, which would travel in the task graph.
+`session` is as in [Getting started](../getting-started.md#open-a-store).
 
 ```python
 tree = xr.open_datatree(session.store, engine="rustytree")

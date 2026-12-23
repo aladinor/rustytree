@@ -1,19 +1,21 @@
 # CF times and encoding
 
 CF times are decoded by xarray's own coders, as with `engine="zarr"`, except that by default
-the dtype is inferred from metadata: an open reads no chunk of an ordinary time variable.
-Where metadata cannot decide, xarray reads the first and last values; a value that needs
-another dtype than the inferred one raises `ValueError`. Each variable's `encoding` holds
-what `engine="zarr"` reports, so `to_zarr` to a Zarr v3 store writes the source's codecs,
-fill values and shards ([exceptions](#encoding)). `session` is as in
+the dtype is inferred from metadata, so an open does not read an ordinary time variable to
+find its dtype (a dimension coordinate is still read for its index;
+[Lazy indexes](lazy.md#lazy-indexes-lazy_indexestrue) can defer that). Where metadata cannot
+decide, xarray reads the first and last values at open; a value that needs another dtype
+than the one inferred from metadata raises `ValueError` when it is decoded. Each variable's
+`encoding` holds what `engine="zarr"` reports, so `to_zarr` to a Zarr v3 store writes the
+source's codecs, fill values and shards ([exceptions](#encoding)). `session` is as in
 [Getting started](../getting-started.md#open-a-store).
 
 ```python
 tree = xr.open_datatree(session.store, engine="rustytree")
-# To get xarray's default inference back, which reads the first and last
-# values of each time variable at open:
-tree = xr.open_datatree(
-    session.store, engine="rustytree",
+# To get xarray's default inference back, shown on one group: it reads the
+# first and last values of each time variable at open.
+ds = xr.open_dataset(
+    session.store, engine="rustytree", group="/VCP-12/sweep_0",
     decode_times=xr.coders.CFDatetimeCoder(infer_dtype="data"),
 )
 ```
