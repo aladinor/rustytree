@@ -79,10 +79,16 @@ sessions it builds in a process-wide cache keyed by those exact bytes:
   keeps the cache effective, also for such repositories:
 
   ```python
+  import icechunk
+  import xarray as xr
+
+  storage = icechunk.s3_storage(
+      bucket="nexrad-arco", prefix="KLOT", region="us-east-1", anonymous=True
+  )
   repo = icechunk.Repository.open(storage)  # open the repository once
-  dt1 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
-  # same bytes as dt1's session, so this reuses its live session
-  dt2 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
+  tree1 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
+  # same bytes as tree1's session, so this reuses its live session
+  tree2 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
   ```
 - A different snapshot, branch tip or credentials configuration is a different
   entry, so a session opened with new credentials is never served from an old
@@ -94,11 +100,18 @@ sessions it builds in a process-wide cache keyed by those exact bytes:
   already opened keep their own reference to their session.
 
 ```python
+import icechunk
 import rustytree
+import xarray as xr
 
-dt1 = xr.open_datatree(session.store, engine="rustytree")  # fetches the snapshot
-dt2 = xr.open_datatree(session.store, engine="rustytree")  # reuses the live session
-rustytree.clear_session_cache()                             # next open starts cold
+storage = icechunk.s3_storage(
+    bucket="nexrad-arco", prefix="KLOT", region="us-east-1", anonymous=True
+)
+session = icechunk.Repository.open(storage).readonly_session("main")
+
+tree1 = xr.open_datatree(session.store, engine="rustytree")  # fetches the snapshot
+tree2 = xr.open_datatree(session.store, engine="rustytree")  # reuses the live session
+rustytree.clear_session_cache()                               # next open starts cold
 ```
 
 Like the tokio runtimes, cached sessions are not fork-safe: a process forked
