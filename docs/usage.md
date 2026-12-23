@@ -21,29 +21,12 @@ too:
 pip install rustytree-xarray "icechunk>=2.5,<2.6"
 ```
 
-To build from source, use `uv sync` from a clone:
+To build from source, see [Local setup](contributing.md#local-setup).
+
+Check that xarray finds the engine:
 
 ```bash
-git clone https://github.com/aladinor/rustytree
-cd rustytree
-uv sync --extra dev
-```
-
-`uv sync` runs maturin's PEP 517 hook to compile the Rust extension
-and installs the Python deps in one step. Requirements: Rust 1.95+
-(matches `Cargo.toml` `rust-version`), Python 3.12+.
-
-For development iterations on the Rust core, rebuild in-place after
-edits:
-
-```bash
-.venv/bin/maturin develop --release
-```
-
-Verify the plugin registered:
-
-```bash
-.venv/bin/python -c "import xarray as xr; assert 'rustytree' in xr.backends.list_engines()"
+python -c "import xarray as xr; assert 'rustytree' in xr.backends.list_engines()"
 ```
 
 ## Inputs
@@ -113,6 +96,24 @@ can also come from the environment (`AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` or
 `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`); `storage_options` overrides
 them. `AWS_PROFILE` and the `~/.aws` files are not read.
+
+## Data types
+
+rustytree reads arrays of these Zarr v3 data types: `bool`, `int8` to
+`int64`, `uint8` to `uint64`, `float32`, `float64`, and strings, of variable
+length (`string`) or fixed length (numpy `<U`). CF times stored as numbers
+with a `units` attribute, as xarray writes them, are arrays of these types.
+
+Use `engine="zarr"` for a store with other types. On these:
+
+| Data type | What happens |
+|---|---|
+| `float16`, `complex64`, `complex128` | the open succeeds; reading the values raises `NotImplementedError` |
+| numpy `datetime64` and `timedelta64` stored as such, not as CF numbers | the open raises `TypeError` |
+| fixed-length bytes (numpy `S`), raw bytes (numpy `V`), structured types | the open raises `RuntimeError` |
+
+Where the open raises, one such array in any opened group is enough, and
+naming it in `drop_variables` does not help.
 
 ## `group=` and `group_filter=`
 
@@ -1393,9 +1394,4 @@ nothing is installed and nothing is printed. A log line that cannot be
 written (stderr closed or a broken pipe) is dropped. rustytree adds no
 fields to the lines it prints. `RUSTYTREE_TIMING` is separate and unchanged.
 
-## Run the test suite
-
-```bash
-.venv/bin/pytest tests/        # Python integration tests
-cargo test --lib               # Rust unit tests
-```
+To run the test suite, see [Local setup](contributing.md#local-setup).
