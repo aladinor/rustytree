@@ -468,8 +468,9 @@ def test_outer_keys_reach_the_raw_method_whole(
 
 
 #: Positions along an axis of `n` for `test_uneven_positions_match_zarr_engine`,
-#: with a stretch of the axis (more than 512 elements of a long one) that holds
-#: none.
+#: with stretches that hold none. Both axes lie in one of the blocks of 65,536
+#: elements Rust holds positions by; `test_row_mask_of_a_tall_array` and the
+#: Rust tests cross them.
 _UNEVEN: dict[str, Callable[[int], Any]] = {
     "mask": lambda n: (
         (np.random.default_rng(n).random(n) < 0.5) & (abs(np.arange(n) - n / 2) > 300)
@@ -521,6 +522,38 @@ def test_uneven_positions_match_zarr_engine(
     ]
     for sel in selections:
         xr.testing.assert_identical(actual.isel(sel).load(), reference.isel(sel))
+
+
+@pytest.mark.parametrize("shards", [None, (200_000, 3)], ids=["chunks", "shards"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_mask_of_a_tall_array(
+    tmp_path: Path, kind: str, shards: tuple[int, int] | None
+) -> None:
+    """Uneven rows of an array whose chunks are longer than the blocks of
+    65,536 elements Rust holds positions by (#216) read as `engine="zarr"`
+    reads them, with every column, one, or two apart: a mask, and a list in
+    any order with repeats."""
+    n = 300_000
+
+    def write(root: zarr.Group) -> None:
+        arr = root.create_array(
+            "v",
+            shape=(n, 3),
+            chunks=(100_000 if shards else 200_000, 3),
+            shards=shards,
+            dtype="int32",
+            dimension_names=("r", "c"),
+        )
+        arr[...] = np.arange(3 * n).reshape(n, 3)
+
+    source, zarr_store = write_store(kind, tmp_path, write)
+    actual = xr.open_dataset(source, engine="rustytree", cache=False)["v"]
+    reference = xr.open_dataset(zarr_store, engine="zarr", consolidated=False)["v"].load()
+    rng = np.random.default_rng(216)
+    for rows in (rng.random(n) < 0.5, rng.integers(0, n, 50_000)):
+        for columns in (slice(None), 1, [0, 2]):
+            sel = {"r": rows, "c": columns}
+            xr.testing.assert_identical(actual.isel(sel).load(), reference.isel(sel))
 
 
 def test_even_spacing_is_checked_across_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -641,9 +674,9 @@ _FLAT_LENGTH = 4_000_000
 #: The positions, xarray's `int64` array, exist before the read. An uneven
 #: list holds the copy of them the Rust read keeps (its chunk tasks run on
 #: other threads, so they cannot borrow NumPy's array; 2 bytes each, 8 before
-#: #216) and the result (1 byte each). A step holds the result, and before the read the
-#: check that the positions ascend (1 byte each, freed before the result is
-#: allocated). What a read held before #206 is in docs/architecture.md (the
+#: #216) and the result (1 byte each). A step holds the result, and before
+#: the read the check that the positions ascend (1 byte each, freed before
+#: the result is allocated). What a read held before #206 is in docs/architecture.md (the
 #: memory of a read of positions).
 _MASK_READS: dict[str, tuple[Callable[[], np.ndarray], int]] = {
     "mask": (lambda: np.random.default_rng(0).random(_FLAT_LENGTH) < 0.5, 3),
@@ -656,12 +689,16 @@ _MASK_READS: dict[str, tuple[Callable[[], np.ndarray], int]] = {
 #: slack. A mask read's bound is its bytes per position plus this. From a
 #: clean child, 5 runs of each case on a 12-CPU laptop, the growth less
 #: those bytes per position was at most 6.9 MiB on release builds and 11.6
-#: on debug builds (both the uneven mask). Past a bound, on both builds:
-#: the uneven mask's positions held through the read at 8 bytes each, as
-#: before #216 (21.6 to 23.9 MiB on a release build, more on a debug one,
-#: against the bound of 20.7), or the alternate mask's differences taken
-#: whole (20 to 26 MiB against 18.8).
-_FIRST_READ_MB = 15
+#: on debug builds (both the uneven mask, which alone gets
+#: `_UNEVEN_MASK_SLACK_MB` more). Past a bound, on both builds: the uneven
+#: mask's positions held through the read at 8 bytes each, as before #216
+#: (21.6 to 23.9 MiB on a release build, more on a debug one, against the
+#: bound of 20.7), or the alternate mask's differences taken whole (20 to
+#: 26 MiB against 16.8).
+_FIRST_READ_MB = 13
+
+#: Room for the uneven mask on a debug build, which grew up to 17.3 MiB.
+_UNEVEN_MASK_SLACK_MB = 2
 
 
 def _write_scans(root: zarr.Group) -> None:
@@ -704,6 +741,8 @@ def test_stepped_read_memory_follows_the_selection(
         growth_mb, result_mb = peak_read_growth(source, "flat", {"n": mask})
         assert result_mb == pytest.approx(positions / 2**20)
         limit_mb = bytes_per_position * positions / 2**20 + _FIRST_READ_MB
+        if selection == "mask":
+            limit_mb += _UNEVEN_MASK_SLACK_MB
     else:
         growth_mb, result_mb = peak_read_growth(source, "scans", _SCAN_READS[selection])
         assert result_mb == pytest.approx(1.25)

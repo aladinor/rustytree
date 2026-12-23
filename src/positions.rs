@@ -129,7 +129,8 @@ impl Run<'_> {
         self.low
     }
 
-    /// The `j`-th position (`j < len`).
+    /// The `j`-th position (`j < len`), by a search of the blocks: to go over
+    /// them all, use [`Run::parts`].
     pub(crate) fn get(&self, j: usize) -> u64 {
         let index = self.low + j;
         let block = self.blocks.partition_point(|b| b.start <= index) - 1;
