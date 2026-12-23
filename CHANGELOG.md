@@ -16,7 +16,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 - Docs: `docs/` now builds as a website with Sphinx, with an API page that
   lists every keyword of the three open functions ([#256], #250). The build
   command is in `docs/contributing.md`, and CI runs it with warnings as
-  errors. The site is not published yet.
+  errors. Read the Docs will host it (`.readthedocs.yaml`), once the project
+  is set up there: the steps are in `docs/release-process.md`.
 
 ### Changed
 

@@ -1,5 +1,6 @@
 """Sphinx configuration of the documentation site (build command: docs/contributing.md)."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -29,6 +30,8 @@ autodoc_inherit_docstrings = False
 
 html_theme = "pydata_sphinx_theme"
 html_title = "rustytree"
+# The address of the published page, for search engines; set on Read the Docs only.
+html_baseurl = os.environ.get("READTHEDOCS_CANONICAL_URL", "")
 html_theme_options = {
     "logo": {
         "image_light": "../assets/logo-banner-light.png",

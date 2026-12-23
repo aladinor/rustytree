@@ -143,6 +143,32 @@ Done: the `pypi-publish` job in `release.yml` is live, and every
 3. The `pypi` environment exists in repo Settings → Environments
    (no secrets: trusted publishing uses OIDC).
 
+## Publish the docs
+
+[Read the Docs](https://about.readthedocs.com/) builds and hosts the site from
+[`.readthedocs.yaml`](https://github.com/aladinor/rustytree/blob/main/.readthedocs.yaml).
+Set it up once, after that file is on `main`:
+
+1. Sign in at [app.readthedocs.org](https://app.readthedocs.org/) with
+   GitHub, and install the Read the Docs GitHub App for this repo when asked.
+2. *Add project*, choose `aladinor/rustytree`, and keep the name `rustytree`
+   (it sets the address, `rustytree.readthedocs.io`) and the default branch
+   `main`.
+3. In *Settings*, keep the default version `latest`. `v0.8.0` and older tags
+   have no `.readthedocs.yaml`, so a build of them, or of `stable` before the
+   next release, fails. `stable` can become the default after that release.
+4. In *Settings* → *Pull request builds*, check that *Build pull requests for
+   this project* is on.
+5. To keep a copy of the docs per release, add an automation rule that
+   activates new tags.
+
+From then on:
+
+- A push to `main` rebuilds `latest`.
+- A pull request gets a build with a preview link, reported as a check.
+- A release tag (`vX.Y.Z`) moves `stable` to it. With the rule of step 5 it
+  also gets its own version.
+
 ## Hotfix releases
 
 For a `0.x.y → 0.x.(y+1)` hotfix:
