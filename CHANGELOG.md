@@ -28,6 +28,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   is Getting started, User guide, Performance and API; the changelog moved
   under "More" ([#276], #266). The install commands there, in Getting
   started and in the README also show `uv` ([#276], #266).
+- Docs: Getting started is now one runnable story (install, open the public
+  KLOT store, its output, one group, one selection), followed by one block per
+  input. Snippets use `tree` for the tree and say where `session` comes from
+  ([#278], #267).
 - CI: Dependabot puts the `zarrs*` crates in their own PR, as the `zarrs` group
   in `.github/dependabot.yml` intended, and no longer in the general
   `cargo-minor` PR ([#275]). `pyo3` and `numpy`, which could land there too,
@@ -3322,3 +3326,4 @@ below.
 [#260]: https://github.com/aladinor/rustytree/pull/260
 [#275]: https://github.com/aladinor/rustytree/pull/275
 [#276]: https://github.com/aladinor/rustytree/pull/276
+[#278]: https://github.com/aladinor/rustytree/pull/278
