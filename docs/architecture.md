@@ -339,8 +339,9 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   blocking threads, see below) runs the discovery walk and the I/O of
   lazy chunk reads; the decode runtime (`chunk_tasks.rs`, one worker per
   logical CPU, at most 16) runs only CPU work, chunk decodes and the
-  icechunk walk's array builds, and is built on the first read of more
-  than one chunk or the first icechunk open of a group holding arrays.
+  icechunk walk's array builds, and is built on the first read of several
+  chunks or of a shard inner chunk by inner chunk, or the first icechunk
+  open of a group holding arrays.
   Neither is fork-safe.
 - The icechunk walk builds each group's arrays from the snapshot
   (`Array::new_with_metadata`: CPU work, no I/O) as one job per group on

@@ -7,8 +7,9 @@
 //! most [`BLOCKING_THREADS`] threads. The decode runtime
 //! (`chunk_tasks::decode_runtime`, one worker per logical CPU, at most 16)
 //! runs nothing but CPU work (chunk decodes, and the icechunk walk's array
-//! builds), and is built on the first read of more than one chunk or the
-//! first icechunk open of a group holding arrays. The `PyO3`
+//! builds), and is built on the first read of several chunks or of a shard
+//! inner chunk by inner chunk, or the first icechunk open of a group holding
+//! arrays. The `PyO3`
 //! entry points cross the FFI boundary once per call, releasing the GIL via
 //! `Python::allow_threads(...)` before invoking `runtime.block_on(...)`.
 //!

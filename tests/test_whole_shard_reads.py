@@ -404,8 +404,11 @@ def test_points_across_an_axis_of_a_lone_shard_match_zarr_engine(
     cube_stores: tuple[Any, Any], name: str, along: slice, count: int
 ) -> None:
     """Points in (y, x), in no order and repeated, at all, all but the first
-    or every 2nd position along t of one shard: the few read inner chunk by
-    inner chunk, the many, whose rows every inner chunk's part names, whole."""
+    or every 2nd position along t of one shard. The parts of the inner chunks
+    name the points' rows, so many points favour decoding the shard whole and
+    few reading it inner chunk by inner chunk. Which way a read goes follows
+    the CPU count; the Rust tests of `LoneShard` pin the choice with fixed
+    decode slots."""
     source, zarr_store = cube_stores
     y, x = np.random.default_rng(242).integers(0, 256, (2, count))
     isel = {"t": along, "y": _points(y), "x": _points(x)}
