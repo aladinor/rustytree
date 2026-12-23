@@ -74,11 +74,11 @@ pub(crate) enum RustytreeError {
     /// wrote them and the crate linked here are of different versions and the
     /// format changed between them, or the bytes were damaged in transit.
     ///
-    /// Python sees the message of [`unreadable_session`], which says so.
-    /// That is wrong for any other `SessionError`, so there is no `#[from]`:
-    /// a stray `?` on another session call must not land here.
+    /// Holds the text of icechunk's error, not the error, which can quote a
+    /// credential: only [`RustytreeError::undecodable_session`] builds it, and
+    /// it redacts the text. Python sees the message of [`unreadable_session`].
     #[error("icechunk session: {0}")]
-    IcechunkSession(#[source] icechunk::session::SessionError),
+    IcechunkSession(String),
 
     /// The walk opened a group or array whose metadata is Zarr v2
     /// (`.zgroup` / `.zarray`). rustytree supports Zarr v3 only; the
@@ -100,6 +100,17 @@ pub(crate) enum RustytreeError {
     /// then remove this variant.
     #[error("{0}")]
     Other(String),
+}
+
+impl RustytreeError {
+    /// The error for session bytes that `Session::from_bytes` refused with
+    /// `err`. Keeps the text of `err` with the value it quotes redacted
+    /// ([`redact_rejected_value`]), and without its span trace, so no
+    /// unredacted copy outlives this call: not in `Display`, `Debug` or the
+    /// Python exception and its `__cause__`.
+    pub(crate) fn undecodable_session(err: &icechunk::session::SessionError) -> Self {
+        Self::IcechunkSession(redact_rejected_value(&err.kind.to_string()))
+    }
 }
 
 impl From<RustytreeError> for PyErr {
@@ -134,11 +145,22 @@ impl From<RustytreeError> for PyErr {
 /// around it to explain the error.
 fn unreadable_session(original: String) -> PyErr {
     Python::attach(|py| {
-        let message = unreadable_session_message(installed_icechunk(py).as_deref(), &original);
+        let message = unreadable_session_message(&versions_here(py), &original);
         let err = PyValueError::new_err(message);
         err.set_cause(py, Some(PyValueError::new_err(original)));
         err
     })
+}
+
+/// The versions that decide which session bytes can be read here, for an
+/// error message. Python icechunk is `not found` where it is not installed.
+pub(crate) fn versions_here(py: Python<'_>) -> String {
+    format!(
+        "rustytree {}, its icechunk crate {}, Python icechunk {}",
+        env!("CARGO_PKG_VERSION"),
+        crate::ICECHUNK_VERSION,
+        installed_icechunk(py).as_deref().unwrap_or("not found"),
+    )
 }
 
 /// The version of the Python icechunk installed in this environment, from its
@@ -152,22 +174,66 @@ fn installed_icechunk(py: Python<'_>) -> Option<String> {
         .ok()
 }
 
-/// The text of [`unreadable_session`]. It ends with the first line of
-/// `original` (the rest is icechunk's span trace), because an exception that
-/// Dask sends from a worker can lose its `__cause__`.
-fn unreadable_session_message(installed: Option<&str>, original: &str) -> String {
-    let installed = installed.unwrap_or("not found");
-    let original = original.lines().next().unwrap_or_default();
+/// The text of [`unreadable_session`]: one text for an open and for a pickled
+/// array reopened elsewhere, so each sentence has to be true of both. On a
+/// reopen the Python icechunk here did not write the bytes, and the rustytree
+/// that pickled the array could read them. It ends with `original`, because
+/// an exception that Dask sends from a worker can lose its `__cause__`.
+fn unreadable_session_message(versions: &str, original: &str) -> String {
     format!(
-        "rustytree could not read this icechunk session. The likely cause is an icechunk \
-         version mismatch: rustytree was built with the icechunk crate {crate_version}, and the \
-         Python icechunk installed here is {installed}. The session must come from a Python \
-         icechunk that writes the session format of that crate: install the same minor version \
-         where the session is created (for a pickled array, where it was pickled) and create it \
-         again. If the versions already match, the bytes are damaged or are not an icechunk \
-         session. Original error: {original}",
-        crate_version = crate::ICECHUNK_VERSION,
+        "rustytree could not read this icechunk session. The likely cause is a version mismatch. \
+         Versions here: {versions}. To open a session, create it with a Python icechunk of the \
+         same minor version as the crate. To use a pickled array (on a Dask worker, say), have \
+         the same rustytree version where it is pickled and where it is reopened. If the two \
+         icechunk versions here match, the session was written by another icechunk version \
+         elsewhere, or the bytes are damaged or are not an icechunk session. Original error: \
+         {original}"
     )
+}
+
+/// `text`, a serde decode error, with the value it quotes replaced by
+/// `<redacted>` unless it [looks like a tag](looks_like_serde_tag).
+///
+/// serde quotes the value it rejects (``unknown variant `X`, expected ...``,
+/// `invalid type: string "X", expected ...`). Session bytes hold credentials
+/// by position, so when the layout differs between versions `X` can be a
+/// secret (#259). `X` can hold quotes, commas and newlines itself, so quotes
+/// are not paired: everything from the first quote to the last one before the
+/// final `, expected` or `, there are no` is the value. What follows that is
+/// text from the code, not from the bytes.
+fn redact_rejected_value(text: &str) -> String {
+    let value_end = [", expected ", ", there are no "]
+        .into_iter()
+        .filter_map(|marker| text.rfind(marker))
+        .max()
+        .unwrap_or(text.len());
+    let (head, tail) = text.split_at(value_end);
+    let Some(open) = head.find(['`', '"']) else {
+        return text.to_owned();
+    };
+    let (before, quoted) = head.split_at(open);
+    let quote = &quoted[..1];
+    let (value, after) = quoted[1..].rsplit_once(quote).unwrap_or((&quoted[1..], ""));
+    if looks_like_serde_tag(value) {
+        return text.to_owned();
+    }
+    format!("{before}{quote}<redacted>{quote}{after}{tail}")
+}
+
+/// Whether `value` has the shape of a serde tag or field name, at most 32
+/// characters: `snake_case` with digits (`s3_requester_pays`), or `CamelCase`
+/// letters (`PythonCredentialsFetcher`). Capitals alone are not a tag: an
+/// access key id can be all letters.
+fn looks_like_serde_tag(value: &str) -> bool {
+    let mut chars = value.chars();
+    let shape = match chars.next() {
+        Some('a'..='z') => chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_')),
+        Some('A'..='Z') => {
+            chars.all(|c| c.is_ascii_alphabetic()) && value.contains(|c: char| c.is_lowercase())
+        }
+        _ => false,
+    };
+    shape && value.len() <= 32
 }
 
 // Cross-FFI behaviour (the `From<RustytreeError> for PyErr` impl mapping each
@@ -223,8 +289,8 @@ mod tests {
 
     #[test]
     fn display_icechunk_session_wraps_underlying() {
-        let err = RustytreeError::IcechunkSession(
-            icechunk::session::Session::from_bytes(b"garbage")
+        let err = RustytreeError::undecodable_session(
+            &icechunk::session::Session::from_bytes(b"garbage")
                 .expect_err("from_bytes(\"garbage\") should fail"),
         );
         let msg = err.to_string();
@@ -235,19 +301,68 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_session_message_names_both_versions_and_the_first_line() {
-        let msg = unreadable_session_message(Some("2.1.2"), "bad marker\n\ncontext:\n  spans\n");
-        assert!(
-            msg.contains(&format!("icechunk crate {},", crate::ICECHUNK_VERSION)),
-            "{msg}"
-        );
-        assert!(msg.contains("installed here is 2.1.2."), "{msg}");
+    fn unreadable_session_message_holds_the_versions_and_ends_with_the_original() {
+        let msg = unreadable_session_message("a 1, b 2", "bad marker");
+        assert!(msg.contains("Versions here: a 1, b 2."), "{msg}");
         assert!(msg.ends_with("Original error: bad marker"), "{msg}");
     }
 
     #[test]
-    fn unreadable_session_message_without_python_icechunk() {
-        let msg = unreadable_session_message(None, "");
-        assert!(msg.contains("installed here is not found."), "{msg}");
+    fn redact_keeps_tags_and_text_without_a_value() {
+        for text in [
+            "unknown variant `s3_requester_pays`, expected one of `from_env`, `static`",
+            "unknown variant `PythonCredentialsFetcher`, there are no variants",
+            "missing field `snapshot_id`",
+            "invalid type: boolean `true`, expected a string",
+            "invalid type: unit value, expected a string",
+            "wrong msgpack marker FixArray(2)",
+        ] {
+            assert_eq!(redact_rejected_value(text), text);
+        }
+    }
+
+    #[test]
+    fn redact_drops_every_value_that_is_not_a_tag() {
+        let long = "a".repeat(33);
+        for value in [
+            "AKIAFAKEACCESSKEY000",
+            "ABCDEFGHIJKLMNOPQRST",
+            "Secret1",
+            "secret/key",
+            "Secret/key",
+            "",
+            &long,
+            // Values that hold what surrounds a value.
+            "ab`cd/EF",
+            "ok`, expected `SECRET",
+            "ok`, there are no SECRET",
+            "a\"b",
+            "line\nSECRET",
+        ] {
+            assert_eq!(
+                redact_rejected_value(&format!("unknown variant `{value}`, expected `a` or `b`")),
+                "unknown variant `<redacted>`, expected `a` or `b`",
+                "{value:?}"
+            );
+            assert_eq!(
+                redact_rejected_value(&format!("unknown field `{value}`, there are no fields")),
+                "unknown field `<redacted>`, there are no fields",
+                "{value:?}"
+            );
+            assert_eq!(
+                redact_rejected_value(&format!("invalid value: string {value:?}, expected x")),
+                "invalid value: string \"<redacted>\", expected x",
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_without_an_expected_part_or_a_closing_quote() {
+        assert_eq!(
+            redact_rejected_value("bad `A1` or `b`!"),
+            "bad `<redacted>`!"
+        );
+        assert_eq!(redact_rejected_value("bad `SECRET1"), "bad `<redacted>`");
     }
 }

@@ -53,10 +53,10 @@ use crate::url::StoreSpec;
 /// decides the session bytes it can read. Python sees it as
 /// `_rustytree.ICECHUNK_VERSION`.
 ///
-/// It is the crate's own constant, compiled from its package version, so it
-/// cannot differ from what is linked. The constant lives in `icechunk-format`,
-/// which icechunk releases with the same version; a test compares it with the
-/// `icechunk` entry of `Cargo.lock`.
+/// The constant is the package version of `icechunk-format`, the only crate of
+/// the family that exports one. icechunk releases both with the same version,
+/// but Cargo could resolve a newer `icechunk-format`: a test compares this
+/// with the `icechunk` entry of `Cargo.lock`.
 pub(crate) const ICECHUNK_VERSION: &str = icechunk::format::format_constants::ICECHUNK_LIB_VERSION;
 
 /// Open a Zarr v3 store and return a metadata snapshot of every group
@@ -461,6 +461,13 @@ fn clear_session_cache() {
     icechunk_store::clear_session_cache();
 }
 
+/// The rustytree and icechunk versions in use here, as the error for an
+/// unreadable session gives them, for the messages Python writes.
+#[pyfunction(name = "_versions_here")]
+fn versions_here(py: Python<'_>) -> String {
+    error::versions_here(py)
+}
+
 #[pymodule(name = "_rustytree")]
 fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Opt-in request logging (`RUSTYTREE_LOG` / `ICECHUNK_LOG`); does nothing
@@ -469,6 +476,7 @@ fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ICECHUNK_VERSION", ICECHUNK_VERSION)?;
     m.add_function(wrap_pyfunction!(open_datatree, m)?)?;
     m.add_function(wrap_pyfunction!(clear_session_cache, m)?)?;
+    m.add_function(wrap_pyfunction!(versions_here, m)?)?;
     // Pickle reconstructor for `ZarrsArrayHandle.__reduce__` (issue #44). Public
     // so `pickle` can import it by name on a dask worker.
     m.add_function(wrap_pyfunction!(array::reopen_array_handle, m)?)?;

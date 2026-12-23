@@ -629,20 +629,23 @@ def _rust_open_or_explain(rust_open: Any, source: Any, **kwargs: Any) -> Any:
     Only icechunk-via-bytes inputs can hit this; path/URL sources can't carry a
     Python credentials fetcher, so they re-raise unchanged. So does every other
     failure to read session bytes: the Rust core already raises it as a
-    ``ValueError`` that names both icechunk versions (#259), there so that
+    ``ValueError`` that names the versions here (#259), there so that
     unpickling an array handle on a Dask worker is explained too.
     """
     try:
         return rust_open(source, **kwargs)
     except ValueError as exc:
         if isinstance(source, bytes) and _is_python_credentials_fetcher_error(exc):
+            from rustytree._rustytree import _versions_here
+
             raise ValueError(
                 "rustytree could not deserialize this icechunk session: it carries "
                 "a credentials fetcher the Rust core does not recognize. This usually "
                 "means the installed icechunk-python is newer than the icechunk "
                 "version rustytree was built against and the credentials format "
                 "drifted. Align icechunk / icechunk-python versions, or rebuild the "
-                "session with anonymous or static credentials."
+                "session with anonymous or static credentials. "
+                f"Versions here: {_versions_here()}."
             ) from (exc.__cause__ or exc)  # icechunk's own error, not the version message
         raise
 

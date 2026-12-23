@@ -136,9 +136,10 @@ pub(crate) async fn open_local_icechunk(path: &Path, branch: &str) -> Result<Ice
 ///     re-registers it inside our cdylib so `Session::from_bytes` here resolves
 ///     it instead of failing with "unknown variant `PythonCredentialsFetcher`".
 pub(crate) fn bundle_from_session_bytes(bytes: &[u8]) -> Result<IcechunkBundle> {
-    // `IcechunkSession` becomes a Python `ValueError` that names the linked
-    // and the installed icechunk versions (`crate::error`).
-    let session = Session::from_bytes(bytes).map_err(RustytreeError::IcechunkSession)?;
+    // Becomes a Python `ValueError` that names the versions involved, with any
+    // credential icechunk's error quotes redacted (`crate::error`).
+    let session =
+        Session::from_bytes(bytes).map_err(|err| RustytreeError::undecodable_session(&err))?;
     Ok(bundle(session))
 }
 

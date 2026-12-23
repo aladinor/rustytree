@@ -22,12 +22,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Changed
 
 - When the bytes of an icechunk session cannot be read, the `ValueError` now
-  names the icechunk crate rustytree links and the Python icechunk installed,
-  and says that a version mismatch is the likely cause, instead of only
-  `wrong msgpack marker FixArray(2)` or the like ([#262], #259). The same
-  holds where a pickled array is reopened, as on a Dask worker. icechunk's own
-  error is the `__cause__`. The crate version is also in
-  `rustytree._rustytree.ICECHUNK_VERSION`.
+  names the versions of rustytree, of the icechunk crate it links and of the
+  Python icechunk installed, and says that a version mismatch is the likely
+  cause, instead of only `wrong msgpack marker FixArray(2)` or the like
+  ([#262], #259). The same holds where a pickled array is reopened, as on a
+  Dask worker. The text of icechunk's own error is the `__cause__`. The crate
+  version is also in `rustytree._rustytree.ICECHUNK_VERSION`.
 - `REVIEW.md` and the review workflow name `src/positions.rs` with the other
   read-path files ([#257], #216): a change to it is reviewed at the deep tier,
   and a person must approve it.
@@ -55,6 +55,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- The error for an icechunk session that cannot be read no longer shows a
+  value it quotes from the session, which could be a credential, unless it
+  looks like a type or field name ([#262], #259). No released pair of icechunk
+  versions is known to have put a credential there.
 - Docs: wrong statements in the README and `docs/` ([#252], #246). The
   install instructions now say that icechunk is installed separately, the
   glob keyword is `group_filter=`, the `storage_options` keys and the URL
