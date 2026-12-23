@@ -1,7 +1,7 @@
 # Release process
 
 Releases are tag-driven: pushing a `vX.Y.Z` tag triggers
-[`.github/workflows/release.yml`](../.github/workflows/release.yml),
+[`.github/workflows/release.yml`](https://github.com/aladinor/rustytree/blob/main/.github/workflows/release.yml),
 which builds wheels (manylinux x86_64 + manylinux aarch64 + macOS
 arm64, CPython 3.12 + 3.13 + 3.14), builds an sdist, and attaches
 everything to a GitHub Release with auto-generated notes. The tag must
@@ -22,7 +22,7 @@ should not.
 ## Cutting a release
 
 1. Confirm `main` is green and look at `[Unreleased]` in
-   [`CHANGELOG.md`](../CHANGELOG.md) to pick a version.
+   [`CHANGELOG.md`](https://github.com/aladinor/rustytree/blob/main/CHANGELOG.md) to pick a version.
 2. Open a `chore/release-vX.Y.Z` branch and bump `[package].version`
    in `Cargo.toml`, the only place the version is written. maturin
    copies it into the wheel and sdist metadata (`pyproject.toml`
@@ -85,7 +85,7 @@ should not.
 ### If the tag does not match
 
 The first job of a tag run, `tag matches Cargo.toml`, runs
-[`tools/check_release_tag.py`](../tools/check_release_tag.py) on the
+[`tools/check_release_tag.py`](https://github.com/aladinor/rustytree/blob/main/tools/check_release_tag.py) on the
 tagged commit. When the tag names another version, or no version at all,
 the job fails and every other job is skipped: nothing is built, and no
 GitHub Release or PyPI version is created. No version number is used up.
