@@ -1714,8 +1714,11 @@ indexing protocol to the handle:
   copying the positions, and the dense-mask read of `int8` took 7.3-7.4 ms
   against 5.4-5.5 on `main`, and it needs a second form for sparse lists;
   borrowing NumPy's array needs `unsafe`.
+  A chunk's selected elements are gathered by walking each axis in order,
+  block by block (`copy_axes` in `src/array.rs`), so no position is
+  searched for on its own, on a leading axis as on the last.
   Measured on release builds of `main` at 24d5a86 (v0.8.0, `.so` md5
-  `0999ab0e`) and of #216 (`c5ee515c`), on the laptop above: 4,000,000
+  `0999ab0e`) and of #216 (`40bead32`), on the laptop above: 4,000,000
   elements in chunks of 100,000 (sharded: ten to a shard), peak memory as
   the growth of peak RSS over the first read in a fresh process, read time
   as the median of the reads after it (15 to 100 of them); range and
@@ -1724,22 +1727,42 @@ indexing protocol to the handle:
 
   | Half mask of 4,000,000 (1,999,159 positions) | Peak growth, `main` (MiB) | #216 (MiB) | Read, `main` (ms) | #216 (ms) |
   | --- | --- | --- | --- | --- |
-  | int8, plain, unsharded | 26.3-26.9 (26.8) | 14.9-15.7 (15.2) | 5.68-5.74 (5.70) | 5.29-5.64 (5.40) |
-  | int8, plain, sharded | 26.5-27.1 (27.0) | 15.2-15.7 (15.6) | 5.63-6.65 (6.00) | 5.52-6.02 (5.58) |
-  | int8, icechunk, unsharded | 26.2-26.9 (26.7) | 15.2-16.2 (16.0) | 9.71-10.58 (10.05) | 9.32-10.67 (9.40) |
-  | int8, icechunk, sharded | 29.1-29.6 (29.1) | 17.4-18.1 (17.5) | 7.52-7.90 (7.74) | 7.25-7.67 (7.35) |
-  | float64, plain, unsharded | 60.8-65.5 (65.3) | 50.9-53.7 (52.4) | 17.22-18.92 (18.60) | 16.57-18.83 (17.97) |
-  | float64, plain, sharded | 65.9-69.1 (68.1) | 56.0-57.7 (57.6) | 17.63-18.82 (18.02) | 17.49-18.52 (18.02) |
-  | float64, icechunk, unsharded | 65.9-67.4 (66.8) | 55.2-56.5 (55.8) | 21.82-23.88 (23.37) | 21.67-23.21 (22.12) |
-  | float64, icechunk, sharded | 71.3-75.3 (73.6) | 60.9-64.4 (61.8) | 21.56-31.47 (26.51) | 21.28-31.57 (23.47) |
+  | int8, plain, unsharded | 25.9-27.1 (26.2) | 14.0-15.4 (15.1) | 5.60-7.11 (6.35) | 5.28-6.84 (6.23) |
+  | int8, plain, sharded | 26.9-27.1 (27.0) | 15.2-15.5 (15.5) | 5.45-5.79 (5.56) | 5.37-5.90 (5.43) |
+  | int8, icechunk, unsharded | 26.7-27.7 (27.2) | 15.6-16.6 (16.0) | 9.10-9.58 (9.53) | 9.02-9.84 (9.09) |
+  | int8, icechunk, sharded | 29.2-30.0 (29.9) | 16.4-18.3 (17.3) | 7.02-7.77 (7.10) | 6.86-7.06 (6.95) |
+  | float64, plain, unsharded | 62.5-64.1 (63.8) | 52.3-53.8 (52.7) | 16.86-19.51 (17.59) | 16.73-18.30 (17.82) |
+  | float64, plain, sharded | 67.0-68.6 (68.1) | 57.0-57.5 (57.0) | 17.16-17.84 (17.68) | 16.93-17.77 (17.49) |
+  | float64, icechunk, unsharded | 62.6-68.0 (66.5) | 52.6-55.9 (54.5) | 20.27-23.33 (20.39) | 20.43-25.70 (22.12) |
+  | float64, icechunk, sharded | 71.7-75.3 (73.9) | 59.9-62.5 (61.4) | 20.38-22.03 (20.69) | 20.05-22.66 (21.08) |
 
-  No cell was worse, in peak or in time: of 64 cells (these stores, and a 3%
+  A mask of the rows of an array of two columns, `int8`, uncompressed, on a
+  plain store, where a chunk of 100,000 rows or more holds several blocks:
+
+  | Half mask of the rows: rows by rows a chunk, columns read | Peak growth, `main` (MiB) | #216 (MiB) | Read, `main` (ms) | #216 (ms) |
+  | --- | --- | --- | --- | --- |
+  | 4,000,000 by 2,000,000, one | 35.5-35.5 (35.5) | 23.8-24.1 (24.1) | 13.82-14.87 (14.29) | 6.62-7.46 (7.07) |
+  | 4,000,000 by 2,000,000, both | 39.1-39.3 (39.3) | 27.6-27.9 (27.9) | 15.23-17.31 (15.64) | 12.44-20.82 (15.55) |
+  | 8,000,000 by 8,000,000, one | 65.4-65.4 (65.4) | 42.2-42.5 (42.5) | 47.04-55.04 (47.76) | 15.20-16.69 (16.23) |
+  | 8,000,000 by 8,000,000, both | 69.2-69.2 (69.2) | 46.0-46.3 (46.3) | 45.39-49.53 (47.05) | 34.88-39.12 (37.65) |
+  | 8,000,000 by 1,000,000, one | 70.1-70.1 (70.1) | 45.2-47.1 (46.8) | 19.47-20.52 (20.26) | 12.72-14.40 (13.16) |
+  | 8,000,000 by 1,000,000, both | 77.7-77.8 (77.7) | 54.5-54.8 (54.5) | 19.53-20.03 (19.61) | 17.37-17.82 (17.54) |
+  | 8,000,000 by 100,000, one | 50.0-52.6 (51.8) | 28.3-29.1 (28.9) | 17.01-20.10 (18.34) | 10.68-13.16 (11.25) |
+  | 8,000,000 by 100,000, both | 56.3-58.8 (57.2) | 33.8-35.1 (34.1) | 16.90-20.65 (17.49) | 15.13-16.92 (16.10) |
+
+  No cell was worse, in peak or in time, "worse" and "better" meaning that
+  the ranges do not overlap. Of 24 cells of such tall arrays (these, on
+  icechunk too, and `float64` for the first and third), 24 peaks and 12
+  times were better. Of 64 others (the stores of the first table, and a 3%
   mask, a sorted list of 2,000, a million unsorted positions with repeats,
   a mask beside a slice, an integer or a whole axis, and 500,000 points),
-  9 peaks and 2 times were better with no overlap of the ranges, and the
-  others overlap. The bitmap's figures above are those of a build of its
-  own (`7e6e2295`) in 3 processes, on the plain unsharded `int8` store;
-  its peak was 11.3-11.8 MiB.
+  11 peaks and 2 times were better. Ranges that overlap can hide a small
+  difference: the cells whose medians rose most were run again in pairs,
+  and one, the `float64` half mask on the unsharded icechunk store, stayed
+  slower in 25 of 40 pairs, by 0.22 ms of 21 (1%) at the median; the same
+  read on the plain store was slower in 15 of 40. The bitmap's figures above are those of
+  a build of its own (`7e6e2295`) in 3 processes, on the plain unsharded
+  `int8` store; its peak was 11.3-11.8 MiB.
 - Slices can arrive with any step: `explicit_indexing_adapter` passes
   a `BasicIndexer`'s slices through with their step
   (`isel(t=slice(None, None, 2))`, `thin`, and dask's fused chunk reads

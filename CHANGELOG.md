@@ -15,9 +15,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 - A read by a boolean mask or an uneven list of positions holds its copy of
   the positions in 2 bytes each instead of 8 ([#255], #216). A read by a
-  mask of half of 4,000,000 `int8` grows peak memory by 15 to 18 MiB
-  instead of 26 to 30, and no measured read is slower. Values are
-  unchanged. The measurements are in
+  mask of half of 4,000,000 `int8` grows peak memory by 14 to 18 MiB
+  instead of 26 to 30. Read times are within the spread of `main`'s or
+  better in every measured case (one, a half mask of `float64` on icechunk,
+  may be about 1% slower), and one column of a mask of the rows of a tall
+  `int8` array reads up to three times faster. Values are unchanged. The measurements are in
   `docs/architecture.md`, under the memory of a read of positions.
 - The fork warning in `docs/usage.md` and in `src/runtime.rs` now says that no
   read is safe in a process forked after an open ([#253], #244). Forked right
