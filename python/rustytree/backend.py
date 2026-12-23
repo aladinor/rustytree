@@ -108,7 +108,7 @@ def _zarr_codec_encoding(codec_metadata: str) -> dict[str, Any] | None:
     chunk grid (``NotImplementedError``) or a
     changed zarr-python API (``ImportError``, ``AttributeError``,
     ``TypeError``) raises: the variable then gets no codec keys, as documented
-    in ``docs/usage.md``. ``test_ordinary_codecs_are_described`` fails if
+    in ``docs/usage/times.md``. ``test_ordinary_codecs_are_described`` fails if
     that happens for an ordinary codec setup.
     """
     try:

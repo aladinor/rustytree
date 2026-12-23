@@ -2,7 +2,7 @@
 
 `rustytree` is a read-only xarray engine, written in Rust, that opens Zarr v3
 and [Icechunk](https://icechunk.io) stores with many groups. You call xarray
-as usual and pass `engine="rustytree"`. See [Install](usage.md#install) to
+as usual and pass `engine="rustytree"`. See [Install](getting-started.md#install) to
 install it.
 
 ```python
@@ -29,7 +29,9 @@ tags. The [changelog](changelog.md) lists the changes of each release.
 :caption: User guide
 :maxdepth: 1
 
+getting-started
 usage
+performance
 api
 changelog
 ```

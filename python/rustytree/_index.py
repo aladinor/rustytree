@@ -72,7 +72,7 @@ Before its read the coordinate reports a dtype predicted from metadata
 the read is built from that prediction (a `CFTimeIndex` where a read is
 predicted to give cftime dates, `_reads_cftime`) until the read, and then
 follows the read too. The prediction differs from what the read gives where
-the decoded dtype depends on the stored values (``docs/usage.md``, *Lazy
+the decoded dtype depends on the stored values (``docs/usage/lazy.md``, *Lazy
 indexes*); once read, everything reports the read labels.
 
 Because the coordinate is an `IndexVariable`, xarray's own rules apply to
@@ -131,7 +131,7 @@ xarray aligns indexes by their exact type, and every operation here returns a
 a join with a `PandasIndex`-indexed object, `reindex` to new labels and a
 concat that starts from a `PandasIndex`-indexed object fail, and
 `Dataset.identical` is False against a default open. :func:`to_pandas_indexes`
-converts back. ``docs/usage.md`` (section *Lazy indexes*) is the full
+converts back. ``docs/usage/lazy.md`` (section *Lazy indexes*) is the full
 statement.
 """
 

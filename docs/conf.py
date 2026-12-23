@@ -18,7 +18,7 @@ extensions = [
 ]
 exclude_patterns = ["_build"]
 
-# Give headings the anchors GitHub gives them, so `usage.md#inputs` works in both.
+# Give headings the anchors GitHub gives them, so `getting-started.md#inputs` works in both.
 myst_heading_anchors = 4
 
 # Docstrings put plain names in single backticks.
@@ -32,6 +32,20 @@ html_theme = "pydata_sphinx_theme"
 html_title = "rustytree"
 # The address of the published page, for search engines; set on Read the Docs only.
 html_baseurl = os.environ.get("READTHEDOCS_CANONICAL_URL", "")
+# Only "Usage" has pages below it; the others would show an empty left sidebar.
+html_sidebars = {
+    page: []
+    for page in [
+        "index",
+        "getting-started",
+        "performance",
+        "api",
+        "changelog",
+        "architecture",
+        "contributing",
+        "release-process",
+    ]
+}
 html_theme_options = {
     "logo": {
         "image_light": "../assets/logo-banner-light.png",
@@ -40,5 +54,3 @@ html_theme_options = {
     },
     "github_url": "https://github.com/aladinor/rustytree",
 }
-# The left sidebar lists the pages below a section, and there are none yet.
-html_sidebars = {"**": []}
