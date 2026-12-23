@@ -89,7 +89,8 @@ groups = xr.open_groups(session.store, engine="rustytree")
 `engine="rustytree"` is a drop-in replacement for `engine="zarr"` —
 same `xr.open_datatree` / `xr.open_groups` / `xr.open_dataset` entry points, same
 `decode_*` kwargs. For an `s3://` URL, `storage_options` takes a smaller set of
-keys, not the s3fs names (see [`docs/usage.md`](docs/usage.md#inputs)). One default differs: CF time
+keys, not the s3fs names (see [`docs/usage.md`](docs/usage.md#inputs)).
+One default differs: CF time
 variables have their dtype inferred from metadata
 (`decode_times=xr.coders.CFDatetimeCoder(infer_dtype="metadata")`) instead
 of from their first and last values, so an open reads none of them; pass
