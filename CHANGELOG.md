@@ -22,7 +22,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   copy button on code blocks (new docs dependency: `sphinx-copybutton`).
   Names from xarray, icechunk and Python on the API page link to their
   documentation, and that page has an example and more links from its keyword
-  table to the user guide ([#PR], #270).
+  table to the user guide ([#279], #270).
 
 ### Changed
 
@@ -3327,3 +3327,4 @@ below.
 [#260]: https://github.com/aladinor/rustytree/pull/260
 [#275]: https://github.com/aladinor/rustytree/pull/275
 [#276]: https://github.com/aladinor/rustytree/pull/276
+[#279]: https://github.com/aladinor/rustytree/pull/279
