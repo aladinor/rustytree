@@ -14,8 +14,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Changed
 
 - A read by a boolean mask or an uneven list of positions holds its copy of
-  the positions in 2 bytes each instead of 8 ([#PR], #216): @@CHG@@
-  Values and requests are unchanged. The measurements are in
+  the positions in 2 bytes each instead of 8 ([#PR], #216). A read by a
+  mask of half of 4,000,000 `int8` grows peak memory by 15 to 18 MiB
+  instead of 26 to 30, and no measured read is slower. Values are
+  unchanged. The measurements are in
   `docs/architecture.md`, under the memory of a read of positions.
 
 ## [0.8.0] - 2026-12-23

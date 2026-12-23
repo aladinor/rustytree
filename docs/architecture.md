@@ -1707,7 +1707,32 @@ indexing protocol to the handle:
   copying the positions, and the dense-mask read of `int8` took 7.3-7.4 ms
   against 5.4-5.5 on `main`, and it needs a second form for sparse lists;
   borrowing NumPy's array needs `unsafe`.
-@@TABLE@@
+  Measured on release builds of `main` at 24d5a86 (v0.8.0, `.so` md5
+  `0999ab0e`) and of #216 (`c5ee515c`), on the laptop above: 4,000,000
+  elements in chunks of 100,000 (sharded: ten to a shard), peak memory as
+  the growth of peak RSS over the first read in a fresh process, read time
+  as the median of the reads after it (15 to 100 of them); range and
+  median of 5 processes per build, the builds alternated. The copy of
+  these positions takes 15.3 MiB at 8 bytes each and 3.8 at 2.
+
+  | Half mask of 4,000,000 (1,999,159 positions) | Peak growth, `main` (MiB) | #216 (MiB) | Read, `main` (ms) | #216 (ms) |
+  | --- | --- | --- | --- | --- |
+  | int8, plain, unsharded | 26.3-26.9 (26.8) | 14.9-15.7 (15.2) | 5.68-5.74 (5.70) | 5.29-5.64 (5.40) |
+  | int8, plain, sharded | 26.5-27.1 (27.0) | 15.2-15.7 (15.6) | 5.63-6.65 (6.00) | 5.52-6.02 (5.58) |
+  | int8, icechunk, unsharded | 26.2-26.9 (26.7) | 15.2-16.2 (16.0) | 9.71-10.58 (10.05) | 9.32-10.67 (9.40) |
+  | int8, icechunk, sharded | 29.1-29.6 (29.1) | 17.4-18.1 (17.5) | 7.52-7.90 (7.74) | 7.25-7.67 (7.35) |
+  | float64, plain, unsharded | 60.8-65.5 (65.3) | 50.9-53.7 (52.4) | 17.22-18.92 (18.60) | 16.57-18.83 (17.97) |
+  | float64, plain, sharded | 65.9-69.1 (68.1) | 56.0-57.7 (57.6) | 17.63-18.82 (18.02) | 17.49-18.52 (18.02) |
+  | float64, icechunk, unsharded | 65.9-67.4 (66.8) | 55.2-56.5 (55.8) | 21.82-23.88 (23.37) | 21.67-23.21 (22.12) |
+  | float64, icechunk, sharded | 71.3-75.3 (73.6) | 60.9-64.4 (61.8) | 21.56-31.47 (26.51) | 21.28-31.57 (23.47) |
+
+  No cell was worse, in peak or in time: of 64 cells (these stores, and a 3%
+  mask, a sorted list of 2,000, a million unsorted positions with repeats,
+  a mask beside a slice, an integer or a whole axis, and 500,000 points),
+  9 peaks and 2 times were better with no overlap of the ranges, and the
+  others overlap. The bitmap's figures above are those of a build of its
+  own (`7e6e2295`) in 3 processes, on the plain unsharded `int8` store;
+  its peak was 11.3-11.8 MiB.
 - Slices can arrive with any step: `explicit_indexing_adapter` passes
   a `BasicIndexer`'s slices through with their step
   (`isel(t=slice(None, None, 2))`, `thin`, and dask's fused chunk reads
