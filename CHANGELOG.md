@@ -11,6 +11,28 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
+A minor release. These changes can affect existing code; each is described
+in full in its entry below:
+
+- A plain Zarr v3 store with consolidated metadata opens from that metadata
+  alone, as with `engine="zarr"` ([#207]): a map older than the store now
+  opens as it was written; `consolidated=False` reads the store instead. A
+  `group=` open reads and parses the root's whole `zarr.json`.
+- A `group=` that names a Zarr v3 array, or a store whose root is one,
+  raises `ValueError` ([#239]); it raised `RuntimeError` or `KeyError`.
+- A literal `group=` open leaves out ancestor variables that do not fit the
+  group's root, and keeps a closer ancestor's coordinate or data variable
+  status where two ancestors disagree ([#189], [#195]).
+- A chunk grid zarrs would list more than 33,554,432 (2**25) chunks of, in
+  one array ([#224]) or in all the arrays of one open together ([#240]),
+  raises `ValueError`.
+- A `rectilinear` chunk grid is reported as `engine="zarr"` reports it
+  ([#213]): `encoding["chunks"]` can hold a tuple of chunk sizes per
+  dimension, `chunks={}` gives one dask chunk per stored chunk, and
+  `to_zarr` raises xarray's `TypeError` instead of writing a regular grid.
+
 ### Changed
 
 - A tag run of the release workflow now fails before it builds anything
@@ -3067,7 +3089,8 @@ below.
   intentionally not normalized — relative-vs-absolute glob
   semantics differ in `PurePosixPath.match`.
 
-[Unreleased]: https://github.com/aladinor/rustytree/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/aladinor/rustytree/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/aladinor/rustytree/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/aladinor/rustytree/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/aladinor/rustytree/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/aladinor/rustytree/compare/v0.5.2...v0.5.3
