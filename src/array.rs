@@ -346,7 +346,8 @@ fn selection_points(
 /// to [`READ_CONCURRENCY`] at once, and decodes them on rustytree's decode
 /// runtime ([`Decoder`]), not on the calling thread (#97); a one-chunk read and a
 /// whole-chunk read of a variable-length dtype run on the calling thread, as
-/// before.
+/// before, but for a shard read inner chunk by inner chunk, which is decoded
+/// on the decode runtime also when it is the only chunk touched.
 ///
 /// Either way peak memory is the selection plus what is in flight: the
 /// encoded bytes of up to [`READ_CONCURRENCY`] chunks, and one chunk being
@@ -1308,9 +1309,19 @@ impl<E: Clone + Send + Sync + 'static> ChunkSelection<E> for PointSelection<E> {
         Ok(self.points_in(subset)?.len() as u64 * across)
     }
 
-    /// Each point in `subset` names its row.
-    fn rows_in(&self, subset: &ArraySubset) -> Result<u64, ArrayError> {
-        Ok(self.points_in(subset)?.len() as u64)
+    /// The part of an inner chunk names the row of each of its points, so a
+    /// point's row is held once an inner chunk along the other axes.
+    fn rows_in(&self, shards: &Shards, shard: &ArraySubset) -> Result<u64, ArrayError> {
+        let across = shard
+            .shape()
+            .iter()
+            .zip(shards.inner_shape())
+            .enumerate()
+            .filter(|(axis, _)| !self.point_axes.contains(axis))
+            .fold(1, |n: u64, (_, (len, inner))| {
+                n.saturating_mul(len.div_ceil(inner.get()))
+            });
+        Ok((self.points_in(shard)?.len() as u64).saturating_mul(across))
     }
 
     fn part(&self, subset: &ArraySubset, chunk: &[E]) -> Result<Part<E>, ArrayError> {
@@ -1628,10 +1639,11 @@ trait ChunkSelection<E>: Send + Sync + 'static {
     /// array: what the parts of the chunks in it hold.
     fn selected_in(&self, subset: &ArraySubset) -> Result<u64, ArrayError>;
 
-    /// How many rows of the output ([`Part::rows`]) the parts of the chunks
-    /// in the box `subset` name besides their elements: none, but for a
-    /// pointwise selection.
-    fn rows_in(&self, _subset: &ArraySubset) -> Result<u64, ArrayError> {
+    /// How many rows of the output ([`Part::rows`]) the parts of the inner
+    /// chunks of the shard at `shard` (its box in the array) name besides
+    /// their elements, when the selection touches every one of them: none,
+    /// but for a pointwise selection.
+    fn rows_in(&self, _shards: &Shards, _shard: &ArraySubset) -> Result<u64, ArrayError> {
         Ok(0)
     }
 
@@ -1995,7 +2007,7 @@ fn copy_parts<E: Clone>(
 ///
 /// A shard too small for the estimate to say so is told by its size alone,
 /// before anything is counted or a decoder made (which asks the system for
-/// its CPU count), so a small read costs what it did.
+/// its CPU count the first time), so a small read costs what it did.
 fn lone_shard_decoder<E, S: ChunkSelection<E>>(
     shards: &Shards,
     shard: &ArraySubset,
@@ -2066,8 +2078,8 @@ struct LoneShard {
     /// The shard as fetched.
     encoded: usize,
     /// What the parts of its inner chunks hold: the elements the read takes
-    /// from it, and of a pointwise read the row of each point
-    /// ([`ChunkSelection::rows_in`]).
+    /// from it, and of a pointwise read the row of each point, once in the
+    /// part of every inner chunk that holds it ([`ChunkSelection::rows_in`]).
     held: usize,
     /// One inner chunk, decoded.
     inner: usize,
@@ -2101,14 +2113,14 @@ impl LoneShard {
     ) -> Result<Self, ArrayError> {
         let elements = shard.num_elements();
         let inner = inner_chunk_elements(shards.inner_shape());
-        let rows = selection.rows_in(shard)?;
+        let rows = selection.rows_in(shards, shard)?;
         Ok(Self {
             decoded: saturating_bytes::<E>(elements),
             encoded,
             held: saturating_bytes::<E>(selection.selected_in(shard)?)
                 .saturating_add(saturating_bytes::<usize>(rows)),
-            inner: saturating_bytes::<E>(inner),
-            count: usize::try_from(elements / inner.max(1)).unwrap_or(usize::MAX),
+            inner: saturating_bytes::<E>(inner.get()),
+            count: usize::try_from(elements / inner).unwrap_or(usize::MAX),
             pointwise: rows > 0,
             owning: std::mem::needs_drop::<E>(),
         })
@@ -2154,8 +2166,9 @@ impl LoneShard {
     /// Whether to read the shard inner chunk by inner chunk: when that is
     /// estimated to hold less than zarrs's whole decode by more than
     /// [`LONE_SHARD_MARGIN`]. An uncompressed shard the read takes nearly
-    /// all of is not, nor is a small shard; a compressed shard that streams,
-    /// or a small share of any large shard, is.
+    /// all of is not, nor is a shard of few inner chunks for the slots and
+    /// the batches that wait; a compressed shard of many that streams, or a
+    /// small share of one, is.
     ///
     /// Of strings, whose text the estimate leaves out, only a read of at most
     /// half the shard is: every 2nd and every 8th of 2,097,152 strings peaked
@@ -2413,10 +2426,10 @@ fn saturating_bytes<E>(elements: u64) -> usize {
 }
 
 /// The elements of an inner chunk of `inner_shape`, or `u64::MAX` past it.
-fn inner_chunk_elements(inner_shape: &[NonZeroU64]) -> u64 {
+fn inner_chunk_elements(inner_shape: &[NonZeroU64]) -> NonZeroU64 {
     inner_shape
         .iter()
-        .fold(1, |n: u64, len| n.saturating_mul(len.get()))
+        .fold(NonZeroU64::MIN, |n, len| n.saturating_mul(*len))
 }
 
 /// How many of a shard's `count` inner chunks [`read_whole_shard`] decodes
@@ -2437,7 +2450,7 @@ const MAX_DECODE_TASKS_PER_SHARD: usize = 64;
 /// when an inner chunk holds at least `min_bytes` decoded, counted as `E` (a
 /// `String` counts its own size, not its text).
 fn decodes_by_inner_chunk<E>(inner_shape: &[NonZeroU64], min_bytes: usize) -> bool {
-    saturating_bytes::<E>(inner_chunk_elements(inner_shape)) >= min_bytes
+    saturating_bytes::<E>(inner_chunk_elements(inner_shape).get()) >= min_bytes
 }
 
 /// The inner chunks `inner` (by their indices within the shard) of the shard
@@ -4925,7 +4938,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use std::thread::ThreadId;
 
-        use zarrs::array::{Array, ArrayError, ArrayMetadata};
+        use zarrs::array::{Array, ArrayError, ArrayMetadata, ArraySubset};
         use zarrs_storage::byte_range::ByteRangeIterator;
         use zarrs_storage::store::AsyncMemoryStore;
         use zarrs_storage::{
@@ -4935,7 +4948,10 @@ mod tests {
             StorageError, StoreKey, StoreKeys, StoreKeysPrefixes, StorePrefix,
         };
 
-        use super::super::{Points, read_points_output, read_selection, read_stepped_selection};
+        use super::super::{
+            ChunkSelection, LoneShard, PointSelection, Points, read_points_output, read_selection,
+            read_stepped_selection,
+        };
         use crate::shards::{AxisSelection, Shards};
 
         /// A memory store that records the thread each chunk request
@@ -5305,6 +5321,109 @@ mod tests {
                     panic!("every {step}th column: a wrapping index entry was read");
                 };
                 assert!(err.to_string().contains(error), "every {step}th: {err}");
+            }
+        }
+
+        /// The 3-D array of one shard of `shape`, in `inner` chunks,
+        /// uncompressed `float32`, never written.
+        fn cube(shape: [u64; 3], inner: [u64; 3]) -> Shared {
+            let metadata: ArrayMetadata = serde_json::from_str(&format!(
+                r#"{{"zarr_format": 3, "node_type": "array", "shape": {shape:?},
+                    "data_type": "float32",
+                    "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": {shape:?}}}}},
+                    "chunk_key_encoding": {{"name": "default"}},
+                    "fill_value": 0.0,
+                    "codecs": [{{"name": "sharding_indexed", "configuration": {{
+                        "chunk_shape": {inner:?},
+                        "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
+                        "index_codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
+                        "index_location": "end"}}}}]}}"#
+            ))
+            .expect("valid array metadata");
+            let store: Arc<dyn AsyncReadableListableStorageTraits> =
+                Arc::new(AsyncMemoryStore::new());
+            Arc::new(Array::new_with_metadata(store, "/v", metadata).expect("create array"))
+        }
+
+        /// Every `step`th position along the first axis of `array` (one
+        /// shard) at the first `count` points of the other two, in row-major
+        /// order.
+        fn points_across(
+            array: &Shared,
+            shards: &Shards,
+            step: u64,
+            count: u64,
+        ) -> PointSelection<f32> {
+            let [across, _, width] = *array.shape() else {
+                panic!("3-D")
+            };
+            let (y, x): (Vec<u64>, Vec<u64>) = (0..count).map(|p| (p / width, p % width)).unzip();
+            let points = Points {
+                axes: vec![1, 2],
+                coords: vec![y.into(), x.into()],
+            };
+            let along = AxisSelection::Stepped {
+                start: 0,
+                stop: across,
+                step,
+            };
+            let out_shape = vec![count, along.len()];
+            // The selections of the point axes are unused.
+            let axes = vec![
+                along,
+                AxisSelection::range(0, 1),
+                AxisSelection::range(0, 1),
+            ];
+            PointSelection::new(array, Some(shards), axes, &points, out_shape, 0.0)
+                .expect("points in the array")
+        }
+
+        /// A pointwise read that also spans another axis holds the row of
+        /// each point (8 B) once an inner chunk along that axis, all of it or
+        /// every 2nd position, as the parts do.
+        #[test]
+        fn a_lone_shard_of_points_counts_their_rows_in_every_inner_chunk() {
+            for (inner, step) in [([1, 32, 32], 1), ([4, 32, 32], 1), ([4, 32, 32], 2)] {
+                let array = cube([16, 32, 32], inner);
+                let shards = Shards::new(array.as_ref()).expect("sharded");
+                let selection = points_across(&array, &shards, step, 100);
+                let lone = LoneShard::new(&shards, &array.subset_all(), 65536, &selection)
+                    .expect("sizes of the read");
+                let held: usize = (0..16 / inner[0])
+                    .map(|t| {
+                        let start = vec![t * inner[0], 0, 0];
+                        let chunk = ArraySubset::new_with_start_shape(start, inner.to_vec())
+                            .expect("an inner chunk");
+                        let part = selection.part(&chunk, &[0.0; 4096]).expect("its part");
+                        4 * part.elements.len() + 8 * part.rows.expect("rows").len()
+                    })
+                    .sum();
+                assert_eq!(lone.held, held, "{inner:?}, step {step}");
+            }
+        }
+
+        /// Half the points of a 64 MiB shard at every position of a third
+        /// axis are decoded whole: the rows named in the part of every inner
+        /// chunk (64 MiB) outweigh the elements (32 MiB), and by inner chunk
+        /// the read peaked 26 to 37% higher uncompressed. A 64th of the points
+        /// are read by inner chunk.
+        #[test]
+        fn a_lone_shard_of_many_points_across_an_axis_is_decoded_whole() {
+            let (slots, waiting) = (12, 17);
+            for shape in [[64, 512, 512], [4096, 64, 64]] {
+                let array = cube(shape, [1, shape[1], shape[2]]);
+                let shards = Shards::new(array.as_ref()).expect("sharded");
+                let points = shape[1] * shape[2];
+                for encoded in [64 << 20, 17 << 20] {
+                    let by_inner_chunk = |count| {
+                        let selection = points_across(&array, &shards, 1, count);
+                        LoneShard::new(&shards, &array.subset_all(), encoded, &selection)
+                            .expect("sizes of the read")
+                            .reads_by_inner_chunk(slots, waiting)
+                    };
+                    assert!(!by_inner_chunk(points / 2), "{shape:?}, {encoded} B");
+                    assert!(by_inner_chunk(points / 64), "{shape:?}, {encoded} B");
+                }
             }
         }
     }

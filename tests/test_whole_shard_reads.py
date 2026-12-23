@@ -21,6 +21,7 @@ a ragged last shard, a shard larger than the array, unsharded arrays and a
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -114,29 +115,43 @@ def _unwritten_inner_chunks(arr: zarr.Array, shard: str) -> list[int]:
     return [i for i, (offset, length) in enumerate(index) if offset == length == 2**64 - 1]
 
 
+def _write_array(
+    root: zarr.Group,
+    name: str,
+    dtype: str,
+    extra: dict[str, Any],
+    gaps: bool,
+    inner: tuple[int, int],
+    shard: tuple[int, int],
+    values: np.ndarray,
+) -> None:
+    """``values`` as array ``name``, sharded; with ``gaps``, inner chunk
+    (1, 0) of shard 0 and all of shard 1 are the fill value, so not written."""
+    fill = _fill(dtype)
+    arr = root.create_array(
+        name,
+        shape=values.shape,
+        chunks=inner,
+        shards=shard,
+        dtype=dtype,
+        fill_value=fill,
+        dimension_names=(f"{name}_r", f"{name}_c"),
+        **extra,
+    )
+    if gaps:
+        values[1, : inner[1]] = fill
+        values[shard[0] : 2 * shard[0]] = fill
+    arr[...] = values
+    if gaps:
+        # Shard 0 is written but its inner chunk (1, 0) is not, so a read of
+        # the whole shard meets an unwritten inner chunk.
+        assert _unwritten_inner_chunks(arr, "0/0") == [shard[1] // inner[1]], name
+
+
 def _write_layout(root: zarr.Group, layout: str) -> None:
     shape, inner, shard = LAYOUTS[layout]
     for name, (dtype, extra, gaps) in ARRAYS.items():
-        fill = _fill(dtype)
-        arr = root.create_array(
-            name,
-            shape=shape,
-            chunks=inner,
-            shards=shard,
-            dtype=dtype,
-            fill_value=fill,
-            dimension_names=(f"{name}_r", f"{name}_c"),
-            **extra,
-        )
-        values = _values(name, dtype, shape)
-        if gaps:
-            values[1, 0 : inner[1]] = fill
-            values[4:8] = fill
-        arr[...] = values
-        if gaps:
-            # Shard 0 is written but its inner chunk (1, 0) is not, so a read
-            # of the whole shard meets an unwritten inner chunk.
-            assert _unwritten_inner_chunks(arr, "0/0") == [shard[1] // inner[1]], layout
+        _write_array(root, name, dtype, extra, gaps, inner, shard, _values(name, dtype, shape))
     # A shard larger than the array: one ragged shard of 4 x 6 over 3 x 5.
     big = root.create_array(
         "big_shard",
@@ -197,7 +212,7 @@ def stores(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFact
     return source, store, layout
 
 
-def _points(positions: list[int]) -> xr.DataArray:
+def _points(positions: list[int] | np.ndarray) -> xr.DataArray:
     return xr.DataArray(np.array(positions), dims="p")
 
 
@@ -307,33 +322,33 @@ LONE_ARRAYS: dict[str, tuple[str, int, dict[str, Any], bool]] = {
     "strings": ("string", 2**15, {}, True),
 }
 
-#: Selections of shard 0 or 1 alone that touch its every inner chunk and do
-#: not cover it: nearly all of it, a share of it, and a point an inner chunk
-#: in no order, one of them twice.
-LONE_READS = ("cut", "stepped", "listed", "points", "unwritten")
+
+def _lone_points(columns: int) -> tuple[xr.DataArray, xr.DataArray]:
+    """A point an inner chunk of shard 0, in no order, one of them twice."""
+    order = np.random.default_rng(210).permutation(8 * columns // 4096)
+    starts, rows = np.divmod(np.append(order, order[0]), 8)
+    return _points(rows), _points(starts * 4096 + 17)
+
+
+#: Selections by (rows, columns), of an array of so many columns, of shard 0
+#: or 1 alone, that touch its every inner chunk and do not cover it.
+LONE_READS: dict[str, Callable[[int], tuple[Any, Any]]] = {
+    "cut": lambda _: (slice(0, 8), slice(1, None)),
+    "stepped": lambda _: (slice(0, 8), slice(3, None, 8)),
+    "listed": lambda columns: (
+        slice(0, 8),
+        np.sort(np.r_[0:columns:4096, 5:columns:4096]),
+    ),
+    "points": _lone_points,
+    "unwritten": lambda _: (slice(8, 16), slice(3, None, 8)),
+}
 
 
 def _write_lone(root: zarr.Group) -> None:
     for name, (dtype, columns, extra, gaps) in LONE_ARRAYS.items():
-        fill = _fill(dtype)
-        arr = root.create_array(
-            name,
-            shape=(16, columns),
-            chunks=(1, 4096),
-            shards=(8, columns),
-            dtype=dtype,
-            fill_value=fill,
-            dimension_names=(f"{name}_r", f"{name}_c"),
-            **extra,
-        )
         # The same 1,000 values over and over, so that zstd compresses them.
         values = np.resize(_values(name, dtype, (1, 1000)), (16, columns))
-        if gaps:
-            values[1, :4096] = fill
-            values[8:] = fill
-        arr[...] = values
-        if gaps:
-            assert _unwritten_inner_chunks(arr, "0/0") == [columns // 4096], name
+        _write_array(root, name, dtype, extra, gaps, (1, 4096), (8, columns), values)
 
 
 @pytest.fixture(scope="module", params=["vanilla", "icechunk"])
@@ -352,20 +367,51 @@ def test_a_large_lone_shard_matches_zarr_engine(
     """A read of part of one large shard, decoded inner chunk by inner chunk
     or whole, returns the bytes ``engine="zarr"`` returns."""
     source, zarr_store = lone_stores
-    columns = LONE_ARRAYS[name][1]
-    rows, starts = np.divmod(np.random.default_rng(210).permutation(8 * columns // 4096), 8)[::-1]
-    points = np.append(rows, rows[0]), np.append(starts, starts[0]) * 4096 + 17
-    sel: dict[str, tuple[Any, Any]] = {
-        "cut": (slice(0, 8), slice(1, None)),
-        "stepped": (slice(0, 8), slice(3, None, 8)),
-        "listed": (slice(0, 8), np.sort(np.r_[0:columns:4096, 5:columns:4096])),
-        "points": (_points(points[0]), _points(points[1])),
-        "unwritten": (slice(8, 16), slice(3, None, 8)),
-    }
     dims = (f"{name}_r", f"{name}_c")
-    isel = dict(zip(dims, sel[read], strict=True))
+    isel = dict(zip(dims, LONE_READS[read](LONE_ARRAYS[name][1]), strict=True))
     actual = _open(source, "rustytree")[name].isel(isel).values
     assert_same_array(actual, _open(zarr_store, "zarr")[name].isel(isel).values, f"{name}[{read}]")
+
+
+@pytest.fixture(scope="module", params=["vanilla", "icechunk"])
+def cube_stores(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[Any, Any]:
+    """Two shards of 16 MiB of `float32` (64 x 256 x 256 each) in inner chunks
+    of 2 x 256 x 256 (512 KiB), uncompressed and zstd-compressed."""
+
+    def write(root: zarr.Group) -> None:
+        values = np.resize(np.arange(1000, dtype="float32"), (128, 256, 256))
+        for name, extra in (("raw", {"compressors": None}), ("zstd", {})):
+            root.create_array(
+                name,
+                shape=values.shape,
+                chunks=(2, 256, 256),
+                shards=(64, 256, 256),
+                dtype="float32",
+                fill_value=-1.0,
+                dimension_names=("t", "y", "x"),
+                **extra,
+            )[...] = values
+
+    return write_store(request.param, tmp_path_factory.mktemp("cube"), write)
+
+
+@pytest.mark.parametrize("count", [100, 32768])
+@pytest.mark.parametrize("along", [slice(64, 128), slice(65, 128), slice(64, 128, 2)], ids=str)
+@pytest.mark.parametrize("name", ["raw", "zstd"])
+def test_points_across_an_axis_of_a_lone_shard_match_zarr_engine(
+    cube_stores: tuple[Any, Any], name: str, along: slice, count: int
+) -> None:
+    """Points in (y, x), in no order and repeated, at all, all but the first
+    or every 2nd position along t of one shard: the few read inner chunk by
+    inner chunk, the many, whose rows every inner chunk's part names, whole."""
+    source, zarr_store = cube_stores
+    y, x = np.random.default_rng(242).integers(0, 256, (2, count))
+    isel = {"t": along, "y": _points(y), "x": _points(x)}
+    actual = _open(source, "rustytree")[name].isel(isel).values
+    expected = _open(zarr_store, "zarr")[name].isel(isel).values
+    assert_same_array(actual, expected, f"{name}[{along}] at {count} points")
 
 
 def _write_large_layout(root: zarr.Group) -> None:

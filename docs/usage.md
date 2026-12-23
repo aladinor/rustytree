@@ -1218,7 +1218,9 @@ The win profile depends on backend and workload:
   per-group metadata requests of the open, lazy reads after the open, nor
   the chunks within one read. On a local store every file operation runs on
   one of at most 64 threads, a fixed cap (#146). A read of one chunk runs on
-  the calling thread.
+  the calling thread, except that a shard read inner chunk by inner chunk is
+  decoded on the decode threads, also when it is the only chunk touched
+  (#210).
 
 A formal benchmark suite (with reproducible methodology, p95 timings,
 and side-by-side `engine="zarr"` baselines) is planned as a follow-up.

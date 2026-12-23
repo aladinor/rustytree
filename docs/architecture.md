@@ -407,9 +407,10 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   each chunk is fetched in its own runtime task (`src/chunk_tasks.rs`) and
   decoded on a second runtime of rustytree's own, the decode runtime (one
   worker thread per logical CPU up to `MAX_DECODERS` = 16,
-  `rustytree-decode`, built on the first read of several chunks or the
-  first icechunk open of a group holding arrays, see above), and the
-  calling thread only waits and collects (#97). The main runtime's workers never decode, so they stay free to poll
+  `rustytree-decode`, built on the first read of several chunks or of a
+  shard inner chunk by inner chunk, or the first icechunk open of a group
+  holding arrays, see above), and the calling thread only waits and collects
+  (#97). The main runtime's workers never decode, so they stay free to poll
   I/O. Decoding on tokio's blocking pool kept the workers free too, but
   spread the decodes over every pool thread, and each thread's allocator
   arena kept its last decode's buffers (measured on a
@@ -511,12 +512,22 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   decoded shard and, beside it, the larger of the fetched shard and a
   converted copy; by inner chunk, the read holds what it takes of the shard,
   the fetched shard and the parts that wait to be copied, or, where those are
-  not streamed, all of them. So a compressed shard, or a share of an
-  uncompressed one, is read by inner chunk, and nearly all of an uncompressed
-  shard, or any part of a shard of about 1 MiB or less, is decoded whole. So
-  is a shard of strings of which the read takes over half: the estimate
-  leaves their text out, and all but one of 2,097,152 strings peaked higher by
-  inner chunk.
+  not streamed, all of them (of a pointwise read, with the row of each point
+  once an inner chunk along the other axes), and the inner chunks being
+  decoded. The waiting batches and the decode slots follow the CPU count (17
+  and 12 on 12 CPUs), so the choice depends on the host, and on how large the
+  shard is next to its inner chunks. On 12 CPUs, of zstd shards stored in
+  27 to 30% of their size, all but the last element of a shard is read
+  by inner chunk from 64 MiB of 1 MiB inner chunks, 32 MiB of 512 KiB, 16 MiB
+  of 64 KiB and 8 MiB of 64 KiB, but decoded whole, as before, from 32 or 16
+  MiB of 1 MiB, 8 MiB of 256 KiB and 4 MiB of 64 or 256 KiB; every 8th element
+  is read by inner chunk from 32 MiB of 1 MiB, 8 MiB of 256 KiB and 4 MiB of
+  64 KiB, and decoded whole from 16 MiB of 1 MiB and 4 MiB of 256 KiB. On 4
+  CPUs all but the last element of 32 MiB of 1 MiB, and every 8th element of
+  any of these, is read by inner chunk. Decoded whole on any host: nearly all
+  of an uncompressed shard, any part of a shard of about 1 MiB or less, and
+  over half of a shard of strings (the estimate leaves their text out, and all
+  but one of 2,097,152 strings peaked higher by inner chunk).
   Measured (release builds of this change and of `main` at `df1da1a`,
   `float32` in a plain store on local disk, 12-thread Intel i7-9750H laptop
   also running other work, five runs each, the builds alternating), the growth
@@ -537,7 +548,9 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   growth for a 16 MiB uncompressed chunk, 16.4 MiB with the request left
   whole; #194).
 - A read of one chunk, and a whole-chunk read of a variable-length dtype
-  (vlen `string`), run on the calling thread as before. `max_concurrency`
+  (vlen `string`), run on the calling thread as before, except that the
+  inner chunks of a shard read inner chunk by inner chunk are decoded on the
+  decode runtime, also when it is the only chunk touched. `max_concurrency`
   bounds group discovery and how many eager coordinate pre-fetches run at
   once; it does not bound the per-group metadata phase of the open, lazy
   reads after the open, nor the chunks within one read, and there is no setting for the read
@@ -1384,8 +1397,8 @@ store does.
   edge, where the last chunk runs past the array) the output, the size of
   the selection, starts out holding the fill value; the chunks are fetched
   in runtime tasks and decoded on the decode runtime (one chunk: on the
-  calling thread); there each chunk's overlap with the selection is
-  gathered, in contiguous runs (from zarrs's
+  calling thread, unless it is a shard read inner chunk by inner chunk);
+  there each chunk's overlap with the selection is gathered, in contiguous runs (from zarrs's
   `contiguous_linearised_indices`), and only that overlap goes back to be
   copied into the output. A chunk that was never written is skipped. Peak
   memory is the selection plus what is in flight (see *Concurrency
