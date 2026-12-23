@@ -191,8 +191,59 @@ fn unreadable_session_message(versions: &str, original: &str) -> String {
     )
 }
 
+/// The values a decode error may quote from session bytes: the serde tags
+/// of the credentials and of the storage of an icechunk session, and no other
+/// string ([`redact_rejected_value`]). A tag names a type, so none of these
+/// can tell a reader a secret, and a secret is shown only if it is, to the
+/// letter, one of these names from icechunk's public source.
+///
+/// Exact names only, never a pattern: a rule on the shape of a value lets a
+/// password of that shape through (#262). Extend it by hand when the icechunk
+/// crate is bumped (`docs/contributing.md`): a test fails for a tag that a
+/// type it probes expects and that is not here, or that is here and that no
+/// type expects any more. Sorted, for the reader.
+const KNOWN_TAGS: &[&str] = &[
+    // Typetag names: the `Storage` impls (tag `type`), and icechunk-python's
+    // credentials fetcher, which `src/py_credentials.rs` registers and
+    // `_is_python_credentials_fetcher_error` (backend.py) looks for.
+    "LatencyStorage",
+    "MeteringStorage",
+    "ObjectStorage",
+    "PythonCredentialsFetcher",
+    "RedirectStorage",
+    "S3Storage",
+    // `AzureStaticCredentials` and `AzureRefreshableCredential`,
+    // `GcsStaticCredentials`, `S3Credentials` (as `GcsCredentials` and
+    // `AzureCredentials`), `Credentials`, and the `ObjectStoreBackend` impls
+    // (tag `object_store_provider_type`), of icechunk 2.5.0, but for the two
+    // names marked.
+    "access_key",
+    "anonymous",
+    "application_credentials",
+    "azure",
+    "azure_object_store_provider",
+    "bearer_token",
+    "from_env",
+    "gcs",
+    "gcs_object_store_provider",
+    "gcs_requester_pays", // `Credentials` of icechunk 2.6.0 (#258)
+    "http_access",
+    "http_object_store_provider",
+    "in_memory_object_store_provider",
+    "local_file_system_access",
+    "local_file_system_object_store_provider",
+    "refreshable",
+    "s3",
+    "s3_object_store_provider",
+    "s3_requester_pays", // `Credentials` of icechunk 2.6.0 (#258)
+    "s_a_s_token",
+    "service_account",
+    "service_account_key",
+    "static",
+];
+
 /// `text`, a serde decode error, with the value it quotes replaced by
-/// `<redacted>` unless it [looks like a tag](looks_like_serde_tag).
+/// `<redacted>` unless it is one of [`KNOWN_TAGS`].
 ///
 /// serde quotes the value it rejects (``unknown variant `X`, expected ...``,
 /// `invalid type: string "X", expected ...`). Session bytes hold credentials
@@ -214,26 +265,10 @@ fn redact_rejected_value(text: &str) -> String {
     let (before, quoted) = head.split_at(open);
     let quote = &quoted[..1];
     let (value, after) = quoted[1..].rsplit_once(quote).unwrap_or((&quoted[1..], ""));
-    if looks_like_serde_tag(value) {
+    if KNOWN_TAGS.contains(&value) {
         return text.to_owned();
     }
     format!("{before}{quote}<redacted>{quote}{after}{tail}")
-}
-
-/// Whether `value` has the shape of a serde tag or field name, at most 32
-/// characters: `snake_case` with digits (`s3_requester_pays`), or `CamelCase`
-/// letters (`PythonCredentialsFetcher`). Capitals alone are not a tag: an
-/// access key id can be all letters.
-fn looks_like_serde_tag(value: &str) -> bool {
-    let mut chars = value.chars();
-    let shape = match chars.next() {
-        Some('a'..='z') => chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_')),
-        Some('A'..='Z') => {
-            chars.all(|c| c.is_ascii_alphabetic()) && value.contains(|c: char| c.is_lowercase())
-        }
-        _ => false,
-    };
-    shape && value.len() <= 32
 }
 
 // Cross-FFI behaviour (the `From<RustytreeError> for PyErr` impl mapping each
@@ -308,21 +343,23 @@ mod tests {
     }
 
     #[test]
-    fn redact_keeps_tags_and_text_without_a_value() {
+    fn redact_keeps_known_tags_and_text_without_a_value() {
         for text in [
-            "unknown variant `s3_requester_pays`, expected one of `from_env`, `static`",
             "unknown variant `PythonCredentialsFetcher`, there are no variants",
-            "missing field `snapshot_id`",
-            "invalid type: boolean `true`, expected a string",
+            "invalid type: string \"S3Storage\", expected a sequence",
             "invalid type: unit value, expected a string",
             "wrong msgpack marker FixArray(2)",
         ] {
             assert_eq!(redact_rejected_value(text), text);
         }
+        for tag in KNOWN_TAGS {
+            let text = format!("unknown variant `{tag}`, expected `a` or `b`");
+            assert_eq!(redact_rejected_value(&text), text);
+        }
     }
 
     #[test]
-    fn redact_drops_every_value_that_is_not_a_tag() {
+    fn redact_drops_every_value_that_is_not_a_known_tag() {
         let long = "a".repeat(33);
         for value in [
             "AKIAFAKEACCESSKEY000",
@@ -332,10 +369,30 @@ mod tests {
             "Secret/key",
             "",
             &long,
+            // Secrets with the shape of a tag (#262).
+            "minioadmin",
+            "a3f1c29e8b7d4e6f9012ab34cd56ef78",
+            "Hunter",
+            "correcthorsebatterystaple",
+            "tid_abc",
+            "a",
+            // A known tag is known to the letter.
+            "Static",
+            "static ",
+            " static",
+            "static\n",
+            "static_",
+            "stati",
+            "s3_requester_pays2",
+            "pythoncredentialsfetcher",
+            "PythonCredentialsFetcherX",
             // Values that hold what surrounds a value.
             "ab`cd/EF",
             "ok`, expected `SECRET",
             "ok`, there are no SECRET",
+            "static`, expected `SECRET",
+            "SECRET`, expected `static",
+            "static` or `SECRET",
             "a\"b",
             "line\nSECRET",
         ] {
@@ -358,11 +415,107 @@ mod tests {
     }
 
     #[test]
+    fn known_tags_are_fixed_identifiers() {
+        for tag in KNOWN_TAGS {
+            assert!(
+                !tag.is_empty()
+                    && tag.len() <= 40
+                    && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "{tag:?} is not a plain identifier"
+            );
+        }
+    }
+
+    /// The tags that `T`, read from msgpack `bytes` holding a tag it does not
+    /// know, says it expects.
+    fn expected_tags<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Vec<String> {
+        let text = match rmp_serde::from_slice::<T>(bytes) {
+            Ok(_) => panic!("the tag should be unknown"),
+            Err(err) => err.to_string(),
+        };
+        let (rejected, expected) = text
+            .split_once(", expected ")
+            .unwrap_or_else(|| panic!("no expected tags in: {text}"));
+        assert_eq!(rejected, "unknown variant `no_such_tag`");
+        expected
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A positional enum (rmp-serde writes the tag first), with `no_such_tag`.
+    fn expected_variants<T: serde::de::DeserializeOwned>() -> Vec<String> {
+        expected_tags::<T>(&rmp_serde::to_vec(&("no_such_tag", 0)).expect("msgpack"))
+    }
+
+    /// A typetag trait object, a map whose `tag` key holds `no_such_tag`.
+    fn expected_impls<T: serde::de::DeserializeOwned>(tag: &str) -> Vec<String> {
+        let map = std::collections::BTreeMap::from([(tag, "no_such_tag")]);
+        expected_tags::<T>(&rmp_serde::to_vec(&map).expect("msgpack"))
+    }
+
+    /// Fails when a bump of the icechunk crate brings a tag that
+    /// [`KNOWN_TAGS`] lacks, or drops one it holds: the list is the tags of
+    /// the linked crate and the newer ones named below, and no others. It
+    /// sees the types probed here only: probe a new tagged type of the
+    /// credentials or the storage here too.
+    #[test]
+    fn known_tags_are_those_the_linked_icechunk_expects_and_the_newer_ones() {
+        use icechunk::config::{
+            AzureCredentials, AzureStaticCredentials, Credentials, GcsCredentials,
+            GcsStaticCredentials, S3Credentials,
+        };
+        use icechunk::storage::{
+            AzureCredentialsFetcher, AzureRefreshableCredential, GcsCredentialsFetcher,
+            ObjectStoreBackend, S3CredentialsFetcher, Storage,
+        };
+
+        let mut expected = [
+            expected_variants::<Credentials>(),
+            expected_variants::<S3Credentials>(),
+            expected_variants::<GcsCredentials>(),
+            expected_variants::<AzureCredentials>(),
+            expected_variants::<GcsStaticCredentials>(),
+            expected_variants::<AzureStaticCredentials>(),
+            expected_variants::<AzureRefreshableCredential>(),
+            expected_impls::<Box<dyn Storage>>("type"),
+            expected_impls::<Box<dyn ObjectStoreBackend>>("object_store_provider_type"),
+            expected_impls::<Box<dyn S3CredentialsFetcher>>("s3_credentials_fetcher_type"),
+            expected_impls::<Box<dyn GcsCredentialsFetcher>>("gcs_credentials_fetcher_type"),
+            expected_impls::<Box<dyn AzureCredentialsFetcher>>("az_credentials_fetcher_type"),
+        ]
+        .concat();
+        // Of icechunk 2.6.0. Once the crate linked here knows them, this
+        // fails: take them out of here, and the note off the list.
+        let newer = ["s3_requester_pays", "gcs_requester_pays"];
+        for tag in newer {
+            assert!(!expected.iter().any(|known| known == tag), "{tag}");
+        }
+        expected.extend(newer.map(str::to_owned));
+        // Equal to the list as it is written: in order, and no name twice.
+        expected.sort();
+        expected.dedup();
+        assert_eq!(expected, KNOWN_TAGS);
+    }
+
+    #[test]
     fn redact_without_an_expected_part_or_a_closing_quote() {
         assert_eq!(
             redact_rejected_value("bad `A1` or `b`!"),
             "bad `<redacted>`!"
         );
         assert_eq!(redact_rejected_value("bad `SECRET1"), "bad `<redacted>`");
+        // A field name is text of the code, and is not shown either: the
+        // list is the one rule.
+        assert_eq!(
+            redact_rejected_value("missing field `snapshot_id`"),
+            "missing field `<redacted>`"
+        );
+        assert_eq!(
+            redact_rejected_value("invalid type: boolean `true`, expected a string"),
+            "invalid type: boolean `<redacted>`, expected a string"
+        );
     }
 }

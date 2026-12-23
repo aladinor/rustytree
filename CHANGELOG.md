@@ -69,8 +69,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 - The error for an icechunk session that cannot be read no longer shows a
   value it quotes from the session, which could be a credential, unless it
-  looks like a type or field name ([#262], #259). No released pair of icechunk
-  versions is known to have put a credential there.
+  is exactly one of the type names icechunk uses for the credentials and the
+  storage of a session, such as `s3_requester_pays` ([#262], #259). Every
+  other value is `<redacted>`. No released pair of icechunk versions is known
+  to have put a credential there.
 - Docs: wrong statements in the README and `docs/` ([#252], #246). The
   install instructions now say that icechunk is installed separately, the
   glob keyword is `group_filter=`, the `storage_options` keys and the URL

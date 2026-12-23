@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import importlib.metadata
+import pickle
 import shutil
 import tomllib
 import traceback
@@ -42,6 +43,36 @@ SESSION_2_1_2 = base64.b64decode(
 #: Made-up static S3 credentials: access key id, secret and session token.
 CREDENTIALS = ("AKIAFAKEACCESSKEY000", "SECRETKEYSECRETKEYSECRETKEY0123456789abc", "TOKENTOKEN123")
 
+#: Made-up secrets with the shape of a serde tag, which a rule on the shape of
+#: a value would show (#262): a default password, a lowercase hex key, a short
+#: capitalised password, a passphrase, an id with an underscore.
+TAG_SHAPED_SECRETS = (
+    "minioadmin",
+    "a3f1c29e8b7d4e6f9012ab34cd56ef78",
+    "Hunter",
+    "correcthorsebatterystaple",
+    "tid_abc",
+)
+
+#: Made-up secrets that hold what serde's message puts around a value. Each
+#: half is searched for on its own.
+HALVES = ("Zq9XkP2m", "Lw8RtY5v")
+HOSTILE_SECRETS = {
+    "backquote": "Zq9XkP2m`Lw8RtY5v",
+    "expected": "Zq9XkP2m, expected Lw8RtY5v",
+    "backquote-expected": "Zq9XkP2m`, expected `Lw8RtY5v",
+    "there-are-no": "Zq9XkP2m`, there are no Lw8RtY5v",
+    "double-quote": 'Zq9XkP2m"Lw8RtY5v',
+    "double-quote-expected": 'Zq9XkP2m", expected Lw8RtY5v',
+    "newline": "Zq9XkP2m\nLw8RtY5v",
+    "non-ascii": "Zq9XkP2m\u00e9\u2713Lw8RtY5v",
+    "leading-backquote": "`Zq9XkP2m Lw8RtY5v",
+    "trailing-backquote": "Zq9XkP2m Lw8RtY5v`",
+    "known-tag-then-secret": "static`, expected `Zq9XkP2m Lw8RtY5v",
+    "secret-then-known-tag": "Zq9XkP2m Lw8RtY5v`, expected `static",
+    "long": "Zq9XkP2m" + "x" * 5000 + "Lw8RtY5v",
+}
+
 
 def _session(repo_path: Path) -> icechunk.Session:
     storage = icechunk.local_filesystem_storage(str(repo_path))
@@ -62,10 +93,46 @@ def _set_installed_icechunk(monkeypatch: pytest.MonkeyPatch, version: str | None
     monkeypatch.setattr(importlib.metadata, "version", fake)
 
 
+def _msgpack_str(value: str) -> bytes:
+    """`value` as a msgpack string, written by hand: these tests must not be
+    skipped where the optional `msgpack` package is missing."""
+    data = value.encode()
+    if len(data) < 32:
+        return bytes([0xA0 | len(data)]) + data
+    if len(data) < 256:
+        return bytes([0xD9, len(data)]) + data
+    return b"\xda" + len(data).to_bytes(2, "big") + data
+
+
 def _reopen(session_bytes: bytes) -> None:
-    """What unpickling an array handle of this session does, on a worker say."""
-    msgpack = pytest.importorskip("msgpack")
-    _reopen_array_handle(msgpack.packb([{"IcechunkSession": [list(session_bytes)]}, "/temp"]))
+    """What unpickling an array handle of this session does, on a worker say.
+
+    The state is msgpack of `[{"IcechunkSession": [[byte, ...]]}, "/temp"]`.
+    """
+    numbers = b"".join(bytes([b]) if b < 0x80 else bytes([0xCC, b]) for b in session_bytes)
+    session = b"\xdd" + len(session_bytes).to_bytes(4, "big") + numbers
+    _reopen_array_handle(
+        b"\x92\x81" + _msgpack_str("IcechunkSession") + b"\x91" + session + _msgpack_str("/temp")
+    )
+
+
+def _open(session_bytes: bytes) -> None:
+    xr.open_datatree(session_bytes, engine="rustytree")
+
+
+def _all_text_of(error: BaseException) -> str:
+    """Every text a log, a traceback or a pickle of `error` can hold, without
+    the source lines of this file."""
+    texts = traceback.format_exception(error, limit=0)
+    pickled = pickle.dumps(error)
+    texts.append(pickled.decode("latin-1"))
+    link: BaseException | None
+    for start in (error, pickle.loads(pickled)):
+        link = start
+        while link is not None:
+            texts += [str(link), repr(link), repr(link.args)]
+            link = link.__cause__ or link.__context__
+    return "\n".join(texts)
 
 
 def _virtual_session_bytes(tmp_path: Path, credentials: Any) -> bytes:
@@ -130,6 +197,14 @@ def test_open_of_undecodable_session_names_both_versions(
     _assert_explained(excinfo.value)
 
 
+def test_an_error_that_quotes_no_value_is_shown_whole() -> None:
+    with pytest.raises(ValueError) as excinfo:
+        _open(SESSION_2_1_2)
+    assert str(excinfo.value).endswith(
+        "Original error: icechunk session: unknown error: wrong msgpack marker FixArray(2)"
+    )
+
+
 def test_a_handle_is_unpickled_by_the_function_these_tests_call(tiny_icechunk_repo: Path) -> None:
     tree = xr.open_datatree(_session(tiny_icechunk_repo).store, engine="rustytree")
     assert handle_of(tree["temp"]).__reduce__()[0] is _reopen_array_handle
@@ -146,7 +221,9 @@ def test_reopen_of_another_versions_session_names_the_versions(
     with pytest.raises(ValueError) as excinfo:
         _reopen(SESSION_2_1_2)
     _assert_explained(excinfo.value, installed or "not found")
-    assert "wrong msgpack marker FixArray(2)" in str(excinfo.value)
+    assert str(excinfo.value).endswith(
+        "Original error: icechunk session: unknown error: wrong msgpack marker FixArray(2)"
+    )
 
 
 def test_unknown_credentials_fetcher_keeps_its_own_explanation(tmp_path: Path) -> None:
@@ -157,18 +234,23 @@ def test_unknown_credentials_fetcher_keeps_its_own_explanation(tmp_path: Path) -
     assert renamed != blob
 
     with pytest.raises(ValueError, match="a credentials fetcher the Rust core") as excinfo:
-        xr.open_datatree(renamed, engine="rustytree")
+        _open(renamed)
     assert _versions(INSTALLED) in str(excinfo.value)
-    assert str(excinfo.value.__cause__).startswith("icechunk session: ")
-    assert "PythonCredentialsFetchXX" in str(excinfo.value.__cause__)
+    cause = str(excinfo.value.__cause__)
+    assert cause.startswith("icechunk session: ")
+    # The name the session holds is not a known one, so it is not shown.
+    assert "unknown variant `<redacted>`, expected `PythonCredentialsFetcher`" in cause
+    assert "PythonCredentialsFetchXX" not in _all_text_of(excinfo.value)
 
 
 def _static_credentials() -> icechunk.S3StaticCredentials:
     return icechunk.S3StaticCredentials(access_key_id="a", secret_access_key="b")
 
 
-@pytest.fixture
-def static_session(tmp_path: Path) -> bytes:
+@pytest.fixture(scope="module")
+def static_session(tmp_path_factory: pytest.TempPathFactory) -> bytes:
+    """Session bytes with static S3 credentials; each test edits a copy."""
+    tmp_path = tmp_path_factory.mktemp("static-session")
     key, secret, token = CREDENTIALS
     credentials = icechunk.s3_credentials(
         access_key_id=key, secret_access_key=secret, session_token=token
@@ -178,38 +260,75 @@ def static_session(tmp_path: Path) -> bytes:
     return blob
 
 
-@pytest.mark.parametrize("value", CREDENTIALS, ids=["key-id", "secret", "token"])
-@pytest.mark.parametrize(
-    "open_", [lambda b: xr.open_datatree(b, engine="rustytree"), _reopen], ids=["open", "reopen"]
-)
+OPEN_AND_REOPEN = pytest.mark.parametrize("open_", [_open, _reopen], ids=["open", "reopen"])
+
+
+@pytest.mark.parametrize("value", CREDENTIALS + TAG_SHAPED_SECRETS)
+@OPEN_AND_REOPEN
 def test_a_credential_in_the_place_of_a_tag_is_redacted(
     static_session: bytes, open_: Callable[[bytes], Any], value: str
 ) -> None:
     """Credentials are stored by position, so a layout of another version can
-    put one where a tag is expected, and serde quotes the tag it rejects."""
-    msgpack = pytest.importorskip("msgpack")
-    shifted = static_session.replace(b"\xa6static", msgpack.packb(value))
+    put one where a tag is expected, and serde quotes the tag it rejects.
+    Whatever the value looks like, it is not one of icechunk's tag names."""
+    shifted = static_session.replace(b"\xa6static", _msgpack_str(value))
     with pytest.raises(ValueError) as excinfo:
         open_(shifted)
     _assert_explained(excinfo.value)
     assert "unknown variant `<redacted>`, expected one of `from_env`" in str(excinfo.value)
-    chain, error = [], excinfo.value
-    while error is not None:
-        chain += [str(error), repr(error)]
-        error = error.__cause__ or error.__context__
-    # What a log of the error holds, without the source lines of this test.
-    chain += traceback.format_exception(excinfo.value, limit=0)
-    for credential in CREDENTIALS:
-        assert credential not in "".join(chain)
+    text = _all_text_of(excinfo.value)
+    for secret in CREDENTIALS + TAG_SHAPED_SECRETS:
+        assert secret not in text
 
 
-def test_an_unknown_credential_type_is_still_named(static_session: bytes) -> None:
-    """As requester-pays credentials of Python icechunk 2.6 were (#258)."""
-    renamed = static_session.replace(b"\xa6static", b"\xb1s3_requester_pays")
+@pytest.mark.parametrize("value", HOSTILE_SECRETS.values(), ids=HOSTILE_SECRETS.keys())
+@OPEN_AND_REOPEN
+def test_a_value_holding_the_text_around_a_value_is_redacted(
+    static_session: bytes, open_: Callable[[bytes], Any], value: str
+) -> None:
+    shifted = static_session.replace(b"\xa6static", _msgpack_str(value))
     with pytest.raises(ValueError) as excinfo:
-        xr.open_datatree(renamed, engine="rustytree")
-    assert "unknown variant `s3_requester_pays`, expected" in str(excinfo.value)
+        open_(shifted)
     _assert_explained(excinfo.value)
+    assert str(excinfo.value).endswith(
+        "unknown variant `<redacted>`, expected one of "
+        "`from_env`, `anonymous`, `static`, `refreshable`"
+    )
+    text = _all_text_of(excinfo.value)
+    for secret in HALVES + CREDENTIALS:
+        assert secret not in text
+
+
+@pytest.mark.parametrize(
+    "tag", ["s3_requester_pays", "gcs_requester_pays", "http_access", "ObjectStorage"]
+)
+@OPEN_AND_REOPEN
+def test_a_known_tag_is_still_named(
+    static_session: bytes, open_: Callable[[bytes], Any], tag: str
+) -> None:
+    """Tags of icechunk 2.6 that this crate does not know, as requester-pays
+    credentials were (#258), and tags it knows, in another place."""
+    renamed = static_session.replace(b"\xa6static", _msgpack_str(tag))
+    with pytest.raises(ValueError) as excinfo:
+        open_(renamed)
+    assert f"unknown variant `{tag}`, expected one of `from_env`" in str(excinfo.value)
+    _assert_explained(excinfo.value)
+    restored = pickle.loads(pickle.dumps(excinfo.value))
+    assert str(restored) == str(excinfo.value)
+
+
+def test_the_fetcher_tag_is_still_named_where_a_pickled_array_is_reopened(
+    static_session: bytes,
+) -> None:
+    """The name the Python side looks for on an open
+    (`_is_python_credentials_fetcher_error`)."""
+    renamed = static_session.replace(b"\xa6static", _msgpack_str("PythonCredentialsFetcher"))
+    with pytest.raises(ValueError) as excinfo:
+        _reopen(renamed)
+    assert "unknown variant `PythonCredentialsFetcher`, expected one of" in str(excinfo.value)
+    with pytest.raises(ValueError, match="a credentials fetcher the Rust core") as excinfo:
+        _open(renamed)
+    assert "unknown variant `PythonCredentialsFetcher`" in str(excinfo.value.__cause__)
 
 
 def test_store_failure_of_a_decodable_session_is_not_explained(tiny_icechunk_repo: Path) -> None:
@@ -217,7 +336,7 @@ def test_store_failure_of_a_decodable_session_is_not_explained(tiny_icechunk_rep
     rustytree.clear_session_cache()
     shutil.rmtree(tiny_icechunk_repo / "snapshots")
     with pytest.raises(RuntimeError) as excinfo:
-        xr.open_datatree(blob, engine="rustytree")
+        _open(blob)
     assert "mismatch" not in str(excinfo.value)
 
 
