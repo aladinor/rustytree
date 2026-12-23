@@ -14,7 +14,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Changed
 
 - Docs: the README is rewritten for new users: what rustytree is, install, an
-  example, and when to use `engine="zarr"` instead ([#PR], #248). Its links
+  example, and when to use `engine="zarr"` instead ([#254], #248). Its links
   and images are absolute, so they work on PyPI. The source build moves from
   the README and `docs/usage.md` to `docs/contributing.md`.
 
@@ -3262,3 +3262,4 @@ below.
 [#241]: https://github.com/aladinor/rustytree/pull/241
 [#242]: https://github.com/aladinor/rustytree/pull/242
 [#252]: https://github.com/aladinor/rustytree/pull/252
+[#254]: https://github.com/aladinor/rustytree/pull/254
