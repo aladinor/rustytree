@@ -7,35 +7,33 @@ configuration.
 
 ## Install
 
-The simplest path while we're pre-PyPI is `uv sync` from a clone:
+Install from PyPI (the distribution is `rustytree-xarray`, the import
+name is `rustytree`):
 
 ```bash
-git clone https://github.com/aladinor/rustytree
-cd rustytree
-uv sync --extra dev
+pip install rustytree-xarray
 ```
 
-`uv sync` runs maturin's PEP 517 hook to compile the Rust extension
-and installs the Python deps in one step. Requirements: Rust 1.95+
-(matches `Cargo.toml` `rust-version`), Python 3.12+.
-
-For development iterations on the Rust core, rebuild in-place after
-edits:
+icechunk is not a dependency. To open icechunk repositories, install it
+too:
 
 ```bash
-.venv/bin/maturin develop --release
+pip install rustytree-xarray "icechunk>=2.5,<2.6"
 ```
 
-Verify the plugin registered:
+To build from source, see [Local setup](contributing.md#local-setup).
+
+Check that xarray finds the engine:
 
 ```bash
-.venv/bin/python -c "import xarray as xr; assert 'rustytree' in xr.backends.list_engines()"
+python -c "import xarray as xr; assert 'rustytree' in xr.backends.list_engines()"
 ```
 
 ## Inputs
 
-`engine="rustytree"` accepts the same `filename_or_obj` shapes as
-`engine="zarr"`, plus the icechunk Session/Store handoff:
+`engine="rustytree"` accepts these `filename_or_obj` shapes: a local path
+(`str` or `pathlib.Path`) or `file://` URL, an `s3://` URL, an icechunk
+`Session`, its `session.store`, or the serialized session `bytes`.
 
 ```python
 import icechunk
@@ -74,6 +72,48 @@ For remote icechunk repos (S3, GCS, Azure), construct the
 as in (a). rustytree does **not** auto-detect remote icechunk URLs —
 the user controls the credentials, branch, and cache config via
 icechunk's own API.
+
+A plain (non-icechunk) Zarr store opens only from a local path (bare or
+`file://`) or an `s3://` URL. Other schemes, such as `gs://`, `az://` and
+`https://`, raise `ValueError: unsupported URL scheme`. An icechunk
+repository on another cloud opens through `session.store`.
+
+For an `s3://` URL, `storage_options` takes these keys and no others:
+
+| Key | Value |
+|---|---|
+| `region` | AWS region |
+| `endpoint` | endpoint URL of an S3-compatible service |
+| `access_key_id` | access key |
+| `secret_access_key` | secret key |
+| `session_token` | token of temporary credentials |
+| `allow_http` | boolean; allow a plain `http://` endpoint |
+| `skip_signature` (alias `anon`) | boolean; unsigned (anonymous) requests |
+
+Other s3fs names, such as `key`, `secret` and `client_kwargs`, raise
+`ValueError: unknown s3 storage option`. Credentials, region and endpoint
+can also come from the environment (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` or
+`AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`); `storage_options` overrides
+them. `AWS_PROFILE` and the `~/.aws` files are not read.
+
+## Data types
+
+rustytree reads arrays of these Zarr v3 data types: `bool`, `int8` to
+`int64`, `uint8` to `uint64`, `float32`, `float64`, and strings, of variable
+length (`string`) or fixed length (numpy `<U`). CF times stored as numbers
+with a `units` attribute, as xarray writes them, are arrays of these types.
+
+Use `engine="zarr"` for a store with other types. On these:
+
+| Data type | What happens |
+|---|---|
+| `float16`, `complex64`, `complex128` | the open succeeds; reading the values raises `NotImplementedError` |
+| numpy `datetime64` and `timedelta64` stored as such, not as CF numbers | the open raises `TypeError` |
+| fixed-length bytes (numpy `S`), raw bytes (numpy `V`), structured types | the open raises `RuntimeError` |
+
+Where the open raises, one such array in any opened group is enough, and
+naming it in `drop_variables` does not help.
 
 ## `group=` and `group_filter=`
 
@@ -1073,6 +1113,11 @@ dbzh = dt["VCP-212/sweep_0"]["DBZH"]
 last = dbzh.isel(vcp_time=-1).compute()
 ```
 
+On KLOT, xarray warns at this open: `The specified chunks separate the
+stored chunks along dimension "vcp_time"`. The scan variables store one
+scan per chunk, but the `vcp_time` coordinate itself has a stored chunk of
+1,000,000, which `{"vcp_time": 24}` splits. The read is correct.
+
 N trades task-graph size against memory per task: a larger N gives fewer
 dask chunks, so a smaller graph and a cheaper open, and more memory for a
 task that computes a whole dask chunk. On KLOT, N = 24 gives `DBZH` dask
@@ -1349,9 +1394,4 @@ nothing is installed and nothing is printed. A log line that cannot be
 written (stderr closed or a broken pipe) is dropped. rustytree adds no
 fields to the lines it prints. `RUSTYTREE_TIMING` is separate and unchanged.
 
-## Run the test suite
-
-```bash
-.venv/bin/pytest tests/        # Python integration tests
-cargo test --lib               # Rust unit tests
-```
+To run the test suite, see [Local setup](contributing.md#local-setup).
