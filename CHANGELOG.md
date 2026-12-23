@@ -19,7 +19,14 @@ in full in its entry below:
 - A plain Zarr v3 store with consolidated metadata opens from that metadata
   alone, as with `engine="zarr"` ([#207]): a map older than the store now
   opens as it was written; `consolidated=False` reads the store instead. A
-  `group=` open reads and parses the root's whole `zarr.json`.
+  `group=` open reads and parses the root's whole `zarr.json`. Some `group=`
+  opens that succeeded on 0.7.0 now raise: a group added after consolidation
+  raises `KeyError` (pass `consolidated=False` to read the store), and in
+  `open_dataset`, `open_groups` or
+  `open_datatree(include_ancestor_coords=False)`, an error reading the root's
+  `zarr.json` such as a server error after retries or an HTTP 400 raises
+  `RuntimeError`, also on a store without consolidated metadata
+  (`consolidated=False` leaves that read out).
 - A `group=` that names a Zarr v3 array, or a store whose root is one,
   raises `ValueError` ([#239]); it raised `RuntimeError` or `KeyError`.
 - A literal `group=` open leaves out ancestor variables that do not fit the
@@ -29,9 +36,10 @@ in full in its entry below:
   one array ([#224]) or in all the arrays of one open together ([#240]),
   raises `ValueError`.
 - A `rectilinear` chunk grid is reported as `engine="zarr"` reports it
-  ([#213]): `encoding["chunks"]` can hold a tuple of chunk sizes per
-  dimension, `chunks={}` gives one dask chunk per stored chunk, and
-  `to_zarr` raises xarray's `TypeError` instead of writing a regular grid.
+  ([#213]): `chunks={}` gives one dask chunk per stored chunk, and where a
+  dimension's chunks are not regular in effect, `encoding["chunks"]` holds a
+  tuple of their sizes and `to_zarr` raises xarray's `TypeError` instead of
+  writing a regular grid.
 
 ### Changed
 
