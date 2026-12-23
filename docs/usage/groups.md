@@ -11,8 +11,8 @@ two are **mutually exclusive** — passing both raises `ValueError`.
 # this path. Leading slash is optional (we normalise). `group=` is an
 # exact path: a name that literally contains *, ?, or [ is matched
 # verbatim, not as a glob.
-dt = xr.open_datatree(session.store, engine="rustytree",
-                      group="/VCP-12")
+tree = xr.open_datatree(session.store, engine="rustytree",
+                        group="/VCP-12")
 
 # Glob via `group_filter=` (xarray PR #11302 semantics, PurePosixPath.match):
 #   *  zero or more non-slash chars
@@ -20,10 +20,10 @@ dt = xr.open_datatree(session.store, engine="rustytree",
 #   [...]  character class
 # Matched paths plus their ancestors are kept so the result tree is
 # well-formed.
-dt = xr.open_datatree(session.store, engine="rustytree",
-                      group_filter="/*/sweep_0")   # one sweep per VCP
-dt = xr.open_datatree(session.store, engine="rustytree",
-                      group_filter="*/sweep_[01]")  # sweep_0 and sweep_1
+tree = xr.open_datatree(session.store, engine="rustytree",
+                        group_filter="/*/sweep_0")   # one sweep per VCP
+tree = xr.open_datatree(session.store, engine="rustytree",
+                        group_filter="*/sweep_[01]")  # sweep_0 and sweep_1
 ```
 
 A literal `group=` is normalised as `engine="zarr"` normalises it
@@ -70,7 +70,7 @@ engines open `/`, `/a`, `/a/b` and a `/b` that only the map holds (#183).
 `xr.open_datatree` with a literal `group=` merges the variables of the
 group's ancestors onto the new root, unless `include_ancestor_coords=False`:
 their coordinates, as the full tree's
-`dt[group].to_dataset(inherit="all_coords")` has them, and their data
+`tree[group].to_dataset(inherit="all_coords")` has them, and their data
 variables too, which that view leaves out. The new root's own variables are
 those of `engine="zarr"`'s `group=` open, each a coordinate or a data
 variable as there. Each name is taken from the nearest group that holds it,

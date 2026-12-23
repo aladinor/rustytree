@@ -68,11 +68,14 @@ lazy like a numeric one and reports `StringDType` before and after its read,
 as `engine="zarr"` and a default open do, with or without `chunks`.
 Fixed-width (`<U`) string coordinates stay lazy too.
 
+Here `session` is the icechunk session of the public KLOT store, as in
+[Getting started](../getting-started.md#open-a-store):
+
 ```python
 import xarray as xr
 import rustytree
 
-dt = xr.open_datatree(session.store, engine="rustytree", lazy_indexes=True)
+tree = xr.open_datatree(session.store, engine="rustytree", lazy_indexes=True)
 ds = xr.open_dataset(session.store, engine="rustytree",
                      group="/VCP-12/sweep_0", lazy_indexes=True)
 
@@ -191,11 +194,12 @@ each 1-D dimension coordinate that has no index yet a default
 every such coordinate its `LazyIndex`, except a shadowed one (below). So
 that pass changes nothing else, but it still costs time, because xarray
 rebuilds every group, and the tree, to run it. Skipping it gives the same
-tree, unless a coordinate is shadowed:
+tree, unless a coordinate is shadowed (`session` as in
+[Getting started](../getting-started.md#open-a-store)):
 
 ```python
-dt = xr.open_datatree(session.store, engine="rustytree",
-                      lazy_indexes=True, create_default_indexes=False)
+tree = xr.open_datatree(session.store, engine="rustytree",
+                        lazy_indexes=True, create_default_indexes=False)
 ```
 
 It has the same `LazyIndex` objects on the same coordinates, the same
