@@ -11,6 +11,14 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Changed
+
+- The fork warning in `docs/usage.md` and in `src/runtime.rs` now also names a
+  read of a shard inner chunk by inner chunk ([#PR], #244): in a process forked
+  after the parent has made such a read, or a read of several chunks, it hangs,
+  also when it touches one inner chunk of one shard. Fork after an open stays
+  unsupported; no code changed.
+
 ## [0.8.0] - 2026-12-23
 
 A minor release. These changes can affect existing code; each is described

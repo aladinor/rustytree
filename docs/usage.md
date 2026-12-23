@@ -1113,9 +1113,11 @@ Two requirements for a remote cluster:
 
 - **Workers must use the `spawn` start-method** (the `dask.distributed` default).
   rustytree's tokio runtimes are not fork-safe. Since #97, in a process
-  forked after an open, a read of more than one chunk always hangs, also on
-  a local store, where such reads used to work; fork after an open remains
-  unsupported.
+  forked after an open, a read of several chunks always hangs, also on a local
+  store, where such reads used to work. So does a read of a shard inner chunk
+  by inner chunk, once the parent has made a read of either kind, also when it
+  touches one inner chunk of one shard. Some other reads may return, but fork
+  after an open remains unsupported.
 - **Workers need `rustytree` and a matching `icechunk` installed** — the same
   icechunk minor as the client (currently 2.5; the session-bytes format is
   version-coupled). On Coiled, put both in the cluster's software environment.
