@@ -3298,6 +3298,6 @@ below.
 [#253]: https://github.com/aladinor/rustytree/pull/253
 [#254]: https://github.com/aladinor/rustytree/pull/254
 [#255]: https://github.com/aladinor/rustytree/pull/255
-[#257]: https://github.com/aladinor/rustytree/pull/257
 [#256]: https://github.com/aladinor/rustytree/pull/256
+[#257]: https://github.com/aladinor/rustytree/pull/257
 [#261]: https://github.com/aladinor/rustytree/pull/261
