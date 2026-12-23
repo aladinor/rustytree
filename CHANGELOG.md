@@ -26,7 +26,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   start page has an install line, the other ways to open a store and a short
   list of common tasks, and says when `stable` starts to exist. The top menu
   is Getting started, User guide, Performance and API; the changelog moved
-  under "More" ([#276], #266).
+  under "More" ([#276], #266). The install commands there, in Getting
+  started and in the README also show `uv` ([#276], #266).
 - CI: every GitHub Action in the workflows is pinned to a full commit SHA,
   with its tag in a comment that Dependabot keeps updated ([#261], #186). A
   tag or branch moved upstream no longer changes what CI and the release

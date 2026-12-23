@@ -20,6 +20,8 @@ lists every change.
 
 ```bash
 pip install rustytree-xarray "icechunk>=2.5,<2.6"
+# or, in a uv project (into an existing environment: uv pip install)
+uv add rustytree-xarray "icechunk>=2.5,<2.6"
 ```
 
 If you do not use Icechunk, `pip install rustytree-xarray` is enough. The

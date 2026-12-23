@@ -6,6 +6,9 @@ as usual and pass `engine="rustytree"`.
 
 ```bash
 pip install rustytree-xarray
+# or, with uv
+uv add rustytree-xarray          # in a uv project
+uv pip install rustytree-xarray  # into an existing environment
 ```
 
 To open Icechunk repositories, as the example below does, install icechunk

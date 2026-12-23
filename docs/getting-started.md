@@ -7,6 +7,9 @@ name is `rustytree`):
 
 ```bash
 pip install rustytree-xarray
+# or, with uv
+uv add rustytree-xarray          # in a uv project
+uv pip install rustytree-xarray  # into an existing environment
 ```
 
 icechunk is not a dependency. To open icechunk repositories, install it
@@ -14,6 +17,9 @@ too:
 
 ```bash
 pip install rustytree-xarray "icechunk>=2.5,<2.6"
+# or, with uv
+uv add rustytree-xarray "icechunk>=2.5,<2.6"          # in a uv project
+uv pip install rustytree-xarray "icechunk>=2.5,<2.6"  # into an existing environment
 ```
 
 To build from source or run the test suite, see
