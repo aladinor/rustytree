@@ -13,10 +13,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
-- The fork warning in `docs/usage.md` and in `src/runtime.rs` now also names a
-  read of a shard inner chunk by inner chunk ([#253], #244): in a process forked
-  after the parent has made such a read, or a read of several chunks, it hangs,
-  also when it touches one inner chunk of one shard. Fork after an open stays
+- The fork warning in `docs/usage.md` and in `src/runtime.rs` now says that no
+  read is safe in a process forked after an open ([#253], #244). Forked right
+  after the open, every read tried hung on a local store, a read of one chunk
+  included; a few small reads returned when forked 15 s later. It said only
+  that a read of more than one chunk hangs. Fork after an open stays
   unsupported; no code changed.
 
 ### Fixed

@@ -16,12 +16,13 @@
 //! Initialised on first access via `OnceLock`; never torn down.
 //!
 //! **Not fork-safe.** A tokio runtime's worker/IO-driver threads do not survive
-//! `fork()`, so a process that inherited an already-built runtime would hang on
-//! `block_on`. A read of several chunks needs the workers of both runtimes
-//! (its chunks are tasks), so in a forked child it always hangs, even on a
-//! local store. So does a read of a shard inner chunk by inner chunk, once the
-//! parent has made a read of either kind, also when it touches one inner chunk
-//! of one shard. `dask.distributed` uses the `spawn` start-method by default (a
+//! `fork()`, so a process that inherited an already-built runtime can hang on
+//! `block_on`. No read is safe in a process forked after an open. Forked right
+//! after it, every read tried hung, also on a local store: several chunks, one
+//! chunk, and a shard read inner chunk by inner chunk or decoded whole. Which
+//! reads hang depends on when the fork comes and what the parent read before it
+//! (some small reads returned when forked 15 s later), so do not rely on any of
+//! them. `dask.distributed` uses the `spawn` start-method by default (a
 //! fresh interpreter per worker), which sidesteps this entirely and is the
 //! supported path for issue #44. Fork-based multiprocessing (e.g.
 //! `multiprocessing` / `ProcessPoolExecutor` with the Linux-default `fork`
