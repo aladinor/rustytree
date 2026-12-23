@@ -1,4 +1,5 @@
-"""Numcodecs-namespace codec decoding (`numcodecs.zlib` + `numcodecs.shuffle`).
+"""Numcodecs-namespace codec decoding (`numcodecs.zlib` + `numcodecs.shuffle`,
+and `numcodecs.fixedscaleoffset`).
 
 zarr-python can write Zarr v3 arrays whose codec pipeline uses the
 non-standard `numcodecs.*` namespace (it warns they "may not be supported by
@@ -22,6 +23,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
+from conftest import assert_same_array
 
 from rustytree._rustytree import open_datatree
 
@@ -78,3 +80,36 @@ def test_numcodecs_zlib_decodes_to_written_values(
     dt = xr.open_datatree(str(path), engine="rustytree", mask_and_scale=False, decode_times=False)
     decoded = dt["field"].values
     np.testing.assert_array_equal(decoded, values)
+
+
+@pytest.mark.parametrize("shards", [None, (40,)], ids=["chunked", "sharded"])
+@pytest.mark.parametrize(
+    ("dtype", "astype", "offset", "scale"),
+    [
+        # 273.15 is not a 32-bit float: zarrs before 0.23.15 rounded it.
+        ("<f8", "<i2", 273.15, 100),
+        ("<f4", "<i2", 273.15, 100),
+        # A one-byte type, spelled as NumPy does, failed to open.
+        ("<f4", "|u1", 270, 10),
+    ],
+)
+def test_fixedscaleoffset_reads_as_with_the_zarr_engine(
+    tmp_path: Path, dtype: str, astype: str, offset: float, scale: float, shards: tuple | None
+) -> None:
+    """The filter computes in the precision numcodecs does, bit for bit."""
+    path = str(tmp_path / "scaled.zarr")
+    values = np.round(280 + np.random.default_rng(0).normal(size=80), 2).astype(dtype)
+    zarr.create_group(store=path, zarr_format=3).create_array(
+        "v",
+        shape=values.shape,
+        chunks=(20,),
+        shards=shards,
+        dtype=dtype,
+        filters=[
+            _numcodecs.FixedScaleOffset(offset=offset, scale=scale, dtype=dtype, astype=astype)
+        ],
+        dimension_names=("x",),
+    )[:] = values
+    actual = xr.open_dataset(path, engine="rustytree")["v"].values
+    expected = xr.open_dataset(path, engine="zarr", consolidated=False)["v"].values
+    assert_same_array(actual, expected, astype)

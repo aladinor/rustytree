@@ -1,12 +1,10 @@
-"""A shard whose index is corrupt fails every read that decodes it whole (#210).
+"""A shard whose index is corrupt fails the reads that need the corrupt entry.
 
-zarrs's sharding codec, decoding a shard whole, adds each inner chunk's
+zarrs's sharding codec, decoding a shard whole, added each inner chunk's
 offset and length from the index without checking for overflow: on an entry
-whose ``offset + nbytes`` wraps ``u64`` it panics, which Python sees as a
-``pyo3_runtime.PanicException``. #208 checks the index first for a read of
-several shards that is not a set of whole shards; every other read that hands
-a shard to zarrs's whole decode now checks it too, and fails with the
-``ValueError`` #208 raises:
+whose ``offset + nbytes`` wraps ``u64`` it panicked, which Python saw as a
+``pyo3_runtime.PanicException`` (#210). zarrs 0.23.15 checks it. Every read
+that hands a shard to zarrs's whole decode fails with a ``ValueError``:
 
 - a read of exactly one shard, of a fixed-size dtype (``read_chunk_bytes``);
 - a read of exactly whole shards (``read_whole_chunks``), or of a
@@ -16,16 +14,17 @@ a shard to zarrs's whole decode now checks it too, and fails with the
   that holds less, inner chunk by inner chunk (the wide layouts);
 - any read of an array with a codec around ``sharding_indexed`` (a
   compressor after it, a transpose before it), whose shards are never read
-  in part. The compressor is decoded first to reach the index, once;
+  in part;
 - a shard of shards (nested sharding), whose inner shards zarrs decodes
-  whole within a shard decoded whole: the index of each is checked too, to
-  the depth the shards nest, past a transpose before an inner sharding codec
-  and a compressor after it, wherever its index lies and whether or not it
-  has a checksum.
+  whole within a shard decoded whole, to the depth the shards nest.
 
 A read decoded inner chunk by inner chunk (#208) fails with zarrs's message
 for an entry past the end and with rustytree's own ("the shard index gives
 inner chunk [0, 0] an invalid byte range") for a wrapping one.
+
+A read of part of a shard that touches only other inner chunks succeeds, as
+with ``engine="zarr"``: rustytree decodes the index itself for it, since
+zarrs 0.23.15's own index decode refuses a wrapping entry whatever is read.
 
 Healthy arrays of every layout read the bytes
 ``engine="zarr"`` reads, on a local Zarr v3 store and a local icechunk
@@ -34,6 +33,7 @@ repository.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import struct
 from pathlib import Path
@@ -53,13 +53,14 @@ from zarr.codecs import (
     VLenUTF8Codec,
     ZstdCodec,
 )
+from zarr.core.buffer import default_buffer_prototype
 
 try:
     from google_crc32c import value as crc32c
 except ImportError:  # zarr before 3.1 computes it with the crc32c package
     from crc32c import crc32c
 
-#: The error each corrupt index gives: zarrs's own, as #208 raises it.
+#: The error each corrupt index gives: zarrs's own, or rustytree's.
 ERROR = "zarrs read failed: .*(out-of-bounds bytes|invalid byte range)"
 
 
@@ -297,7 +298,9 @@ def test_which_way_a_large_lone_shard_is_decoded(corrupt: xr.Dataset, name: str)
     """Every 2nd row of a large shard is decoded inner chunk by inner chunk,
     all rows but one whole by zarrs: of an uncompressed shard because it
     would hold no less, of strings because the read takes over half of it
-    (#210). The error tells: rustytree's own names the inner chunk."""
+    (#210). The error tells: only rustytree's own index lookup, which a
+    whole decode does not make, names the inner chunk. The requests cannot:
+    both ways fetch the shard with one."""
     for read, error in [
         ("one shard stepped", "an invalid byte range"),
         ("one shard cut", "out-of-bounds bytes"),
@@ -305,6 +308,83 @@ def test_which_way_a_large_lone_shard_is_decoded(corrupt: xr.Dataset, name: str)
         sel = {f"{name}_{dim}": value for dim, value in READS[read].items()}
         with pytest.raises(ValueError, match=error):
             corrupt[name].isel(sel).values
+
+
+#: How a corrupt first index entry is made: the offset, of the shard's bytes.
+CORRUPT_OFFSETS = {"wrapping": lambda _: 2**64 - 2, "past_the_end": len}
+
+#: Reads of the arrays of ``partial`` that touch no byte of its corrupt inner chunk, (0, 0)
+#: of shard (0, 0), rows 0 to 2 and columns 0 to 1024.
+UNTOUCHED_READS: dict[str, dict[str, Any]] = {
+    "part of one shard": {"r": slice(2, 8)},
+    "one inner chunk": {"r": slice(4, 6), "c": slice(1024, 2048)},
+    "one element of a corrupt row": {"r": slice(0, 1), "c": slice(1024, 1025)},
+    "part of one shard and another": {"r": slice(2, 16)},
+    "stepped": {"r": slice(3, 16, 2)},
+    "points": {
+        "r": xr.DataArray([2, 5, 7, 12], dims="p"),
+        "c": xr.DataArray([0, 1500, 9, 2047], dims="p"),
+    },
+}
+
+
+@pytest.fixture(scope="module", params=["vanilla", "icechunk"])
+def partial(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
+    """An array for each of `CORRUPT_OFFSETS` and index location, as
+    rustytree and ``engine="zarr"`` open it, and its values."""
+    values = np.arange(16 * 2048, dtype="int32").reshape(16, 2048)
+
+    async def corrupt(store: Any, name: str, location: str, offset: Any) -> None:
+        prototype = default_buffer_prototype()
+        key = f"{name}/c/0/0"
+        data = bytearray((await store.get(key, prototype)).to_bytes())
+        at = 0 if location == "start" else len(data) - 16 * 8  # 4 x 2 inner chunks
+        data[at : at + 8] = struct.pack("<Q", offset(data))
+        await store.set(key, prototype.buffer.from_bytes(bytes(data)))
+
+    def write(root: zarr.Group) -> None:
+        for how, offset in CORRUPT_OFFSETS.items():
+            for location in ("start", "end"):
+                name = f"{how}_{location}"
+                arr = root.create_array(
+                    name,
+                    shape=values.shape,
+                    chunks=(8, 2048),
+                    dtype="int32",
+                    fill_value=-1,
+                    dimension_names=("r", "c"),
+                    compressors=None,
+                    serializer=_sharding((2, 1024), [BytesCodec()], location),
+                )
+                arr[...] = values
+                asyncio.run(corrupt(root.store, name, location, offset))
+
+    source, store = write_store(request.param, tmp_path_factory.mktemp(request.param), write)
+    return _open(source, "rustytree"), _open(store, "zarr"), values
+
+
+@pytest.mark.parametrize("read", UNTOUCHED_READS)
+@pytest.mark.parametrize("location", ["start", "end"])
+@pytest.mark.parametrize("how", CORRUPT_OFFSETS)
+def test_a_read_past_a_corrupt_index_entry_succeeds(
+    partial: tuple, how: str, location: str, read: str
+) -> None:
+    """A read that touches only inner chunks whose index entries are sound
+    gives their values, as ``engine="zarr"`` does, whatever the entry of
+    another inner chunk of the shard."""
+    actual, reference, values = partial
+    name, sel = f"{how}_{location}", UNTOUCHED_READS[read]
+    expected = xr.DataArray(values, dims=("r", "c")).isel(sel).values
+    assert_same_array(actual[name].isel(sel).values, expected, f"{name}[{read}]")
+    assert_same_array(reference[name].isel(sel).values, expected, f"{name}[{read}] zarr")
+
+
+@pytest.mark.parametrize("read", [{"r": slice(0, 2)}, {"r": slice(0, 1), "c": slice(0, 1)}, {}])
+@pytest.mark.parametrize("location", ["start", "end"])
+def test_a_read_of_the_corrupt_inner_chunk_fails(partial: tuple, location: str, read: dict) -> None:
+    """A read that needs the inner chunk of a wrapping entry still fails."""
+    with pytest.raises(ValueError, match=ERROR):
+        partial[0][f"wrapping_{location}"].isel(read).values
 
 
 @pytest.fixture(scope="module", params=["vanilla", "icechunk"])
@@ -320,8 +400,7 @@ def healthy(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFac
 
 @pytest.mark.parametrize(("name", "read"), _cases(HEALTHY_READS))
 def test_healthy_shards_read_as_with_the_zarr_engine(healthy: tuple, name: str, read: str) -> None:
-    """Checking the index changes no value: every read returns the bytes
-    ``engine="zarr"`` returns."""
+    """Every read returns the bytes ``engine="zarr"`` returns."""
     actual, reference = healthy[0][name], healthy[1][name]
     sel = {f"{name}_{dim}": value for dim, value in HEALTHY_READS[read].items()}
     assert_same_array(actual.isel(sel).values, reference.isel(sel).values, f"{name}[{read}]")

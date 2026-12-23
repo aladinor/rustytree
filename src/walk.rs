@@ -163,7 +163,7 @@ fn refuse_v2_group<TStorage: ?Sized>(group: &Group<TStorage>, path: &str) -> Res
 /// with it, so that it fails where `Group::async_open` would have.
 ///
 /// This and [`validate_array_metadata`] copy zarrs's `validate_metadata` of
-/// `Group` and `Array` as of zarrs 0.23.14: re-check them on every zarrs
+/// `Group` and `Array` as of zarrs 0.23.15: re-check them on every zarrs
 /// bump. The test `nodes_built_from_a_listing_fail_as_their_open_would`
 /// compares the walk with the open and is what notices a drift.
 fn validate_group_metadata(metadata: &GroupMetadata) -> std::result::Result<(), GroupCreateError> {
@@ -178,7 +178,7 @@ fn validate_group_metadata(metadata: &GroupMetadata) -> std::result::Result<(), 
 
 /// zarrs's check of the metadata `Array::async_open` read (private in
 /// zarrs), as [`validate_group_metadata`] for groups. A copy of zarrs
-/// 0.23.14's: re-check it on every zarrs bump (see
+/// 0.23.15's: re-check it on every zarrs bump (see
 /// [`validate_group_metadata`]).
 fn validate_array_metadata(metadata: &ArrayMetadata) -> std::result::Result<(), ArrayCreateError> {
     match metadata {
@@ -1830,7 +1830,7 @@ impl std::fmt::Display for GridRefusal {
 /// Refuse the chunk grid of `metadata` where zarrs could not build it
 /// safely (#219), before it does: zarrs lists every chunk an axis given by
 /// edges declares, run-length runs expanded, whatever the array's shape
-/// (zarrs 0.23.14, `RectilinearChunkGrid::new` and
+/// (zarrs 0.23.15, `RectilinearChunkGrid::new` and
 /// `RectangularChunkGrid::new`). A grid is refused if that list would hold
 /// more than [`MAX_LISTED_CHUNKS`] chunks along its axes together, or if the
 /// chunks declared along an axis end past `u64::MAX`.
@@ -4070,7 +4070,7 @@ mod tests {
     /// The walk's checks mirror zarrs's private `validate_metadata` (see
     /// [`validate_group_metadata`]), so this test is what notices when a
     /// zarrs release changes it. One change zarrs has in waiting: its check
-    /// of `extensions[*].must_understand` is commented out in 0.23.14, which
+    /// of `extensions[*].must_understand` is commented out in 0.23.15, which
     /// reads `extensions` as an additional field and refuses it whatever its
     /// `must_understand` (an array is not an object that can say `false`).
     /// The `extensions` cases ask only that the walk and the open agree,
