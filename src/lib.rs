@@ -49,6 +49,16 @@ use crate::node::{EagerElements, NodeData, VarMeta};
 use crate::store::{ReopenSpec, StoreContents};
 use crate::url::StoreSpec;
 
+/// The version of the icechunk crate linked into this extension, which
+/// decides the session bytes it can read. Python sees it as
+/// `_rustytree.ICECHUNK_VERSION`.
+///
+/// It is the crate's own constant, compiled from its package version, so it
+/// cannot differ from what is linked. The constant lives in `icechunk-format`,
+/// which icechunk releases with the same version; a test compares it with the
+/// `icechunk` entry of `Cargo.lock`.
+pub(crate) const ICECHUNK_VERSION: &str = icechunk::format::format_constants::ICECHUNK_LIB_VERSION;
+
 /// Open a Zarr v3 store and return a metadata snapshot of every group
 /// in the tree rooted at `group` (default `"/"`).
 ///
@@ -456,6 +466,7 @@ fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Opt-in request logging (`RUSTYTREE_LOG` / `ICECHUNK_LOG`); does nothing
     // when neither is set and never fails the import.
     logging::init_from_env();
+    m.add("ICECHUNK_VERSION", ICECHUNK_VERSION)?;
     m.add_function(wrap_pyfunction!(open_datatree, m)?)?;
     m.add_function(wrap_pyfunction!(clear_session_cache, m)?)?;
     // Pickle reconstructor for `ZarrsArrayHandle.__reduce__` (issue #44). Public

@@ -9,6 +9,8 @@
 //!   - missing keys, and groups missing from consolidated metadata -> `KeyError`
 //!   - bad input, a `group=` that names an array, and a chunk grid refused
 //!     before zarrs builds it -> `ValueError`
+//!   - icechunk session bytes that do not decode -> `ValueError` naming the
+//!     icechunk versions, with icechunk's own error as its `__cause__`
 //!   - Zarr v2 metadata found in the store -> `NotImplementedError`
 //!   - everything else (catch-all upstream errors) -> `RuntimeError`
 //!
@@ -67,14 +69,16 @@ pub(crate) enum RustytreeError {
         refusal: crate::walk::GridRefusal,
     },
 
-    /// Failure round-tripping an icechunk `Session` through its msgpack
-    /// `as_bytes()` / `from_bytes()` API. Surfaces from
-    /// `icechunk_store::store_from_session_bytes` when the user hands us
-    /// bytes that aren't a valid serialised session — typically because
-    /// `icechunk` and `icechunk-python` linked different minor versions
-    /// and the format drifted, or the bytes were corrupted in transit.
+    /// The bytes of an icechunk `Session` do not decode
+    /// (`Session::from_bytes`): typically because the Python icechunk that
+    /// wrote them and the crate linked here are of different versions and the
+    /// format changed between them, or the bytes were damaged in transit.
+    ///
+    /// Python sees the message of [`unreadable_session`], which says so.
+    /// That is wrong for any other `SessionError`, so there is no `#[from]`:
+    /// a stray `?` on another session call must not land here.
     #[error("icechunk session: {0}")]
-    IcechunkSession(#[from] icechunk::session::SessionError),
+    IcechunkSession(#[source] icechunk::session::SessionError),
 
     /// The walk opened a group or array whose metadata is Zarr v2
     /// (`.zgroup` / `.zarray`). rustytree supports Zarr v3 only; the
@@ -106,21 +110,64 @@ impl From<RustytreeError> for PyErr {
             RustytreeError::NotFound(_) | RustytreeError::NotInConsolidated(_) => {
                 PyKeyError::new_err(msg)
             }
+            RustytreeError::IcechunkSession(_) => unreadable_session(msg),
             // `InvalidInput` (caller-supplied kwargs),
-            // `IcechunkSession` (caller-supplied bytes blob),
             // `GroupIsArray` (a `group=` that names an array, #191) and
             // `ChunkGrid` (a refused chunk grid in the store's metadata,
             // #219) all surface as `ValueError` — identical body intentional;
             // grouped to silence clippy::match_same_arms while keeping
             // the variants explicit at the call site.
             RustytreeError::InvalidInput(_)
-            | RustytreeError::IcechunkSession(_)
             | RustytreeError::GroupIsArray(_)
             | RustytreeError::ChunkGrid { .. } => PyValueError::new_err(msg),
             RustytreeError::ZarrV2 { .. } => PyNotImplementedError::new_err(msg),
             RustytreeError::Other(_) => PyRuntimeError::new_err(msg),
         }
     }
+}
+
+/// The `ValueError` for session bytes that do not decode (#259), with
+/// `original`, the message of icechunk's error, as its `__cause__`.
+///
+/// Built here, not in Python, because unpickling an array handle (on a Dask
+/// worker, say) calls the extension directly, with no rustytree Python code
+/// around it to explain the error.
+fn unreadable_session(original: String) -> PyErr {
+    Python::attach(|py| {
+        let message = unreadable_session_message(installed_icechunk(py).as_deref(), &original);
+        let err = PyValueError::new_err(message);
+        err.set_cause(py, Some(PyValueError::new_err(original)));
+        err
+    })
+}
+
+/// The version of the Python icechunk installed in this environment, from its
+/// package metadata, so icechunk is not imported. `None` when there is none:
+/// it is optional, on a worker too. Any other failure to read it is `None` as
+/// well, since it must not replace the error being explained.
+fn installed_icechunk(py: Python<'_>) -> Option<String> {
+    py.import("importlib.metadata")
+        .and_then(|metadata| metadata.call_method1("version", ("icechunk",)))
+        .and_then(|version| version.extract())
+        .ok()
+}
+
+/// The text of [`unreadable_session`]. It ends with the first line of
+/// `original` (the rest is icechunk's span trace), because an exception that
+/// Dask sends from a worker can lose its `__cause__`.
+fn unreadable_session_message(installed: Option<&str>, original: &str) -> String {
+    let installed = installed.unwrap_or("not found");
+    let original = original.lines().next().unwrap_or_default();
+    format!(
+        "rustytree could not read this icechunk session. The likely cause is an icechunk \
+         version mismatch: rustytree was built with the icechunk crate {crate_version}, and the \
+         Python icechunk installed here is {installed}. The session must come from a Python \
+         icechunk that writes the session format of that crate: install the same minor version \
+         where the session is created (for a pickled array, where it was pickled) and create it \
+         again. If the versions already match, the bytes are damaged or are not an icechunk \
+         session. Original error: {original}",
+        crate_version = crate::ICECHUNK_VERSION,
+    )
 }
 
 // Cross-FFI behaviour (the `From<RustytreeError> for PyErr` impl mapping each
@@ -176,16 +223,31 @@ mod tests {
 
     #[test]
     fn display_icechunk_session_wraps_underlying() {
-        // Construct via the `?` path: `Session::from_bytes` on garbage
-        // produces a `SessionError`, which our `#[from]` arm wraps.
-        let err: RustytreeError = icechunk::session::Session::from_bytes(b"garbage")
-            .expect_err("from_bytes(\"garbage\") should fail")
-            .into();
+        let err = RustytreeError::IcechunkSession(
+            icechunk::session::Session::from_bytes(b"garbage")
+                .expect_err("from_bytes(\"garbage\") should fail"),
+        );
         let msg = err.to_string();
         assert!(
             msg.starts_with("icechunk session: "),
             "expected typed prefix, got: {msg}"
         );
-        assert!(matches!(err, RustytreeError::IcechunkSession(_)));
+    }
+
+    #[test]
+    fn unreadable_session_message_names_both_versions_and_the_first_line() {
+        let msg = unreadable_session_message(Some("2.1.2"), "bad marker\n\ncontext:\n  spans\n");
+        assert!(
+            msg.contains(&format!("icechunk crate {},", crate::ICECHUNK_VERSION)),
+            "{msg}"
+        );
+        assert!(msg.contains("installed here is 2.1.2."), "{msg}");
+        assert!(msg.ends_with("Original error: bad marker"), "{msg}");
+    }
+
+    #[test]
+    fn unreadable_session_message_without_python_icechunk() {
+        let msg = unreadable_session_message(None, "");
+        assert!(msg.contains("installed here is not found."), "{msg}");
     }
 }

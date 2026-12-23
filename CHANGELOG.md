@@ -21,6 +21,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- When the bytes of an icechunk session cannot be read, the `ValueError` now
+  names the icechunk crate rustytree links and the Python icechunk installed,
+  and says that a version mismatch is the likely cause, instead of only
+  `wrong msgpack marker FixArray(2)` or the like ([#PRNUM], #259). The same
+  holds where a pickled array is reopened, as on a Dask worker. icechunk's own
+  error is the `__cause__`. The crate version is also in
+  `rustytree._rustytree.ICECHUNK_VERSION`.
 - `REVIEW.md` and the review workflow name `src/positions.rs` with the other
   read-path files ([#257], #216): a change to it is reviewed at the deep tier,
   and a person must approve it.
