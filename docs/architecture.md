@@ -1722,8 +1722,9 @@ indexing protocol to the handle:
   elements in chunks of 100,000 (sharded: ten to a shard), peak memory as
   the growth of peak RSS over the first read in a fresh process, read time
   as the median of the reads after it (15 to 100 of them); range and
-  median of 5 processes per build, the builds alternated. The copy of
-  these positions takes 15.3 MiB at 8 bytes each and 3.8 at 2.
+  median of 5 processes per build, the builds alternated, all with
+  `RAYON_NUM_THREADS=4`. The copy of these positions takes 15.3 MiB at 8
+  bytes each and 3.8 at 2.
 
   | Half mask of 4,000,000 (1,999,159 positions) | Peak growth, `main` (MiB) | #216 (MiB) | Read, `main` (ms) | #216 (ms) |
   | --- | --- | --- | --- | --- |
@@ -1757,12 +1758,18 @@ indexing protocol to the handle:
   mask, a sorted list of 2,000, a million unsorted positions with repeats,
   a mask beside a slice, an integer or a whole axis, and 500,000 points),
   11 peaks and 2 times were better. Ranges that overlap can hide a small
-  difference: the cells whose medians rose most were run again in pairs,
-  and one, the `float64` half mask on the unsharded icechunk store, stayed
-  slower in 25 of 40 pairs, by 0.22 ms of 21 (1%) at the median; the same
-  read on the plain store was slower in 15 of 40. The bitmap's figures above are those of
-  a build of its own (`7e6e2295`) in 3 processes, on the plain unsharded
-  `int8` store; its peak was 11.3-11.8 MiB.
+  difference, so six of the cells whose medians rose were run again in 20
+  alternated pairs each. #216 was slower in 8 (`int8`, plain, unsharded, the
+  unsorted positions), 11 (`int8`, plain, sharded, a mask beside an
+  integer), 10 (the same on icechunk) and 16 (`float64`, icechunk,
+  unsharded, the half mask) of 20; and, measured in the review of #255 with
+  the same builds, in 5 (`int8`, icechunk, unsharded, the unsorted
+  positions) and 11 (`int8`, icechunk, sharded, the points). The `float64`
+  half mask stayed slower in 25 of 40 further pairs, by 0.22 ms of 21 (1%)
+  at the median; the same read on the plain store was slower in 15 of 40.
+  The bitmap's figures above are those of a build of its own (`7e6e2295`) in
+  3 processes, on the plain unsharded `int8` store; its peak was 11.3-11.8
+  MiB.
 - Slices can arrive with any step: `explicit_indexing_adapter` passes
   a `BasicIndexer`'s slices through with their step
   (`isel(t=slice(None, None, 2))`, `thin`, and dask's fused chunk reads
