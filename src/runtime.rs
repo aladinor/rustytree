@@ -18,7 +18,7 @@
 //! **Not fork-safe.** A tokio runtime's worker/IO-driver threads do not
 //! survive `fork()`, so a process that inherited an already-built runtime can
 //! hang on `block_on`. No read is safe in a process forked after an open. What
-//! was measured is in `docs/usage.md`, under the remote cluster requirements.
+//! was measured is in `docs/usage/dask.md`, under the remote cluster requirements.
 //! `dask.distributed` uses the `spawn` start-method by default (a fresh
 //! interpreter per worker), which sidesteps this entirely and is the supported
 //! path for issue #44. Fork-based multiprocessing (e.g. `multiprocessing` /

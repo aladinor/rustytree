@@ -314,7 +314,7 @@ def test_literal_backslash_name_on_a_full_tree_open(
 
     changed = (
         'engine="zarr" no longer treats a backslash name as before: update this test '
-        "and the `group=` section of docs/usage.md (#183)"
+        "and the `group=` section of docs/usage/groups.md (#183)"
     )
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

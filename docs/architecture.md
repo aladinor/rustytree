@@ -595,7 +595,7 @@ RustytreeBackendEntrypoint.open_datatree           [python/rustytree/backend.py]
    │  • Normalise `group=` with zarr-python's `normalize_path` rule
    │    (backslash is a separator, empty segments dropped, `ValueError`
    │    on a `.`/`..` segment), joined onto `/` first for open_datatree
-   │    and open_groups, not open_dataset (docs/usage.md, `group=` and
+   │    and open_groups, not open_dataset (docs/usage/groups.md, `group=` and
    │    `group_filter=`)
    │  • Translate Session/IcechunkStore inputs to bytes via
    │    PySession.as_bytes() — cross-extension handoff
@@ -696,7 +696,7 @@ it with the open:
 - `_node_to_dataset` resolves the group's decoding options as without plans
   (`_time_decoding`: default time decoding becomes
   `CFDatetimeCoder(infer_dtype="metadata")`, see *CF time decoding* in
-  `docs/usage.md`) and asks `_decode_plan.replay` for the group, keyed by
+  `docs/usage/times.md`) and asks `_decode_plan.replay` for the group, keyed by
   its layout and its `coordinates` attribute. For a group of a planned layout
   it gets the group rebuilt from the plan around its own arrays, attributes
   and encoding. Otherwise it decodes the group itself through
@@ -1025,7 +1025,7 @@ Because the coordinate is an `IndexVariable`, xarray's own code makes it
 read-only (element writes raise `TypeError`, `.values =` and `.data =`
 raise `ValueError`, and under pandas >= 3 `.values` returns a read-only
 array; under pandas 2 a write into it is accepted on every engine, see
-`docs/usage.md`, *Read-only coordinates*), keeps it out
+`docs/usage/lazy.md`, *Read-only coordinates*), keeps it out
 of dask (`IndexVariable.chunk` returns a shallow copy, so `Dataset.chunk`
 and `open_dataset(chunks=...)` leave it unchunked), and makes copies share
 the immutable index. The one read is shared by the Dataset, its copies
@@ -1086,7 +1086,7 @@ The cost follows from the same rule: xarray does not join indexes of
 different types, so a lazily indexed object cannot be combined with a
 `PandasIndex`-indexed one where labels have to be joined (and new labels
 passed to `reindex` get a `PandasIndex`).
-[`usage.md`](usage.md#lazy-indexes-lazy_indexestrue) lists the operations
+[Lazy indexes](usage/lazy.md#lazy-indexes-lazy_indexestrue) lists the operations
 this affects and the way out (`to_pandas_indexes`).
 
 ## Glob `group_filter=` filtering
@@ -1109,33 +1109,13 @@ just without the structural speedup.
 The `//`-collapse rule applies on both sides: `parse` filters empty
 pattern segments to mirror `PurePosixPath`'s coalescing of `//`
 runs, and `_normalize_literal_group` drops empty segments of a literal
-`group=` (zarr-python's `normalize_path` rule, see docs/usage.md) so
+`group=` (zarr-python's `normalize_path` rule, see docs/usage/groups.md) so
 canonical-form mismatches can't produce a missing-key lookup.
 
 ## Performance
 
-Headline measurements against `s3://nexrad-arco/KLOT` (anonymous
-radar DataTree; measured when the tree had 107 nodes, and the store
-keeps growing: 185 nodes as of 2026-11-29) via the public-API entrypoint
-`xr.open_datatree(session.store, engine="rustytree", ...)`. Cold-
-cache from a US-East home connection unless noted. These figures are
-network-bound. The full-tree ~2.0 s is from a release build (PR #19);
-the builds behind the glob and single-Dataset figures (PRs #25 and #22)
-were not recorded, and the `engine="zarr"` column runs no rustytree
-code. To reproduce an open timing, run `benchmarks/open_store.py` (see
-`benchmarks/README.md`);
-set `RUSTYTREE_TIMING=1` for the per-span breakdown.
-
-| Workload | `engine="rustytree"` | `engine="zarr"` | Speedup |
-| --- | --- | --- | --- |
-| Full tree (107 nodes when measured) | ~2.0 s | ~50 s | **~25×** |
-| Glob `/*/sweep_0` (15 matched) | ~1.4 s | n/a* | — |
-| Single-Dataset `open_dataset(group="/VCP-12/sweep_0")` | ~1.3 s | n/a* | — |
-
-\* Glob filtering and non-recursive single-Dataset opens are
-rustytree-specific surface (xarray PR #11302's glob support is
-not yet upstream); the comparison is against the full-tree open
-that would otherwise be required.
+The KLOT measurements are in
+[Performance](performance.md#klot-measurements).
 
 The S3 win has multiple stacked drivers, each shipped as its own PR
 (see `CHANGELOG.md`):
@@ -1312,7 +1292,7 @@ store does.
   `engine="zarr"` reads, so the values are equal to that engine's. No store
   is read. Where zarr-python is not importable, or raises one of the errors
   an unknown codec, an unsupported chunk grid or a changed API raises, the
-  keys are left out (`docs/usage.md`, *Encoding*);
+  keys are left out (`docs/usage/times.md`, *Encoding*);
   `test_ordinary_codecs_are_described` fails if that happens for an
   ordinary codec setup.
 - `read_subset(ranges, steps=None, *, positions=None, points=None)` where `ranges =
