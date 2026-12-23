@@ -421,7 +421,7 @@ _BIG_INNER = 2**18
 
 def _write_big_inner_chunks(root: zarr.Group) -> None:
     """A 64 MiB shard of `float32` in zstd inner chunks of 1 MiB, of whole
-    numbers below 1,000, which compress to about 17 MiB, then one inner
+    numbers below 1,000 in order, which compress to 0.15 MiB, then one inner
     chunk in a second shard; an inner chunk holds well over 4 KiB, so a
     shard read whole is decoded inner chunk by inner chunk (#208)."""
     arr = root.create_array(
@@ -449,7 +449,7 @@ def test_a_whole_shard_is_copied_out_as_it_is_decoded(big_inner_chunks: Any) -> 
     """A 64 MiB shard of 1 MiB inner chunks plus one element of the next:
     the parts of each batch of inner chunks are copied into the output as
     they are decoded (#212), so the read holds its output (64 MiB), the
-    fetched shard (about 17 MiB) and the few parts not yet copied. With all
+    fetched shard (0.15 MiB) and the few parts not yet copied. With all
     of a shard's parts collected before any was copied (#208), it held the
     decoded shard's 64 MiB of parts on top of the output being filled from
     them. Measured with `RAYON_NUM_THREADS=4` on a 12-CPU laptop, release
@@ -457,7 +457,7 @@ def test_a_whole_shard_is_copied_out_as_it_is_decoded(big_inner_chunks: Any) -> 
     against 143.9 to 144.2 with the parts collected (`main` at `b5711c9`)
     and 133.9 to 134.2 before #208 (`0d2c91d`), when zarrs decoded the shard
     whole. The bound, 112 MiB, is the output and the encoded shard with
-    about 30 MiB to spare.
+    about 48 MiB to spare.
 
     The read is measured by `peak_read_growth`: a fresh child with
     `measurement_env()`, so allocator settings left in this process cannot
@@ -479,14 +479,14 @@ def test_a_lone_shard_is_decoded_inner_chunk_by_inner_chunk(big_inner_chunks: An
     every inner chunk touched, none of the next. Its inner chunks are
     decoded one by one and copied into the output as they are decoded
     (#210), as for a read of several shards, so the read holds its output
-    (64 MiB), the fetched shard (about 17 MiB) and the few parts not yet
+    (64 MiB), the fetched shard (0.15 MiB) and the few parts not yet
     copied. zarrs's whole decode of the shard, on the calling thread, held
     the decoded shard, a converted copy of it and the output.
     Measured with `RAYON_NUM_THREADS=4` on a 12-CPU laptop, release builds,
     five runs each: 76.9 to 87.9 MiB here, against 132.9 to 133.1 on `main` at
     `df1da1a`.
     The bound, 112 MiB, is the output and the encoded shard with about
-    30 MiB to spare, as above.
+    48 MiB to spare, as above.
 
     The read is measured by `peak_read_growth`: a fresh child with
     `measurement_env()`, so allocator settings left in this process cannot
