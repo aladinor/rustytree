@@ -21,6 +21,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- Docs: `docs/usage.md` is split into pages of the documentation site:
+  Getting started, Usage (six pages) and Performance, which takes the KLOT
+  table from `docs/architecture.md` ([#260], #251). `docs/usage.md` stays as a
+  short page that links to them. The history of older versions that this file
+  already records is gone from the user pages. The README links point to the
+  site, and `pyproject.toml` has its `Documentation` URL; PyPI shows both
+  after the next release.
 - `REVIEW.md` and the review workflow name `src/positions.rs` with the other
   read-path files ([#257], #216): a change to it is reviewed at the deep tier,
   and a person must approve it.
@@ -3295,3 +3302,4 @@ below.
 [#255]: https://github.com/aladinor/rustytree/pull/255
 [#257]: https://github.com/aladinor/rustytree/pull/257
 [#256]: https://github.com/aladinor/rustytree/pull/256
+[#260]: https://github.com/aladinor/rustytree/pull/260
