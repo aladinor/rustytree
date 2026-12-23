@@ -11,6 +11,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ## [Unreleased]
 
+### Added
+
+- Docs: `docs/` now builds as a website with Sphinx, with an API page that
+  lists every keyword of the three open functions ([#256], #250). The build
+  command is in `docs/contributing.md`, and CI runs it with warnings as
+  errors. The site is not published yet.
+
 ### Changed
 
 - The fork warning in `docs/usage.md` and in `src/runtime.rs` now says that no
@@ -3271,3 +3278,4 @@ below.
 [#252]: https://github.com/aladinor/rustytree/pull/252
 [#253]: https://github.com/aladinor/rustytree/pull/253
 [#254]: https://github.com/aladinor/rustytree/pull/254
+[#256]: https://github.com/aladinor/rustytree/pull/256
