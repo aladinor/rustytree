@@ -24,7 +24,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 - When the bytes of an icechunk session cannot be read, the `ValueError` now
   names the icechunk crate rustytree links and the Python icechunk installed,
   and says that a version mismatch is the likely cause, instead of only
-  `wrong msgpack marker FixArray(2)` or the like ([#PRNUM], #259). The same
+  `wrong msgpack marker FixArray(2)` or the like ([#262], #259). The same
   holds where a pickled array is reopened, as on a Dask worker. icechunk's own
   error is the `__cause__`. The crate version is also in
   `rustytree._rustytree.ICECHUNK_VERSION`.
@@ -3302,3 +3302,4 @@ below.
 [#255]: https://github.com/aladinor/rustytree/pull/255
 [#257]: https://github.com/aladinor/rustytree/pull/257
 [#256]: https://github.com/aladinor/rustytree/pull/256
+[#262]: https://github.com/aladinor/rustytree/pull/262
