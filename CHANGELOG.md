@@ -21,6 +21,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- CI: Dependabot puts the `zarrs*` crates in their own PR, as the `zarrs` group
+  in `.github/dependabot.yml` intended, and no longer in the general
+  `cargo-minor` PR ([#275]). `pyo3` and `numpy`, which could land there too,
+  now stay in the `pyo3` group.
 - CI: every GitHub Action in the workflows is pinned to a full commit SHA,
   with its tag in a comment that Dependabot keeps updated ([#261], #186). A
   tag or branch moved upstream no longer changes what CI and the release
@@ -3309,3 +3313,4 @@ below.
 [#257]: https://github.com/aladinor/rustytree/pull/257
 [#261]: https://github.com/aladinor/rustytree/pull/261
 [#260]: https://github.com/aladinor/rustytree/pull/260
+[#275]: https://github.com/aladinor/rustytree/pull/275
