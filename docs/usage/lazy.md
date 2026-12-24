@@ -143,13 +143,8 @@ tree = xr.open_datatree(session.store, engine="rustytree",
 
 It has the same `LazyIndex` objects on the same coordinates, the same
 inherited coordinates and the same variables, and `.sel` gives the same
-results. Measured on 2026-12-01 against `s3://nexrad-arco/KLOT` (185
-groups, anonymous, from a laptop; fresh processes, 3 with the keyword and
-5 without, each doing one first open and three repeat opens of one
-`session.store`; medians): a repeat open took 0.399 s with the keyword and
-0.535 s without it (build not recorded; network-bound). On a local
-185-group store with KLOT's layout, in a release build: 0.404 s against
-0.525 s.
+results. The open times with and without the keyword are under
+[Measurements](#measurements).
 
 :::{warning}
 Do not pass it without `lazy_indexes=True` unless you want no indexes at
@@ -361,3 +356,19 @@ xarray upgrade can break it.
 
 The selections do not depend on how xarray decodes CF times, since they
 always take their labels from a decode of the whole coordinate.
+
+## Measurements
+
+### Repeat opens with `lazy_indexes=True`, with and without `create_default_indexes=False`
+
+These compare the open in the `lazy_indexes=True, create_default_indexes=False`
+snippet under [Lazy indexes](#lazy-indexes-lazy_indexestrue) with the same open
+without `create_default_indexes=False`.
+
+Measured on 2026-12-01 against `s3://nexrad-arco/KLOT` (185
+groups, anonymous, from a laptop; fresh processes, 3 with the keyword and
+5 without, each doing one first open and three repeat opens of one
+`session.store`; medians): a repeat open took 0.399 s with the keyword and
+0.535 s without it (build not recorded; network-bound). On a local
+185-group store with KLOT's layout, in a release build: 0.404 s against
+0.525 s.
