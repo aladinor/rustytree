@@ -46,8 +46,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   chunks of the shard; rustytree decodes the index of a partial read itself,
   so that read still succeeds, as with `engine="zarr"`. The requests of a
   read are unchanged, and no measured read is slower beyond the spread of its
-  runs. Peak memory grows by 0.05 to 0.14 MiB on the smallest reads, and by
-  1 to 1.6 MiB (median, ranges overlap) on partial reads of `zstd` shards.
+  runs. Partial reads of `zstd` shards peak 1 to 1.6 MiB higher (medians;
+  the ranges overlap).
 - Docs: the site's `usage.md` page is now a "User guide" index, one line per
   task with a link, and the links to its old section headings still work. The
   start page has an install line, the other ways to open a store and a short
