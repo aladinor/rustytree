@@ -40,8 +40,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   shard index for an entry whose end wraps `u64` where earlier ones panicked;
   rustytree's own check before every whole decode of a shard (#210, [#222])
   is removed, so a shard decoded whole has its index decoded once instead of
-  twice. A read of such a shard still fails with `ValueError`; for such an entry zarrs's message is
-  now `the shard index references overflowing or out-of-bounds bytes`. zarrs
+  twice. A read of such a shard still fails with `ValueError`; for such an
+  entry zarrs's message is now
+  `the shard index references overflowing or out-of-bounds bytes`. zarrs
   0.23.15 also refuses that index for a read that touches only other inner
   chunks of the shard; rustytree decodes the index of a partial read itself,
   so that read still succeeds, as with `engine="zarr"`. The requests of a
@@ -125,7 +126,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   integer dtypes itself. For them it also mirrors zarr-python where the
   filter comes before a sharding codec: an inner chunk that zarr-python left
   out because its stored values equal the fill value read as the fill value,
-  and now reads as written. A float dtype still has that last difference.
+  and now reads as written. A float dtype still has that last difference,
+  and with this filter its reads take longer than before (by about 25 to
+  55 % for a stepped read), in zarrs's codec.
 - The error for an icechunk session that cannot be read no longer shows what
   it quotes from the session, which could be a credential ([#262], #259). It
   is cut at its first quote and ends with `<redacted>`. Only a message that

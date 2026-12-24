@@ -227,6 +227,18 @@ def test_fixedscaleoffset_reads_every_stored_type(tmp_path: Path, astype: str) -
     _assert_equal_reads(actual, expected)
 
 
+@pytest.mark.parametrize("stored", ["<f4", "<f8"])
+@pytest.mark.parametrize("dtype", ["<i4", "<u4"])
+def test_fixedscaleoffset_reads_large_integers(tmp_path: Path, dtype: str, stored: str) -> None:
+    """Up to the highest values of the dtype. numcodecs computes ``float32``
+    stored values in ``float32``, which shows in the integers this large."""
+    values = np.linspace(2_000_000, np.iinfo(dtype).max * 0.9, 80).astype(dtype)
+    actual, expected = _filtered(
+        tmp_path / "s.zarr", values, offset=0.5, scale=0.3, astype=stored, layout="chunked"
+    )
+    _assert_equal_reads(actual, expected)
+
+
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize("fill_value", [0, 5, -9])
 @pytest.mark.parametrize("astype", ["<i2", "|u1", "<f4"])
