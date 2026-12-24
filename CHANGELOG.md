@@ -128,16 +128,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   zarr-python where the filter comes before a sharding codec: an inner chunk
   that zarr-python left out because its stored values equal the fill value
   read as the fill value, and now reads as written. The exceptions: a float
-  dtype still has that last difference, and a value that does not fit a
-  `uint32` reads as its low 32 bits, where NumPy mostly gives 0.
+  dtype still has that last difference, and a value past the upper end of a
+  `uint32` (or below -2^31) reads as its low 32 bits, where NumPy mostly gives
+  0 (or 2^31).
   Some reads with this filter take longer than before. Of a `float32` array
-  stored as `int16`, in zarrs's codec: a stepped read 1.33 to 1.64 times as
-  long (6.4 to 10.6 ms for an unsharded, uncompressed one), a read of one
-  chunk of 256 x 256 0.14 to 0.22 ms. Of an `int16` or `int64` array stored
-  in its own dtype, decoded in `float64` as numcodecs does: up to 1.13 times
-  (one raw `int64` chunk of 64 MiB, 47.5 to 53.1 ms). Medians of 20 fresh
-  processes per build, each the median of 9 reads; release builds, local
-  disk, warm page cache, `RAYON_NUM_THREADS=4`, Intel i7-9750H.
+  stored as `int16`, in zarrs's codec: most of them, the most a read of one
+  chunk of 256 x 256 (0.14 to 0.26 ms, 1.83 times) and stepped reads (1.32 to
+  1.72 times; 6.6 to 11.4 ms for an unsharded, uncompressed array). Of an
+  integer array stored in its own dtype, the filter's default, the most is a
+  read of one uncompressed chunk of 2048 x 4096: `int16` 14.6 to 17.8 ms (1.22
+  times; it is now computed in `float64`, as numcodecs does, where it was
+  `float32`), `int32` 30.5 to 32.7 ms (1.07 times) and `int64` 47.2 to 52.9 ms
+  (1.12 times), whose cause was not isolated. Medians of 20 fresh processes
+  per build, each the median of 9 reads; release builds, local disk, warm page
+  cache, `RAYON_NUM_THREADS=4`, Intel i7-9750H.
 - The error for an icechunk session that cannot be read no longer shows what
   it quotes from the session, which could be a credential ([#262], #259). It
   is cut at its first quote and ends with `<redacted>`. Only a message that

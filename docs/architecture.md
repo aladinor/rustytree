@@ -1432,8 +1432,9 @@ store does.
   numcodecs truncates `stored / scale + offset`, where zarrs 0.23.15 rounds
   it, and zarr-python does not apply the filter to the fill value, where
   zarrs does. A value that does not fit the dtype is converted as NumPy
-  converts it on x86-64, except in a `uint32`: rustytree takes the low 32
-  bits, where NumPy's vector loop gives 0. A float dtype keeps zarrs's codec.
+  converts it on x86-64, except one past the upper end of a `uint32` (or
+  below -2^31): rustytree takes the low 32 bits, where NumPy's vector loop
+  gives 0 (or 2^31). A float dtype keeps zarrs's codec.
 
   *Sharded arrays* (#160). An array whose only codec is `sharding_indexed`
   is read shard by shard, as zarr-python 3.4 reads it (`src/shards.rs`). A
