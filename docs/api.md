@@ -90,7 +90,7 @@ What `lazy_indexes=True` puts on the coordinates. See
 
 ## Session cache
 
-See [Session cache](performance.md#session-cache).
+See [Session cache](usage/tuning.md#session-cache).
 
 ```{eval-rst}
 .. autofunction:: rustytree.clear_session_cache
