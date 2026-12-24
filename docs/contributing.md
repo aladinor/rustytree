@@ -64,6 +64,10 @@ uvx --python 3.13 --from sphinx --with-requirements docs/requirements.txt \
   sphinx-build -W --keep-going -b html docs docs/_build/html
 ```
 
+The packages of the site are pinned in `docs/requirements.txt`. The cards and
+tabs come from [`sphinx-design`](https://sphinx-design.readthedocs.io/) and its
+`:::` blocks, which GitHub shows as plain text.
+
 This needs no Rust build. `-W` makes every warning an error. Links to other
 projects (`intersphinx_mapping` in `docs/conf.py`) need the network; a site that
 cannot be reached leaves its names as plain text and does not fail the build.
