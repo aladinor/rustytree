@@ -449,23 +449,9 @@ async fn read_chunk_bytes(
     array: &Array<dyn AsyncReadableListableStorageTraits>,
     indices: &[u64],
 ) -> Result<Vec<u8>, ArrayError> {
-    let shape = array.chunk_shape(indices)?;
-    let (data_type, fill_value) = (array.data_type(), array.fill_value());
-    let encoded = array
-        .async_retrieve_encoded_chunk(indices)
-        .await
-        .map_err(ArrayError::StorageError)?;
-    let bytes = match encoded {
-        Some(encoded) => decode_validated(
-            array,
-            &array.codecs(),
-            Cow::Owned(encoded.into()),
-            &shape,
-            &CodecOptions::default(),
-        )?,
-        None => ArrayBytes::new_fill_value(data_type, shape.num_elements_u64(), fill_value)
-            .map_err(CodecError::from)?,
-    };
+    let bytes: ArrayBytes<'static> = array
+        .async_retrieve_chunk_opt(indices, &CodecOptions::default())
+        .await?;
     Ok(bytes.into_fixed().map_err(CodecError::from)?.into_owned())
 }
 
@@ -494,14 +480,17 @@ where
     let fill = fill_element::<E>(array)?;
     if chunks.num_elements() == 1 {
         // The chunk is the request: its elements are the output.
-        return Ok(retrieve_chunk_if_exists(array, chunks.start(), options)
+        return Ok(array
+            .async_retrieve_chunk_if_exists_opt(chunks.start(), options)
             .await?
             .unwrap_or_else(|| vec![fill; request.num_elements_usize()]));
     }
     let mut out = vec![fill; request.num_elements_usize()];
     let mut decoded = futures::stream::iter(chunks.indices())
         .map(|indices| async move {
-            let chunk = retrieve_chunk_if_exists::<E>(array, &indices, options).await?;
+            let chunk = array
+                .async_retrieve_chunk_if_exists_opt::<Vec<E>>(&indices, options)
+                .await?;
             Ok::<_, ArrayError>((indices, chunk))
         })
         .buffered(chunk_limit);
@@ -516,25 +505,6 @@ where
         }
     }
     Ok(out)
-}
-
-/// The chunk at `indices`, fetched whole and decoded as a `Vec`, or `None`
-/// for a chunk that was never written: zarrs's
-/// `async_retrieve_chunk_if_exists_opt`.
-async fn retrieve_chunk_if_exists<E>(
-    array: &Array<dyn AsyncReadableListableStorageTraits>,
-    indices: &[u64],
-    options: &CodecOptions,
-) -> Result<Option<Vec<E>>, ArrayError>
-where
-    Vec<E>: FromArrayBytes,
-{
-    array
-        .async_retrieve_encoded_chunk(indices)
-        .await
-        .map_err(ArrayError::StorageError)?
-        .map(|encoded| decode_chunk::<E>(array, indices, encoded, options))
-        .transpose()
 }
 
 /// What a read produced: the selected elements, or, when whole chunks were
@@ -2334,8 +2304,6 @@ where
     let options = Arc::clone(options);
     let part = decoder
         .decode(move || {
-            // `decode_chunk` checks the index before zarrs decodes the
-            // shard (#210).
             let shard = decode_chunk::<E>(&array, &indices, bytes, &options)?;
             selection.owned_part(&array.chunk_subset(&indices)?, shard)
         })

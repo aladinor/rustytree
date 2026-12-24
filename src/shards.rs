@@ -269,7 +269,20 @@ impl Shards {
     /// axis. zarrs refuses an inner chunk shape that does not divide the
     /// shard shape when the array is opened.
     fn chunks_per_shard(&self, shard_shape: &[NonZeroU64]) -> Result<Vec<NonZeroU64>, ArrayError> {
-        chunks_per_shard(shard_shape, &self.layout.inner_shape)
+        let inner_shape = &self.layout.inner_shape;
+        shard_shape
+            .iter()
+            .zip(inner_shape)
+            .map(|(shard, inner)| {
+                NonZeroU64::new(shard.get() / inner.get())
+                    .filter(|_| shard.get() % inner.get() == 0)
+                    .ok_or_else(|| {
+                        ArrayError::Other(format!(
+                            "rustytree: inner chunk shape {inner_shape:?} does not divide shard shape {shard_shape:?}"
+                        ))
+                    })
+            })
+            .collect()
     }
 
     /// The inner chunks of the shard at `shard` (its box in the array) that
@@ -393,7 +406,7 @@ impl Shards {
         shard_indices: &[u64],
     ) -> Result<Option<ShardIndex>, ArrayError> {
         let chunks_per_shard = self.chunks_per_shard(&array.chunk_shape(shard_indices)?)?;
-        let (_, size) = self.layout.index_layout(&chunks_per_shard)?;
+        let (index_shape, size) = self.layout.index_layout(&chunks_per_shard)?;
         let range = match self.layout.index_location {
             ShardingIndexLocation::Start => ByteRange::FromStart(0, Some(size)),
             ShardingIndexLocation::End => ByteRange::Suffix(size),
@@ -405,7 +418,7 @@ impl Shards {
         else {
             return Ok(None);
         };
-        self.decode_index(&bytes, &chunks_per_shard).map(Some)
+        self.decode_index(&bytes, &index_shape, size).map(Some)
     }
 
     /// The index of the shard at `shard_indices`, decoded from `shard`, the
@@ -418,11 +431,13 @@ impl Shards {
         shard: &[u8],
     ) -> Result<ShardIndex, ArrayError> {
         let chunks_per_shard = self.chunks_per_shard(&array.chunk_shape(shard_indices)?)?;
-        self.decode_index(shard, &chunks_per_shard)
+        let (index_shape, size) = self.layout.index_layout(&chunks_per_shard)?;
+        self.decode_index(shard, &index_shape, size)
     }
 
-    /// Decode the index of a shard of `chunks_per_shard` inner chunks from
-    /// `bytes`, whose start or end it is, by the index location.
+    /// Decode a shard's index, of the shape and encoded size `index_shape`
+    /// and `size` ([`Layout::index_layout`]), from `bytes`, whose start or
+    /// end it is, by the index location.
     ///
     /// zarrs's `ShardingCodec::decode_index` is not used: since 0.23.15 it
     /// refuses an index in which the end of any inner chunk's byte range
@@ -432,9 +447,9 @@ impl Shards {
     fn decode_index(
         &self,
         bytes: &[u8],
-        chunks_per_shard: &[NonZeroU64],
+        index_shape: &[NonZeroU64],
+        size: u64,
     ) -> Result<ShardIndex, ArrayError> {
-        let (index_shape, size) = self.layout.index_layout(chunks_per_shard)?;
         let encoded = usize::try_from(size)
             .ok()
             .and_then(|size| match self.layout.index_location {
@@ -453,7 +468,7 @@ impl Shards {
             .index_codecs
             .decode(
                 Cow::Borrowed(encoded),
-                &index_shape,
+                index_shape,
                 &data_type,
                 &fill_value,
                 &CodecOptions::default(),
@@ -463,7 +478,11 @@ impl Shards {
         let (entries, _) = decoded.as_chunks::<8>();
         Ok(ShardIndex {
             entries: entries.iter().copied().map(u64::from_ne_bytes).collect(),
-            chunks_per_shard: chunks_per_shard.iter().map(|n| n.get()).collect(),
+            // The last axis is each inner chunk's offset and length.
+            chunks_per_shard: index_shape[..index_shape.len() - 1]
+                .iter()
+                .map(|n| n.get())
+                .collect(),
         })
     }
 }
@@ -494,28 +513,6 @@ impl Layout {
 /// chunk that was never written.
 fn index_elements() -> (DataType, FillValue) {
     (data_type::uint64(), FillValue::from(u64::MAX.to_ne_bytes()))
-}
-
-/// How many inner chunks of `inner_shape` a shard of `shard_shape` holds
-/// along each axis. zarrs refuses an inner chunk shape that does not divide
-/// the shard shape when the array is opened.
-fn chunks_per_shard(
-    shard_shape: &[NonZeroU64],
-    inner_shape: &[NonZeroU64],
-) -> Result<Vec<NonZeroU64>, ArrayError> {
-    shard_shape
-        .iter()
-        .zip(inner_shape)
-        .map(|(shard, inner)| {
-            NonZeroU64::new(shard.get() / inner.get())
-                .filter(|_| shard.get() % inner.get() == 0)
-                .ok_or_else(|| {
-                    ArrayError::Other(format!(
-                        "rustytree: inner chunk shape {inner_shape:?} does not divide shard shape {shard_shape:?}"
-                    ))
-                })
-        })
-        .collect()
 }
 
 /// The inner chunks along one axis of a shard that hold a selected

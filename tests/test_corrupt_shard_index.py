@@ -387,6 +387,53 @@ def test_a_read_of_the_corrupt_inner_chunk_fails(partial: tuple, location: str, 
         partial[0][f"wrapping_{location}"].isel(read).values
 
 
+def _flip_an_index_byte(data: bytes, location: str) -> bytes:
+    """Flip the first byte of the index: 8 entries of 16 bytes, a CRC-32C."""
+    at = 0 if location == "start" else len(data) - (8 * 16 + 4)
+    return data[:at] + bytes([data[at] ^ 1]) + data[at + 1 :]
+
+
+def _cut_within_the_index(data: bytes, location: str) -> bytes:
+    """Keep fewer bytes than the index has (132)."""
+    return data[:100]
+
+
+@pytest.mark.parametrize("read", [{"r": slice(2, 8)}, {"r": slice(4, 6), "c": slice(1024, 2048)}])
+@pytest.mark.parametrize(
+    ("damage", "location", "error"),
+    [
+        (_flip_an_index_byte, "start", "the checksum is invalid"),
+        (_flip_an_index_byte, "end", "the checksum is invalid"),
+        # At the start, the range that holds the index comes back short; at
+        # the end, a suffix range is allowed to, and the decode finds out.
+        (_cut_within_the_index, "start", "Unexpected length of bytes returned"),
+        (_cut_within_the_index, "end", "is smaller than its index"),
+    ],
+)
+def test_a_partial_read_checks_the_index_itself(
+    tmp_path: Path, damage: Any, location: str, error: str, read: dict
+) -> None:
+    """A read of part of a shard whose index fails its checksum, or that is
+    shorter than its index, fails, as with ``engine="zarr"``, even where the
+    entries of the inner chunks it needs are sound."""
+    path = tmp_path / "s.zarr"
+    zarr.create_group(path, zarr_format=3).create_array(
+        "v",
+        shape=(8, 2048),
+        chunks=(8, 2048),
+        dtype="int32",
+        dimension_names=("r", "c"),
+        compressors=None,
+        serializer=_sharding((2, 1024), [BytesCodec()], location, checksum=True),
+    )[...] = np.arange(8 * 2048, dtype="int32").reshape(8, 2048)
+    shard = path / "v/c/0/0"
+    shard.write_bytes(damage(shard.read_bytes(), location))
+    with pytest.raises(ValueError, match=f"zarrs read failed: .*{error}"):
+        _open(str(path), "rustytree")["v"].isel(read).values
+    with pytest.raises(ValueError):
+        _open(str(path), "zarr")["v"].isel(read).values
+
+
 @pytest.fixture(scope="module", params=["vanilla", "icechunk"])
 def healthy(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
     """Every layout, healthy, as rustytree and ``engine="zarr"`` open it."""

@@ -1483,7 +1483,12 @@ store does.
   selected elements come back. The index is decoded here
   (`Shards::decode_index`), not by zarrs, which refuses all of it for one
   entry whose end wraps `u64`: as in zarr-python, a corrupt entry fails
-  only a read of its own inner chunk. An inner chunk the index marks as never
+  only a read of its own inner chunk. Two cases are stricter than
+  zarr-python, before and after that change: in a shard of shards, zarrs
+  decodes an inner shard whole, so a corrupt entry in the inner shard's
+  index fails every read of that inner shard; and an entry of an
+  uncompressed inner chunk whose length runs past the shard's end raises,
+  where zarr-python may read to the end instead. An inner chunk the index marks as never
   written, a shard with no index (never written) and a shard that is gone
   by the time its inner chunks are read all read as the fill value. Before
   #160 a read of one 0.26 MB inner chunk of a 16.8 MB shard read the whole
