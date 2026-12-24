@@ -24,10 +24,10 @@ use zarrs::array::codec::{
     FixedScaleOffsetCodec, FixedScaleOffsetCodecConfigurationNumcodecsF64,
     FixedScaleOffsetDataTypeExt, FixedScaleOffsetElementType as ElementType,
 };
-use zarrs::array::{DataType, FillValue};
+use zarrs::array::{ChunkShape, DataType, FillValue};
 use zarrs::metadata::Configuration;
 use zarrs::metadata::v3::MetadataV3;
-use zarrs::plugin::{ExtensionName, PluginCreateError, ZarrVersion};
+use zarrs::plugin::{ExtensionAliasesV3, ExtensionName, PluginCreateError, ZarrVersion};
 
 /// The name zarr-python writes.
 const NAME: &str = "numcodecs.fixedscaleoffset";
@@ -37,7 +37,10 @@ const NAME: &str = "numcodecs.fixedscaleoffset";
 pub(crate) fn register() {
     static REGISTERED: Once = Once::new();
     REGISTERED.call_once(|| {
-        register_codec_v3(CodecRuntimePluginV3::new(|name| name == NAME, create));
+        register_codec_v3(CodecRuntimePluginV3::new(
+            FixedScaleOffsetCodec::matches_name_v3,
+            create,
+        ));
     });
 }
 
@@ -87,20 +90,16 @@ struct IntegerFixedScaleOffset {
 }
 
 impl IntegerFixedScaleOffset {
-    /// The types of an encoded and of a decoded element of an array of
-    /// `data_type`, which must be the configuration's `dtype`, as zarrs asks.
-    fn element_types(
-        &self,
-        data_type: &DataType,
-    ) -> Result<(ElementType, ElementType), CodecError> {
+    /// The type of an encoded element of an array of `data_type`, which must
+    /// be the configuration's `dtype`, as zarrs asks.
+    fn encoded_type(&self, data_type: &DataType) -> Result<ElementType, CodecError> {
         if element_type(data_type)? != self.decoded {
             return Err(CodecError::UnsupportedDataType(
                 data_type.clone(),
                 NAME.to_owned(),
             ));
         }
-        let encoded = self.zarrs.encoded_data_type(data_type)?;
-        Ok((element_type(&encoded)?, self.decoded))
+        element_type(&self.zarrs.encoded_data_type(data_type)?)
     }
 }
 
@@ -157,6 +156,15 @@ impl ArrayToArrayCodecTraits for IntegerFixedScaleOffset {
         self.zarrs.encoded_data_type(decoded_data_type)
     }
 
+    fn decoded_partial_decode_granularity(
+        &self,
+        decoded_shape: &[NonZeroU64],
+        encoded_granularity: &[NonZeroU64],
+    ) -> Result<ChunkShape, CodecError> {
+        self.zarrs
+            .decoded_partial_decode_granularity(decoded_shape, encoded_granularity)
+    }
+
     /// The fill value itself, converted to the encoded type. zarr-python does
     /// not apply the filter to it, which shows where this filter comes before
     /// a sharding codec: an inner chunk whose encoded elements all equal the
@@ -166,13 +174,13 @@ impl ArrayToArrayCodecTraits for IntegerFixedScaleOffset {
         data_type: &DataType,
         fill_value: &FillValue,
     ) -> Result<FillValue, CodecError> {
-        let (encoded, decoded) = self.element_types(data_type)?;
-        let value = read_integer(decoded, fill_value.as_ne_bytes()).ok_or_else(|| {
+        let encoded = self.encoded_type(data_type)?;
+        let value = read_integer(self.decoded, fill_value.as_ne_bytes()).ok_or_else(|| {
             CodecError::Other(format!(
                 "{NAME}: the fill value is not of type {data_type:?}"
             ))
         })?;
-        Ok(FillValue::new(integer_as(encoded, value)))
+        Ok(integer_as(encoded, value))
     }
 
     fn encode<'a>(
@@ -195,9 +203,9 @@ impl ArrayToArrayCodecTraits for IntegerFixedScaleOffset {
         _fill_value: &FillValue,
         _options: &CodecOptions,
     ) -> Result<ArrayBytes<'a>, CodecError> {
-        let (encoded, decoded) = self.element_types(data_type)?;
+        let encoded = self.encoded_type(data_type)?;
         let bytes = bytes.into_fixed()?;
-        Ok(decode(&bytes, encoded, decoded, self.offset, self.scale).into())
+        Ok(decode(&bytes, encoded, self.decoded, self.offset, self.scale).into())
     }
 }
 
@@ -271,11 +279,8 @@ fn convert<const N: usize, const M: usize>(
     element: impl Fn([u8; N]) -> [u8; M],
 ) -> Vec<u8> {
     let (elements, _) = bytes.as_chunks::<N>();
-    let mut out = vec![0; elements.len() * M];
-    for (to, from) in out.as_chunks_mut::<M>().0.iter_mut().zip(elements) {
-        *to = element(*from);
-    }
-    out
+    let out: Vec<[u8; M]> = elements.iter().map(|x| element(*x)).collect();
+    out.into_flattened()
 }
 
 /// 2^63.
@@ -327,21 +332,21 @@ fn read_integer(from: ElementType, bytes: &[u8]) -> Option<i128> {
     })
 }
 
-/// The bytes of `value` converted to `to`, wrapped around as `NumPy` does.
+/// `value` as a fill value of type `to`, wrapped around as `NumPy` does.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     reason = "NumPy converts between types so"
 )]
-fn integer_as(to: ElementType, value: i128) -> Vec<u8> {
+fn integer_as(to: ElementType, value: i128) -> FillValue {
     match to {
-        ElementType::I8 | ElementType::U8 => (value as u8).to_ne_bytes().to_vec(),
-        ElementType::I16 | ElementType::U16 => (value as u16).to_ne_bytes().to_vec(),
-        ElementType::I32 | ElementType::U32 => (value as u32).to_ne_bytes().to_vec(),
-        ElementType::I64 | ElementType::U64 => (value as u64).to_ne_bytes().to_vec(),
-        ElementType::F32 => (value as f32).to_ne_bytes().to_vec(),
-        ElementType::F64 => (value as f64).to_ne_bytes().to_vec(),
+        ElementType::I8 | ElementType::U8 => (value as u8).into(),
+        ElementType::I16 | ElementType::U16 => (value as u16).into(),
+        ElementType::I32 | ElementType::U32 => (value as u32).into(),
+        ElementType::I64 | ElementType::U64 => (value as u64).into(),
+        ElementType::F32 => (value as f32).into(),
+        ElementType::F64 => (value as f64).into(),
     }
 }
 

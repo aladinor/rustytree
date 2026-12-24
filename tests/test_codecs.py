@@ -148,17 +148,17 @@ def _filtered(
     astype: str,
     layout: str,
     fill_value: int = 0,
-    dtype: str | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """``values`` stored with a ``fixedscaleoffset`` filter, ``written`` only,
     as rustytree and as ``engine="zarr"`` open it, not masked."""
-    dtype = dtype or values.dtype.str
     array = zarr.create_group(store=str(path), zarr_format=3).create_array(
         "v",
         shape=values.shape,
         dtype=values.dtype,
         filters=[
-            _numcodecs.FixedScaleOffset(offset=offset, scale=scale, dtype=dtype, astype=astype)
+            _numcodecs.FixedScaleOffset(
+                offset=offset, scale=scale, dtype=values.dtype.str, astype=astype
+            )
         ],
         fill_value=fill_value,
         dimension_names=("x",),
@@ -166,9 +166,13 @@ def _filtered(
         **_LAYOUTS[layout],
     )
     array[written] = values[written]
+    return _open_both(path)
+
+
+def _open_both(path: Path) -> tuple[xr.DataArray, xr.DataArray]:
     return (
-        xr.open_dataset(str(path), engine="rustytree", mask_and_scale=False)["v"],
-        xr.open_dataset(str(path), engine="zarr", consolidated=False, mask_and_scale=False)["v"],
+        xr.open_dataset(path, engine="rustytree", mask_and_scale=False)["v"],
+        xr.open_dataset(path, engine="zarr", consolidated=False, mask_and_scale=False)["v"],
     )
 
 
@@ -186,29 +190,30 @@ def _integers(dtype: str) -> np.ndarray:
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize(
-    ("offset", "scale", "same_type"),
-    [(0, 0.4, False), (0.5, 0.3, False), (-2.25, 1, False), (0, 1.7, False), (0.5, 0.3, True)],
+    ("offset", "scale", "astype"),
+    [(0, 0.4, "<i4"), (0.5, 0.3, "<i4"), (-2.25, 1, "<i4"), (0, 1.7, "<i4"), (0.5, 0.3, None)],
     ids=["halves", "fractions", "quarters", "finer", "same_type"],
 )
 @pytest.mark.parametrize("dtype", _INTEGERS)
 def test_fixedscaleoffset_truncates_integers_as_the_zarr_engine(
-    tmp_path: Path, dtype: str, offset: float, scale: float, same_type: bool, layout: str
+    tmp_path: Path, dtype: str, offset: float, scale: float, astype: str | None, layout: str
 ) -> None:
     """The decoded value is truncated, as numcodecs does: zarrs 0.23.15 rounds
     it, one off. ``halves`` decodes to x.5 for an odd stored value."""
+    values = _integers(dtype)
     actual, expected = _filtered(
         tmp_path / "s.zarr",
-        _integers(dtype),
+        values,
         slice(70),
         offset=offset,
         scale=scale,
-        astype=dtype if same_type else "<i4",
+        astype=astype or dtype,
         layout=layout,
         fill_value=7,
     )
     _assert_equal_reads(actual, expected)
     # The filter has fractions to truncate, or this tests nothing.
-    stored = np.around((_integers(dtype)[:70] - offset) * scale)
+    stored = np.around((values[:70] - offset) * scale)
     decoded = stored / scale + offset
     assert (np.trunc(decoded) != np.rint(decoded)).any()
 
@@ -270,8 +275,7 @@ def test_fixedscaleoffset_out_of_range_integers(tmp_path: Path, dtype: str, stor
     (path / "v/c").mkdir()
     for i in range(4):
         (path / f"v/c/{i}").write_bytes(floats[20 * i : 20 * (i + 1)].tobytes())
-    actual = xr.open_dataset(path, engine="rustytree", mask_and_scale=False)["v"]
-    expected = xr.open_dataset(path, engine="zarr", consolidated=False, mask_and_scale=False)["v"]
+    actual, expected = _open_both(path)
     _assert_equal_reads(actual, expected)
     assert expected.values.any()
 
