@@ -87,12 +87,15 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
-- The error for an icechunk session that cannot be read no longer shows a
-  value it quotes from the session, which could be a credential, unless it
-  is exactly one of the type names icechunk uses for the credentials and the
-  storage of a session, such as `s3_requester_pays` ([#262], #259). Every
-  other value is `<redacted>`. No released pair of icechunk versions is known
-  to have put a credential there.
+- The error for an icechunk session that cannot be read no longer shows what
+  it quotes from the session, which could be a credential ([#262], #259). It
+  is cut at its first quote and ends with `<redacted>`. Only a message that
+  serde itself builds (`unknown variant`, `unknown field`, `invalid type`,
+  `invalid value`) keeps its text after the value, and shows the value when
+  it is exactly one of the type names icechunk uses for the credentials and
+  the storage of a session, such as `s3_requester_pays`. A value that an
+  error held outside quotes would still be shown; none is known. No released
+  pair of icechunk versions is known to have put a credential in an error.
 - Docs: wrong statements in the README and `docs/` ([#252], #246). The
   install instructions now say that icechunk is installed separately, the
   glob keyword is `group_filter=`, the `storage_options` keys and the URL

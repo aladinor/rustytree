@@ -242,29 +242,72 @@ const KNOWN_TAGS: &[&str] = &[
     "static",
 ];
 
-/// `text`, a serde decode error, with the value it quotes replaced by
-/// `<redacted>` unless it is one of [`KNOWN_TAGS`].
+/// How the messages that serde itself builds lead to the value they quote
+/// from the input, and the quote around it: the default methods of
+/// `serde::de::Error` (`unknown_variant`, `unknown_field`, `invalid_type`,
+/// `invalid_value`) with the `Display` of `serde::de::Unexpected`
+/// (serde_core 1.0, `src/de/mod.rs`). rmp-serde (`decode::Error::Syntax`) and
+/// typetag (`de.rs`, `unknown_variant`) pass them on as they are, and
+/// erased-serde, under typetag, builds them again with the same methods. After the
+/// value these messages always go on with `, expected ...` or
+/// `, there are no ...`, text of the code.
+const SERDE_VALUE_LEADS: &[(&str, &str)] = &[
+    ("unknown variant ", "`"),
+    ("unknown field ", "`"),
+    ("invalid type: boolean ", "`"),
+    ("invalid type: integer ", "`"),
+    ("invalid type: floating point ", "`"),
+    ("invalid type: character ", "`"),
+    ("invalid type: string ", "\""),
+    ("invalid value: boolean ", "`"),
+    ("invalid value: integer ", "`"),
+    ("invalid value: floating point ", "`"),
+    ("invalid value: character ", "`"),
+    ("invalid value: string ", "\""),
+];
+
+/// `text`, a decode error, without what it quotes from the session bytes.
 ///
-/// serde quotes the value it rejects (``unknown variant `X`, expected ...``,
-/// `invalid type: string "X", expected ...`). Session bytes hold credentials
-/// by position, so when the layout differs between versions `X` can be a
-/// secret (#259). `X` can hold quotes, commas and newlines itself, so quotes
-/// are not paired: everything from the first quote to the last one before the
-/// final `, expected` or `, there are no` is the value. What follows that is
-/// text from the code, not from the bytes.
+/// Session bytes hold credentials by position, so when the layout differs
+/// between versions a quoted value can be a secret (#259). Whatever follows
+/// the first quote is taken for the value and replaced by `<redacted>`, to
+/// the end of the text: an error of another crate can end with the value
+/// (url: `relative URL without a base: "X"`; typetag: `non-unique tag of T:
+/// "X"`), and the value can hold any text, serde's own words too (#262).
+///
+/// Only a message that serde itself builds ([`SERDE_VALUE_LEADS`]) keeps
+/// what follows the value, which is text of the code (``unknown variant `X`,
+/// expected one of `a`, `b` ``). The value can hold quotes, commas and that
+/// very text, so quotes are not paired: it runs from the first quote to the
+/// last one before the final `, expected` or `, there are no`. And only
+/// there is the value shown, when all of it is one of [`KNOWN_TAGS`].
 fn redact_rejected_value(text: &str) -> String {
-    let value_end = [", expected ", ", there are no "]
-        .into_iter()
-        .filter_map(|marker| text.rfind(marker))
-        .max()
-        .unwrap_or(text.len());
-    let (head, tail) = text.split_at(value_end);
-    let Some(open) = head.find(['`', '"']) else {
+    let Some(open) = text.find(['`', '"']) else {
         return text.to_owned();
     };
-    let (before, quoted) = head.split_at(open);
-    let quote = &quoted[..1];
-    let (value, after) = quoted[1..].rsplit_once(quote).unwrap_or((&quoted[1..], ""));
+    let (before, quoted) = text.split_at(open);
+    let (quote, rest) = quoted.split_at(1);
+    let to_the_end = || format!("{before}{quote}<redacted>{quote}");
+
+    let built_by_serde = SERDE_VALUE_LEADS
+        .iter()
+        .any(|(lead, its_quote)| before.ends_with(lead) && quote == *its_quote);
+    let value_end = [", expected ", ", there are no "]
+        .into_iter()
+        .filter_map(|marker| rest.rfind(marker))
+        .max();
+    let (Some(value_end), true) = (value_end, built_by_serde) else {
+        return to_the_end();
+    };
+    let (head, tail) = rest.split_at(value_end);
+    // serde closes the quote right before the marker, but for a 128-bit
+    // integer (``integer `1` as i128``).
+    let Some((value, after)) = head.rsplit_once(quote) else {
+        return to_the_end();
+    };
+    if !matches!(after, "" | " as i128" | " as u128") {
+        return to_the_end();
+    }
     if KNOWN_TAGS.contains(&value) {
         return text.to_owned();
     }
@@ -500,22 +543,112 @@ mod tests {
         assert_eq!(expected, KNOWN_TAGS);
     }
 
+    /// Messages that serde does not build: nothing after the first quote is
+    /// text of the code for sure, so nothing after it is kept.
     #[test]
-    fn redact_without_an_expected_part_or_a_closing_quote() {
+    fn redact_to_the_end_of_a_message_that_serde_did_not_build() {
+        for value in [
+            "SECRET1",
+            "static",
+            "SECRET1, expected SECRET2",
+            "SECRET1, there are no SECRET2",
+            "static, expected SECRET2",
+            "static\", expected SECRET2",
+            "static`, expected `SECRET2",
+            "unknown variant `static`, expected SECRET2",
+        ] {
+            // The url crate, for the `url` of a `RedirectStorage`.
+            assert_eq!(
+                redact_rejected_value(&format!("relative URL without a base: {value:?}")),
+                "relative URL without a base: \"<redacted>\"",
+                "{value:?}"
+            );
+            // typetag, for a tag that two types share.
+            assert_eq!(
+                redact_rejected_value(&format!("non-unique tag of dyn Storage: {value:?}")),
+                "non-unique tag of dyn Storage: \"<redacted>\"",
+                "{value:?}"
+            );
+            assert_eq!(
+                redact_rejected_value(&format!("bad `{value}`, expected `a` or `b`")),
+                "bad `<redacted>`",
+                "{value:?}"
+            );
+            // serde's lead with the quote of another lead.
+            assert_eq!(
+                redact_rejected_value(&format!("unknown variant \"{value}\", expected x")),
+                "unknown variant \"<redacted>\"",
+                "{value:?}"
+            );
+        }
+        // serde's lead with nothing of serde's after the value.
         assert_eq!(
-            redact_rejected_value("bad `A1` or `b`!"),
-            "bad `<redacted>`!"
+            redact_rejected_value("unknown variant `static`"),
+            "unknown variant `<redacted>`"
         );
         assert_eq!(redact_rejected_value("bad `SECRET1"), "bad `<redacted>`");
-        // A field name is text of the code, and is not shown either: the
-        // list is the one rule.
+        // serde's lead, but not right before the quote.
+        assert_eq!(
+            redact_rejected_value("unknown variant of dyn T: `static`, expected SECRET2"),
+            "unknown variant of dyn T: `<redacted>`"
+        );
+        // Text of the code is not kept either, where it is not serde's.
         assert_eq!(
             redact_rejected_value("missing field `snapshot_id`"),
             "missing field `<redacted>`"
         );
         assert_eq!(
-            redact_rejected_value("invalid type: boolean `true`, expected a string"),
-            "invalid type: boolean `<redacted>`, expected a string"
+            redact_rejected_value(r#"path must be cannonic, cannot include "." or "..""#),
+            "path must be cannonic, cannot include \"<redacted>\""
         );
+        assert_eq!(
+            redact_rejected_value("invalid length 0, expected one of `a`, `b`"),
+            "invalid length 0, expected one of `<redacted>`"
+        );
+    }
+
+    #[test]
+    fn redact_keeps_what_serde_says_after_a_value_that_is_not_a_tag() {
+        for (text, redacted) in [
+            (
+                "invalid type: boolean `true`, expected a string",
+                "invalid type: boolean `<redacted>`, expected a string",
+            ),
+            (
+                "invalid value: integer `99`, expected variant index 0 <= i < 4",
+                "invalid value: integer `<redacted>`, expected variant index 0 <= i < 4",
+            ),
+            (
+                "invalid type: integer `1` as i128, expected u8",
+                "invalid type: integer `<redacted>` as i128, expected u8",
+            ),
+            (
+                "invalid type: integer `1` as u128, expected u8",
+                "invalid type: integer `<redacted>` as u128, expected u8",
+            ),
+            (
+                "invalid type: character ```, expected u8",
+                "invalid type: character `<redacted>`, expected u8",
+            ),
+            (
+                "unknown variant `st\u{e1}tic\u{2713}`, expected `a` or `b`",
+                "unknown variant `<redacted>`, expected `a` or `b`",
+            ),
+            (
+                "invalid type: floating point `1.5`, expected u8",
+                "invalid type: floating point `<redacted>`, expected u8",
+            ),
+            (
+                "invalid type: character `x`, expected u8",
+                "invalid type: character `<redacted>`, expected u8",
+            ),
+            // Anything else between the value and serde's text: to the end.
+            (
+                "unknown variant `static` SECRET, expected `a`",
+                "unknown variant `<redacted>`",
+            ),
+        ] {
+            assert_eq!(redact_rejected_value(text), redacted);
+        }
     }
 }

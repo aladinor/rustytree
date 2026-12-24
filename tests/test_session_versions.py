@@ -331,6 +331,64 @@ def test_the_fetcher_tag_is_still_named_where_a_pickled_array_is_reopened(
     assert "unknown variant `PythonCredentialsFetcher`" in str(excinfo.value.__cause__)
 
 
+#: Made-up secrets for the place of a URL, whose error ends with the value:
+#: nothing after it is text of the code, whatever the value says.
+URL_SECRETS = {
+    "plain": "Zq9XkP2mLw8RtY5v",
+    "expected": "Zq9XkP2m, expected Lw8RtY5v",
+    "there-are-no": "Zq9XkP2m, there are no Lw8RtY5v",
+    "double-quote-expected": 'Zq9XkP2m", expected Lw8RtY5v',
+    "known-tag-expected": "static, expected Zq9XkP2m Lw8RtY5v",
+    "known-tag-double-quote-expected": 'static", expected Zq9XkP2m Lw8RtY5v',
+    "serde-message": "unknown variant `static`, expected Zq9XkP2m Lw8RtY5v",
+}
+
+
+@pytest.fixture(scope="module")
+def local_session(tmp_path_factory: pytest.TempPathFactory) -> tuple[bytes, bytes]:
+    """Session bytes of a local repository, and its storage as they hold it."""
+    path = tmp_path_factory.mktemp("local-session") / "repo"
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    blob = repo.readonly_session("main")._session.as_bytes()
+    storage = (
+        b"\x82"
+        + _msgpack_str("type")
+        + _msgpack_str("ObjectStorage")
+        + _msgpack_str("backend")
+        + b"\x82"
+        + _msgpack_str("object_store_provider_type")
+        + _msgpack_str("local_file_system_object_store_provider")
+        + _msgpack_str("path")
+        + _msgpack_str(str(path))
+    )
+    assert storage in blob
+    return blob, storage
+
+
+@pytest.mark.parametrize("value", URL_SECRETS.values(), ids=URL_SECRETS.keys())
+@OPEN_AND_REOPEN
+def test_a_value_that_ends_an_error_of_another_crate_is_redacted_to_the_end(
+    local_session: tuple[bytes, bytes], open_: Callable[[bytes], Any], value: str
+) -> None:
+    """The url crate quotes the URL it cannot parse last (`RedirectStorage`),
+    so a value there that holds serde's `, expected ` has no text after it."""
+    blob, storage = local_session
+    redirect = (
+        b"\x82"
+        + _msgpack_str("type")
+        + _msgpack_str("RedirectStorage")
+        + _msgpack_str("url")
+        + _msgpack_str(value)
+    )
+    with pytest.raises(ValueError) as excinfo:
+        open_(blob.replace(storage, redirect))
+    _assert_explained(excinfo.value)
+    assert str(excinfo.value).endswith('relative URL without a base: "<redacted>"')
+    text = _all_text_of(excinfo.value)
+    for secret in HALVES:
+        assert secret not in text
+
+
 def test_store_failure_of_a_decodable_session_is_not_explained(tiny_icechunk_repo: Path) -> None:
     blob = _session(tiny_icechunk_repo)._session.as_bytes()
     rustytree.clear_session_cache()
