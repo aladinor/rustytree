@@ -1,5 +1,21 @@
 # Consolidated metadata
 
+Where a plain Zarr v3 store's root holds consolidated metadata, rustytree uses it as
+`engine="zarr"` does: with `consolidated` omitted, an open of the root reads the root's
+`zarr.json` and nothing else but the chunks it pre-fetches. Metadata older than the store is
+trusted, so after writing to the store in place pass `consolidated=False` to read what the
+store holds (a group below the opened one with consolidated metadata of its own still uses
+it). `consolidated=True` raises `NotImplementedError`, on an icechunk store too; icechunk stores
+otherwise ignore `consolidated`.
+
+```python
+# After writing to a consolidated store in place (a new group, new
+# attributes), read what the store holds, not the consolidated metadata.
+tree = xr.open_datatree("store.zarr", engine="rustytree", consolidated=False)
+```
+
+## What an open reads
+
 A plain Zarr v3 store can hold consolidated metadata: the root's
 `zarr.json` (`DataTree.to_zarr(consolidated=True)`, xarray's default, or
 `zarr.consolidate_metadata`) carries the metadata of every node below it.
@@ -46,30 +62,16 @@ omitted:
   median of 3 fresh processes, second open). Pass `consolidated=False` to read the group from
   the store instead. An entry the open does not need is not checked, so
   one zarrs could not read does not make the open ignore the map.
-- A key of the map holding a name no node can have (empty, `.` or `..`:
-  `g/..`, `g//w`, `../w`) is never read as a path. It fails, with zarrs's
-  error (``RuntimeError: failed to list arrays in /g: invalid node path
-  invalid node name `..` in 'g/..'``), only the opens that take the
-  children of the group it names a child of: its names before the first
-  such one (`/g` for `g/..` and `g/../w`, the root for `..`), by an
-  `open_dataset`, `open_groups` or `open_datatree` (with or without the
-  ancestors' coordinates) of that group, or a tree or groups open of a
-  group above it. Every other open succeeds; the ancestors a default
-  `open_datatree(group=)` merges leave the key out. `engine="zarr"` refuses
-  the opens of that group for `g/..`,
-  every open of the store for `g/../w`, and opens `g/` with a child named
-  "".
-- A store whose root has no consolidated metadata but a group has
-  (`zarr.consolidate_metadata(path, path="g")`) is read node by node,
-  except that the group takes its arrays from its map, its child
-  groups are those the map names (each read from the store), and an open
-  of that group (`group=`) takes its whole subtree from the map.
-- **Consolidated metadata older than the store is trusted**, as by
-  `engine="zarr"`: the tree is the map's. A node added after the store was
-  consolidated is not in the tree, and a `group=` naming it raises the
-  `KeyError` above; a removed one is still there (its chunks read as the
-  fill value); shapes, data types, dimensions and attributes are the
-  map's.
+
+:::{warning}
+**Consolidated metadata older than the store is trusted**, as by
+`engine="zarr"`: the tree is the map's. A node added after the store was
+consolidated is not in the tree, and a `group=` naming it raises the
+`KeyError` above; a removed one is still there (its chunks read as the
+fill value); shapes, data types, dimensions and attributes are the
+map's.
+:::
+
 - `consolidated=False` opts out, as with `engine="zarr"`: the root's
   consolidated metadata is not read, the opened group's own is not used,
   and the store is listed and every node read from it. A group below it
@@ -85,8 +87,25 @@ omitted:
   omit the keyword to use the consolidated metadata. icechunk stores ignore
   `consolidated`.
 
-```python
-# After writing to a consolidated store in place (a new group, new
-# attributes), read what the store holds, not the consolidated metadata.
-tree = xr.open_datatree("store.zarr", engine="rustytree", consolidated=False)
-```
+## Edge cases
+
+With `consolidated` omitted:
+
+- A store whose root has no consolidated metadata but a group has
+  (`zarr.consolidate_metadata(path, path="g")`) is read node by node,
+  except that the group takes its arrays from its map, its child
+  groups are those the map names (each read from the store), and an open
+  of that group (`group=`) takes its whole subtree from the map.
+- A key of the map holding a name no node can have (empty, `.` or `..`:
+  `g/..`, `g//w`, `../w`) is never read as a path. It fails, with zarrs's
+  error (``RuntimeError: failed to list arrays in /g: invalid node path
+  invalid node name `..` in 'g/..'``), only the opens that take the
+  children of the group it names a child of: its names before the first
+  such one (`/g` for `g/..` and `g/../w`, the root for `..`), by an
+  `open_dataset`, `open_groups` or `open_datatree` (with or without the
+  ancestors' coordinates) of that group, or a tree or groups open of a
+  group above it. Every other open succeeds; the ancestors a default
+  `open_datatree(group=)` merges leave the key out. `engine="zarr"` refuses
+  the opens of that group for `g/..`,
+  every open of the store for `g/../w`, and opens `g/` with a child named
+  "".
