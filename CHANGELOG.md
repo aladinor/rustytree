@@ -47,9 +47,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   chunks of the shard; rustytree decodes the index of a partial read itself,
   so that read still succeeds, as with `engine="zarr"`. The requests of a
   read are unchanged, and no measured read is slower beyond the spread of its
-  runs. Partial reads of 16 MiB `zstd` shards of 256 KiB inner chunks peak
-  about 0.7 to 1.8 MiB higher, on peaks of 22 to 29 MiB (medians of 6 to 20
-  fresh processes, release builds, local disk, `RAYON_NUM_THREADS=4`; most
+  runs, except of arrays with the `numcodecs.fixedscaleoffset` filter (see
+  Fixed below). Partial reads of 16 MiB `zstd` shards of 256 KiB inner chunks
+  peak about 0.7 to 1.8 MiB higher, on peaks of 22 to 29 MiB (medians of 6 to
+  20 fresh processes, release builds, local disk, `RAYON_NUM_THREADS=4`; most
   ranges overlap). With 1 KiB inner chunks, or `zstd` shards of shards, the
   median went down.
 - Docs: the usage pages for groups, consolidated metadata, CF times, lazy reads
@@ -117,18 +118,26 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Fixed
 
 - An array with the `numcodecs.fixedscaleoffset` filter reads the values
-  `engine="zarr"` reads ([#281]). The offset and scale were held as 32-bit
-  floats, so a `float64` array with an offset of 273.15 read 280.1299939 for
-  280.13, and an `int32` one could read one off. A filter stored as a
-  one-byte type (`|u1`), which failed to open, now opens. Float dtypes are
-  fixed in zarrs 0.23.15. That version also rounds the decoded value of an
-  integer dtype, where numcodecs truncates it, so rustytree now decodes
-  integer dtypes itself. For them it also mirrors zarr-python where the
-  filter comes before a sharding codec: an inner chunk that zarr-python left
-  out because its stored values equal the fill value read as the fill value,
-  and now reads as written. A float dtype still has that last difference,
-  and with this filter its reads take longer than before (by about 25 to
-  55 % for a stepped read), in zarrs's codec.
+  `engine="zarr"` reads, with the two exceptions below ([#281]). The offset
+  and scale were held as 32-bit floats, so a `float64` array with an offset of
+  273.15 read 280.1299939 for 280.13, and an `int32` one could read one off. A
+  filter stored as a one-byte type (`|u1`), which failed to open, now opens.
+  Float dtypes are fixed in zarrs 0.23.15. That version also rounds the
+  decoded value of an integer dtype, where numcodecs truncates it, so
+  rustytree now decodes integer dtypes itself. For them it also mirrors
+  zarr-python where the filter comes before a sharding codec: an inner chunk
+  that zarr-python left out because its stored values equal the fill value
+  read as the fill value, and now reads as written. The exceptions: a float
+  dtype still has that last difference, and a value that does not fit a
+  `uint32` reads as its low 32 bits, where NumPy mostly gives 0.
+  Some reads with this filter take longer than before. Of a `float32` array
+  stored as `int16`, in zarrs's codec: a stepped read 1.33 to 1.64 times as
+  long (6.4 to 10.6 ms for an unsharded, uncompressed one), a read of one
+  chunk of 256 x 256 0.14 to 0.22 ms. Of an `int16` or `int64` array stored
+  in its own dtype, decoded in `float64` as numcodecs does: up to 1.13 times
+  (one raw `int64` chunk of 64 MiB, 47.5 to 53.1 ms). Medians of 20 fresh
+  processes per build, each the median of 9 reads; release builds, local
+  disk, warm page cache, `RAYON_NUM_THREADS=4`, Intel i7-9750H.
 - The error for an icechunk session that cannot be read no longer shows what
   it quotes from the session, which could be a credential ([#262], #259). It
   is cut at its first quote and ends with `<redacted>`. Only a message that

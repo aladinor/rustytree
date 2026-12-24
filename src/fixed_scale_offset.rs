@@ -205,7 +205,7 @@ impl ArrayToArrayCodecTraits for IntegerFixedScaleOffset {
     ) -> Result<ArrayBytes<'a>, CodecError> {
         let encoded = self.encoded_type(data_type)?;
         let bytes = bytes.into_fixed()?;
-        Ok(decode(&bytes, encoded, self.decoded, self.offset, self.scale).into())
+        Ok(decode(bytes, encoded, self.decoded, self.offset, self.scale).into())
     }
 }
 
@@ -218,7 +218,7 @@ impl ArrayToArrayCodecTraits for IntegerFixedScaleOffset {
     reason = "NumPy converts the elements and the parameters so"
 )]
 fn decode(
-    bytes: &[u8],
+    bytes: Cow<'_, [u8]>,
     encoded: ElementType,
     decoded: ElementType,
     offset: f64,
@@ -247,14 +247,16 @@ fn decode(
 /// A value `to` cannot hold is converted as `NumPy` converts it on `x86_64`
 /// (C leaves it undefined): it wraps around in the types narrower than the
 /// register it goes through, so that a `uint16` below `offset`, stored in an
-/// unsigned type, reads as it was written.
+/// unsigned type, reads as it was written. The exception is a `uint32`: this
+/// takes the low 32 bits, as `NumPy` does for a lone element and the last few
+/// of an array, where its vector loop gives 0 for a value past the range.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "the low bits are the value that wrapped around"
 )]
 fn truncate<const N: usize>(
-    bytes: &[u8],
+    bytes: Cow<'_, [u8]>,
     to: ElementType,
     value: impl Fn([u8; N]) -> f64,
 ) -> Vec<u8> {
@@ -273,14 +275,26 @@ fn truncate<const N: usize>(
     }
 }
 
-/// `element` of each `N` bytes of `bytes`.
+/// `element` of each `N` bytes of `bytes`: in place if it is as large, so that
+/// a chunk is held once (the default of the filter is to keep the dtype).
 fn convert<const N: usize, const M: usize>(
-    bytes: &[u8],
+    bytes: Cow<'_, [u8]>,
     element: impl Fn([u8; N]) -> [u8; M],
 ) -> Vec<u8> {
-    let (elements, _) = bytes.as_chunks::<N>();
-    let out: Vec<[u8; M]> = elements.iter().map(|x| element(*x)).collect();
-    out.into_flattened()
+    match bytes {
+        Cow::Owned(mut bytes) if N == M => {
+            for x in bytes.as_chunks_mut::<N>().0 {
+                let decoded = element(*x);
+                x.copy_from_slice(&decoded);
+            }
+            bytes
+        }
+        bytes => {
+            let (elements, _) = bytes.as_chunks::<N>();
+            let out: Vec<[u8; M]> = elements.iter().map(|x| element(*x)).collect();
+            out.into_flattened()
+        }
+    }
 }
 
 /// 2^63.
@@ -296,10 +310,11 @@ fn to_i32(value: f64) -> i32 {
     }
 }
 
-/// `value` truncated, or the lowest `i64` for a value outside its range.
+/// `value` truncated, or the lowest `i64` for a value outside its range, which
+/// `as` gives by itself for one below it.
 #[expect(clippy::cast_possible_truncation, reason = "checked")]
 fn to_i64(value: f64) -> i64 {
-    if (-TWO_POW_63..TWO_POW_63).contains(&value) {
+    if value < TWO_POW_63 {
         value as i64
     } else {
         i64::MIN
@@ -379,6 +394,32 @@ mod tests {
         ] {
             let codec = codec(dtype);
             assert!(codec.as_any().is::<IntegerFixedScaleOffset>(), "{dtype}");
+        }
+    }
+
+    /// An owned buffer is reused where the element sizes allow it, with the
+    /// values of a decode into a new one.
+    #[test]
+    fn elements_of_the_same_size_are_decoded_in_place() {
+        use ElementType::{F32, I16, I32, U16, U32};
+        let stored: Vec<u8> = (1u8..=24).collect();
+        for (encoded, decoded, in_place) in [
+            (I32, I32, true),
+            (F32, U32, true),
+            (U16, I16, true),
+            (I16, I32, false),
+            (I32, I16, false),
+        ] {
+            let owned = stored.clone();
+            let buffer = owned.as_ptr();
+            let new = decode(Cow::Borrowed(&stored), encoded, decoded, 0.5, 0.3);
+            let out = decode(Cow::Owned(owned), encoded, decoded, 0.5, 0.3);
+            assert_eq!(out, new, "{encoded:?} to {decoded:?}");
+            assert_eq!(
+                out.as_ptr() == buffer,
+                in_place,
+                "{encoded:?} to {decoded:?}"
+            );
         }
     }
 

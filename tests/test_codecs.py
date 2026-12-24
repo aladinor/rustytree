@@ -117,6 +117,11 @@ def test_fixedscaleoffset_reads_as_with_the_zarr_engine(
     assert_same_array(actual, expected, astype)
 
 
+#: For tests that convert a float to an integer type that cannot hold it.
+_x86_64_casts = pytest.mark.skipif(
+    platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="C leaves these conversions undefined: NumPy's depend on the machine",
+)
 _INTEGERS = ["|i1", "<i2", "<i4", "<i8", "|u1", "<u2", "<u4", "<u8"]
 #: Where the filter comes: alone, in every inner chunk, before the shards.
 _LAYOUTS = {
@@ -145,21 +150,21 @@ def _filtered(
     *,
     offset: float,
     scale: float,
-    astype: str,
+    astype: str | None,
     layout: str,
     fill_value: int = 0,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """``values`` stored with a ``fixedscaleoffset`` filter, ``written`` only,
-    as rustytree and as ``engine="zarr"`` open it, not masked."""
+    as rustytree and as ``engine="zarr"`` open it, not masked. Without an
+    ``astype`` the filter keeps the dtype."""
+    config = {"offset": offset, "scale": scale, "dtype": values.dtype.str}
+    if astype is not None:
+        config["astype"] = astype
     array = zarr.create_group(store=str(path), zarr_format=3).create_array(
         "v",
         shape=values.shape,
         dtype=values.dtype,
-        filters=[
-            _numcodecs.FixedScaleOffset(
-                offset=offset, scale=scale, dtype=values.dtype.str, astype=astype
-            )
-        ],
+        filters=[_numcodecs.FixedScaleOffset(**config)],
         fill_value=fill_value,
         dimension_names=("x",),
         compressors=None,
@@ -192,7 +197,7 @@ def _integers(dtype: str) -> np.ndarray:
 @pytest.mark.parametrize(
     ("offset", "scale", "astype"),
     [(0, 0.4, "<i4"), (0.5, 0.3, "<i4"), (-2.25, 1, "<i4"), (0, 1.7, "<i4"), (0.5, 0.3, None)],
-    ids=["halves", "fractions", "quarters", "finer", "same_type"],
+    ids=["halves", "fractions", "quarters", "finer", "no_astype"],
 )
 @pytest.mark.parametrize("dtype", _INTEGERS)
 def test_fixedscaleoffset_truncates_integers_as_the_zarr_engine(
@@ -207,7 +212,7 @@ def test_fixedscaleoffset_truncates_integers_as_the_zarr_engine(
         slice(70),
         offset=offset,
         scale=scale,
-        astype=astype or dtype,
+        astype=astype,
         layout=layout,
         fill_value=7,
     )
@@ -264,10 +269,7 @@ def test_fixedscaleoffset_fill_values(
     _assert_equal_reads(actual, expected)
 
 
-@pytest.mark.skipif(
-    platform.machine().lower() not in ("x86_64", "amd64"),
-    reason="C leaves these conversions undefined: NumPy's depend on the machine",
-)
+@_x86_64_casts
 @pytest.mark.parametrize("stored", ["<f8", "<f4"])
 @pytest.mark.parametrize("dtype", _INTEGERS)
 def test_fixedscaleoffset_out_of_range_integers(tmp_path: Path, dtype: str, stored: str) -> None:
@@ -292,6 +294,7 @@ def test_fixedscaleoffset_out_of_range_integers(tmp_path: Path, dtype: str, stor
     assert expected.values.any()
 
 
+@_x86_64_casts
 def test_fixedscaleoffset_unsigned_below_the_offset(tmp_path: Path) -> None:
     """Stored in an unsigned type, a value below the offset wraps around, and
     back when it is read."""
