@@ -105,8 +105,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
-- An array with the `numcodecs.fixedscaleoffset` filter reads the values
-  `engine="zarr"` reads ([#281], fixed in zarrs 0.23.15). The offset and
+- An array of a float dtype with the `numcodecs.fixedscaleoffset` filter reads
+  the values `engine="zarr"` reads ([#281], fixed in zarrs 0.23.15). An
+  integer dtype can still read off by one: zarrs 0.23.15 rounds the decoded
+  value to the nearest integer, where numcodecs truncates it. The offset and
   scale were held as 32-bit floats, so a `float64` array with an offset of
   273.15 read 280.1299939 for 280.13, and a `float32` one could differ in the
   last digit. A filter stored as a one-byte type (`|u1`), which failed to
