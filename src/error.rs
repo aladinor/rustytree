@@ -246,7 +246,7 @@ const KNOWN_TAGS: &[&str] = &[
 /// from the input, and the quote around it: the default methods of
 /// `serde::de::Error` (`unknown_variant`, `unknown_field`, `invalid_type`,
 /// `invalid_value`) with the `Display` of `serde::de::Unexpected`
-/// (serde_core 1.0, `src/de/mod.rs`). rmp-serde (`decode::Error::Syntax`) and
+/// (`serde_core` 1.0, `src/de/mod.rs`). rmp-serde (`decode::Error::Syntax`) and
 /// typetag (`de.rs`, `unknown_variant`) pass them on as they are, and
 /// erased-serde, under typetag, builds them again with the same methods. After the
 /// value these messages always go on with `, expected ...` or
