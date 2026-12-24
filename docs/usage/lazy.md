@@ -359,7 +359,11 @@ always take their labels from a decode of the whole coordinate.
 
 ## Measurements
 
-### Repeat opens with `create_default_indexes=False`
+### Repeat opens with `lazy_indexes=True`, with and without `create_default_indexes=False`
+
+These compare the open in the `lazy_indexes=True, create_default_indexes=False`
+snippet under [Lazy indexes](#lazy-indexes-lazy_indexestrue) with the same open
+without `create_default_indexes=False`.
 
 Measured on 2026-12-01 against `s3://nexrad-arco/KLOT` (185
 groups, anonymous, from a laptop; fresh processes, 3 with the keyword and

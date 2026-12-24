@@ -28,8 +28,7 @@ no data is read.
 
 ### Two ways to use dask
 
-The laptop, the versions and the measured runs that this section mentions are under
-[Measurements](#measurements).
+The measured runs are under [Measurements](#measurements).
 
 Two ways to use dask on such a store:
 
@@ -51,8 +50,7 @@ recent = tree.isel(vcp_time=slice(-288, None)).chunk({"vcp_time": 24})
 ```
 
 Nothing is read until
-`.compute()`, and on KLOT the selection of
-one sweep is about 7.6 GB if fully computed, so compute a reduction or a
+`.compute()`, and on KLOT the selection of one sweep is about 7.6 GB if fully computed, so compute a reduction or a
 further selection rather than the whole thing.
 
 **Group the stored chunks at open.** Pass `chunks={"<dim>": N}` for the
@@ -181,9 +179,10 @@ a remote cluster.
 
 ### Select, then chunk
 
-The first snippet of [Two ways to use dask](#two-ways-to-use-dask):
+The first snippet of [Two ways to use dask](#two-ways-to-use-dask) (open without
+`chunks`, then `.isel(vcp_time=slice(-288, None)).chunk({"vcp_time": 24})`):
 
-On the full KLOT tree with xarray 2026.9.0 (2026-11-30, same laptop; build
+On the full KLOT tree with xarray 2026.9.0 (2026-11-30, on a 30 GB laptop; build
 not recorded; network-bound) this took 1.4 s and 0.30 GB of process memory,
 and gave `DBZH` 12 dask chunks along time.
 
@@ -246,7 +245,7 @@ That is the memory held, not a bound on the peak: on small stores (1.6
 million dask chunks, 84 MB) the process peak during the open was no higher
 than what it held, but at KLOT's size the peak was not measured and can be
 higher. Do not size a machine for a `chunks={}` open of such a store; use
-one of the two ways above. KLOT has 1,709 variables along `vcp_time` (of
+one of the [two ways to use dask](#two-ways-to-use-dask). KLOT has 1,709 variables along `vcp_time` (of
 2,309 in 185 nodes), with 135.9 million stored chunks along it in total,
 which gives about 6.5 GB held and 20 to 27 s, as measured on 2026-12-02. A
 computation then materialises the task graph of the arrays it touches, at

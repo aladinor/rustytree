@@ -4,6 +4,9 @@ Find the exception that was raised. Each entry gives the condition and the error
 
 ## `KeyError`
 
+A Zarr v2 array at a literal `group=` path is a `KeyError`: see
+[An array where a group is expected](#an-array-where-a-group-is-expected).
+
 ### `group=` path not in the store
 
 **Condition:** `group=` literal path not present in the store.
@@ -21,9 +24,6 @@ Find the exception that was raised. Each entry gives the condition and the error
 **Condition:** `s3://bucket/prefix` with no Zarr group at `prefix` (or at `group=` below it).
 
 **Error:** `KeyError` naming the missing object, `s3://bucket/prefix/zarr.json`.
-
-A Zarr v2 array at a literal `group=` path is a `KeyError` too: see
-[An array where a group is expected](#an-array-where-a-group-is-expected).
 
 ## `ValueError`
 
