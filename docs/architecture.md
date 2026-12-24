@@ -320,6 +320,7 @@ rustytree/
 │   ├── glob.rs               # group_filter= glob predicate (pre-discovery prune)
 │   ├── dtype_dispatch.rs     # for_each_supported_dtype! macro
 │   ├── error.rs              # RustytreeError (thiserror) + impl From → PyErr
+│   ├── fixed_scale_offset.rs # numcodecs.fixedscaleoffset of integer dtypes, as numcodecs decodes it
 │   └── test_support.rs       # Helpers shared by the unit tests
 ├── python/rustytree/         # Python package
 │   ├── __init__.py
@@ -1424,6 +1425,13 @@ store does.
   chunks along a stepped axis are longer than the step, every chunk of the
   covering range holds a selected position and the same chunks are fetched
   as for the covering range.
+
+  *`numcodecs.fixedscaleoffset`* (#281). An array of an integer dtype with
+  this filter is decoded by `src/fixed_scale_offset.rs`, a codec that
+  rustytree registers at import and that zarrs then prefers to its own:
+  numcodecs truncates `stored / scale + offset`, where zarrs 0.23.15 rounds
+  it, and zarr-python does not apply the filter to the fill value, where
+  zarrs does. A float dtype keeps zarrs's codec.
 
   *Sharded arrays* (#160). An array whose only codec is `sharding_indexed`
   is read shard by shard, as zarr-python 3.4 reads it (`src/shards.rs`). A

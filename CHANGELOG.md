@@ -115,14 +115,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
-- An array of a float dtype with the `numcodecs.fixedscaleoffset` filter reads
-  the values `engine="zarr"` reads ([#281], fixed in zarrs 0.23.15). An
-  integer dtype can still read off by one: zarrs 0.23.15 rounds the decoded
-  value to the nearest integer, where numcodecs truncates it. The offset and
-  scale were held as 32-bit floats, so a `float64` array with an offset of
-  273.15 read 280.1299939 for 280.13, and a `float32` one could differ in the
-  last digit. A filter stored as a one-byte type (`|u1`), which failed to
-  open, now opens.
+- An array with the `numcodecs.fixedscaleoffset` filter reads the values
+  `engine="zarr"` reads ([#281]). The offset and scale were held as 32-bit
+  floats, so a `float64` array with an offset of 273.15 read 280.1299939 for
+  280.13, and an `int32` one could read one off. A filter stored as a
+  one-byte type (`|u1`), which failed to open, now opens. Float dtypes are
+  fixed in zarrs 0.23.15. That version also rounds the decoded value of an
+  integer dtype, where numcodecs truncates it, so rustytree now decodes
+  integer dtypes itself. For them it also mirrors zarr-python where the
+  filter comes before a sharding codec: an inner chunk that zarr-python left
+  out because its stored values equal the fill value read as the fill value,
+  and now reads as written. A float dtype still has that last difference.
 - The error for an icechunk session that cannot be read no longer shows what
   it quotes from the session, which could be a credential ([#262], #259). It
   is cut at its first quote and ends with `<redacted>`. Only a message that
