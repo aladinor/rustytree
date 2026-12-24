@@ -75,6 +75,12 @@ A Zarr v2 array at a literal `group=` path is a `KeyError`: see
 
 **Error:** `ValueError` naming the versions of rustytree, its icechunk crate and the installed Python icechunk, with the text of icechunk's own error as its `__cause__`. What that error quotes from the session could be a credential, so the error is cut at its first quote and ends with `<redacted>` there. Only a message that serde itself builds (`unknown variant`, `unknown field`, `invalid type`, `invalid value`) keeps its text after the value, such as ``unknown variant `<redacted>`, expected one of `from_env`, `anonymous`, `static`, `refreshable` ``, and only there is the value shown, when all of it is exactly one of the type names icechunk uses for the credentials and the storage of a session (such as `s3_requester_pays`, `static` or `PythonCredentialsFetcher`; the list is `KNOWN_TAGS` in `src/error.rs`). So a type name of a later icechunk that the list lacks is `<redacted>` too, and so is a field name. The guarantee covers what an error puts in quotes: an error that held a value from the session outside quotes would show it, and none is known in icechunk 2.5.0 and the crates it decodes with. Versions that differ but whose sessions decode open with no warning.
 
+### Corrupt shard
+
+**Condition:** A read that needs an inner chunk which the index of its shard puts outside the shard (a corrupt shard).
+
+**Error:** `ValueError: zarrs read failed: ...`, naming the shard index or the byte range. A read of part of the shard that touches only other inner chunks succeeds, as with `engine="zarr"`, except in two layouts: with another codec before or after the sharding codec, every read needs the whole shard; in a shard of shards, a corrupt entry in an inner shard's index fails every read of that inner shard. For an uncompressed inner chunk whose length in the index runs past the end of the shard, rustytree raises where `engine="zarr"` may read to the end instead.
+
 ### Control character in a name: a dimension coordinate
 
 **Condition:** Local or `s3://` plain Zarr store holding a group or array whose name has an ASCII control character (tab, newline, ...), with consolidated metadata at the root, and the node is or holds a dimension coordinate of its own (its 1-D self-named coordinate, read at open).

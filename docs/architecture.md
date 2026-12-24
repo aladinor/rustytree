@@ -36,7 +36,7 @@ Reading icechunk requires icechunk's storage layer.
 The official Rust adapter [`zarrs_icechunk`](https://github.com/zarrs/zarrs_icechunk)
 exposes `AsyncIcechunkStore::new(session)` returning an
 `AsyncReadableStorageTraits` impl. `rustytree` pins `icechunk = "=2.5.0"`,
-`zarrs = "0.23"`, `zarrs_icechunk = "0.8"`.
+`zarrs = "0.23.15"`, `zarrs_icechunk = "0.8"`.
 
 icechunk reframes the bottleneck profile:
 
@@ -320,6 +320,7 @@ rustytree/
 │   ├── glob.rs               # group_filter= glob predicate (pre-discovery prune)
 │   ├── dtype_dispatch.rs     # for_each_supported_dtype! macro
 │   ├── error.rs              # RustytreeError (thiserror) + impl From → PyErr
+│   ├── fixed_scale_offset.rs # numcodecs.fixedscaleoffset of integer dtypes, as numcodecs decodes it
 │   └── test_support.rs       # Helpers shared by the unit tests
 ├── python/rustytree/         # Python package
 │   ├── __init__.py
@@ -1215,7 +1216,7 @@ absent and the handle's `chunks` gives the chunk (shard) shape, as before.
 Before zarrs builds an array, its chunk grid is checked
 (`walk::check_chunk_grid`, #219). zarrs lists every chunk that a
 `rectilinear` or `rectangular` axis given by edges declares, run-length runs
-expanded, whatever the array's shape (zarrs 0.23.14,
+expanded, whatever the array's shape (zarrs 0.23.15,
 `RectilinearChunkGrid::new`, `RectangularChunkGrid::new`): a run of 2**40
 chunks made that allocation fail and the process abort, with no Python
 exception. A grid zarrs would list more than 2**25 (33,554,432) chunks of,
@@ -1369,9 +1370,8 @@ store does.
   array's dtype, without a copy (a `bool` array goes through zarrs's
   conversion, which checks every byte is 0 or 1). For exactly one whole
   chunk (or one whole shard) of a fixed-size dtype, zarrs's own one-chunk
-  read runs on the calling thread, its fetch and decode made by rustytree
-  so that a shard's index is checked first (#210), and its decoded bytes
-  (`ArrayBytes`) are kept as they are (`read_chunk_bytes`, #179). For an
+  read runs on the calling thread, its fetch and decode made by rustytree,
+  and its decoded bytes (`ArrayBytes`) are kept as they are (`read_chunk_bytes`, #179). For an
   integer or float dtype NumPy gets them the same way, as a view; `bool`
   bytes are converted as above, and those of a fixed-width string array
   (`<U`) into Python `str` objects, as for several chunks. Asked for a
@@ -1380,8 +1380,7 @@ store does.
   buffer the size of the result. For a variable-length dtype, zarrs's own
   read runs on the calling thread; of a sharded array, rustytree's copy of
   it (`read_whole_vlen_chunks`: each chunk fetched and decoded on the
-  calling thread, as many in flight as zarrs has), so that each shard's
-  index is checked first (#210).
+  calling thread, as many in flight as zarrs has).
   Otherwise (a selection that cuts through a chunk, or reaches a ragged
   edge, where the last chunk runs past the array) the output, the size of
   the selection, starts out holding the fill value; the chunks are fetched
@@ -1427,6 +1426,16 @@ store does.
   covering range holds a selected position and the same chunks are fetched
   as for the covering range.
 
+  *`numcodecs.fixedscaleoffset`* (#281). An array of an integer dtype with
+  this filter is decoded by `src/fixed_scale_offset.rs`, a codec that
+  rustytree registers at import and that zarrs then prefers to its own:
+  numcodecs truncates `stored / scale + offset`, where zarrs 0.23.15 rounds
+  it, and zarr-python does not apply the filter to the fill value, where
+  zarrs does. A value that does not fit the dtype is converted as NumPy
+  converts it on x86-64, except one past the upper end of a `uint32` (or
+  below -2^31): rustytree takes the low 32 bits, where NumPy's vector loop
+  gives 0 (or 2^31). A float dtype keeps zarrs's codec.
+
   *Sharded arrays* (#160). An array whose only codec is `sharding_indexed`
   is read shard by shard, as zarr-python 3.4 reads it (`src/shards.rs`). A
   shard whose inner chunks the selection all touches (it need not cover
@@ -1450,9 +1459,7 @@ store does.
   (`streams_batches`); otherwise, as for an uncompressed shard or a small
   share of a compressed one, all together once the last is decoded (#212). A shard of
   smaller inner chunks is decoded whole by zarrs on the decode runtime, as
-  before, once its index, decoded in the same decode task and dropped
-  before zarrs decodes the shard, is checked to hold only byte ranges
-  inside the shard (zarrs panics on an entry whose end wraps `u64`): many
+  before: many
   small inner chunks decode faster that way than as tasks. A sweep of
   `float32` shards of 64 to 16,384 inner chunks of 32 B to 1 MiB (shards up
   to 64 MiB, uncompressed and zstd), each read as a shard plus one element
@@ -1466,28 +1473,12 @@ store does.
   `LoneShard` (`read_lone_shard`, #210; measured in the memory notes above).
   When it does not, when the read covers its only shard exactly, when the
   read is exactly a set of whole shards, and for any read of an array with a codec around
-  `sharding_indexed`, zarrs decodes each shard whole, as before, and the same
-  check now runs first,
-  in the task that decodes it (`decode_checked` and `decode_into_checked`
-  in `src/shards.rs`, #210): every whole decode of a chunk goes through
-  them, and they check the index whenever the array-to-bytes codec is
-  `sharding_indexed`. With a compressor after the sharding codec, they
-  decode the compressor first to reach the index and hand zarrs the rest
-  of the chain, so nothing is decoded twice; with a transpose before it,
-  the index is that of the transposed shard. For a shard of shards (the
-  array's metadata lists `sharding_indexed` among a sharding codec's inner
-  codecs; asked only once a shard's own index has passed), every inner
-  shard the index lists as written has its index checked the same way,
-  recursively, with the inner codecs rebuilt from the codec's configuration
-  (zarrs keeps them private) once a shard; a compressor around an inner
-  shard is then decoded here and again by zarrs. An array without nested
-  sharding does no more than this. The check decodes the index
-  once more (zarrs decodes it again) and sends no request; it costs time
-  and memory in proportion to the index (16 bytes an inner chunk): about
-  2 ms and 1.1 to 1.5 MiB of peak for a shard of 131,072 inner chunks;
-  for shards of 32 and 128 inner chunks the medians moved by 0.1 and
-  0.7 ms, inside the ranges of the runs (see the #210 entry of
-  `CHANGELOG.md`). A read of
+  `sharding_indexed`, zarrs decodes each shard whole. An index entry that
+  puts an inner chunk outside its shard fails such a read with a
+  `ValueError`, in zarrs's words, also for the inner shards of a shard of
+  shards. zarrs before 0.23.15 panicked on an entry whose end wraps `u64`,
+  so rustytree used to decode and check every index before zarrs did (#210);
+  `Cargo.toml` now asks for 0.23.15 instead. A read of
   exactly whole shards of a variable-length dtype, which zarrs's own read
   served, is read by `read_whole_vlen_chunks` in the same way, on the
   calling thread. Of any
@@ -1500,7 +1491,15 @@ store does.
   `sharding_coalesce_max_gap_bytes` and `sharding_coalesce_max_bytes`), and
   up to 10 such requests of a shard run at once. Each inner chunk is
   decoded on the decode runtime with the inner codec chain, and only its
-  selected elements come back. An inner chunk the index marks as never
+  selected elements come back. The index is decoded here
+  (`Shards::decode_index`), not by zarrs, which refuses all of it for one
+  entry whose end wraps `u64`: as in zarr-python, a corrupt entry fails
+  only a read of its own inner chunk. Two cases are stricter than
+  zarr-python, before and after that change: in a shard of shards, zarrs
+  decodes an inner shard whole, so a corrupt entry in the inner shard's
+  index fails every read of that inner shard; and an entry of an
+  uncompressed inner chunk whose length runs past the shard's end raises,
+  where zarr-python may read to the end instead. An inner chunk the index marks as never
   written, a shard with no index (never written) and a shard that is gone
   by the time its inner chunks are read all read as the fill value. Before
   #160 a read of one 0.26 MB inner chunk of a 16.8 MB shard read the whole

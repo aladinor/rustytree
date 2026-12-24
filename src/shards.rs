@@ -28,19 +28,14 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::OnceCell;
-use zarrs::array::codec::{
-    CodecChain, ShardingCodec, ShardingCodecConfiguration, ShardingIndexLocation,
-};
+use zarrs::array::codec::{CodecChain, ShardingCodecConfiguration, ShardingIndexLocation};
 use zarrs::array::{
-    Array, ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesRaw, ArrayCodecTraits, ArrayError,
-    ArrayMetadata, ArrayShardedExt, ArraySubset, ArrayToBytesCodecTraits, BytesRepresentation,
-    ChunkShapeTraits, CodecError, CodecMetadataOptions, CodecOptions, CodecTraits, DataType,
-    FillValue, data_type, ravel_indices,
+    Array, ArrayError, ArrayMetadata, ArrayShardedExt, ArraySubset, ArrayToBytesCodecTraits,
+    BytesRepresentation, CodecError, CodecOptions, DataType, FillValue, data_type, ravel_indices,
 };
 use zarrs_storage::byte_range::ByteRange;
 use zarrs_storage::{AsyncReadableListableStorageTraits, AsyncReadableStorage, StorageHandle};
 
-use crate::array::SHARDING_CODEC;
 use crate::positions::Positions;
 use crate::store::Snapshot;
 
@@ -184,8 +179,6 @@ pub(crate) struct Shards {
 struct Layout {
     inner_shape: Vec<NonZeroU64>,
     inner_codecs: Arc<CodecChain>,
-    /// Decodes an index ([`ShardingCodec::decode_index`]).
-    codec: ShardingCodec,
     index_codecs: CodecChain,
     index_location: ShardingIndexLocation,
 }
@@ -214,7 +207,6 @@ impl Shards {
         let layout = Layout {
             inner_shape: v1.chunk_shape.clone(),
             inner_codecs: Arc::new(CodecChain::from_metadata(&v1.codecs).ok()?),
-            codec: ShardingCodec::new_with_configuration(&configuration).ok()?,
             index_codecs: CodecChain::from_metadata(&v1.index_codecs).ok()?,
             index_location: v1.index_location,
         };
@@ -277,7 +269,20 @@ impl Shards {
     /// axis. zarrs refuses an inner chunk shape that does not divide the
     /// shard shape when the array is opened.
     fn chunks_per_shard(&self, shard_shape: &[NonZeroU64]) -> Result<Vec<NonZeroU64>, ArrayError> {
-        chunks_per_shard(shard_shape, &self.layout.inner_shape)
+        let inner_shape = &self.layout.inner_shape;
+        shard_shape
+            .iter()
+            .zip(inner_shape)
+            .map(|(shard, inner)| {
+                NonZeroU64::new(shard.get() / inner.get())
+                    .filter(|_| shard.get() % inner.get() == 0)
+                    .ok_or_else(|| {
+                        ArrayError::Other(format!(
+                            "rustytree: inner chunk shape {inner_shape:?} does not divide shard shape {shard_shape:?}"
+                        ))
+                    })
+            })
+            .collect()
     }
 
     /// The inner chunks of the shard at `shard` (its box in the array) that
@@ -401,19 +406,7 @@ impl Shards {
         shard_indices: &[u64],
     ) -> Result<Option<ShardIndex>, ArrayError> {
         let chunks_per_shard = self.chunks_per_shard(&array.chunk_shape(shard_indices)?)?;
-        let mut index_shape = chunks_per_shard.clone();
-        index_shape.push(NonZeroU64::new(2).expect("2 is not zero"));
-        let BytesRepresentation::FixedSize(size) =
-            self.layout.index_codecs.encoded_representation(
-                &index_shape,
-                &data_type::uint64(),
-                &FillValue::from(u64::MAX.to_ne_bytes()),
-            )?
-        else {
-            return Err(ArrayError::CodecError(CodecError::Other(
-                "the shard index codecs must have a fixed-size output".to_owned(),
-            )));
-        };
+        let (index_shape, size) = self.layout.index_layout(&chunks_per_shard)?;
         let range = match self.layout.index_location {
             ShardingIndexLocation::Start => ByteRange::FromStart(0, Some(size)),
             ShardingIndexLocation::End => ByteRange::Suffix(size),
@@ -425,9 +418,7 @@ impl Shards {
         else {
             return Ok(None);
         };
-        // These bytes are the index alone, so `decode_index` takes all of
-        // them, wherever the index lies.
-        self.decode_index(&bytes, &chunks_per_shard).map(Some)
+        self.decode_index(&bytes, &index_shape, size).map(Some)
     }
 
     /// The index of the shard at `shard_indices`, decoded from `shard`, the
@@ -440,264 +431,88 @@ impl Shards {
         shard: &[u8],
     ) -> Result<ShardIndex, ArrayError> {
         let chunks_per_shard = self.chunks_per_shard(&array.chunk_shape(shard_indices)?)?;
-        self.decode_index(shard, &chunks_per_shard)
+        let (index_shape, size) = self.layout.index_layout(&chunks_per_shard)?;
+        self.decode_index(shard, &index_shape, size)
     }
 
-    /// Decode the index of a shard of `chunks_per_shard` inner chunks from
-    /// `bytes`. zarrs's `decode_index` takes it from the start or the end of
-    /// `bytes`, by the index location, as zarrs's own shard decode does.
+    /// Decode a shard's index, of the shape and encoded size `index_shape`
+    /// and `size` ([`Layout::index_layout`]), from `bytes`, whose start or
+    /// end it is, by the index location.
+    ///
+    /// zarrs's `ShardingCodec::decode_index` is not used: since 0.23.15 it
+    /// refuses an index in which the end of any inner chunk's byte range
+    /// wraps `u64`, which would fail a read that touches none of those inner
+    /// chunks. zarr-python reads it, and so does this: an entry is checked
+    /// when its inner chunk is read ([`ShardIndex::range`]).
     fn decode_index(
         &self,
         bytes: &[u8],
-        chunks_per_shard: &[NonZeroU64],
+        index_shape: &[NonZeroU64],
+        size: u64,
     ) -> Result<ShardIndex, ArrayError> {
-        ShardIndex::decode(
-            &self.layout.codec,
-            bytes,
-            chunks_per_shard,
-            &CodecOptions::default(),
-        )
-    }
-}
-
-/// How many inner chunks of `inner_shape` a shard of `shard_shape` holds
-/// along each axis. zarrs refuses an inner chunk shape that does not divide
-/// the shard shape when the array is opened.
-fn chunks_per_shard(
-    shard_shape: &[NonZeroU64],
-    inner_shape: &[NonZeroU64],
-) -> Result<Vec<NonZeroU64>, ArrayError> {
-    shard_shape
-        .iter()
-        .zip(inner_shape)
-        .map(|(shard, inner)| {
-            NonZeroU64::new(shard.get() / inner.get())
-                .filter(|_| shard.get() % inner.get() == 0)
-                .ok_or_else(|| {
-                    ArrayError::Other(format!(
-                        "rustytree: inner chunk shape {inner_shape:?} does not divide shard shape {shard_shape:?}"
-                    ))
-                })
+        let encoded = usize::try_from(size)
+            .ok()
+            .and_then(|size| match self.layout.index_location {
+                ShardingIndexLocation::Start => bytes.get(..size),
+                ShardingIndexLocation::End => bytes.get(bytes.len().checked_sub(size)?..),
+            })
+            .ok_or_else(|| {
+                ArrayError::CodecError(CodecError::Other(format!(
+                    "rustytree: the shard ({} bytes) is smaller than its index ({size} bytes)",
+                    bytes.len()
+                )))
+            })?;
+        let (data_type, fill_value) = index_elements();
+        let decoded = self
+            .layout
+            .index_codecs
+            .decode(
+                Cow::Borrowed(encoded),
+                index_shape,
+                &data_type,
+                &fill_value,
+                &CodecOptions::default(),
+            )?
+            .into_fixed()
+            .map_err(CodecError::from)?;
+        let (entries, _) = decoded.as_chunks::<8>();
+        Ok(ShardIndex {
+            entries: entries.iter().copied().map(u64::from_ne_bytes).collect(),
+            // The last axis is each inner chunk's offset and length.
+            chunks_per_shard: index_shape[..index_shape.len() - 1]
+                .iter()
+                .map(|n| n.get())
+                .collect(),
         })
-        .collect()
+    }
 }
 
-/// Decode `encoded`, a chunk of `shape` of `array` encoded with `codecs`
-/// (the array's, or the inner codecs of its shards), whole, as zarrs's
-/// `CodecChain::decode` does, after [`check_shard_index`], and validate the
-/// result as zarrs's own reads do.
-pub(crate) fn decode_checked<'a, S: ?Sized>(
-    array: &Array<S>,
-    codecs: &CodecChain,
-    encoded: ArrayBytesRaw<'a>,
-    shape: &[NonZeroU64],
-    options: &CodecOptions,
-) -> Result<ArrayBytes<'a>, ArrayError> {
-    let (data_type, fill_value) = (array.data_type(), array.fill_value());
-    let (encoded, codecs) = check_shard_index(
-        codecs,
-        encoded,
-        shape,
-        data_type,
-        fill_value,
-        options,
-        Nested::Ask(array.metadata()),
-    )?;
-    let bytes = codecs.decode(encoded, shape, data_type, fill_value, options)?;
-    bytes.validate(shape.num_elements_u64(), data_type)?;
-    Ok(bytes)
-}
-
-/// Decode `encoded`, a chunk of `shape` of `array` encoded with `codecs`,
-/// whole into `target`, as zarrs's `CodecChain::decode_into` does, after
-/// [`check_shard_index`].
-pub(crate) fn decode_into_checked<S: ?Sized>(
-    array: &Array<S>,
-    codecs: &CodecChain,
-    encoded: ArrayBytesRaw<'_>,
-    shape: &[NonZeroU64],
-    target: ArrayBytesDecodeIntoTarget<'_>,
-    options: &CodecOptions,
-) -> Result<(), ArrayError> {
-    let (data_type, fill_value) = (array.data_type(), array.fill_value());
-    let (encoded, codecs) = check_shard_index(
-        codecs,
-        encoded,
-        shape,
-        data_type,
-        fill_value,
-        options,
-        Nested::Ask(array.metadata()),
-    )?;
-    Ok(codecs.decode_into(encoded, shape, data_type, fill_value, target, options)?)
-}
-
-/// Which inner shards [`check_shard_index`] checks, under the shard whose
-/// index it checks.
-#[derive(Clone, Copy)]
-enum Nested<'m> {
-    /// The array's own codecs: ask its metadata ([`nests_sharding`]), once
-    /// the index has passed, whether its shards hold shards, and if so
-    /// rebuild the codecs of each level ([`nested_levels`]).
-    Ask(&'m ArrayMetadata),
-    /// One level down: the codecs of the inner shards of each level below,
-    /// outermost first (none: the inner chunks are not shards).
-    Levels(&'m [CodecChain]),
-}
-
-/// Whether a sharding codec of the array of `metadata` lists
-/// `sharding_indexed` among its inner codecs: its shards hold shards (nested
-/// sharding). A look at the raw metadata, which allocates nothing, so that
-/// an array without nested sharding pays only this for it.
-fn nests_sharding(metadata: &ArrayMetadata) -> bool {
-    let ArrayMetadata::V3(metadata) = metadata else {
-        return false;
-    };
-    metadata
-        .codecs
-        .iter()
-        .filter(|codec| codec.name() == SHARDING_CODEC)
-        .filter_map(|codec| codec.configuration()?.get("codecs")?.as_array())
-        .flatten()
-        .any(|inner| inner.get("name").and_then(serde_json::Value::as_str) == Some(SHARDING_CODEC))
-}
-
-/// zarrs's sharding codec, decoding a shard whole, adds each inner chunk's
-/// offset and length from the index without checking for overflow, and
-/// panics on an entry whose end wraps `u64` (zarrs 0.23.14,
-/// `sharding_codec.rs`, `decode` and `decode_into`; #210). When the
-/// array-to-bytes codec of `codecs` is `sharding_indexed`, decode the index
-/// of `encoded` (a chunk of `shape`) and check that every inner chunk it
-/// lists as written lies inside the shard ([`ShardIndex::check_within`],
-/// with zarrs's own error), as zarrs checks every one that does not wrap.
-/// The index is dropped before zarrs decodes the shard (and its index
-/// again). When the shard's inner chunks are shards themselves (nested
-/// sharding, [`Nested`]), every one the index lists as written has its own
-/// index checked the same way, to the depth the codecs nest: zarrs decodes
-/// each whole within the shard. A compressor around an inner shard is then
-/// decoded here and again by zarrs.
-///
-/// Returns the bytes left to decode and the codecs that decode them:
-/// `encoded` and `codecs`, unless bytes-to-bytes codecs follow the sharding
-/// codec (a compressor around it). Those are decoded here first, as zarrs's
-/// chain decodes them, to reach the index, and the rest of the chain is
-/// returned, so nothing is decoded twice.
-fn check_shard_index<'a, 'c>(
-    codecs: &'c CodecChain,
-    encoded: ArrayBytesRaw<'a>,
-    shape: &[NonZeroU64],
-    data_type: &DataType,
-    fill_value: &FillValue,
-    options: &CodecOptions,
-    nested: Nested<'_>,
-) -> Result<(ArrayBytesRaw<'a>, Cow<'c, CodecChain>), ArrayError> {
-    let Some(sharding) = codecs
-        .array_to_bytes_codec()
-        .as_any()
-        .downcast_ref::<ShardingCodec>()
-    else {
-        return Ok((encoded, Cow::Borrowed(codecs)));
-    };
-    // The shard as the sharding codec sees it, past any array-to-array
-    // codecs before it (a transpose), as zarrs's chain computes it.
-    let (shard_shape, shard_data_type, shard_fill_value) =
-        codecs.array_to_array_codecs().iter().try_fold(
-            (shape.to_vec(), data_type.clone(), fill_value.clone()),
-            |(shape, data_type, fill_value), codec| {
-                codec.encoded_representation(&shape, &data_type, &fill_value)
-            },
-        )?;
-    let (shard_shape, shard_data_type, shard_fill_value) =
-        (shard_shape.as_slice(), &shard_data_type, &shard_fill_value);
-    let outer = codecs.bytes_to_bytes_codecs();
-    let (shard, rest) = if outer.is_empty() {
-        (encoded, Cow::Borrowed(codecs))
-    } else {
-        // What each bytes-to-bytes codec decodes to, as zarrs's chain
-        // computes it, innermost first.
-        let mut decoded = Vec::with_capacity(outer.len());
-        let mut next =
-            sharding.encoded_representation(shard_shape, shard_data_type, shard_fill_value)?;
-        for codec in outer {
-            let encoded = codec.encoded_representation(&next);
-            decoded.push(std::mem::replace(&mut next, encoded));
-        }
-        let mut bytes = encoded;
-        for (codec, representation) in outer.iter().rev().zip(decoded.iter().rev()) {
-            bytes = codec.decode(bytes, representation, options)?;
-        }
-        let rest = CodecChain::new(
-            codecs.array_to_array_codecs().to_vec(),
-            Arc::clone(codecs.array_to_bytes_codec()),
-            Vec::new(),
-        );
-        (bytes, Cow::Owned(rest))
-    };
-    // zarrs's sharding codec divides a shard into inner chunks of its
-    // partial decode granularity, which is its inner chunk shape.
-    let inner_shape = sharding.partial_decode_granularity(shard_shape);
-    let chunks_per_shard = chunks_per_shard(shard_shape, &inner_shape)?;
-    let index = ShardIndex::decode(sharding, &shard, &chunks_per_shard, options)?;
-    index.check_within(shard.len())?;
-    let built;
-    let levels = match nested {
-        Nested::Ask(metadata) if nests_sharding(metadata) => {
-            built = nested_levels(sharding)?;
-            built.as_slice()
-        }
-        Nested::Ask(_) => &[],
-        Nested::Levels(levels) => levels,
-    };
-    if let Some((inner, deeper)) = levels.split_first() {
-        for range in index.written() {
-            let bytes = shard.get(range?).ok_or_else(out_of_bounds)?;
-            check_shard_index(
-                inner,
-                Cow::Borrowed(bytes),
-                &inner_shape,
-                shard_data_type,
-                shard_fill_value,
-                options,
-                Nested::Levels(deeper),
-            )?;
+impl Layout {
+    /// The shape of the index of a shard of `chunks_per_shard` inner chunks,
+    /// an offset and a length for each, and its encoded size in bytes.
+    fn index_layout(
+        &self,
+        chunks_per_shard: &[NonZeroU64],
+    ) -> Result<(Vec<NonZeroU64>, u64), ArrayError> {
+        let mut shape = chunks_per_shard.to_vec();
+        shape.push(NonZeroU64::new(2).expect("2 is not zero"));
+        let (data_type, fill_value) = index_elements();
+        match self
+            .index_codecs
+            .encoded_representation(&shape, &data_type, &fill_value)?
+        {
+            BytesRepresentation::FixedSize(size) => Ok((shape, size)),
+            _ => Err(ArrayError::CodecError(CodecError::Other(
+                "the shard index codecs must have a fixed-size output".to_owned(),
+            ))),
         }
     }
-    Ok((shard, rest))
 }
 
-/// The codecs of the inner shards of `sharding`, of theirs, and so on,
-/// outermost first, as long as each holds shards: rebuilt from each codec's
-/// configuration (zarrs keeps a sharding codec's inner codecs private), once
-/// a shard decoded whole.
-fn nested_levels(sharding: &ShardingCodec) -> Result<Vec<CodecChain>, ArrayError> {
-    let mut levels = Vec::new();
-    let mut chain = inner_codecs(sharding)?;
-    while let Some(next) = chain
-        .array_to_bytes_codec()
-        .as_any()
-        .downcast_ref::<ShardingCodec>()
-    {
-        let next = inner_codecs(next)?;
-        levels.push(std::mem::replace(&mut chain, next));
-    }
-    Ok(levels)
-}
-
-/// The inner codecs of `sharding`, rebuilt from its configuration.
-fn inner_codecs(sharding: &ShardingCodec) -> Result<CodecChain, ArrayError> {
-    let invalid = |err: &dyn std::fmt::Display| {
-        ArrayError::Other(format!("rustytree: sharding codec configuration: {err}"))
-    };
-    let configuration = sharding
-        .configuration_v3(&CodecMetadataOptions::default())
-        .ok_or_else(|| invalid(&"none"))?;
-    let ShardingCodecConfiguration::V1(v1) = configuration
-        .to_typed::<ShardingCodecConfiguration>()
-        .map_err(|err| invalid(&err))?
-    else {
-        return Err(invalid(&"unknown version"));
-    };
-    CodecChain::from_metadata(&v1.codecs).map_err(|err| invalid(&err))
+/// The data type of a shard index, and its fill value, which marks an inner
+/// chunk that was never written.
+fn index_elements() -> (DataType, FillValue) {
+    (data_type::uint64(), FillValue::from(u64::MAX.to_ne_bytes()))
 }
 
 /// The inner chunks along one axis of a shard that hold a selected
@@ -789,22 +604,6 @@ pub(crate) fn out_of_bounds() -> ArrayError {
 }
 
 impl ShardIndex {
-    /// Decode the index of a shard of `chunks_per_shard` inner chunks,
-    /// encoded with `codec`, from `bytes`: zarrs's `decode_index` takes it
-    /// from the start or the end of `bytes`, by the index location, as
-    /// zarrs's own shard decode does.
-    fn decode(
-        codec: &ShardingCodec,
-        bytes: &[u8],
-        chunks_per_shard: &[NonZeroU64],
-        options: &CodecOptions,
-    ) -> Result<Self, ArrayError> {
-        Ok(Self {
-            entries: codec.decode_index(bytes, chunks_per_shard, options)?,
-            chunks_per_shard: chunks_per_shard.iter().map(|n| n.get()).collect(),
-        })
-    }
-
     /// The byte range of the inner chunk at `inner` (its indices within the
     /// shard) as `(offset, length)`, or `None` for an inner chunk that was
     /// never written (offset and length both `u64::MAX`).
@@ -833,32 +632,6 @@ impl ShardIndex {
             ))));
         }
         Ok(Some((offset, length)))
-    }
-
-    /// Check that every inner chunk the index lists as written lies inside a
-    /// shard of `shard_len` bytes, with zarrs's error for one that does not.
-    fn check_within(&self, shard_len: usize) -> Result<(), ArrayError> {
-        self.written().try_for_each(|range| {
-            if range?.end <= shard_len {
-                Ok(())
-            } else {
-                Err(out_of_bounds())
-            }
-        })
-    }
-
-    /// The byte range of every inner chunk the index lists as written, in
-    /// the order of the index.
-    fn written(&self) -> impl Iterator<Item = Result<std::ops::Range<usize>, ArrayError>> + '_ {
-        let (entries, _) = self.entries.as_chunks::<2>();
-        entries
-            .iter()
-            .filter(|&&[offset, length]| !(offset == u64::MAX && length == u64::MAX))
-            .map(|&[offset, length]| {
-                let start = usize::try_from(offset).map_err(|_| out_of_bounds())?;
-                let length = usize::try_from(length).map_err(|_| out_of_bounds())?;
-                Ok(start..start.checked_add(length).ok_or_else(out_of_bounds)?)
-            })
     }
 
     /// Every inner chunk of the shard, by its indices within the shard, in
@@ -1120,24 +893,6 @@ mod tests {
         IndexCache, RangeGroup, SLOT_OVERHEAD_BYTES, ShardIndex, Slot, axis_hits, coalesce,
         row_major, with_cells,
     };
-
-    /// `ShardIndex::check_within` (#208): every written inner chunk inside
-    /// the shard passes, an unwritten one is skipped, and one past the end
-    /// or whose end wraps `u64` fails.
-    #[test]
-    fn a_shard_index_is_checked_against_the_shard() {
-        let index = |entries: Vec<u64>| ShardIndex {
-            chunks_per_shard: vec![(entries.len() / 2) as u64],
-            entries,
-        };
-        assert!(
-            index(vec![0, 16, u64::MAX, u64::MAX, 16, 16])
-                .check_within(32)
-                .is_ok()
-        );
-        assert!(index(vec![0, 16, 20, 16]).check_within(32).is_err());
-        assert!(index(vec![u64::MAX - 1, 16]).check_within(32).is_err());
-    }
 
     fn axis(start: u64, end: u64, by: u64) -> AxisSelection {
         AxisSelection::Stepped {
@@ -2170,10 +1925,7 @@ mod reads {
     /// entry of the deepest inner shard (0, 0), of that inner shard's length.
     /// A bytes-to-bytes codec after the sharding codec is decoded, and the
     /// shard encoded again, around the edit.
-    fn with_first_offset(
-        codecs: &str,
-        offset: Option<fn(usize) -> u64>,
-    ) -> (Arc<Recording>, Shared) {
+    fn with_first_offset(codecs: &str, offset: Option<Offset>) -> (Arc<Recording>, Shared) {
         let sharding = |inner: &str, codecs: &str| {
             format!(
                 r#"{{"name": "sharding_indexed", "configuration": {{
@@ -2260,11 +2012,19 @@ mod reads {
         (store, array)
     }
 
+    /// The offset the first index entry gets, from the shard's length.
+    type Offset = fn(usize) -> u64;
     /// The first index entry gets as its offset the shard's end.
-    const PAST_THE_END: fn(usize) -> u64 = |len| u64::try_from(len).expect("small");
+    const PAST_THE_END: Offset = |len| u64::try_from(len).expect("small");
     /// The first index entry gets an offset whose sum with its length wraps
-    /// `u64`, on which zarrs's whole decode of a shard panics (#210).
-    const WRAPPING: fn(usize) -> u64 = |_| u64::MAX - 1;
+    /// `u64`, on which zarrs's whole decode of a shard panicked before
+    /// 0.23.15 (#210).
+    const WRAPPING: Offset = |_| u64::MAX - 1;
+    /// zarrs's message for each, decoding the shard whole.
+    const CORRUPT: [(Offset, &str); 2] = [
+        (PAST_THE_END, OUT_OF_BOUNDS),
+        (WRAPPING, "references overflowing or out-of-bounds bytes"),
+    ];
     const OUT_OF_BOUNDS: &str = "references out-of-bounds bytes";
     /// A read of shard (0, 0) and part of shard (1, 0).
     const SHARD_AND_MORE: &[(u64, u64)] = &[(0, 10), (0, 4)];
@@ -2283,17 +2043,17 @@ mod reads {
     /// fails the read and does not panic, however the shard is read whole:
     /// the one shard of a read, exactly or not (#210), each of exactly whole
     /// shards (#210), or one of several shards (#208). Decoded whole by
-    /// zarrs (the index is checked first: zarrs panics on the wrapping
-    /// offset), it fails with zarrs's own message ("references out-of-bounds
-    /// bytes"); decoded inner chunk by inner chunk (#208), an entry past the
-    /// end fails with the same message, and a wrapping one with rustytree's
-    /// ("gives inner chunk [0, 0] an invalid byte range").
+    /// zarrs, it fails with zarrs's own message for each ([`CORRUPT`]);
+    /// decoded inner chunk by inner chunk (#208), an entry past the end fails
+    /// with zarrs's message too, and a wrapping one with rustytree's ("gives
+    /// inner chunk [0, 0] an invalid byte range").
     #[test]
     fn an_index_past_the_shard_fails_the_read() {
         let errors = WHOLE_SHARD_READS
             .into_iter()
-            .flat_map(|ranges| [PAST_THE_END, WRAPPING].map(|offset| (ranges, offset)))
-            .map(|(ranges, offset)| (ranges, MIN_INNER_CHUNK_BYTES, offset, OUT_OF_BOUNDS))
+            .flat_map(|ranges| {
+                CORRUPT.map(|(offset, error)| (ranges, MIN_INNER_CHUNK_BYTES, offset, error))
+            })
             .chain([
                 // A read of several shards decoded by inner chunk (#208).
                 (SHARD_AND_MORE, 0, PAST_THE_END, OUT_OF_BOUNDS),
@@ -2310,11 +2070,45 @@ mod reads {
         }
     }
 
+    /// An index entry outside the shard, or whose end wraps `u64`, fails only
+    /// a read of its own inner chunk, as with zarr-python: a read of part of
+    /// the shard that touches others reads the index and their bytes, and
+    /// gives their values, alone or with other shards. zarrs's own index
+    /// decode refuses a wrapping entry whatever is read (0.23.15), which is
+    /// why it is not used ([`Shards::decode_index`]).
+    #[test]
+    fn a_corrupt_index_entry_fails_only_reads_of_its_inner_chunk() {
+        let untouched: [&[(u64, u64)]; 3] =
+            [&[(2, 8), (0, 4)], &[(0, 8), (2, 4)], &[(2, 16), (0, 4)]];
+        for (offset, error) in [
+            // The store itself refuses, or cuts short, a range past the end.
+            (PAST_THE_END, ""),
+            (WRAPPING, "inner chunk [0, 0] an invalid byte range"),
+        ] {
+            let (store, array) = with_first_offset("[SHARDING]", Some(offset));
+            for ranges in untouched {
+                store.take();
+                let values = read_with_shards(&array, MIN_INNER_CHUNK_BYTES, ranges);
+                assert_eq!(
+                    values.expect("no corrupt inner chunk touched"),
+                    expected(ranges, &[1, 1]),
+                    "{ranges:?}"
+                );
+                let partial = |request: &Request| request.ranges.is_some();
+                let requests = store.take();
+                let of_shard = requests.iter().filter(|r| r.key == "a/c/0/0");
+                assert!(of_shard.clone().count() >= 2, "{ranges:?}: {requests:?}");
+                assert!(of_shard.clone().all(partial), "{ranges:?}: {requests:?}");
+            }
+            let err = read_with_shards(&array, MIN_INNER_CHUNK_BYTES, &[(0, 2), (0, 2)])
+                .expect_err("the corrupt inner chunk");
+            assert!(err.to_string().contains(error), "{err}");
+        }
+    }
+
     /// The same for an array with a codec around `sharding_indexed`, every
     /// chunk of which zarrs decodes whole (#210): a compressor after it, a
-    /// transpose before it, or both. The index is reached by decoding the
-    /// compressor first, which is not decoded again, and is that of the
-    /// transposed shard; a healthy array reads its values.
+    /// transpose before it, or both; a healthy array reads its values.
     #[test]
     fn an_index_past_the_shard_fails_a_read_through_codecs_around_it() {
         let zstd = r#"{"name": "zstd", "configuration": {"level": 1, "checksum": false}}"#;
@@ -2327,14 +2121,14 @@ mod reads {
             let (store, healthy) = with_first_offset(&codecs, None);
             assert!(Shards::new(healthy.as_ref()).is_none(), "{codecs}");
             assert_healthy_reads(&store, &healthy, &codecs, false);
-            for offset in [PAST_THE_END, WRAPPING] {
+            for (offset, error) in CORRUPT {
                 let (_, array) = with_first_offset(&codecs, Some(offset));
                 for ranges in WHOLE_SHARD_READS {
                     let read =
                         crate::runtime::handle().block_on(read_selection::<i32>(&array, ranges));
                     let err = read.expect_err("an inner chunk outside the shard");
                     assert!(
-                        err.to_string().contains(OUT_OF_BOUNDS),
+                        err.to_string().contains(error),
                         "{codecs} {ranges:?}: {err}"
                     );
                 }
@@ -2361,28 +2155,28 @@ mod reads {
             let (store, healthy) = with_first_offset(&codecs, None);
             assert!(Shards::new(healthy.as_ref()).is_some(), "{layout}");
             assert_healthy_reads(&store, &healthy, &codecs, true);
-            for offset in [PAST_THE_END, WRAPPING] {
+            for (offset, error) in CORRUPT {
                 let (_, array) = with_first_offset(&codecs, Some(offset));
                 for ranges in WHOLE_SHARD_READS {
                     let read =
                         crate::runtime::handle().block_on(read_selection::<i32>(&array, ranges));
                     let err = read.expect_err("an inner chunk outside its inner shard");
                     assert!(
-                        err.to_string().contains(OUT_OF_BOUNDS),
+                        err.to_string().contains(error),
                         "{layout} {ranges:?}: {err}"
                     );
                 }
                 let err = read_with_shards(&array, 0, SHARD_AND_MORE).expect_err("by inner chunk");
-                assert!(err.to_string().contains(OUT_OF_BOUNDS), "{layout}: {err}");
+                assert!(err.to_string().contains(error), "{layout}: {err}");
             }
         }
     }
 
     /// A healthy array of shards of 8 x 4, a sharding codec its only codec,
-    /// reads its values whole as before: checking a shard's index adds no
-    /// request (#210).
+    /// reads its values whole with one request a shard, none for its index
+    /// (#210).
     #[test]
-    fn a_whole_shard_read_checks_the_index_it_fetched() {
+    fn a_whole_shard_read_sends_no_request_for_the_index() {
         let (store, healthy) = with_first_offset("[SHARDING]", None);
         assert!(Shards::new(healthy.as_ref()).is_some());
         assert_healthy_reads(&store, &healthy, "[SHARDING]", true);

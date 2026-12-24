@@ -1,4 +1,5 @@
-"""Numcodecs-namespace codec decoding (`numcodecs.zlib` + `numcodecs.shuffle`).
+"""Numcodecs-namespace codec decoding (`numcodecs.zlib` + `numcodecs.shuffle`,
+and `numcodecs.fixedscaleoffset`).
 
 zarr-python can write Zarr v3 arrays whose codec pipeline uses the
 non-standard `numcodecs.*` namespace (it warns they "may not be supported by
@@ -16,12 +17,15 @@ compiled by ``zarrs``; ``numcodecs.zlib`` requires the feature enabled in
 
 from __future__ import annotations
 
+import platform
 from pathlib import Path
 
 import numpy as np
 import pytest
 import xarray as xr
 import zarr
+from conftest import assert_same_array
+from zarr.codecs import BytesCodec, ShardingCodec
 
 from rustytree._rustytree import open_datatree
 
@@ -78,3 +82,225 @@ def test_numcodecs_zlib_decodes_to_written_values(
     dt = xr.open_datatree(str(path), engine="rustytree", mask_and_scale=False, decode_times=False)
     decoded = dt["field"].values
     np.testing.assert_array_equal(decoded, values)
+
+
+@pytest.mark.parametrize("shards", [None, (40,)], ids=["chunked", "sharded"])
+@pytest.mark.parametrize(
+    ("dtype", "astype", "offset", "scale"),
+    [
+        # 273.15 is not a 32-bit float: zarrs before 0.23.15 rounded it.
+        ("<f8", "<i2", 273.15, 100),
+        ("<f4", "<i2", 273.15, 100),
+        # A one-byte type, spelled as NumPy does, failed to open.
+        ("<f4", "|u1", 270, 10),
+    ],
+)
+def test_fixedscaleoffset_reads_as_with_the_zarr_engine(
+    tmp_path: Path, dtype: str, astype: str, offset: float, scale: float, shards: tuple | None
+) -> None:
+    """The filter computes in the precision numcodecs does, bit for bit."""
+    path = str(tmp_path / "scaled.zarr")
+    values = np.round(280 + np.random.default_rng(0).normal(size=80), 2).astype(dtype)
+    zarr.create_group(store=path, zarr_format=3).create_array(
+        "v",
+        shape=values.shape,
+        chunks=(20,),
+        shards=shards,
+        dtype=dtype,
+        filters=[
+            _numcodecs.FixedScaleOffset(offset=offset, scale=scale, dtype=dtype, astype=astype)
+        ],
+        dimension_names=("x",),
+    )[:] = values
+    actual = xr.open_dataset(path, engine="rustytree")["v"].values
+    expected = xr.open_dataset(path, engine="zarr", consolidated=False)["v"].values
+    assert_same_array(actual, expected, astype)
+
+
+#: For tests that convert a float to an integer type that cannot hold it.
+_x86_64_casts = pytest.mark.skipif(
+    platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="C leaves these conversions undefined: NumPy's depend on the machine",
+)
+_INTEGERS = ["|i1", "<i2", "<i4", "<i8", "|u1", "<u2", "<u4", "<u8"]
+#: Where the filter comes: alone, in every inner chunk, before the shards.
+_LAYOUTS = {
+    # The byte order is that of the stored type: zarr-python leaves it out for
+    # an array of a one-byte dtype.
+    "chunked": {"chunks": (20,), "serializer": BytesCodec()},
+    "in_shards": {"chunks": (20,), "shards": (40,), "serializer": BytesCodec()},
+    "before_shards": {
+        "chunks": (40,),
+        "serializer": ShardingCodec(chunk_shape=(20,), codecs=[BytesCodec()]),
+    },
+}
+_READS = {
+    "whole": slice(None),
+    "part": slice(3, 37),
+    "one_inner_chunk": slice(20, 40),
+    "stepped": slice(1, None, 7),
+    "points": [1, 25, 26, 79],
+}
+
+
+def _filtered(
+    path: Path,
+    values: np.ndarray,
+    written: slice = slice(None),
+    *,
+    offset: float,
+    scale: float,
+    astype: str | None,
+    layout: str,
+    fill_value: int = 0,
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """``values`` stored with a ``fixedscaleoffset`` filter, ``written`` only,
+    as rustytree and as ``engine="zarr"`` open it, not masked. Without an
+    ``astype`` the filter keeps the dtype."""
+    config = {"offset": offset, "scale": scale, "dtype": values.dtype.str}
+    if astype is not None:
+        config["astype"] = astype
+    array = zarr.create_group(store=str(path), zarr_format=3).create_array(
+        "v",
+        shape=values.shape,
+        dtype=values.dtype,
+        filters=[_numcodecs.FixedScaleOffset(**config)],
+        fill_value=fill_value,
+        dimension_names=("x",),
+        compressors=None,
+        **_LAYOUTS[layout],
+    )
+    array[written] = values[written]
+    return _open_both(path)
+
+
+def _open_both(path: Path) -> tuple[xr.DataArray, xr.DataArray]:
+    return (
+        xr.open_dataset(path, engine="rustytree", mask_and_scale=False)["v"],
+        xr.open_dataset(path, engine="zarr", consolidated=False, mask_and_scale=False)["v"],
+    )
+
+
+def _assert_equal_reads(actual: xr.DataArray, expected: xr.DataArray) -> None:
+    for name, sel in _READS.items():
+        assert_same_array(actual[sel].values, expected[sel].values, name)
+
+
+def _integers(dtype: str) -> np.ndarray:
+    """80 values that every filter below keeps in the range of ``dtype``."""
+    info = np.iinfo(dtype)
+    low, high = max(info.min // 2, -1200), min(info.max // 2, 1200)
+    return np.random.default_rng(0).integers(low, high, 80).astype(dtype)
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize(
+    ("offset", "scale", "astype"),
+    [(0, 0.4, "<i4"), (0.5, 0.3, "<i4"), (-2.25, 1, "<i4"), (0, 1.7, "<i4"), (0.5, 0.3, None)],
+    ids=["halves", "fractions", "quarters", "finer", "no_astype"],
+)
+@pytest.mark.parametrize("dtype", _INTEGERS)
+def test_fixedscaleoffset_truncates_integers_as_the_zarr_engine(
+    tmp_path: Path, dtype: str, offset: float, scale: float, astype: str | None, layout: str
+) -> None:
+    """The decoded value is truncated, as numcodecs does: zarrs 0.23.15 rounds
+    it, one off. ``halves`` decodes to x.5 for an odd stored value."""
+    values = _integers(dtype)
+    actual, expected = _filtered(
+        tmp_path / "s.zarr",
+        values,
+        slice(70),
+        offset=offset,
+        scale=scale,
+        astype=astype,
+        layout=layout,
+        fill_value=7,
+    )
+    _assert_equal_reads(actual, expected)
+    # The filter has fractions to truncate, or this tests nothing.
+    stored = np.around((values[:70] - offset) * scale)
+    decoded = stored / scale + offset
+    assert (np.trunc(decoded) != np.rint(decoded)).any()
+
+
+@pytest.mark.parametrize("astype", ["|i1", "|u1", "<u2", "<u4", "<i8", "<u8", "<f4", "<f8", ">i2"])
+def test_fixedscaleoffset_reads_every_stored_type(tmp_path: Path, astype: str) -> None:
+    values = np.arange(20, 100, dtype="<i4")
+    actual, expected = _filtered(
+        tmp_path / "s.zarr", values, offset=0.5, scale=0.3, astype=astype, layout="chunked"
+    )
+    _assert_equal_reads(actual, expected)
+
+
+@pytest.mark.parametrize("stored", ["<f4", "<f8"])
+@pytest.mark.parametrize("dtype", ["<i4", "<u4"])
+def test_fixedscaleoffset_reads_large_integers(tmp_path: Path, dtype: str, stored: str) -> None:
+    """Up to the highest values of the dtype. numcodecs computes ``float32``
+    stored values in ``float32``, which shows in the integers this large."""
+    values = np.linspace(2_000_000, np.iinfo(dtype).max * 0.9, 80).astype(dtype)
+    actual, expected = _filtered(
+        tmp_path / "s.zarr", values, offset=0.5, scale=0.3, astype=stored, layout="chunked"
+    )
+    _assert_equal_reads(actual, expected)
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize("fill_value", [0, 5, -9])
+@pytest.mark.parametrize("astype", ["<i2", "|u1", "<f4"])
+def test_fixedscaleoffset_fill_values(
+    tmp_path: Path, astype: str, fill_value: int, layout: str
+) -> None:
+    """A chunk never written, one written in part, and one whose encoded
+    values equal the fill value: with the filter before the shards zarr-python
+    does not store that one, and decodes it from the untransformed fill
+    value. ``1000 + 10 * fill_value`` is stored as ``fill_value``."""
+    values = np.full(80, 1000 + 10 * fill_value, dtype="<i4")
+    values[20:50] = np.arange(1030, 1060)
+    actual, expected = _filtered(
+        tmp_path / "s.zarr",
+        values,
+        slice(45),
+        offset=1000,
+        scale=0.1,
+        astype=astype,
+        layout=layout,
+        fill_value=fill_value,
+    )
+    _assert_equal_reads(actual, expected)
+
+
+@_x86_64_casts
+@pytest.mark.parametrize("stored", ["<f8", "<f4"])
+@pytest.mark.parametrize("dtype", _INTEGERS)
+def test_fixedscaleoffset_out_of_range_integers(tmp_path: Path, dtype: str, stored: str) -> None:
+    """A decoded value the dtype cannot hold is converted as NumPy converts it
+    on x86-64. Written as the stored floats: ``encode`` would not make them."""
+    # fmt: off
+    values = [-1.5, -0.5, 255.9, 256, -129.7, 300.6, 65536, -32769, 70000.9, 2.0**31, -(2.0**31)]
+    # fmt: on
+    if dtype != "<u4":  # past 2**32 NumPy's own result depends on the array's length
+        values += [-(2.0**31) - 1, 2.0**32 + 5, -(2.0**32) - 5, 2.0**40 + 7, 2.0**63, -(2.0**63)]
+        values += [2.0**63 + 4096, 2.0**64, 1e20, -1e20, np.nan, np.inf, -np.inf]
+    path = tmp_path / "s.zarr"
+    floats = np.resize(np.array(values, dtype=stored), 80)
+    _filtered(
+        path, np.zeros(80, dtype), slice(0), offset=0, scale=1, astype=stored, layout="chunked"
+    )
+    (path / "v/c").mkdir()
+    for i in range(4):
+        (path / f"v/c/{i}").write_bytes(floats[20 * i : 20 * (i + 1)].tobytes())
+    actual, expected = _open_both(path)
+    _assert_equal_reads(actual, expected)
+    assert expected.values.any()
+
+
+@_x86_64_casts
+def test_fixedscaleoffset_unsigned_below_the_offset(tmp_path: Path) -> None:
+    """Stored in an unsigned type, a value below the offset wraps around, and
+    back when it is read."""
+    values = np.arange(80, dtype="|u1")
+    actual, expected = _filtered(
+        tmp_path / "s.zarr", values, offset=40, scale=1, astype="|u1", layout="chunked"
+    )
+    _assert_equal_reads(actual, expected)
+    assert_same_array(expected.values, values, "zarr reads what was written")

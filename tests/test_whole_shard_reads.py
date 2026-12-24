@@ -607,8 +607,7 @@ def test_a_shard_index_past_u64_fails_a_read_of_several_shards(
     """A shard whose index gives an inner chunk an offset whose sum with its
     length wraps `u64` fails a read of several shards that is not a set of
     whole shards with a ValueError, for small inner chunks (decoded whole by
-    zarrs, which would panic on it, so the index is checked first, with
-    zarrs's message) and large ones (decoded by inner chunk) (#208). Before
+    zarrs, with its message) and large ones (decoded by inner chunk) (#208). Before
     #208 both cases raised a PanicException, as zarrs decoded either shard
     whole. Every other read that decodes a shard whole is pinned in
     ``tests/test_corrupt_shard_index.py`` (#210)."""

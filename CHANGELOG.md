@@ -30,6 +30,30 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- Bump the locked `zarrs` from 0.23.14 to 0.23.15 and `zarrs_storage` from
+  0.4.5 to 0.4.6, with the crates that move with them ([#281]):
+  `zarrs_chunk_grid`, `zarrs_chunk_key_encoding`, `zarrs_codec`,
+  `zarrs_data_type`, `zarrs_filesystem`, `zarrs_metadata`,
+  `zarrs_metadata_ext`, `zarrs_plugin` and `blusc`, and the new `zrip`,
+  `zrip-core`, `zrip-decode`, `zrip-encode` and `fearless_simd`.
+  `Cargo.toml` asks for `zarrs` 0.23.15 at least, since that version checks a
+  shard index for an entry whose end wraps `u64` where earlier ones panicked;
+  rustytree's own check before every whole decode of a shard (#210, [#222])
+  is removed, so a shard decoded whole has its index decoded once instead of
+  twice. A read of such a shard still fails with `ValueError`; for such an
+  entry zarrs's message is now
+  `the shard index references overflowing or out-of-bounds bytes`. zarrs
+  0.23.15 also refuses that index for a read that touches only other inner
+  chunks of the shard; rustytree decodes the index of a partial read itself,
+  so that read still succeeds, as with `engine="zarr"`. The requests of a
+  read are unchanged, and no measured read is slower beyond the spread of its
+  runs, except of arrays with the `numcodecs.fixedscaleoffset` filter (see
+  Fixed below). Partial reads of 16 MiB `zstd` shards of 256 KiB inner chunks
+  peak about 0.7 to 1.8 MiB higher, on peaks of 22 to 29 MiB (medians of 6 to
+  20 fresh processes, release builds, local disk, `RAYON_NUM_THREADS=4`; most
+  ranges overlap). With 1 KiB inner chunks, or `zstd` shards of shards, the
+  median went down.
+
 - Docs: the Errors page is laid out by exception type, the Performance page
   starts with the KLOT table, and session cache, timing and logging are on a new
   "Tuning and debugging" page. The measurements of the Dask and Lazy reads pages
@@ -98,6 +122,31 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- An array with the `numcodecs.fixedscaleoffset` filter reads the values
+  `engine="zarr"` reads, with the two exceptions below ([#281]). The offset
+  and scale were held as 32-bit floats, so a `float64` array with an offset of
+  273.15 read 280.1299939 for 280.13, and an `int32` one could read one off. A
+  filter stored as a one-byte type (`|u1`), which failed to open, now opens.
+  Float dtypes are fixed in zarrs 0.23.15. That version also rounds the
+  decoded value of an integer dtype, where numcodecs truncates it, so
+  rustytree now decodes integer dtypes itself. For them it also mirrors
+  zarr-python where the filter comes before a sharding codec: an inner chunk
+  that zarr-python left out because its stored values equal the fill value
+  read as the fill value, and now reads as written. The exceptions: a float
+  dtype still has that last difference, and a value past the upper end of a
+  `uint32` (or below -2^31) reads as its low 32 bits, where NumPy mostly gives
+  0 (or 2^31).
+  Some reads with this filter take longer than before. Of a `float32` array
+  stored as `int16`, in zarrs's codec: most of them, the most a read of one
+  chunk of 256 x 256 (0.14 to 0.26 ms, 1.83 times) and stepped reads (1.32 to
+  1.72 times; 6.6 to 11.4 ms for an unsharded, uncompressed array). Of an
+  integer array stored in its own dtype, the filter's default, the most is a
+  read of one uncompressed chunk of 2048 x 4096: `int16` 14.6 to 17.8 ms (1.22
+  times; it is now computed in `float64`, as numcodecs does, where it was
+  `float32`), `int32` 30.5 to 32.7 ms (1.07 times) and `int64` 47.2 to 52.9 ms
+  (1.12 times), whose cause was not isolated. Medians of 20 fresh processes
+  per build, each the median of 9 reads; release builds, local disk, warm page
+  cache, `RAYON_NUM_THREADS=4`, Intel i7-9750H.
 - The error for an icechunk session that cannot be read no longer shows what
   it quotes from the session, which could be a credential ([#262], #259). It
   is cut at its first quote and ends with `<redacted>`. Only a message that
@@ -3362,5 +3411,6 @@ below.
 [#278]: https://github.com/aladinor/rustytree/pull/278
 [#279]: https://github.com/aladinor/rustytree/pull/279
 [#280]: https://github.com/aladinor/rustytree/pull/280
+[#281]: https://github.com/aladinor/rustytree/pull/281
 [#282]: https://github.com/aladinor/rustytree/pull/282
 [#283]: https://github.com/aladinor/rustytree/pull/283

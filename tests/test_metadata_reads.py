@@ -164,7 +164,7 @@ def test_a_node_built_from_a_listing_is_refused_as_its_open(
 ) -> None:
     """A node the walk builds from its parent's listing is refused with the
     error its own open gives: here one whose `extensions` holds an entry
-    marked `must_understand`, which zarrs 0.23.14 refuses as an additional
+    marked `must_understand`, which zarrs 0.23.15 refuses as an additional
     field it does not support (as before #177)."""
     path = tmp_path / "store.zarr"
     data = xr.Dataset({"w": ("x", np.arange(3.0))})
