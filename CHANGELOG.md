@@ -53,6 +53,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   20 fresh processes, release builds, local disk, `RAYON_NUM_THREADS=4`; most
   ranges overlap). With 1 KiB inner chunks, or `zstd` shards of shards, the
   median went down.
+
+- Docs: the Errors page is laid out by exception type, the Performance page
+  starts with the KLOT table, and session cache, timing and logging are on a new
+  "Tuning and debugging" page. The measurements of the Dask and Lazy reads pages
+  are in a "Measurements" section of each ([#283], #269).
 - Docs: the usage pages for groups, consolidated metadata, CF times, lazy reads
   and Dask each start with a short answer and a snippet, followed by the existing
   text with rare cases later and the warnings set apart ([#282], #268).
@@ -3408,3 +3413,4 @@ below.
 [#280]: https://github.com/aladinor/rustytree/pull/280
 [#281]: https://github.com/aladinor/rustytree/pull/281
 [#282]: https://github.com/aladinor/rustytree/pull/282
+[#283]: https://github.com/aladinor/rustytree/pull/283
