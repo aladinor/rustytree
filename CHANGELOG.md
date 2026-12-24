@@ -30,6 +30,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- Docs: the usage pages for groups, consolidated metadata, CF times, lazy reads
+  and Dask each start with a short answer and a snippet, followed by the existing
+  text with rare cases later and the warnings set apart ([#282], #268).
 - When the bytes of an icechunk session cannot be read, the `ValueError` now
   names the versions of rustytree, of the icechunk crate it links and of the
   Python icechunk installed, and says that a version mismatch is the likely
@@ -3355,3 +3358,4 @@ below.
 [#278]: https://github.com/aladinor/rustytree/pull/278
 [#279]: https://github.com/aladinor/rustytree/pull/279
 [#280]: https://github.com/aladinor/rustytree/pull/280
+[#282]: https://github.com/aladinor/rustytree/pull/282

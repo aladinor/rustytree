@@ -1,5 +1,19 @@
 # Lazy reads and indexes
 
+Variables come back lazy: chunks are not fetched until xarray asks for them, except that
+1-D self-named dimension coordinates are read at open. Pass `lazy_indexes=True` to read
+those on first use instead (two exceptions on a tree open are described below), and
+`create_default_indexes=False` with it, which gives the same tree unless a coordinate is
+shadowed. With or without `lazy_indexes=True`, a time variable is read at open where
+metadata cannot decide its dtype, or where a `CFDatetimeCoder` you pass infers it from the
+values ([CF time decoding](times.md#cf-time-decoding)). `session` is as in
+[Getting started](../getting-started.md#open-a-store).
+
+```python
+tree = xr.open_datatree(session.store, engine="rustytree",
+                        lazy_indexes=True, create_default_indexes=False)
+```
+
 ## Lazy reads
 
 Variables come back as `LazilyIndexedArray(RustyBackendArray)` —
@@ -11,17 +25,8 @@ doesn't fan out N serial chunk reads on open. With `lazy_indexes=True`
 (below) the coordinates skip that step and are not read at open
 (except, on a tree open, a child group's own copy of an ancestor's
 coordinate, see below). A variable named in `drop_variables`, and every
-variable of a group that `group_filter` leaves out, is never fetched. A
-one-shot iterable (a generator, `iter(list)`, `map`) given as
-`drop_variables` drops its names in every group of a tree open, unlike
-`engine="zarr"`, which drops them only in the first
-group. (The walk decides which groups `group_filter` keeps as
-`PurePosixPath.match` does on Python 3.14; Python 3.12 matches a few relative
-patterns differently, for example one with `**` or one whose first segment is
-a character class. There a group that the filter leaves out can still have
-its coordinates fetched, and a group that Python 3.12's filter keeps but the
-walk's matcher does not, for example `/sweep_0` for `**/sweep_0`, is not
-pre-fetched by the walk, so xarray reads its coordinates at open.)
+variable of a group that `group_filter` leaves out, is never fetched.
+(On Python 3.12 a few `group_filter` patterns differ: see the edge cases below.)
 
 **What a read fetches.** A read fetches only the chunks that hold a
 selected element, and allocates only the result. A slice reads the chunks
@@ -54,6 +59,20 @@ at open, whether or not `cftime` is installed, except a self-named 1-D one
 on a default open, whose index needs its values. Reads return `StringDType`
 arrays. 
 
+### Edge cases: `drop_variables` and `group_filter`
+
+A
+one-shot iterable (a generator, `iter(list)`, `map`) given as
+`drop_variables` drops its names in every group of a tree open, unlike
+`engine="zarr"`, which drops them only in the first
+group. (The walk decides which groups `group_filter` keeps as
+`PurePosixPath.match` does on Python 3.14; Python 3.12 matches a few relative
+patterns differently, for example one with `**` or one whose first segment is
+a character class. There a group that the filter leaves out can still have
+its coordinates fetched, and a group that Python 3.12's filter keeps but the
+walk's matcher does not, for example `/sweep_0` for `**/sweep_0`, is not
+pre-fetched by the walk, so xarray reads its coordinates at open.)
+
 ## Lazy indexes (`lazy_indexes=True`)
 
 By default every dimension coordinate is read at open and indexed with a
@@ -83,6 +102,11 @@ ds.xindexes["azimuth"]                   # <LazyIndex 'azimuth' (not loaded)>
 ds.sel(azimuth=90.0, method="nearest")   # reads azimuth, once
 ```
 
+The keyword works on
+`xr.open_datatree` (including a literal `group=` subtree open), on
+`xr.open_groups` and on `xr.open_dataset`. The default
+(`lazy_indexes=False`) is unchanged.
+
 Each dimension coordinate gets a `rustytree.LazyIndex`. The coordinate is
 read, once, the first time an operation needs real labels (`.sel`,
 alignment, `concat`, `ds.indexes`, `ds["x"].values`, or using the labels of
@@ -99,6 +123,116 @@ read once is shared by the Dataset, its copies, the index, every node that
 inherits it and every selection of it: a coordinate inherited through the
 tree is one `LazyIndex` shared by the parent and every child, so it is read
 once.
+
+**Pass `create_default_indexes=False` with it.** `create_default_indexes`
+is an xarray keyword of `xr.open_datatree`, `xr.open_groups` and
+`xr.open_dataset` (default
+`True`). After the backend returns, xarray goes over every group and gives
+each 1-D dimension coordinate that has no index yet a default
+`PandasIndex`. With `lazy_indexes=True` the backend has already given
+every such coordinate its `LazyIndex`, except a shadowed one (below). So
+that pass changes nothing else, but it still costs time, because xarray
+rebuilds every group, and the tree, to run it. Skipping it gives the same
+tree, unless a coordinate is shadowed (`session` as in
+[Getting started](../getting-started.md#open-a-store)):
+
+```python
+tree = xr.open_datatree(session.store, engine="rustytree",
+                        lazy_indexes=True, create_default_indexes=False)
+```
+
+It has the same `LazyIndex` objects on the same coordinates, the same
+inherited coordinates and the same variables, and `.sel` gives the same
+results. Measured on 2026-12-01 against `s3://nexrad-arco/KLOT` (185
+groups, anonymous, from a laptop; fresh processes, 3 with the keyword and
+5 without, each doing one first open and three repeat opens of one
+`session.store`; medians): a repeat open took 0.399 s with the keyword and
+0.535 s without it (build not recorded; network-bound). On a local
+185-group store with KLOT's layout, in a release build: 0.404 s against
+0.525 s.
+
+:::{warning}
+Do not pass it without `lazy_indexes=True` unless you want no indexes at
+all. On a default open it leaves every dimension coordinate without an
+index: `ds.xindexes` is empty, and a child group no longer inherits its
+ancestors' coordinates, because a DataTree inherits only indexed
+coordinates (in a tree shaped like KLOT, a sweep then has no `vcp_time`
+coordinate). It does not save the reads either: a default open still reads
+every dimension coordinate at open, for the indexes it then does not
+build.
+:::
+
+A few operations need the labels themselves and so read the coordinate
+(once; later operations reuse that read): `ds.equals(other)` and
+`Variable.equals` compare them, `dask.base.tokenize(ds)` hashes them, and
+`ds.load()`, `ds.compute()` and `xr.load_dataset(...)` read them, so the
+loaded result no longer depends on the store.
+
+### Changing labels and combining objects
+
+**Read-only coordinates.** A lazily indexed coordinate is a real
+`xarray.IndexVariable`, as on a default open, so it is read-only by
+xarray's own rules: `ds["x"][0] = v` raises `TypeError`, and
+`ds["x"].values[0] = v` (under pandas >= 3, see below),
+`ds["x"].values = new` and `ds["x"].data = new` raise `ValueError`, before
+and after the read, on the Dataset, its copies, a slice of it and every
+node that inherits the coordinate. It is never turned into a dask array
+(`Dataset.chunk`, `open_dataset(chunks=...)`).
+To change the labels, assign new ones with `assign_coords`,
+for example `ds.assign_coords(x=ds["x"].values * 2)` (the new coordinate
+gets a `PandasIndex`), or convert with
+`rustytree.to_pandas_indexes(ds)`, after which the coordinates behave
+exactly as on a default open.
+
+Read-only labels (`ds["x"].values[0] = v` raising `ValueError`) are
+pandas >= 3 behaviour, as in xarray itself: pandas 3 makes index arrays
+read-only. Under pandas 2 a write into `.values` of an index coordinate is
+accepted on every engine (`engine="zarr"`, a default open and a lazy one):
+it changes the labels in place, and a write through a copy (deep ones
+included), a slice or a node that inherits the coordinate changes the
+original Dataset's labels and index too. One difference from a default
+open remains under pandas 2: after such a write through a deep copy
+(`ds.copy(deep=True)` or `copy.deepcopy(ds)`), the copy's own index
+(`copy.xindexes["x"]`) shows the written label on a lazy open, while on a
+default open and on `engine="zarr"` it keeps the original label.
+Converting with `rustytree.to_pandas_indexes(ds)` first, or running
+pandas 3, avoids it. The other refusals above hold under pandas 2 as well.
+
+**Limitation.** xarray groups indexes for alignment by their exact type.
+A `LazyIndex`-indexed object aligns with a `PandasIndex`-indexed one (for
+example a default open, or a Dataset built in memory) only when the labels
+are equal; when a join is needed xarray raises
+`AlignmentError: conflicting indexes`. For the same reason
+`Dataset.identical` is `False` against a default open, while
+`Dataset.equals` is `True`. Objects derived from one lazy open (slices,
+selections, arithmetic results) all keep `LazyIndex`, so they align and
+concat with each other.
+
+The same rule catches two more operations:
+
+- `Dataset.reindex` and `DataArray.reindex` to labels that differ from the
+  current ones (a subset, new labels, `method="nearest"`, `fill_value`)
+  raise `AlignmentError: conflicting indexes` even on a single lazily
+  indexed object, because xarray builds a `PandasIndex` from the new
+  labels. So does `reindex_like` against a `PandasIndex`-indexed object.
+  Reindexing to the current labels, or `reindex_like` against an object
+  from the same lazy open, works.
+- `xr.concat` along the indexed dimension works when a lazily indexed
+  object comes first (the result keeps a `LazyIndex`), but raises
+  `AttributeError: 'LazyIndex' object has no attribute 'dim'` when a
+  `PandasIndex`-indexed object comes first.
+
+To combine with objects indexed elsewhere, or to reindex to new labels,
+convert first:
+
+```python
+ds = rustytree.to_pandas_indexes(ds)  # reads every lazily indexed coordinate
+```
+
+`to_pandas_indexes` replaces every `LazyIndex` of a Dataset with its
+`PandasIndex` and returns the Dataset unchanged when there is none.
+
+### Details: what is read, and when
 
 **Selections follow one rule.** A positional selection taken before the
 read (`ds.isel(x=slice(1, 3))`, `ds.isel(x=[3, 0])`, `ds.isel(x=2)`,
@@ -180,46 +314,19 @@ where it is not installed (a non-standard calendar such as `noleap`, or a
 reference date `datetime64` cannot hold), deciding the dtype itself needs
 cftime, so the lazy open fails at open with the default open's exception.
 
-The keyword works on
-`xr.open_datatree` (including a literal `group=` subtree open), on
-`xr.open_groups` and on `xr.open_dataset`. The default
-(`lazy_indexes=False`) is unchanged.
-
-**Pass `create_default_indexes=False` with it.** `create_default_indexes`
-is an xarray keyword of `xr.open_datatree`, `xr.open_groups` and
-`xr.open_dataset` (default
-`True`). After the backend returns, xarray goes over every group and gives
-each 1-D dimension coordinate that has no index yet a default
-`PandasIndex`. With `lazy_indexes=True` the backend has already given
-every such coordinate its `LazyIndex`, except a shadowed one (below). So
-that pass changes nothing else, but it still costs time, because xarray
-rebuilds every group, and the tree, to run it. Skipping it gives the same
-tree, unless a coordinate is shadowed (`session` as in
-[Getting started](../getting-started.md#open-a-store)):
-
-```python
-tree = xr.open_datatree(session.store, engine="rustytree",
-                        lazy_indexes=True, create_default_indexes=False)
-```
-
-It has the same `LazyIndex` objects on the same coordinates, the same
-inherited coordinates and the same variables, and `.sel` gives the same
-results. Measured on 2026-12-01 against `s3://nexrad-arco/KLOT` (185
-groups, anonymous, from a laptop; fresh processes, 3 with the keyword and
-5 without, each doing one first open and three repeat opens of one
-`session.store`; medians): a repeat open took 0.399 s with the keyword and
-0.535 s without it (build not recorded; network-bound). On a local
-185-group store with KLOT's layout, in a release build: 0.404 s against
-0.525 s.
-
-Do not pass it without `lazy_indexes=True` unless you want no indexes at
-all. On a default open it leaves every dimension coordinate without an
-index: `ds.xindexes` is empty, and a child group no longer inherits its
-ancestors' coordinates, because a DataTree inherits only indexed
-coordinates (in a tree shaped like KLOT, a sweep then has no `vcp_time`
-coordinate). It does not save the reads either: a default open still reads
-every dimension coordinate at open, for the indexes it then does not
-build.
+On a tree open, only coordinates stored once, at the level the children
+inherit from, stay unread at open. A child group that stores its own copy of
+an ancestor's dimension coordinate (for example a store written group by
+group with `ds.to_zarr(group=...)` from Datasets that each carry it) has
+both copies read at open, because `DataTree` checks that the child's
+coordinate matches its parent's, which compares two different `LazyIndex`
+objects by value. Those reads go one at a time through the lazy backend,
+where the default open pre-fetches the coordinates during the walk. A
+literal `group=` subtree open rooted at such a child does not read them: the
+merge that brings the ancestors' variables onto the subtree root
+(`include_ancestor_coords=True`, the default) runs before the lazy indexes
+are attached, as on a default open, so it compares nothing and the child's
+own coordinate wins.
 
 **A descendant variable named like an ancestor's dimension coordinate.**
 When a group holds its own variable `time` on other dimensions than
@@ -245,88 +352,6 @@ the chunked tree with `DataTree.from_dict` from each group's dataset view)
 and any `map_over_datasets` on the tree drop the group's own `time`. This
 is xarray behaviour, not rustytree's; rename one of the two variables if
 you need both.
-
-A few operations need the labels themselves and so read the coordinate
-(once; later operations reuse that read): `ds.equals(other)` and
-`Variable.equals` compare them, `dask.base.tokenize(ds)` hashes them, and
-`ds.load()`, `ds.compute()` and `xr.load_dataset(...)` read them, so the
-loaded result no longer depends on the store.
-
-On a tree open, only coordinates stored once, at the level the children
-inherit from, stay unread at open. A child group that stores its own copy of
-an ancestor's dimension coordinate (for example a store written group by
-group with `ds.to_zarr(group=...)` from Datasets that each carry it) has
-both copies read at open, because `DataTree` checks that the child's
-coordinate matches its parent's, which compares two different `LazyIndex`
-objects by value. Those reads go one at a time through the lazy backend,
-where the default open pre-fetches the coordinates during the walk. A
-literal `group=` subtree open rooted at such a child does not read them: the
-merge that brings the ancestors' variables onto the subtree root
-(`include_ancestor_coords=True`, the default) runs before the lazy indexes
-are attached, as on a default open, so it compares nothing and the child's
-own coordinate wins.
-
-**Read-only coordinates.** A lazily indexed coordinate is a real
-`xarray.IndexVariable`, as on a default open, so it is read-only by
-xarray's own rules: `ds["x"][0] = v` raises `TypeError`, and
-`ds["x"].values[0] = v` (under pandas >= 3, see below),
-`ds["x"].values = new` and `ds["x"].data = new` raise `ValueError`, before
-and after the read, on the Dataset, its copies, a slice of it and every
-node that inherits the coordinate. It is never turned into a dask array
-(`Dataset.chunk`, `open_dataset(chunks=...)`).
-To change the labels, assign new ones with `assign_coords`,
-for example `ds.assign_coords(x=ds["x"].values * 2)` (the new coordinate
-gets a `PandasIndex`), or convert with
-`rustytree.to_pandas_indexes(ds)`, after which the coordinates behave
-exactly as on a default open.
-
-Read-only labels (`ds["x"].values[0] = v` raising `ValueError`) are
-pandas >= 3 behaviour, as in xarray itself: pandas 3 makes index arrays
-read-only. Under pandas 2 a write into `.values` of an index coordinate is
-accepted on every engine (`engine="zarr"`, a default open and a lazy one):
-it changes the labels in place, and a write through a copy (deep ones
-included), a slice or a node that inherits the coordinate changes the
-original Dataset's labels and index too. One difference from a default
-open remains under pandas 2: after such a write through a deep copy
-(`ds.copy(deep=True)` or `copy.deepcopy(ds)`), the copy's own index
-(`copy.xindexes["x"]`) shows the written label on a lazy open, while on a
-default open and on `engine="zarr"` it keeps the original label.
-Converting with `rustytree.to_pandas_indexes(ds)` first, or running
-pandas 3, avoids it. The other refusals above hold under pandas 2 as well.
-
-**Limitation.** xarray groups indexes for alignment by their exact type.
-A `LazyIndex`-indexed object aligns with a `PandasIndex`-indexed one (for
-example a default open, or a Dataset built in memory) only when the labels
-are equal; when a join is needed xarray raises
-`AlignmentError: conflicting indexes`. For the same reason
-`Dataset.identical` is `False` against a default open, while
-`Dataset.equals` is `True`. Objects derived from one lazy open (slices,
-selections, arithmetic results) all keep `LazyIndex`, so they align and
-concat with each other.
-
-The same rule catches two more operations:
-
-- `Dataset.reindex` and `DataArray.reindex` to labels that differ from the
-  current ones (a subset, new labels, `method="nearest"`, `fill_value`)
-  raise `AlignmentError: conflicting indexes` even on a single lazily
-  indexed object, because xarray builds a `PandasIndex` from the new
-  labels. So does `reindex_like` against a `PandasIndex`-indexed object.
-  Reindexing to the current labels, or `reindex_like` against an object
-  from the same lazy open, works.
-- `xr.concat` along the indexed dimension works when a lazily indexed
-  object comes first (the result keeps a `LazyIndex`), but raises
-  `AttributeError: 'LazyIndex' object has no attribute 'dim'` when a
-  `PandasIndex`-indexed object comes first.
-
-To combine with objects indexed elsewhere, or to reindex to new labels,
-convert first:
-
-```python
-ds = rustytree.to_pandas_indexes(ds)  # reads every lazily indexed coordinate
-```
-
-`to_pandas_indexes` replaces every `LazyIndex` of a Dataset with its
-`PandasIndex` and returns the Dataset unchanged when there is none.
 
 The laziness lives in the coordinate's data object, a subclass of xarray's
 internal `PandasIndexingAdapter`, under a subclass of `IndexVariable` (see
