@@ -108,6 +108,19 @@ process or not).
 - PR base is always `main` unless deliberately stacking on another open PR
   (and even then, retarget to `main` before merge).
 
+## Bumping icechunk
+
+The icechunk crate, `typetag` and the Python `icechunk` minor are bumped by
+hand and together; the header of `.github/dependabot.yml` says why. The same
+PR also extends `KNOWN_TAGS` in `src/error.rs` with the serde tags the new
+release adds to the credentials and the storage of a session: they are the
+only values the error for an unreadable session shows, and every other one is
+`<redacted>`. The test
+`known_tags_are_those_the_linked_icechunk_expects_and_the_newer_ones` fails
+until the list equals the tags of the types it probes (a tag the release
+drops leaves the list too); a new tagged type has to be probed there by hand.
+Add exact names only, never a pattern.
+
 ## Per-PR audit
 
 For any PR touching Rust source or build configuration:

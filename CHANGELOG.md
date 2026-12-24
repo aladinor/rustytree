@@ -33,6 +33,13 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 - Docs: the usage pages for groups, consolidated metadata, CF times, lazy reads
   and Dask each start with a short answer and a snippet, followed by the existing
   text with rare cases later and the warnings set apart ([#282], #268).
+- When the bytes of an icechunk session cannot be read, the `ValueError` now
+  names the versions of rustytree, of the icechunk crate it links and of the
+  Python icechunk installed, and says that a version mismatch is the likely
+  cause, instead of only `wrong msgpack marker FixArray(2)` or the like
+  ([#262], #259). The same holds where a pickled array is reopened, as on a
+  Dask worker. The text of icechunk's own error is the `__cause__`. The crate
+  version is also in `rustytree._rustytree.ICECHUNK_VERSION`.
 - Docs: the site's `usage.md` page is now a "User guide" index, one line per
   task with a link, and the links to its old section headings still work. The
   start page has an install line, the other ways to open a store and a short
@@ -87,6 +94,15 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- The error for an icechunk session that cannot be read no longer shows what
+  it quotes from the session, which could be a credential ([#262], #259). It
+  is cut at its first quote and ends with `<redacted>`. Only a message that
+  serde itself builds (`unknown variant`, `unknown field`, `invalid type`,
+  `invalid value`) keeps its text after the value, and shows the value when
+  it is exactly one of the type names icechunk uses for the credentials and
+  the storage of a session, such as `s3_requester_pays`. A value that an
+  error held outside quotes would still be shown; none is known. No released
+  pair of icechunk versions is known to have put a credential in an error.
 - Docs: wrong statements in the README and `docs/` ([#252], #246). The
   install instructions now say that icechunk is installed separately, the
   glob keyword is `group_filter=`, the `storage_options` keys and the URL
@@ -3334,8 +3350,9 @@ below.
 [#255]: https://github.com/aladinor/rustytree/pull/255
 [#256]: https://github.com/aladinor/rustytree/pull/256
 [#257]: https://github.com/aladinor/rustytree/pull/257
-[#261]: https://github.com/aladinor/rustytree/pull/261
 [#260]: https://github.com/aladinor/rustytree/pull/260
+[#261]: https://github.com/aladinor/rustytree/pull/261
+[#262]: https://github.com/aladinor/rustytree/pull/262
 [#275]: https://github.com/aladinor/rustytree/pull/275
 [#276]: https://github.com/aladinor/rustytree/pull/276
 [#278]: https://github.com/aladinor/rustytree/pull/278

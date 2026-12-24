@@ -9,6 +9,8 @@
 //!   - missing keys, and groups missing from consolidated metadata -> `KeyError`
 //!   - bad input, a `group=` that names an array, and a chunk grid refused
 //!     before zarrs builds it -> `ValueError`
+//!   - icechunk session bytes that do not decode -> `ValueError` naming the
+//!     icechunk versions, with icechunk's own error as its `__cause__`
 //!   - Zarr v2 metadata found in the store -> `NotImplementedError`
 //!   - everything else (catch-all upstream errors) -> `RuntimeError`
 //!
@@ -67,14 +69,16 @@ pub(crate) enum RustytreeError {
         refusal: crate::walk::GridRefusal,
     },
 
-    /// Failure round-tripping an icechunk `Session` through its msgpack
-    /// `as_bytes()` / `from_bytes()` API. Surfaces from
-    /// `icechunk_store::store_from_session_bytes` when the user hands us
-    /// bytes that aren't a valid serialised session — typically because
-    /// `icechunk` and `icechunk-python` linked different minor versions
-    /// and the format drifted, or the bytes were corrupted in transit.
+    /// The bytes of an icechunk `Session` do not decode
+    /// (`Session::from_bytes`): typically because the Python icechunk that
+    /// wrote them and the crate linked here are of different versions and the
+    /// format changed between them, or the bytes were damaged in transit.
+    ///
+    /// Holds the text of icechunk's error, not the error, which can quote a
+    /// credential: only [`RustytreeError::undecodable_session`] builds it, and
+    /// it redacts the text. Python sees the message of [`unreadable_session`].
     #[error("icechunk session: {0}")]
-    IcechunkSession(#[from] icechunk::session::SessionError),
+    IcechunkSession(String),
 
     /// The walk opened a group or array whose metadata is Zarr v2
     /// (`.zgroup` / `.zarray`). rustytree supports Zarr v3 only; the
@@ -98,6 +102,17 @@ pub(crate) enum RustytreeError {
     Other(String),
 }
 
+impl RustytreeError {
+    /// The error for session bytes that `Session::from_bytes` refused with
+    /// `err`. Keeps the text of `err` with the value it quotes redacted
+    /// ([`redact_rejected_value`]), and without its span trace, so no
+    /// unredacted copy outlives this call: not in `Display`, `Debug` or the
+    /// Python exception and its `__cause__`.
+    pub(crate) fn undecodable_session(err: &icechunk::session::SessionError) -> Self {
+        Self::IcechunkSession(redact_rejected_value(&err.kind.to_string()))
+    }
+}
+
 impl From<RustytreeError> for PyErr {
     fn from(err: RustytreeError) -> Self {
         let msg = err.to_string();
@@ -106,21 +121,197 @@ impl From<RustytreeError> for PyErr {
             RustytreeError::NotFound(_) | RustytreeError::NotInConsolidated(_) => {
                 PyKeyError::new_err(msg)
             }
+            RustytreeError::IcechunkSession(_) => unreadable_session(msg),
             // `InvalidInput` (caller-supplied kwargs),
-            // `IcechunkSession` (caller-supplied bytes blob),
             // `GroupIsArray` (a `group=` that names an array, #191) and
             // `ChunkGrid` (a refused chunk grid in the store's metadata,
             // #219) all surface as `ValueError` — identical body intentional;
             // grouped to silence clippy::match_same_arms while keeping
             // the variants explicit at the call site.
             RustytreeError::InvalidInput(_)
-            | RustytreeError::IcechunkSession(_)
             | RustytreeError::GroupIsArray(_)
             | RustytreeError::ChunkGrid { .. } => PyValueError::new_err(msg),
             RustytreeError::ZarrV2 { .. } => PyNotImplementedError::new_err(msg),
             RustytreeError::Other(_) => PyRuntimeError::new_err(msg),
         }
     }
+}
+
+/// The `ValueError` for session bytes that do not decode (#259), with
+/// `original`, the message of icechunk's error, as its `__cause__`.
+///
+/// Built here, not in Python, because unpickling an array handle (on a Dask
+/// worker, say) calls the extension directly, with no rustytree Python code
+/// around it to explain the error.
+fn unreadable_session(original: String) -> PyErr {
+    Python::attach(|py| {
+        let message = unreadable_session_message(&versions_here(py), &original);
+        let err = PyValueError::new_err(message);
+        err.set_cause(py, Some(PyValueError::new_err(original)));
+        err
+    })
+}
+
+/// The versions that decide which session bytes can be read here, for an
+/// error message. Python icechunk is `not found` where it is not installed.
+pub(crate) fn versions_here(py: Python<'_>) -> String {
+    format!(
+        "rustytree {}, its icechunk crate {}, Python icechunk {}",
+        env!("CARGO_PKG_VERSION"),
+        crate::ICECHUNK_VERSION,
+        installed_icechunk(py).as_deref().unwrap_or("not found"),
+    )
+}
+
+/// The version of the Python icechunk installed in this environment, from its
+/// package metadata, so icechunk is not imported. `None` when there is none:
+/// it is optional, on a worker too. Any other failure to read it is `None` as
+/// well, since it must not replace the error being explained.
+fn installed_icechunk(py: Python<'_>) -> Option<String> {
+    py.import("importlib.metadata")
+        .and_then(|metadata| metadata.call_method1("version", ("icechunk",)))
+        .and_then(|version| version.extract())
+        .ok()
+}
+
+/// The text of [`unreadable_session`]: one text for an open and for a pickled
+/// array reopened elsewhere, so each sentence has to be true of both. On a
+/// reopen the Python icechunk here did not write the bytes, and the rustytree
+/// that pickled the array could read them. It ends with `original`, because
+/// an exception that Dask sends from a worker can lose its `__cause__`.
+fn unreadable_session_message(versions: &str, original: &str) -> String {
+    format!(
+        "rustytree could not read this icechunk session. The likely cause is a version mismatch. \
+         Versions here: {versions}. To open a session, create it with a Python icechunk of the \
+         same minor version as the crate. To use a pickled array (on a Dask worker, say), have \
+         the same rustytree version where it is pickled and where it is reopened. If the two \
+         icechunk versions here match, the session was written by another icechunk version \
+         elsewhere, or the bytes are damaged or are not an icechunk session. Original error: \
+         {original}"
+    )
+}
+
+/// The values a decode error may quote from session bytes: the serde tags
+/// of the credentials and of the storage of an icechunk session, and no other
+/// string ([`redact_rejected_value`]). A tag names a type, so none of these
+/// can tell a reader a secret, and a secret is shown only if it is, to the
+/// letter, one of these names from icechunk's public source.
+///
+/// Exact names only, never a pattern: a rule on the shape of a value lets a
+/// password of that shape through (#262). Extend it by hand when the icechunk
+/// crate is bumped (`docs/contributing.md`): a test fails for a tag that a
+/// type it probes expects and that is not here, or that is here and that no
+/// type expects any more. Sorted, for the reader.
+const KNOWN_TAGS: &[&str] = &[
+    // Typetag names: the `Storage` impls (tag `type`), and icechunk-python's
+    // credentials fetcher, which `src/py_credentials.rs` registers and
+    // `_is_python_credentials_fetcher_error` (backend.py) looks for.
+    "LatencyStorage",
+    "MeteringStorage",
+    "ObjectStorage",
+    "PythonCredentialsFetcher",
+    "RedirectStorage",
+    "S3Storage",
+    // `AzureStaticCredentials` and `AzureRefreshableCredential`,
+    // `GcsStaticCredentials`, `S3Credentials` (as `GcsCredentials` and
+    // `AzureCredentials`), `Credentials`, and the `ObjectStoreBackend` impls
+    // (tag `object_store_provider_type`), of icechunk 2.5.0, but for the two
+    // names marked.
+    "access_key",
+    "anonymous",
+    "application_credentials",
+    "azure",
+    "azure_object_store_provider",
+    "bearer_token",
+    "from_env",
+    "gcs",
+    "gcs_object_store_provider",
+    "gcs_requester_pays", // `Credentials` of icechunk 2.6.0 (#258)
+    "http_access",
+    "http_object_store_provider",
+    "in_memory_object_store_provider",
+    "local_file_system_access",
+    "local_file_system_object_store_provider",
+    "refreshable",
+    "s3",
+    "s3_object_store_provider",
+    "s3_requester_pays", // `Credentials` of icechunk 2.6.0 (#258)
+    "s_a_s_token",
+    "service_account",
+    "service_account_key",
+    "static",
+];
+
+/// How the messages that serde itself builds lead to the value they quote
+/// from the input, and the quote around it: the default methods of
+/// `serde::de::Error` (`unknown_variant`, `unknown_field`, `invalid_type`,
+/// `invalid_value`) with the `Display` of `serde::de::Unexpected`
+/// (`serde_core` 1.0, `src/de/mod.rs`). rmp-serde (`decode::Error::Syntax`) and
+/// typetag (`de.rs`, `unknown_variant`) pass them on as they are, and
+/// erased-serde, under typetag, builds them again with the same methods. After the
+/// value these messages always go on with `, expected ...` or
+/// `, there are no ...`, text of the code.
+const SERDE_VALUE_LEADS: &[(&str, &str)] = &[
+    ("unknown variant ", "`"),
+    ("unknown field ", "`"),
+    ("invalid type: boolean ", "`"),
+    ("invalid type: integer ", "`"),
+    ("invalid type: floating point ", "`"),
+    ("invalid type: character ", "`"),
+    ("invalid type: string ", "\""),
+    ("invalid value: boolean ", "`"),
+    ("invalid value: integer ", "`"),
+    ("invalid value: floating point ", "`"),
+    ("invalid value: character ", "`"),
+    ("invalid value: string ", "\""),
+];
+
+/// `text`, a decode error, without what it quotes from the session bytes.
+///
+/// Session bytes hold credentials by position, so when the layout differs
+/// between versions a quoted value can be a secret (#259). Whatever follows
+/// the first quote is taken for the value and replaced by `<redacted>`, to
+/// the end of the text: an error of another crate can end with the value
+/// (url: `relative URL without a base: "X"`; typetag: `non-unique tag of T:
+/// "X"`), and the value can hold any text, serde's own words too (#262).
+///
+/// Only a message that serde itself builds ([`SERDE_VALUE_LEADS`]) keeps
+/// what follows the value, which is text of the code (``unknown variant `X`,
+/// expected one of `a`, `b` ``). The value can hold quotes, commas and that
+/// very text, so quotes are not paired: it runs from the first quote to the
+/// last one before the final `, expected` or `, there are no`. And only
+/// there is the value shown, when all of it is one of [`KNOWN_TAGS`].
+fn redact_rejected_value(text: &str) -> String {
+    let Some(open) = text.find(['`', '"']) else {
+        return text.to_owned();
+    };
+    let (before, quoted) = text.split_at(open);
+    let (quote, rest) = quoted.split_at(1);
+    let to_the_end = || format!("{before}{quote}<redacted>{quote}");
+
+    let built_by_serde = SERDE_VALUE_LEADS
+        .iter()
+        .any(|(lead, its_quote)| before.ends_with(lead) && quote == *its_quote);
+    let value_end = [", expected ", ", there are no "]
+        .into_iter()
+        .filter_map(|marker| rest.rfind(marker))
+        .max();
+    let (Some(value_end), true) = (value_end, built_by_serde) else {
+        return to_the_end();
+    };
+    let (head, tail) = rest.split_at(value_end);
+    // serde closes the quote right before the marker, but for a 128-bit
+    // integer (``integer `1` as i128``).
+    let Some((value, after)) = head.rsplit_once(quote) else {
+        return to_the_end();
+    };
+    if !matches!(after, "" | " as i128" | " as u128") {
+        return to_the_end();
+    }
+    if KNOWN_TAGS.contains(&value) {
+        return text.to_owned();
+    }
+    format!("{before}{quote}<redacted>{quote}{after}{tail}")
 }
 
 // Cross-FFI behaviour (the `From<RustytreeError> for PyErr` impl mapping each
@@ -176,16 +367,288 @@ mod tests {
 
     #[test]
     fn display_icechunk_session_wraps_underlying() {
-        // Construct via the `?` path: `Session::from_bytes` on garbage
-        // produces a `SessionError`, which our `#[from]` arm wraps.
-        let err: RustytreeError = icechunk::session::Session::from_bytes(b"garbage")
-            .expect_err("from_bytes(\"garbage\") should fail")
-            .into();
+        let err = RustytreeError::undecodable_session(
+            &icechunk::session::Session::from_bytes(b"garbage")
+                .expect_err("from_bytes(\"garbage\") should fail"),
+        );
         let msg = err.to_string();
         assert!(
             msg.starts_with("icechunk session: "),
             "expected typed prefix, got: {msg}"
         );
-        assert!(matches!(err, RustytreeError::IcechunkSession(_)));
+    }
+
+    #[test]
+    fn unreadable_session_message_holds_the_versions_and_ends_with_the_original() {
+        let msg = unreadable_session_message("a 1, b 2", "bad marker");
+        assert!(msg.contains("Versions here: a 1, b 2."), "{msg}");
+        assert!(msg.ends_with("Original error: bad marker"), "{msg}");
+    }
+
+    #[test]
+    fn redact_keeps_known_tags_and_text_without_a_value() {
+        for text in [
+            "unknown variant `PythonCredentialsFetcher`, there are no variants",
+            "invalid type: string \"S3Storage\", expected a sequence",
+            "invalid type: unit value, expected a string",
+            "wrong msgpack marker FixArray(2)",
+        ] {
+            assert_eq!(redact_rejected_value(text), text);
+        }
+        for tag in KNOWN_TAGS {
+            let text = format!("unknown variant `{tag}`, expected `a` or `b`");
+            assert_eq!(redact_rejected_value(&text), text);
+        }
+    }
+
+    #[test]
+    fn redact_drops_every_value_that_is_not_a_known_tag() {
+        let long = "a".repeat(33);
+        for value in [
+            "AKIAFAKEACCESSKEY000",
+            "ABCDEFGHIJKLMNOPQRST",
+            "Secret1",
+            "secret/key",
+            "Secret/key",
+            "",
+            &long,
+            // Secrets with the shape of a tag (#262).
+            "minioadmin",
+            "a3f1c29e8b7d4e6f9012ab34cd56ef78",
+            "Hunter",
+            "correcthorsebatterystaple",
+            "tid_abc",
+            "a",
+            // A known tag is known to the letter.
+            "Static",
+            "static ",
+            " static",
+            "static\n",
+            "static_",
+            "stati",
+            "s3_requester_pays2",
+            "pythoncredentialsfetcher",
+            "PythonCredentialsFetcherX",
+            // Values that hold what surrounds a value.
+            "ab`cd/EF",
+            "ok`, expected `SECRET",
+            "ok`, there are no SECRET",
+            "static`, expected `SECRET",
+            "SECRET`, expected `static",
+            "static` or `SECRET",
+            "a\"b",
+            "line\nSECRET",
+        ] {
+            assert_eq!(
+                redact_rejected_value(&format!("unknown variant `{value}`, expected `a` or `b`")),
+                "unknown variant `<redacted>`, expected `a` or `b`",
+                "{value:?}"
+            );
+            assert_eq!(
+                redact_rejected_value(&format!("unknown field `{value}`, there are no fields")),
+                "unknown field `<redacted>`, there are no fields",
+                "{value:?}"
+            );
+            assert_eq!(
+                redact_rejected_value(&format!("invalid value: string {value:?}, expected x")),
+                "invalid value: string \"<redacted>\", expected x",
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_tags_are_fixed_identifiers() {
+        for tag in KNOWN_TAGS {
+            assert!(
+                !tag.is_empty()
+                    && tag.len() <= 40
+                    && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "{tag:?} is not a plain identifier"
+            );
+        }
+    }
+
+    /// The tags that `T`, read from msgpack `bytes` holding a tag it does not
+    /// know, says it expects.
+    fn expected_tags<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Vec<String> {
+        let text = match rmp_serde::from_slice::<T>(bytes) {
+            Ok(_) => panic!("the tag should be unknown"),
+            Err(err) => err.to_string(),
+        };
+        let (rejected, expected) = text
+            .split_once(", expected ")
+            .unwrap_or_else(|| panic!("no expected tags in: {text}"));
+        assert_eq!(rejected, "unknown variant `no_such_tag`");
+        expected
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A positional enum (rmp-serde writes the tag first), with `no_such_tag`.
+    fn expected_variants<T: serde::de::DeserializeOwned>() -> Vec<String> {
+        expected_tags::<T>(&rmp_serde::to_vec(&("no_such_tag", 0)).expect("msgpack"))
+    }
+
+    /// A typetag trait object, a map whose `tag` key holds `no_such_tag`.
+    fn expected_impls<T: serde::de::DeserializeOwned>(tag: &str) -> Vec<String> {
+        let map = std::collections::BTreeMap::from([(tag, "no_such_tag")]);
+        expected_tags::<T>(&rmp_serde::to_vec(&map).expect("msgpack"))
+    }
+
+    /// Fails when a bump of the icechunk crate brings a tag that
+    /// [`KNOWN_TAGS`] lacks, or drops one it holds: the list is the tags of
+    /// the linked crate and the newer ones named below, and no others. It
+    /// sees the types probed here only: probe a new tagged type of the
+    /// credentials or the storage here too.
+    #[test]
+    fn known_tags_are_those_the_linked_icechunk_expects_and_the_newer_ones() {
+        use icechunk::config::{
+            AzureCredentials, AzureStaticCredentials, Credentials, GcsCredentials,
+            GcsStaticCredentials, S3Credentials,
+        };
+        use icechunk::storage::{
+            AzureCredentialsFetcher, AzureRefreshableCredential, GcsCredentialsFetcher,
+            ObjectStoreBackend, S3CredentialsFetcher, Storage,
+        };
+
+        let mut expected = [
+            expected_variants::<Credentials>(),
+            expected_variants::<S3Credentials>(),
+            expected_variants::<GcsCredentials>(),
+            expected_variants::<AzureCredentials>(),
+            expected_variants::<GcsStaticCredentials>(),
+            expected_variants::<AzureStaticCredentials>(),
+            expected_variants::<AzureRefreshableCredential>(),
+            expected_impls::<Box<dyn Storage>>("type"),
+            expected_impls::<Box<dyn ObjectStoreBackend>>("object_store_provider_type"),
+            expected_impls::<Box<dyn S3CredentialsFetcher>>("s3_credentials_fetcher_type"),
+            expected_impls::<Box<dyn GcsCredentialsFetcher>>("gcs_credentials_fetcher_type"),
+            expected_impls::<Box<dyn AzureCredentialsFetcher>>("az_credentials_fetcher_type"),
+        ]
+        .concat();
+        // Of icechunk 2.6.0. Once the crate linked here knows them, this
+        // fails: take them out of here, and the note off the list.
+        let newer = ["s3_requester_pays", "gcs_requester_pays"];
+        for tag in newer {
+            assert!(!expected.iter().any(|known| known == tag), "{tag}");
+        }
+        expected.extend(newer.map(str::to_owned));
+        // Equal to the list as it is written: in order, and no name twice.
+        expected.sort();
+        expected.dedup();
+        assert_eq!(expected, KNOWN_TAGS);
+    }
+
+    /// Messages that serde does not build: nothing after the first quote is
+    /// text of the code for sure, so nothing after it is kept.
+    #[test]
+    fn redact_to_the_end_of_a_message_that_serde_did_not_build() {
+        for value in [
+            "SECRET1",
+            "static",
+            "SECRET1, expected SECRET2",
+            "SECRET1, there are no SECRET2",
+            "static, expected SECRET2",
+            "static\", expected SECRET2",
+            "static`, expected `SECRET2",
+            "unknown variant `static`, expected SECRET2",
+        ] {
+            // The url crate, for the `url` of a `RedirectStorage`.
+            assert_eq!(
+                redact_rejected_value(&format!("relative URL without a base: {value:?}")),
+                "relative URL without a base: \"<redacted>\"",
+                "{value:?}"
+            );
+            // typetag, for a tag that two types share.
+            assert_eq!(
+                redact_rejected_value(&format!("non-unique tag of dyn Storage: {value:?}")),
+                "non-unique tag of dyn Storage: \"<redacted>\"",
+                "{value:?}"
+            );
+            assert_eq!(
+                redact_rejected_value(&format!("bad `{value}`, expected `a` or `b`")),
+                "bad `<redacted>`",
+                "{value:?}"
+            );
+            // serde's lead with the quote of another lead.
+            assert_eq!(
+                redact_rejected_value(&format!("unknown variant \"{value}\", expected x")),
+                "unknown variant \"<redacted>\"",
+                "{value:?}"
+            );
+        }
+        // serde's lead with nothing of serde's after the value.
+        assert_eq!(
+            redact_rejected_value("unknown variant `static`"),
+            "unknown variant `<redacted>`"
+        );
+        assert_eq!(redact_rejected_value("bad `SECRET1"), "bad `<redacted>`");
+        // serde's lead, but not right before the quote.
+        assert_eq!(
+            redact_rejected_value("unknown variant of dyn T: `static`, expected SECRET2"),
+            "unknown variant of dyn T: `<redacted>`"
+        );
+        // Text of the code is not kept either, where it is not serde's.
+        assert_eq!(
+            redact_rejected_value("missing field `snapshot_id`"),
+            "missing field `<redacted>`"
+        );
+        assert_eq!(
+            redact_rejected_value(r#"path must be cannonic, cannot include "." or "..""#),
+            "path must be cannonic, cannot include \"<redacted>\""
+        );
+        assert_eq!(
+            redact_rejected_value("invalid length 0, expected one of `a`, `b`"),
+            "invalid length 0, expected one of `<redacted>`"
+        );
+    }
+
+    #[test]
+    fn redact_keeps_what_serde_says_after_a_value_that_is_not_a_tag() {
+        for (text, redacted) in [
+            (
+                "invalid type: boolean `true`, expected a string",
+                "invalid type: boolean `<redacted>`, expected a string",
+            ),
+            (
+                "invalid value: integer `99`, expected variant index 0 <= i < 4",
+                "invalid value: integer `<redacted>`, expected variant index 0 <= i < 4",
+            ),
+            (
+                "invalid type: integer `1` as i128, expected u8",
+                "invalid type: integer `<redacted>` as i128, expected u8",
+            ),
+            (
+                "invalid type: integer `1` as u128, expected u8",
+                "invalid type: integer `<redacted>` as u128, expected u8",
+            ),
+            (
+                "invalid type: character ```, expected u8",
+                "invalid type: character `<redacted>`, expected u8",
+            ),
+            (
+                "unknown variant `st\u{e1}tic\u{2713}`, expected `a` or `b`",
+                "unknown variant `<redacted>`, expected `a` or `b`",
+            ),
+            (
+                "invalid type: floating point `1.5`, expected u8",
+                "invalid type: floating point `<redacted>`, expected u8",
+            ),
+            (
+                "invalid type: character `x`, expected u8",
+                "invalid type: character `<redacted>`, expected u8",
+            ),
+            // Anything else between the value and serde's text: to the end.
+            (
+                "unknown variant `static` SECRET, expected `a`",
+                "unknown variant `<redacted>`",
+            ),
+        ] {
+            assert_eq!(redact_rejected_value(text), redacted);
+        }
     }
 }
