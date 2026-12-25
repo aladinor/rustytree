@@ -257,16 +257,21 @@ def finding_rows(report: dict, run: dict) -> Iterator[dict]:
 def why_empty(run: dict, pr_args: dict, ending: Ending, report: dict | None) -> list[str]:
     """The reason for each column of NEEDED that is empty in `run`, for `notes`."""
     if ending.status == "refused":
-        figures = models = "the launch did not run"
+        figures = models = returned = "the launch did not run"
     elif ending.progress is None:
-        figures = models = "not given to finish"
+        figures = models = returned = "not given to finish"
     else:
         figures = "not in the state file"
-        models = "the state file lists no agent of this PR, or an alias for its model"
-    returned = "not in the report" if report else "the workflow returned no report for this PR"
+        models = "the state file lists no agent"
+        if ending.progress:
+            models += " of this PR, or one without a full model id"
+    if report:
+        returned = "not in the report"
+    elif ending.status != "refused" and (ending.progress is not None or ending.result is not None):
+        returned = "the workflow returned no report for this PR"
     reasons = {
         "scope": f"the arguments said {pr_args.get('scope')!r} in round {run['round']}",
-        "head": "the arguments did not name the commit",
+        "head": "the arguments did not give the full commit id",
         "change_id": "the script that ran is not that of launch.py",
         "models": models,
         "tokens_m": figures,

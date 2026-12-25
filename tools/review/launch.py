@@ -9,7 +9,8 @@
 the commit in the arguments. If not, it records a refused launch and exits 1: do
 not launch. `finish` writes the rows of `starts`, `runs` and `findings`. A launch
 that stopped early is recorded too: `finish --failed WHY` (or --killed, --refused).
-A figure that is not known stays empty, and `finish` puts the reason in `notes`.
+A figure that is not known stays empty; for each column the shared format needs,
+`finish` puts the reason in `notes`.
 `pending` lists the launches that were started and never finished.
 
 The rows go through the writer of the AtmoScale Handbook, in a checkout of that

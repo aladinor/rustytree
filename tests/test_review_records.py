@@ -432,10 +432,8 @@ def test_a_launch_without_an_id(launcher: Launcher, how: str, prefix: str, kille
     assert run["workflow_id"] == f"{prefix}-{key}"
     assert run["incomplete"] is True and run["session_killed"] is killed
     ran = "the launch did not run" if how == "--refused" else "not given to finish"
-    assert run["notes"] == (
-        f"{how[2:]}: out of memory; tier, important, nits, suggestions, pre_existing unknown: "
-        f"the workflow returned no report for this PR; models, tokens_m unknown: {ran}"
-    )
+    columns = "tier, models, tokens_m, important, nits, suggestions, pre_existing"
+    assert run["notes"] == f"{how[2:]}: out of memory; {columns} unknown: {ran}"
     assert "tokens_m" not in run or run["tokens_m"] is None
 
 
@@ -466,17 +464,29 @@ def test_a_result_without_its_figures(launcher: Launcher) -> None:
     assert run["notes"] == "a slow machine; models, tokens_m unknown: not given to finish"
 
 
-def test_a_state_file_without_the_figures(launcher: Launcher) -> None:
+@pytest.mark.parametrize(
+    ("model", "reason"),
+    [
+        ({"model": "opus"}, "lists no agent of this PR, or one without a full model id"),
+        ({}, "lists no agent of this PR, or one without a full model id"),
+        (None, "lists no agent"),
+    ],
+)
+def test_a_state_file_without_the_figures(
+    launcher: Launcher, model: dict | None, reason: str
+) -> None:
     args = launcher.args("round1")
     key = launcher.start(args).stdout.strip()
-    agents = [a | {"model": "opus"} for a in _LAUNCHES["round1"]["workflowProgress"]]
+    listed = [] if model is None else _LAUNCHES["round1"]["workflowProgress"]
+    agents = [{k: v for k, v in a.items() if k != "model"} | model for a in listed]
     saved = _LAUNCHES["round1"] | {"args": args, "workflowProgress": agents, "totalTokens": None}
     done = launcher.run("finish", "--launch", key, "--state", launcher.save("state.json", saved))
     assert done.returncode == 0, done.stderr
     (run,) = launcher.rows("runs")
     assert run.get("models") is None and run.get("tokens_m") is None
-    assert "models unknown: the state file lists no agent of this PR, or an alias" in run["notes"]
-    assert "tokens_m unknown: not in the state file" in run["notes"]
+    assert run["notes"] == (
+        f"models unknown: the state file {reason}; tokens_m unknown: not in the state file"
+    )
 
 
 @pytest.mark.parametrize("status", ["killed", "failed"])
