@@ -27,6 +27,16 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   install commands (pip or uv) and the plain Zarr store variants (local path,
   `s3://`, `file://`) are in tabs (new docs dependency: `sphinx-design`). The
   old anchors still work ([#280], #271).
+- Reviews: every launch of the multi-agent PR review now leaves a record in the
+  review-metrics format shared with other projects ([#287], #286).
+  `tools/review/launch.py` writes a start marker, refuses a launch when the
+  reviewed copy is not at the expected commit, and records the result, also of
+  a launch that failed or was killed. It calls the shared writer from a checkout
+  of the AtmoScale Handbook and uploads nothing unless asked. The review
+  workflow also returns the severity a finder first gave (`raised_severity`) and
+  the finder's name, can review a whole PR again in a later round
+  (`scope: "full"`), and has a `replay` argument that tells reviewers to read no
+  PR page and no later commit.
 
 ### Changed
 
@@ -119,6 +129,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   and images are absolute, so they work on PyPI. The source build moves from
   the README and `docs/usage.md` to `docs/contributing.md`. `docs/usage.md`
   now lists the data types that rustytree reads.
+- Reviews: `REVIEW.md` holds the steps of a launch, the rules for the machine
+  that were pasted into each launch by hand, the `Follows #<pr>` line of
+  follow-ups, and the question which PR let a bug in ([#287], #286).
+  `src/fixed_scale_offset.rs` is now reviewed as read-path code, on the deep
+  tier.
 
 ### Fixed
 
@@ -3414,3 +3429,4 @@ below.
 [#281]: https://github.com/aladinor/rustytree/pull/281
 [#282]: https://github.com/aladinor/rustytree/pull/282
 [#283]: https://github.com/aladinor/rustytree/pull/283
+[#287]: https://github.com/aladinor/rustytree/pull/287
