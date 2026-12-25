@@ -46,6 +46,13 @@ EXTRA = {
         "planned_disposition": "VARCHAR",
     },
 }
+# Columns of `runs` that may be empty only if `notes` gives the reason: RUN_NEEDS of
+# the Handbook's write_records.py. A test compares the two; importing it needs pyarrow.
+SEVERITY_COUNTS = ("important", "nits", "suggestions", "pre_existing")
+NEEDED = (
+    *("date", "round", "scope", "tier", "head", "change_id", "workflow_rev"),
+    *("models", "tokens_m", *SEVERITY_COUNTS, "incomplete"),
+)
 
 
 @dataclass
@@ -93,7 +100,8 @@ def ending_of_state(state: dict) -> Ending:
 
 def is_full_id(model: str) -> bool:
     """False for an alias such as `opus`, which says nothing about the version."""
-    return model.startswith("claude-")
+    name = re.sub(r"\[.*\]", "", model)  # `[1m]` is an option
+    return bool(re.fullmatch(r"claude-\S*\d\S*", name)) and not name.endswith("latest")
 
 
 def models_used(ending: Ending, pr: int) -> dict[str, str]:
@@ -157,11 +165,11 @@ def unsafe_changed(pr_args: dict) -> int | None:
 
 
 def scope_of(pr_args: dict) -> str | None:
-    """The same rule as `scope` in pr-review.workflow.js. None for a word that the
-    workflow refuses, so that the failed launch can be recorded."""
-    if pr_args.get("scope") is None:
-        return "full" if (pr_args.get("round") or 1) == 1 else "fixes"
-    return pr_args["scope"] if pr_args["scope"] in ("full", "fixes") else None
+    """The same rule as `scope` in pr-review.workflow.js. None for a scope that cannot
+    be launched, so that the failed launch can be recorded."""
+    allowed = ("full",) if (pr_args.get("round") or 1) == 1 else ("fixes", "full")
+    scope = pr_args.get("scope")
+    return allowed[0] if scope is None else scope if scope in allowed else None
 
 
 def head_of(pr_args: dict) -> tuple[str | None, str | None]:
@@ -246,6 +254,31 @@ def finding_rows(report: dict, run: dict) -> Iterator[dict]:
             }
 
 
+def why_empty(run: dict, pr_args: dict, ending: Ending, report: dict | None) -> list[str]:
+    """The reason for each column of NEEDED that is empty in `run`, for `notes`."""
+    if ending.status == "refused":
+        figures = models = "the launch did not run"
+    elif ending.progress is None:
+        figures = models = "not given to finish"
+    else:
+        figures = "not in the state file"
+        models = "the state file lists no agent of this PR, or an alias for its model"
+    returned = "not in the report" if report else "the workflow returned no report for this PR"
+    reasons = {
+        "scope": f"the arguments said {pr_args.get('scope')!r} in round {run['round']}",
+        "head": "the arguments did not name the commit",
+        "change_id": "the script that ran is not that of launch.py",
+        "models": models,
+        "tokens_m": figures,
+        **dict.fromkeys(("tier", *SEVERITY_COUNTS), returned),
+    }
+    columns: dict[str, list[str]] = {}
+    for column in NEEDED:
+        if run.get(column) is None:
+            columns.setdefault(reasons.get(column, "not recorded"), []).append(column)
+    return [f"{', '.join(names)} unknown: {reason}" for reason, names in columns.items()]
+
+
 def launch_rows(marker: dict, args: dict, ending: Ending, rule: dict) -> dict[str, list[dict]]:
     """The rows of `starts`, `runs` and `findings` for one launch.
 
@@ -272,8 +305,6 @@ def launch_rows(marker: dict, args: dict, ending: Ending, rule: dict) -> dict[st
         head, evidence = head_of(pr)
         tier = report["tier"] if report else None
         notes = [f"{ending.status}: {ending.why}"] if ending.why else []
-        if ending.status == "completed" and report is None:
-            notes.append("the workflow returned no report for this PR")
         if report and report["incomplete"]:
             notes.append(f"missing: {', '.join(report['incomplete'])}")
         if len(prs) > 1:
@@ -287,8 +318,6 @@ def launch_rows(marker: dict, args: dict, ending: Ending, rule: dict) -> dict[st
         off_rule = is_off_rule(profile, tier) if profile else None
         if off_rule:
             notes.append(f"off-rule: {profile} models")
-        # Readers look for these two words at the start of `notes`.
-        notes.sort(key=lambda note: not note.startswith(("narrowed:", "off-rule:")))
         common = {
             "pr": pr["number"],
             "round": pr.get("round") or 1,
@@ -303,7 +332,6 @@ def launch_rows(marker: dict, args: dict, ending: Ending, rule: dict) -> dict[st
             "date": started.date(),
             "scope": scope_of(pr),
             "author": pr.get("author"),
-            "notes": "; ".join(notes) or None,
             "head_evidence": evidence,
             "change_id": marker["change_id"],
             "workflow_rev": marker["workflow_rev"],
@@ -331,6 +359,11 @@ def launch_rows(marker: dict, args: dict, ending: Ending, rule: dict) -> dict[st
             "script_blob": marker["script_blob"],
             "guide_blob": marker["guide_blob"],
         }
+        # With the cost of a shared launch, which is in `notes` and not in the row.
+        notes += why_empty(run | cost, pr, ending, report)
+        # Readers look for these two words at the start of `notes`.
+        notes.sort(key=lambda note: not note.startswith(("narrowed:", "off-rule:")))
+        run["notes"] = "; ".join(notes) or None
         tables["runs"].append(run)
         if report:
             tables["findings"] += finding_rows(report, run)

@@ -9,6 +9,7 @@
 the commit in the arguments. If not, it records a refused launch and exits 1: do
 not launch. `finish` writes the rows of `starts`, `runs` and `findings`. A launch
 that stopped early is recorded too: `finish --failed WHY` (or --killed, --refused).
+A figure that is not known stays empty, and `finish` puts the reason in `notes`.
 `pending` lists the launches that were started and never finished.
 
 The rows go through the writer of the AtmoScale Handbook, in a checkout of that
@@ -338,8 +339,8 @@ def ending_of_options(options: argparse.Namespace) -> tuple[Ending, dict]:
     else:
         if not early and options.result is None:
             raise LaunchError("give --state, --result, or --failed, --killed or --refused")
-        if not early and options.workflow_id is None:
-            raise LaunchError("a finished launch has an id: give --workflow-id")
+        if (options.result or not early) and options.workflow_id is None:
+            raise LaunchError("a launch that returned a result has an id: give --workflow-id")
         result = read_json(options.result) if options.result else None
         ending = Ending("completed", **one_by_one | {"result": result})
     for status, why in early.items():
@@ -389,7 +390,6 @@ def finish(options: argparse.Namespace) -> int:
         marker["script_blob"] = blob(script.encode())
         marker["workflow_rev"] = content_rev(ids | {SCRIPT: marker["script_blob"]})
         marker["change_id"] = None  # version.json is about the script beside it
-        marker["notes"].append("change_id unknown: the script that ran is not that of launch.py")
     record(options.root, code, folder, marker, args, ending, options.state or options.result)
     if options.upload:
         print(

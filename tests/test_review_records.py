@@ -25,10 +25,16 @@ _TOOLS = _ROOT / "tools" / "review"
 _LAUNCHES = json.loads((_ROOT / "tests" / "data" / "review_launches.json").read_text("utf-8"))
 _SHARED = os.environ.get("REVIEW_METRICS_CODE")
 
-# Takes the same command line as the shared writer, checks nothing.
+# Takes the same command line as the shared writer. Of its rules it knows one: a run may
+# lack a column of `NEEDED` only if `notes` says something.
 _STAND_IN = """
-import pathlib, sys
+import json, pathlib, sys
+from needed import NEEDED
 table, rows = sys.argv[1:3]
+for row in map(json.loads, pathlib.Path(rows).read_text().splitlines()):
+    blank = [column for column in NEEDED if row.get(column) is None]
+    if table == "runs" and blank and not row.get("notes") and not row["source"].startswith("void:"):
+        sys.exit(f"nothing written: {blank} are empty: fill them, or give the reason in notes")
 root = pathlib.Path(sys.argv[sys.argv.index("--root") + 1])
 folder = root / "v1" / table / "project=rustytree"
 folder.mkdir(parents=True, exist_ok=True)
@@ -65,8 +71,8 @@ def rows_of(review_rows):
             "session": "s1",
             "run_kind": "review",
             "replay_case": None,
-            "change_id": None,
-            "workflow_rev": None,
+            "change_id": "286-launch-records",
+            "workflow_rev": "content:x",
             "script_blob": None,
             "guide_blob": None,
             "rules_supplied": None,
@@ -205,9 +211,27 @@ def test_an_override_of_a_finder_that_did_not_run(rows_of) -> None:
     assert (run["model_profile"], run["off_rule"]) == ("default", False)
 
 
-def test_a_model_alias_is_not_recorded(rows_of) -> None:
-    agents = [a | {"model": "opus"} for a in _LAUNCHES["round2"]["workflowProgress"]]
+@pytest.mark.parametrize("alias", ["opus", "opus[1m]", "claude-opus-latest"])
+def test_a_model_alias_is_not_recorded(rows_of, alias: str) -> None:
+    agents = [a | {"model": alias} for a in _LAUNCHES["round2"]["workflowProgress"]]
     assert rows_of("round2", workflowProgress=agents)["runs"][0]["models"] is None
+
+
+def test_a_shared_launch_of_unknown_cost(rows_of) -> None:
+    for run in rows_of("shared", totalTokens=None)["runs"]:
+        assert "tokens_m unknown: not in the state file" in run["notes"]
+
+
+def test_the_needed_columns_are_those_of_the_writer(review_rows) -> None:
+    if not _SHARED:
+        pytest.skip("REVIEW_METRICS_CODE is not set: no checkout of the shared writer")
+    own = Path(_SHARED, ".venv", "bin", "python")
+    command = [own if own.exists() else sys.executable, "-B", "-c"]
+    command += ["import json, write_records; print(json.dumps(write_records.RUN_NEEDS))"]
+    env = os.environ | {"PYTHONPATH": _SHARED}
+    done = subprocess.run(list(map(str, command)), env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == list(review_rows.NEEDED)
 
 
 def test_the_extra_columns_are_those_of_the_handbook(review_rows) -> None:
@@ -299,18 +323,19 @@ class Launcher:
         ]
 
 
-def _stand_in_launcher(folder: Path) -> Launcher:
+def _stand_in_launcher(folder: Path, needed: tuple[str, ...]) -> Launcher:
     code = folder / "code"
     code.mkdir()
     (code / "write_records.py").write_text(_STAND_IN)
+    (code / "needed.py").write_text(f"NEEDED = {needed!r}")
     (code / "sync.py").write_text(_STAND_IN_SYNC)
     return Launcher(folder, code, shared=False)
 
 
 @pytest.fixture(params=["stand-in", "shared writer"])
-def launcher(request: pytest.FixtureRequest, tmp_path: Path) -> Launcher:
+def launcher(request: pytest.FixtureRequest, tmp_path: Path, review_rows) -> Launcher:
     if request.param == "stand-in":
-        return _stand_in_launcher(tmp_path)
+        return _stand_in_launcher(tmp_path, review_rows.NEEDED)
     if not _SHARED:
         pytest.skip("REVIEW_METRICS_CODE is not set: no checkout of the shared writer")
     return Launcher(tmp_path, Path(_SHARED), shared=True)
@@ -367,14 +392,16 @@ def test_a_failed_launch_leaves_a_row(launcher: Launcher) -> None:
     assert launcher.rows("findings") == []
 
 
-def test_a_launch_that_failed_for_its_scope(launcher: Launcher) -> None:
+@pytest.mark.parametrize("scope", ["Full", "fixes"])
+def test_a_launch_that_failed_for_its_scope(launcher: Launcher, scope: str) -> None:
     key = launcher.start(launcher.args("failed", issue="the text")).stdout.strip()
-    args = launcher.args("failed", scope="Full")
+    args = launcher.args("failed", scope=scope)
     state = launcher.save("state.json", _LAUNCHES["failed"] | {"args": args})
     done = launcher.run("finish", "--launch", key, "--state", state)
     assert done.returncode == 0, done.stderr
     (run,) = launcher.rows("runs")
     assert run.get("scope") is None and run["incomplete"] is True
+    assert f"scope unknown: the arguments said '{scope}' in round 1" in run["notes"]
 
 
 def test_a_copy_at_another_commit_is_refused(launcher: Launcher) -> None:
@@ -404,7 +431,11 @@ def test_a_launch_without_an_id(launcher: Launcher, how: str, prefix: str, kille
     (run,) = launcher.rows("runs")
     assert run["workflow_id"] == f"{prefix}-{key}"
     assert run["incomplete"] is True and run["session_killed"] is killed
-    assert run["notes"] == f"{how[2:]}: out of memory"
+    ran = "the launch did not run" if how == "--refused" else "not given to finish"
+    assert run["notes"] == (
+        f"{how[2:]}: out of memory; tier, important, nits, suggestions, pre_existing unknown: "
+        f"the workflow returned no report for this PR; models, tokens_m unknown: {ran}"
+    )
     assert "tokens_m" not in run or run["tokens_m"] is None
 
 
@@ -418,6 +449,46 @@ def test_the_figures_given_one_by_one(launcher: Launcher) -> None:
     (run,) = launcher.rows("runs")
     assert (run["tokens_m"], run["agents"], run["minutes"]) == (1.5, 10, 30.0)
     assert (run["important"], run["nits"]) == (1, 7)
+    assert run["notes"] == "models unknown: not given to finish"
+
+
+def test_a_result_without_its_figures(launcher: Launcher) -> None:
+    key = launcher.start(launcher.args("round1")).stdout.strip()
+    report = launcher.save("report.json", _LAUNCHES["round1"]["result"])
+    finish = ["finish", "--launch", key, "--result", report]
+    for ended in ([], ["--killed", "session gone"]):
+        done = launcher.run(*finish, *ended)
+        assert done.returncode == 2 and "give --workflow-id" in done.stderr
+    # A reason for something else does not stand in for the missing one.
+    done = launcher.run(*finish, "--workflow-id", "wf_x", "--note", "a slow machine")
+    assert done.returncode == 0, done.stderr
+    (run,) = launcher.rows("runs")
+    assert run["notes"] == "a slow machine; models, tokens_m unknown: not given to finish"
+
+
+def test_a_state_file_without_the_figures(launcher: Launcher) -> None:
+    args = launcher.args("round1")
+    key = launcher.start(args).stdout.strip()
+    agents = [a | {"model": "opus"} for a in _LAUNCHES["round1"]["workflowProgress"]]
+    saved = _LAUNCHES["round1"] | {"args": args, "workflowProgress": agents, "totalTokens": None}
+    done = launcher.run("finish", "--launch", key, "--state", launcher.save("state.json", saved))
+    assert done.returncode == 0, done.stderr
+    (run,) = launcher.rows("runs")
+    assert run.get("models") is None and run.get("tokens_m") is None
+    assert "models unknown: the state file lists no agent of this PR, or an alias" in run["notes"]
+    assert "tokens_m unknown: not in the state file" in run["notes"]
+
+
+@pytest.mark.parametrize("status", ["killed", "failed"])
+def test_a_state_file_of_a_launch_that_stopped(launcher: Launcher, status: str) -> None:
+    args = launcher.args("round1")
+    key = launcher.start(args).stdout.strip()
+    saved = _LAUNCHES["round1"] | {"args": args, "status": status, "result": None}
+    done = launcher.run("finish", "--launch", key, "--state", launcher.save("state.json", saved))
+    assert done.returncode == 0, done.stderr
+    (run,) = launcher.rows("runs")
+    assert (run["status"], run["incomplete"], run["tokens_m"]) == (status, True, 1.273177)
+    assert "pre_existing unknown: the workflow returned no report" in run["notes"]
 
 
 def test_other_arguments_than_the_checked_ones(launcher: Launcher) -> None:
@@ -514,8 +585,8 @@ def test_a_replay(launcher: Launcher) -> None:
     assert missing.returncode == 1 and "is not in the copy" in missing.stderr
 
 
-def test_nothing_is_uploaded_unless_asked(tmp_path: Path) -> None:
-    launcher = _stand_in_launcher(tmp_path)
+def test_nothing_is_uploaded_unless_asked(tmp_path: Path, review_rows) -> None:
+    launcher = _stand_in_launcher(tmp_path, review_rows.NEEDED)
     for upload in (False, True):
         key = launcher.start(launcher.args("round1")).stdout.strip()
         more = ["--upload"] if upload else []
