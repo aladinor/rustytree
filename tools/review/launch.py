@@ -189,6 +189,10 @@ def check_args(args: dict, run_kind: str, replay_case: str | None) -> None:
             raise LaunchError(f"{name}: `branch` is missing")
         if not isinstance(pr.get("files"), list) or not pr["files"]:
             raise LaunchError(f"{name}: `files` must list the changed files")
+        if pr.get("scope") not in (None, "full", "fixes"):
+            raise LaunchError(f"{name}: `scope` must be 'full' or 'fixes'")
+        if pr.get("scope") == "fixes" and (pr.get("round") or 1) == 1:
+            raise LaunchError(f"{name}: round 1 reviews the whole PR, so `scope` cannot be 'fixes'")
         left = set(pr.get("prFiles") or []) - set(pr["files"])
         if scope_of(pr) == "full" and left:
             raise LaunchError(

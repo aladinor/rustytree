@@ -156,9 +156,12 @@ def unsafe_changed(pr_args: dict) -> int | None:
     return len({name for name in names if name.endswith(".rs")} & set(pr_args["files"]))
 
 
-def scope_of(pr_args: dict) -> str:
-    """The same rule as `scope` in pr-review.workflow.js."""
-    return pr_args.get("scope") or ("full" if (pr_args.get("round") or 1) == 1 else "fixes")
+def scope_of(pr_args: dict) -> str | None:
+    """The same rule as `scope` in pr-review.workflow.js. None for a word that the
+    workflow refuses, so that the failed launch can be recorded."""
+    if pr_args.get("scope") is None:
+        return "full" if (pr_args.get("round") or 1) == 1 else "fixes"
+    return pr_args["scope"] if pr_args["scope"] in ("full", "fixes") else None
 
 
 def head_of(pr_args: dict) -> tuple[str | None, str | None]:

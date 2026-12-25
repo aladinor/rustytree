@@ -102,7 +102,7 @@ function tierFor(pr) {
 // script holds them; REVIEW.md states the same ones.
 //
 // Read path: the code that turns stored bytes into the values a read returns.
-// From round 2 on the `read` finder runs only when the fix commits touch it.
+// With scope 'fixes' the `read` finder runs only when the fix commits touch it.
 const READ_PATH = [
   /^src\/(array|shards|positions|chunk_tasks|store|icechunk_store|dtype_dispatch|fixed_scale_offset)\.rs$/,
   /^python\/rustytree\/_array\.py$/,

@@ -367,6 +367,16 @@ def test_a_failed_launch_leaves_a_row(launcher: Launcher) -> None:
     assert launcher.rows("findings") == []
 
 
+def test_a_launch_that_failed_for_its_scope(launcher: Launcher) -> None:
+    key = launcher.start(launcher.args("failed", issue="the text")).stdout.strip()
+    args = launcher.args("failed", scope="Full")
+    state = launcher.save("state.json", _LAUNCHES["failed"] | {"args": args})
+    done = launcher.run("finish", "--launch", key, "--state", state)
+    assert done.returncode == 0, done.stderr
+    (run,) = launcher.rows("runs")
+    assert run.get("scope") is None and run["incomplete"] is True
+
+
 def test_a_copy_at_another_commit_is_refused(launcher: Launcher) -> None:
     args = launcher.args("round1")
     _git(launcher.copy, "commit", "-q", "--allow-empty", "-m", "two")
@@ -442,6 +452,8 @@ def test_the_state_file_of_another_launch(launcher: Launcher) -> None:
     [
         ({"head": "98d3425"}, "40 hex characters"),
         ({"issue": 269}, "text of the issue, not its number"),
+        ({"scope": "Full"}, "`scope` must be 'full' or 'fixes'"),
+        ({"scope": "fixes"}, "round 1 reviews the whole PR"),
         ({"files": []}, "`files` must list"),
         ({"files": None}, "`files` must list"),
         ({"files": ["src/walk.rs"], "prFiles": ["src/walk.rs", "src/store.rs"]}, "src/store.rs"),
