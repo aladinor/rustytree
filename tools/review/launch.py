@@ -19,7 +19,8 @@ repository. Nothing of it is copied here. Two paths have no default:
 
 The writer runs in the environment of that folder (`.venv`, as its README says),
 else in the Python that runs this script; it needs pyarrow. Nothing is uploaded
-unless `finish --upload` is given. The arguments and the full output of each
+unless `finish --upload` is given, which sends every record in the local tree that the
+bucket lacks. The arguments and the full output of each
 launch are kept in <root>/launches/, which is never uploaded. REVIEW.md, "Launching
 a review", has the steps.
 """
@@ -38,7 +39,16 @@ import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from review_rows import EXTRA, Ending, ending_of_state, is_full_id, launch_rows
+from review_rows import (
+    EXTRA,
+    Ending,
+    ending_of_state,
+    is_full_id,
+    keys_of,
+    launch_rows,
+    scope_of,
+    void_rows,
+)
 
 PROJECT = "rustytree"
 REPO = Path(__file__).resolve().parents[2]
@@ -134,15 +144,20 @@ def run_shared(code: Path, script: str, *args: str) -> str:
     return done.stdout.strip()
 
 
-def write_tables(code: Path, root: Path, tables: dict[str, list[dict]], day: date) -> list[str]:
-    """One new file per table that has rows. All rows are first written to a
-    scratch tree, so that a row the writer refuses leaves nothing half recorded."""
+def write_tables(
+    code: Path, root: Path, launches: list[tuple[dict[str, list[dict]], date | str]]
+) -> list[str]:
+    """One new file per launch and table that has rows. `launches` holds the tables
+    of each and the UTC day it started. All rows are first written to a scratch
+    tree, so that a row the writer refuses leaves nothing half recorded."""
     with tempfile.TemporaryDirectory() as scratch:
         jobs = []
-        for table, rows in tables.items():
-            if rows:
+        for number, (tables, day) in enumerate(launches):
+            for table, rows in tables.items():
+                if not rows:
+                    continue
                 kinds = EXTRA[table]
-                lines = Path(scratch) / f"{table}.jsonl"
+                lines = Path(scratch) / f"{number}-{table}.jsonl"
                 lines.write_text("".join(json.dumps(row, default=str) + "\n" for row in rows))
                 extra = [part for k, v in kinds.items() for part in ("--extra", f"{k}:{v}")]
                 jobs.append((table, str(lines), "--project", PROJECT, "--day", str(day), *extra))
@@ -172,12 +187,23 @@ def check_args(args: dict, run_kind: str, replay_case: str | None) -> None:
             raise LaunchError(f"{name}: `issue` must be the text of the issue, not its number")
         if not pr.get("branch"):
             raise LaunchError(f"{name}: `branch` is missing")
+        if not isinstance(pr.get("files"), list) or not pr["files"]:
+            raise LaunchError(f"{name}: `files` must list the changed files")
+        left = set(pr.get("prFiles") or []) - set(pr["files"])
+        if scope_of(pr) == "full" and left:
+            raise LaunchError(
+                f"{name}: a full review needs the PR's whole list in `files`; "
+                f"missing: {', '.join(sorted(left))}"
+            )
         if not pr.get("author"):
             print(f"warning: {name} has no `author`; the column stays NULL", file=sys.stderr)
     if len({pr["number"] for pr in prs}) != len(prs):
         raise LaunchError("a PR is listed twice")
-    if not isinstance(args.get("models"), dict):
-        raise LaunchError("the arguments have no `models` (pass tools/review/models.json)")
+    models = args.get("models")
+    for key, kind in (("finder", str), ("verifier", str), ("finder_overrides", dict)):
+        value = models.get(key) if isinstance(models, dict) else None
+        if not isinstance(value, kind) or value == "":
+            raise LaunchError(f"`models.{key}` is missing (pass tools/review/models.json)")
     if (run_kind == "replay") != (args.get("replay") is True):
         raise LaunchError("--run-kind replay goes with `replay: true` in the arguments")
     if (run_kind == "replay") != (replay_case is not None):
@@ -276,8 +302,16 @@ def launches(root: Path) -> Path:
     return root / "launches" / f"project={PROJECT}"
 
 
-def ending_of_options(options: argparse.Namespace) -> Ending:
-    """The ending from the state file, or from the figures given one by one."""
+def last_record(folder: Path) -> dict | None:
+    """What the latest `finish` of a launch wrote, or None."""
+    records = [read_json(path) for path in folder.glob("finished*.json")]
+    return max(records, key=lambda record: record["recorded_at"], default=None)
+
+
+def ending_of_options(options: argparse.Namespace) -> tuple[Ending, dict]:
+    """The ending from the state file, or from the figures given one by one, and
+    the content of the state file (empty without one)."""
+    state = {}
     one_by_one = {
         "result": options.result,
         "workflow_id": options.workflow_id,
@@ -306,14 +340,14 @@ def ending_of_options(options: argparse.Namespace) -> Ending:
         ending = Ending("completed", **one_by_one | {"result": result})
     for status, why in early.items():
         ending.status, ending.why = status, why
-    return ending
+    return ending, state
 
 
-def reviewed_args(folder: Path, marker: dict, state: dict | None) -> dict:
+def reviewed_args(folder: Path, marker: dict, state: dict) -> dict:
     """The arguments the reviewers got. They are those that `start` saved, unless
     the state file shows others; then `marker` gets a note."""
     saved = read_json(folder / "args.json")
-    given = (state or {}).get("args") or saved
+    given = state.get("args") or saved
     if given == saved:
         return saved
     before = {pr["number"]: pr for pr in saved["prs"]}
@@ -331,22 +365,21 @@ def finish(options: argparse.Namespace) -> int:
     folder = launches(options.root) / options.launch
     if not (folder / "marker.json").is_file():
         raise LaunchError(f"no start marker of {options.launch} under {options.root}")
-    if list(folder.glob("finished*.json")) and not options.correct:
+    if last_record(folder) and not options.correct:
         raise LaunchError(f"{options.launch} is recorded; --correct writes its rows again")
     marker = read_json(folder / "marker.json")
     marker["notes"] = marker["notes"] + options.note
-    ending = ending_of_options(options)
-    for other in launches(options.root).glob("*/finished*.json"):
-        same = ending.workflow_id and read_json(other)["workflow_id"] == ending.workflow_id
-        if same and other.parent != folder:
-            raise LaunchError(f"{ending.workflow_id} is recorded as {other.parent.name}")
-    state = read_json(options.state) if options.state else None
+    ending, state = ending_of_options(options)
+    for other in launches(options.root).iterdir():
+        record_there = last_record(other) if other != folder else None
+        if record_there and record_there["workflow_id"] == ending.workflow_id:
+            raise LaunchError(f"{ending.workflow_id} is recorded as {other.name}")
     if ending.started_at and ending.started_at < moment(marker["started_at"]).replace(
         microsecond=0
     ):
         raise LaunchError("the state file is of a run that began before this start marker")
     args = reviewed_args(folder, marker, state)
-    script = (state or {}).get("script")
+    script = state.get("script")
     ids = marker["workflow_files"]
     if script is not None and blob(script.encode()) != ids[SCRIPT]:
         marker["script_blob"] = blob(script.encode())
@@ -355,12 +388,12 @@ def finish(options: argparse.Namespace) -> int:
         marker["notes"].append("change_id unknown: the script that ran is not that of launch.py")
     record(options.root, code, folder, marker, args, ending, options.state or options.result)
     if options.upload:
-        print(run_shared(code, "sync.py", *sync_args(options.root), "--upload"))
+        print(
+            run_shared(
+                code, "sync.py", "--root", str(options.root), "--project", PROJECT, "--upload"
+            )
+        )
     return 0
-
-
-def sync_args(root: Path) -> list[str]:
-    return ["--root", str(root), "--project", PROJECT]
 
 
 def record(
@@ -372,13 +405,28 @@ def record(
     ending: Ending,
     output: Path | None = None,
 ) -> None:
-    """Save the full output, write the rows, then mark the launch as finished."""
+    """Save the full output, write the rows, then mark the launch as finished. If
+    it was recorded before, cancel the rows that the new record does not replace:
+    those under another id, or of a finding that is no longer in the result."""
     tables = launch_rows(marker, args, ending, read_json(REPO / MODELS))
     if output:
         save_beside(folder, "output", output.read_bytes())
     run = tables["runs"][0]
-    files = write_tables(code, root, tables, run["date"])
-    done = {"workflow_id": run["workflow_id"], "status": ending.status, "files": files}
+    new, day = keys_of(tables), str(run["date"])
+    batches = [(tables, day)]
+    if before := last_record(folder):
+        session = os.environ.get("CLAUDE_CODE_SESSION_ID") or marker["session"]
+        why = f"void: recorded again as {run['workflow_id']}; by session {session}"
+        batches.append((void_rows(before["keys"], new, why), before["day"]))
+    files = write_tables(code, root, batches)
+    done = {
+        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        "workflow_id": run["workflow_id"],
+        "status": ending.status,
+        "day": day,
+        "keys": new,
+        "files": files,
+    }
     save_beside(folder, "finished", as_json(done))
     for file in files:
         print(file, file=sys.stderr)
@@ -463,8 +511,15 @@ def parser() -> argparse.ArgumentParser:
     early.add_argument("--killed", metavar="WHY", help="the run or its session was killed")
     early.add_argument("--refused", metavar="WHY", help="the tool refused to start it")
     two.add_argument("--note", action="append", default=[], help="for `notes`, may repeat")
-    two.add_argument("--correct", action="store_true", help="write the rows of this launch again")
-    two.add_argument("--upload", action="store_true", help="then run the shared sync.py --upload")
+    two.add_argument(
+        "--correct", action="store_true", help="record this launch again; cancels what it replaces"
+    )
+    two.add_argument(
+        "--upload",
+        action="store_true",
+        help="then upload EVERY rustytree record in the local tree that the bucket does not "
+        "have yet, not only this launch (sync.py --upload; run its dry run first)",
+    )
 
     three = commands.add_parser("pending", parents=[shared], help="started and never finished")
     three.set_defaults(run=pending)

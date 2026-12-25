@@ -25,7 +25,7 @@ export const meta = {
 // round: 1 (default) for a PR's first review, then 2, 3, ... It never restarts.
 // scope: optional, 'full' (default in round 1) or 'fixes' (default from round 2 on: only
 //   the fix commits, with fewer finders). 'full' in a later round reviews the whole PR
-//   again, after a redesign.
+//   again, after a redesign: `files` and `unsafeFiles` are then the PR's whole lists.
 // head: optional here, but tools/review/launch.py needs it: the commit to review, 40 hex
 //   characters (`gh pr view N --json headRefOid --jq .headRefOid`).
 // replay: optional, true to review an old PR again as it stood (the review-metrics spec,
@@ -45,11 +45,11 @@ export const meta = {
 //   a log() line says so when a changed Rust file is not deep by its path. `-w unsafe` also matches the word in a comment, which
 //   can only raise the tier.
 // prFiles: optional, the PR's whole changed-file list (`gh pr diff N --name-only`).
-//   From round 2 on, `files` and `unsafeFiles` cover the fix commits only
+//   With scope 'fixes', `files` and `unsafeFiles` cover the fix commits only
 //   (`git diff --name-only <last reviewed sha> origin/<branch>`); they still set
 //   the tier and the finders' scope. The verifiers are told the files the PR changes (the
 //   allowed set for in_scope when the issue lists none) from `prFiles` when it is
-//   given, and from `files` otherwise.
+//   given, and from `files` otherwise. With scope 'full' every path in it must be in `files`.
 // gates: optional, { path, sha }: the absolute path of a file that holds the output of
 //   the test gates, already run at the PR head, and that head's commit sha. Finders and
 //   verifiers read it instead of running full suites again. The script cannot check the
@@ -134,6 +134,7 @@ function areasFor(pr) {
 
 if (args.replay != null && typeof args.replay !== 'boolean') throw new Error('args.replay must be true or false')
 const REPLAY = args.replay === true
+const scopeOf = pr => pr.scope || ((pr.round || 1) === 1 ? 'full' : 'fixes')
 for (const pr of args.prs) {
   if (pr.gates != null && !(/^\//.test(pr.gates.path || '') && /^[0-9a-f]{7,40}$/.test(pr.gates.sha || ''))) {
     throw new Error(`PR #${pr.number}: gates must be { path: <absolute path>, sha: <commit sha of the PR head> }`)
@@ -141,6 +142,9 @@ for (const pr of args.prs) {
   if (pr.issue != null && typeof pr.issue !== 'string') throw new Error(`PR #${pr.number}: issue must be the issue body as text`)
   if (pr.scope != null && !['full', 'fixes'].includes(pr.scope)) throw new Error(`PR #${pr.number}: scope must be 'full' or 'fixes'`)
   if (pr.scope === 'fixes' && (pr.round || 1) === 1) throw new Error(`PR #${pr.number}: round 1 reviews the whole PR, so scope cannot be 'fixes'`)
+  // The tier and the finders come from `files`: a partial list would leave some out.
+  const left = scopeOf(pr) === 'full' ? (pr.prFiles || []).filter(f => !(pr.files || []).includes(f)) : []
+  if (left.length) throw new Error(`PR #${pr.number}: a full review needs the PR's whole list in files; missing: ${left.join(', ')}`)
   for (const key of ['head', 'base']) {
     if (pr[key] == null ? REPLAY : !/^[0-9a-f]{40}$/.test(pr[key])) throw new Error(`PR #${pr.number}: ${key} must be a commit id of 40 hex characters`)
   }
@@ -161,7 +165,7 @@ function quoteIssue(pr) {
   // a tag in the body must not close the quoted block early, or open another
   return text.replace(/<(\/?)issue\b/gi, '&lt;$1issue')
 }
-const PRS = args.prs.map(pr => ({ ...pr, round: pr.round || 1, scope: pr.scope || ((pr.round || 1) === 1 ? 'full' : 'fixes'), tier: tierFor(pr), issueText: quoteIssue(pr) }))
+const PRS = args.prs.map(pr => ({ ...pr, round: pr.round || 1, scope: scopeOf(pr), tier: tierFor(pr), issueText: quoteIssue(pr) }))
 
 const AREAS = {
   deep: [

@@ -116,9 +116,13 @@ def models_used(ending: Ending, pr: int) -> dict[str, str]:
     return {role: "+".join(sorted(models)) for role, models in roles.items()}
 
 
-def model_profile(models: dict, used: dict[str, str], rule: dict) -> str:
+def model_profile(models: dict, used: dict[str, str], rule: dict) -> str | None:
     """Which profile of tools/review/models.json (`rule`) the launch arguments name.
-    If the roles that ran are known, an override counts only for those."""
+    If the roles that ran are known, an override counts only for those. None if the
+    arguments do not say, as in a launch that failed because of that."""
+    given = models.get("finder_overrides")
+    if not (models.get("finder") and models.get("verifier") and isinstance(given, dict)):
+        return None
     ran = {role.removeprefix("finder:") for role in used} - {"verifier"}
 
     def named(profile: dict) -> tuple:
@@ -132,7 +136,7 @@ def model_profile(models: dict, used: dict[str, str], rule: dict) -> str:
     everywhere = {
         models.get("finder"),
         models.get("verifier"),
-        *models["finder_overrides"].values(),
+        *given.values(),
     }
     return "all-fable" if everywhere == {"fable"} else "other"
 
@@ -146,7 +150,7 @@ def is_off_rule(profile: str, tier: str | None) -> bool | None:
 
 def unsafe_changed(pr_args: dict) -> int | None:
     """How many changed Rust files hold `unsafe`, by the workflow's own rule."""
-    if pr_args.get("unsafeFiles") is None:
+    if pr_args.get("unsafeFiles") is None or pr_args.get("files") is None:
         return None
     names = {re.sub(r"^origin/[^:]+:", "", name) for name in pr_args["unsafeFiles"]}
     return len({name for name in names if name.endswith(".rs")} & set(pr_args["files"]))
@@ -276,7 +280,7 @@ def launch_rows(marker: dict, args: dict, ending: Ending, rule: dict) -> dict[st
         notes += marker["notes"]
         used = models_used(ending, pr["number"])
         launched = ending.status != "refused"
-        profile = model_profile(args["models"], used, rule) if launched else None
+        profile = model_profile(args.get("models") or {}, used, rule) if launched else None
         off_rule = is_off_rule(profile, tier) if profile else None
         if off_rule:
             notes.append(f"off-rule: {profile} models")
@@ -303,7 +307,10 @@ def launch_rows(marker: dict, args: dict, ending: Ending, rule: dict) -> dict[st
             "models": json.dumps(used, sort_keys=True) if used else None,
             **(cost if len(prs) == 1 else {}),
             **(counts(report) if report else {}),
-            "incomplete": report is None or bool(report["incomplete"]),
+            # An early end is incomplete whatever the tool saved of its result.
+            "incomplete": ending.status != "completed"
+            or report is None
+            or bool(report["incomplete"]),
             "session_killed": ending.status == "killed",
             "rules_supplied_per_run": marker["rules_supplied"],
             "coverage_checked": "not_applicable",  # the project has no coverage job
@@ -321,9 +328,30 @@ def launch_rows(marker: dict, args: dict, ending: Ending, rule: dict) -> dict[st
             "script_blob": marker["script_blob"],
             "guide_blob": marker["guide_blob"],
         }
-        # An early end is incomplete whatever the tool saved of its result.
-        run["incomplete"] |= ending.status != "completed"
         tables["runs"].append(run)
         if report:
             tables["findings"] += finding_rows(report, run)
     return tables
+
+
+# The key of each table (FORMAT.md).
+KEYS = {
+    "starts": ("workflow_id", "pr"),
+    "runs": ("workflow_id", "pr"),
+    "findings": ("workflow_id", "id"),
+}
+
+
+def keys_of(tables: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    return {t: [{c: row[c] for c in KEYS[t]} for row in rows] for t, rows in tables.items()}
+
+
+def void_rows(
+    old: dict[str, list[dict]], new: dict[str, list[dict]], source: str
+) -> dict[str, list[dict]]:
+    """Rows that cancel the keys of an earlier record that the new one lacks.
+    `old` and `new` are what `keys_of` gives."""
+    return {
+        table: [key | {"source": source} for key in keys if key not in new[table]]
+        for table, keys in old.items()
+    }

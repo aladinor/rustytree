@@ -192,8 +192,9 @@ like these (the args are documented at the top of the script):
   `files` and `unsafeFiles` for those commits only
   (`git diff --name-only <last reviewed sha> origin/<branch>`); and
   `prFiles`, the PR's whole list (`gh pr diff N --name-only`), which the
-  verifiers judge scope against. `scope: "full"` reviews the whole PR again,
-  after a redesign.
+  verifiers judge scope against. After a redesign, `scope: "full"` reviews the
+  whole PR again: `files` and `unsafeFiles` are then the PR's whole lists, as
+  in round 1.
 
 The workflow returns a report per PR and posts nothing to GitHub.
 

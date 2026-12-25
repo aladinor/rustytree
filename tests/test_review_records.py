@@ -164,6 +164,16 @@ def test_an_unknown_severity_is_refused(rows_of) -> None:
         rows_of("round2", result=result)
 
 
+@pytest.mark.parametrize("key", ["files", "finder", "verifier", "finder_overrides", "models"])
+def test_a_failure_for_a_missing_argument_is_recorded(rows_of, key: str) -> None:
+    args = json.loads(json.dumps(_LAUNCHES["failed"]["args"]))
+    for place in (args, args["models"], args["prs"][0]):
+        place.pop(key, None)
+    (run,) = rows_of("failed", args=args)["runs"]
+    unknown = "unsafe_files_changed" if key == "files" else "model_profile"
+    assert run[unknown] is None and run["incomplete"] is True
+
+
 @pytest.mark.parametrize(
     ("profile", "tier", "off"),
     [
@@ -262,6 +272,20 @@ class Launcher:
         path.write_text(json.dumps(value))
         return path
 
+    def counted(self) -> int | None:
+        """How many runs the shared metrics script counts; None for the stand-in."""
+        if not self.shared:
+            return None
+        pytest.importorskip("duckdb")
+        own = self.code / ".venv" / "bin" / "python"
+        command = [own if own.exists() else sys.executable, "-B", self.code / "metrics.py"]
+        done = subprocess.run(
+            [*map(str, command), str(self.root), "--json"], capture_output=True, text=True
+        )
+        assert done.returncode == 0, done.stderr
+        (project,) = json.loads(done.stdout)["results"]
+        return project["runs"]["runs"]
+
     def rows(self, table: str) -> list[dict]:
         folder = self.root / "v1" / table / "project=rustytree"
         if not self.shared:
@@ -275,14 +299,18 @@ class Launcher:
         ]
 
 
+def _stand_in_launcher(folder: Path) -> Launcher:
+    code = folder / "code"
+    code.mkdir()
+    (code / "write_records.py").write_text(_STAND_IN)
+    (code / "sync.py").write_text(_STAND_IN_SYNC)
+    return Launcher(folder, code, shared=False)
+
+
 @pytest.fixture(params=["stand-in", "shared writer"])
 def launcher(request: pytest.FixtureRequest, tmp_path: Path) -> Launcher:
     if request.param == "stand-in":
-        code = tmp_path / "code"
-        code.mkdir()
-        (code / "write_records.py").write_text(_STAND_IN)
-        (code / "sync.py").write_text(_STAND_IN_SYNC)
-        return Launcher(tmp_path, code, shared=False)
+        return _stand_in_launcher(tmp_path)
     if not _SHARED:
         pytest.skip("REVIEW_METRICS_CODE is not set: no checkout of the shared writer")
     return Launcher(tmp_path, Path(_SHARED), shared=True)
@@ -414,12 +442,54 @@ def test_the_state_file_of_another_launch(launcher: Launcher) -> None:
     [
         ({"head": "98d3425"}, "40 hex characters"),
         ({"issue": 269}, "text of the issue, not its number"),
+        ({"files": []}, "`files` must list"),
+        ({"files": None}, "`files` must list"),
+        ({"files": ["src/walk.rs"], "prFiles": ["src/walk.rs", "src/store.rs"]}, "src/store.rs"),
     ],
 )
 def test_arguments_that_cannot_be_launched(launcher: Launcher, changes: dict, error: str) -> None:
     done = launcher.start(launcher.args("round1", **changes))
     assert done.returncode == 2 and error in done.stderr
     assert not launcher.root.exists()
+
+
+@pytest.mark.parametrize("key", ["finder", "verifier", "finder_overrides"])
+def test_missing_models_stop_the_start(launcher: Launcher, key: str) -> None:
+    args = launcher.args("round1")
+    del args["models"][key]
+    done = launcher.start(args)
+    assert done.returncode == 2 and f"`models.{key}` is missing" in done.stderr
+    assert not launcher.root.exists()
+
+
+def test_a_launch_that_turns_out_to_have_finished(launcher: Launcher) -> None:
+    args = launcher.args("round1")
+    key = launcher.start(args).stdout.strip()
+    assert launcher.run("finish", "--launch", key, "--killed", "session gone").returncode == 0
+    state = launcher.save("state.json", _LAUNCHES["round1"] | {"args": args})
+    done = launcher.run("finish", "--launch", key, "--state", state, "--correct")
+    assert done.returncode == 0, done.stderr
+    for table in ("starts", "runs"):
+        *_, current, void = (
+            launcher.rows(table)
+            if not launcher.shared
+            else sorted(launcher.rows(table), key=lambda row: row["recorded_at"])
+        )
+        assert current["workflow_id"] == "wf_20bfcdde-315"
+        assert (void["workflow_id"], void["pr"]) == (f"died-{key}", 281)
+        assert void["source"] == "void: recorded again as wf_20bfcdde-315; by session s1"
+    assert launcher.counted() in (None, 1)
+
+    # Again without one finding: only that finding is cancelled.
+    result = json.loads(json.dumps(_LAUNCHES["round1"]["result"]))
+    gone = result["281"]["capped"].pop()["id"]
+    state = launcher.save("state.json", _LAUNCHES["round1"] | {"args": args, "result": result})
+    done = launcher.run("finish", "--launch", key, "--state", state, "--correct")
+    assert done.returncode == 0, done.stderr
+    voids = [r for r in launcher.rows("findings") if r["source"].startswith("void:")]
+    assert [row["id"] for row in voids] == [gone]
+    assert sum(r["source"].startswith("void:") for r in launcher.rows("runs")) == 1
+    assert launcher.counted() in (None, 1)
 
 
 def test_a_replay(launcher: Launcher) -> None:
@@ -433,17 +503,13 @@ def test_a_replay(launcher: Launcher) -> None:
 
 
 def test_nothing_is_uploaded_unless_asked(tmp_path: Path) -> None:
-    code = tmp_path / "code"
-    code.mkdir()
-    (code / "write_records.py").write_text(_STAND_IN)
-    (code / "sync.py").write_text(_STAND_IN_SYNC)
-    launcher = Launcher(tmp_path, code, shared=False)
+    launcher = _stand_in_launcher(tmp_path)
     for upload in (False, True):
         key = launcher.start(launcher.args("round1")).stdout.strip()
         more = ["--upload"] if upload else []
         done = launcher.run("finish", "--launch", key, "--failed", "x", *more)
         assert done.returncode == 0, done.stderr
-        assert (code / "sync-ran").exists() is upload
+        assert (launcher.code / "sync-ran").exists() is upload
 
 
 def test_without_the_shared_code(tmp_path: Path) -> None:
@@ -510,6 +576,16 @@ def test_a_full_review_in_a_later_round() -> None:
     assert skills.isdisjoint(_workflow(round=2)["prompts"])
     assert skills <= set(_workflow(round=4, scope="full")["prompts"])
     assert "round 1 reviews the whole PR" in _workflow(round=1, scope="fixes")["error"]
+
+
+def test_a_full_review_needs_the_whole_file_list() -> None:
+    both = ["src/walk.rs", "src/store.rs"]
+    partial = _workflow(round=4, scope="full", prFiles=both, files=both[:1])
+    assert "missing: src/store.rs" in partial["error"]
+    full = _workflow(round=4, scope="full", prFiles=both, files=both)
+    assert full["result"]["7"]["tier"] == "deep"
+    assert {"find:#7:read", "find:#7:security", "find:#7:interop"} <= set(full["prompts"])
+    assert "error" not in _workflow(round=4, prFiles=both, files=both[:1])
 
 
 def test_a_replay_is_kept_away_from_the_pr_page() -> None:

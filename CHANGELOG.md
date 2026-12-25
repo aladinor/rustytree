@@ -31,11 +31,12 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   review-metrics format shared with other projects ([#287], #286).
   `tools/review/launch.py` writes a start marker, refuses a launch when the
   reviewed copy is not at the expected commit, and records the result, also of
-  a launch that failed or was killed. It calls the shared writer from a checkout
-  of the AtmoScale Handbook and uploads nothing unless asked. The review
+  a launch that failed or was killed. A corrected record cancels the rows it
+  replaces. It calls the shared writer from a checkout of the AtmoScale Handbook
+  and uploads nothing unless asked. The review
   workflow also returns the severity a finder first gave (`raised_severity`) and
   the finder's name, can review a whole PR again in a later round
-  (`scope: "full"`), and has a `replay` argument that tells reviewers to read no
+  (`scope: "full"`, which needs the PR's whole file list), and has a `replay` argument that tells reviewers to read no
   PR page and no later commit.
 
 ### Changed
