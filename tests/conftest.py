@@ -151,13 +151,12 @@ def vars_by_name(tree: dict, group: str = "/") -> dict[str, dict]:
     return {var["name"]: var for var in tree[group]["vars"]}
 
 
-def handle_of(da: xr.DataArray) -> Any:
-    """The `ZarrsArrayHandle` under a lazily read variable.
+def backend_array_of(da: xr.DataArray) -> Any:
+    """The `RustyBackendArray` under a lazily read variable.
 
     xarray wraps the backend array in lazy adapters (`LazilyIndexedArray`
     inside `MemoryCachedArray` and `CopyOnWriteArray`), each holding the next
-    in `.array`; the chain must end in a `RustyBackendArray`, which holds the
-    handle. Lives here because three modules were carrying their own copy.
+    in `.array`; the chain must end in a `RustyBackendArray`.
     """
     from rustytree._array import RustyBackendArray
 
@@ -168,7 +167,14 @@ def handle_of(da: xr.DataArray) -> Any:
             f"got {type(data).__name__} with no .array"
         )
         data = data.array
-    return data._handle
+    return data
+
+
+def handle_of(da: xr.DataArray) -> Any:
+    """The `ZarrsArrayHandle` under a lazily read variable (the handle its
+    `backend_array_of` holds). Lives here because three modules were carrying
+    their own copy."""
+    return backend_array_of(da)._handle
 
 
 # ---- Process environment ---------------------------------------------
@@ -421,6 +427,9 @@ class S3Stub(ThreadingHTTPServer):
         self.errors: list[str] = []
         self.refused: dict[str, int] = {}
         self.echo_credentials = False
+        #: The access key id that signed each object request, with its key
+        #: (`None` for an unsigned request).
+        self.signers: list[tuple[str, str | None]] = []
 
     def put_tree(self, directory: Path, prefix: str) -> None:
         """Upload every file under `directory` with its relative path as the
@@ -430,6 +439,9 @@ class S3Stub(ThreadingHTTPServer):
                 key = file.relative_to(directory).as_posix()
                 self.objects[f"{prefix}/{key}" if prefix else key] = file.read_bytes()
 
+
+#: The access key id in the `Authorization` header of a signed request.
+_CREDENTIAL = re.compile(r"Credential=([^/]+)/")
 
 #: A `Range` header of one byte range: `bytes=a-b`, `bytes=a-` or `bytes=-n`.
 _RANGE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -462,6 +474,8 @@ class _S3Handler(BaseHTTPRequestHandler):
             return self._list(urllib.parse.parse_qs(raw_query), body)
         requested = self.headers.get("Range")
         self.server.reads.append(S3Read(self.command, key, requested))
+        signed = _CREDENTIAL.search(self.headers.get("Authorization") or "")
+        self.server.signers.append((key, signed.group(1) if signed else None))
         if key in self.server.refused:
             error = "<Code>Refused</Code>"
             if self.server.echo_credentials:

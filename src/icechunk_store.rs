@@ -46,7 +46,8 @@ use icechunk::refs::RefErrorKind;
 use icechunk::repository::{RepositoryError, RepositoryErrorKind, VersionInfo};
 use icechunk::session::Session;
 use icechunk::storage::{
-    S3Credentials, S3Options, S3StaticCredentials, new_local_filesystem_storage, new_s3_storage,
+    S3Credentials, S3Options, S3StaticCredentials, StorageErrorKind, new_local_filesystem_storage,
+    new_s3_storage,
 };
 use tokio::sync::RwLock;
 use zarrs_icechunk::AsyncIcechunkStore;
@@ -130,8 +131,35 @@ fn describe_version(version: &VersionInfo) -> String {
     }
 }
 
+/// The two steps of an open, for its errors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenStep {
+    /// `Repository::open`.
+    Repository,
+    /// `Repository::readonly_session`, which resolves the version.
+    Session,
+}
+
+impl OpenStep {
+    /// What the step failed to do, for a message.
+    fn failed_to(self) -> &'static str {
+        match self {
+            OpenStep::Repository => "open repository",
+            OpenStep::Session => "open a read-only session",
+        }
+    }
+}
+
+/// The "not found" error of a `version` the repository at `location` lacks.
+fn version_not_found(version: &VersionInfo, location: &str) -> RustytreeError {
+    RustytreeError::NotFound(format!(
+        "{} not found in the icechunk repository at {location}",
+        describe_version(version)
+    ))
+}
+
 /// The error of an icechunk repository open at `location` (a path or URL)
-/// that failed with `err` while doing `what`.
+/// that failed with `err` at `step`.
 ///
 /// A repository, branch, tag or snapshot that is not there is
 /// [`RustytreeError::NotFound`] (a `KeyError`), named by `location` and
@@ -140,7 +168,7 @@ fn describe_version(version: &VersionInfo) -> String {
 /// replaced, so a credential a server echoes back never reaches the message.
 fn open_error(
     err: &RepositoryError,
-    what: &str,
+    step: OpenStep,
     location: &str,
     version: &VersionInfo,
     secrets: &[String],
@@ -150,20 +178,26 @@ fn open_error(
             RustytreeError::NotFound(format!("no icechunk repository at {location}"))
         }
         // A version-2 repository looks a version up in its `repo` file (a
-        // format error when it is not there), a version-1 one in its ref
-        // objects.
+        // format error when it is not there), a version-1 one looks a branch
+        // or tag up in its ref objects.
         RepositoryErrorKind::Ref(RefErrorKind::RefNotFound(_))
         | RepositoryErrorKind::SnapshotNotFound { .. }
         | RepositoryErrorKind::FormatError(
             IcechunkFormatErrorKind::BranchNotFound { .. }
             | IcechunkFormatErrorKind::TagNotFound { .. }
             | IcechunkFormatErrorKind::SnapshotIdNotFound { .. },
-        ) => RustytreeError::NotFound(format!(
-            "{} not found in the icechunk repository at {location}",
-            describe_version(version)
-        )),
+        ) => version_not_found(version, location),
+        // A version-1 repository has no list of its snapshots: it fetches
+        // the snapshot asked for, and a missing one is a missing object.
+        // (icechunk 2.5.0 declares `SnapshotNotFound` and never builds it.)
+        RepositoryErrorKind::StorageError(StorageErrorKind::ObjectNotFound)
+            if matches!(version, VersionInfo::SnapshotId(_)) && step == OpenStep::Session =>
+        {
+            version_not_found(version, location)
+        }
         kind => RustytreeError::Other(format!(
-            "icechunk: failed to {what} at {location}: {}",
+            "icechunk: failed to {} at {location}: {}",
+            step.failed_to(),
             redact_secrets(&kind.to_string(), secrets)
         )),
     }
@@ -194,10 +228,10 @@ async fn open_session(
     let repo = Repository::open(storage)
         .execute()
         .await
-        .map_err(|err| open_error(&err, "open repository", location, version, secrets))?;
+        .map_err(|err| open_error(&err, OpenStep::Repository, location, version, secrets))?;
     repo.readonly_session(version)
         .await
-        .map_err(|err| open_error(&err, "open a read-only session", location, version, secrets))
+        .map_err(|err| open_error(&err, OpenStep::Session, location, version, secrets))
 }
 
 /// Open an icechunk repository on local filesystem at `path` and produce
@@ -347,7 +381,9 @@ pub(crate) fn s3_bool_option(key: &str, value: &str) -> Result<bool> {
 /// what `icechunk-python` pickles), for a handle to reopen the store from in
 /// another process; the live session is then also put in the session cache
 /// under them, so a handle revived from a pickle in this process reads
-/// through it. With static keys there are no bytes: they would hold the
+/// through it. With environment credentials it replaces an entry cached
+/// under equal bytes, which may hold older credentials; an anonymous open
+/// returns the cached session instead. With static keys there are no bytes: they would hold the
 /// keys, and rustytree puts no secret of its own making into a pickle.
 pub(crate) async fn open_s3_icechunk(
     bucket: &str,
@@ -376,6 +412,7 @@ pub(crate) async fn open_s3_icechunk(
         credentials,
         S3Credentials::Anonymous | S3Credentials::FromEnv
     );
+    let from_env = matches!(credentials, S3Credentials::FromEnv);
     let storage = new_s3_storage(
         config,
         bucket.to_string(),
@@ -404,10 +441,19 @@ pub(crate) async fn open_s3_icechunk(
         ))
     })?;
     let bundle = bundle(session);
-    let bundle = if session_cache_enabled() {
-        SESSION_CACHE.insert(&bytes, bundle)
-    } else {
+    let bundle = if !session_cache_enabled() {
         bundle
+    } else if from_env {
+        // The bytes of an environment session say `from_env`, not which
+        // keys the environment held: an entry already cached under them may
+        // sign with the keys of an earlier open. The session just opened
+        // resolved today's, so it takes the entry's place.
+        SESSION_CACHE.replace(&bytes, bundle.clone());
+        bundle
+    } else {
+        // Anonymous sessions with equal bytes are interchangeable: the
+        // cached one, if any, is kept and used.
+        SESSION_CACHE.insert(&bytes, bundle)
     };
     Ok((bundle, Some(bytes)))
 }
@@ -470,9 +516,16 @@ type SessionCacheEntry = (Vec<u8>, IcechunkBundle);
 /// reopen used after unpickling a handle.
 ///
 /// The key includes the session's credentials configuration, so a session
-/// opened with different credentials is a different entry; refreshable
-/// credentials keep refreshing inside the cached session. rustytree only reads
-/// through a cached session and never mutates it.
+/// opened with another kind of credentials, or other static keys, is a
+/// different entry; refreshable credentials keep refreshing inside the cached
+/// session. The configuration of environment credentials (`from_env`) does
+/// not say which keys the environment held, so two such sessions have equal
+/// bytes whatever keys each resolved, and a lookup returns the one cached
+/// first, signing with the keys it resolved (the AWS SDK keeps them until
+/// they expire). A session rustytree opens itself from a URL takes the
+/// entry's place instead ([`SessionCache::replace`]); for a session the user
+/// passes, the older one is reused until the cache is cleared. rustytree only
+/// reads through a cached session and never mutates it.
 ///
 /// Entries are ordered least to most recently used: a hit moves its entry to
 /// the back, and an insert into a full cache evicts the front. The capacity is
@@ -527,6 +580,27 @@ impl SessionCache {
         drop(entries);
         drop(evicted);
         bundle
+    }
+
+    /// Put `bundle` under `key` as the most recently used entry, in place of
+    /// any entry already there: later lookups of `key` get `bundle`. The
+    /// replaced (or evicted) entry is dropped after the lock is released;
+    /// arrays opened through it keep their own reference to it.
+    ///
+    /// For a session just opened whose bytes do not tell which credentials
+    /// it holds (environment credentials, #289): an older entry under the
+    /// same bytes may hold the credentials the environment had before.
+    fn replace(&self, key: &[u8], bundle: IcechunkBundle) {
+        let mut entries = self.lock();
+        let replaced = entries
+            .iter()
+            .position(|(k, _)| k == key)
+            .map(|index| entries.remove(index));
+        let evicted = (replaced.is_none() && entries.len() >= SESSION_CACHE_CAPACITY)
+            .then(|| entries.remove(0));
+        entries.push((key.to_vec(), bundle));
+        drop(entries);
+        drop((replaced, evicted));
     }
 
     /// Return the bundle for `bytes`, opening and caching it on a miss. With
@@ -828,7 +902,7 @@ mod tests {
         let error = |kind| {
             open_error(
                 &RepositoryError::capture(kind),
-                "open repository",
+                OpenStep::Repository,
                 "s3://b/p",
                 &branch,
                 &[],
@@ -850,7 +924,7 @@ mod tests {
         // Anything else keeps icechunk's text, without the secrets.
         let err = open_error(
             &RepositoryError::capture(RepositoryErrorKind::Other("denied to AKIA1".to_string())),
-            "open repository",
+            OpenStep::Repository,
             "s3://b/p",
             &branch,
             &["AKIA1".to_string()],
@@ -861,6 +935,57 @@ mod tests {
                     unexpected error: denied to <redacted>"),
             "{err:?}"
         );
+    }
+
+    /// A version-1 repository fetches the snapshot asked for, so a missing one
+    /// is a missing object, but only for a snapshot id at the session step.
+    #[test]
+    fn open_error_makes_a_missing_object_a_missing_snapshot_only() {
+        let missing = || {
+            RepositoryError::capture(RepositoryErrorKind::StorageError(
+                StorageErrorKind::ObjectNotFound,
+            ))
+        };
+        let id = SnapshotId::random();
+        let snapshot = VersionInfo::SnapshotId(id.clone());
+        let err = open_error(&missing(), OpenStep::Session, "s3://b/p", &snapshot, &[]);
+        assert!(
+            matches!(&err, RustytreeError::NotFound(m) if m
+                == &format!("snapshot {id} not found in the icechunk repository at s3://b/p")),
+            "{err:?}"
+        );
+        let err = open_error(&missing(), OpenStep::Repository, "s3://b/p", &snapshot, &[]);
+        assert!(matches!(err, RustytreeError::Other(_)), "{err:?}");
+        let branch = VersionInfo::BranchTipRef("main".to_string());
+        let err = open_error(&missing(), OpenStep::Session, "s3://b/p", &branch, &[]);
+        assert!(matches!(err, RustytreeError::Other(_)), "{err:?}");
+    }
+
+    #[test]
+    fn session_cache_replace_puts_the_new_bundle_in_place_of_the_old() {
+        let (_repo, bytes) = session_bytes_for_new_repo("replace");
+        let cache = SessionCache::new();
+        let old = open(&cache, &bytes, true);
+        let new = open(&cache, &bytes, false);
+        cache.replace(&bytes, new.clone());
+        assert_eq!(cache.len(), 1);
+        let found = cache.get(&bytes).expect("an entry");
+        assert!(Arc::ptr_eq(&found.session, &new.session));
+        assert!(!Arc::ptr_eq(&found.session, &old.session));
+
+        // In a full cache a new key evicts the least recently used entry,
+        // and a replaced key evicts nothing.
+        let key = |i: usize| format!("key-{i}").into_bytes();
+        for i in 1..SESSION_CACHE_CAPACITY {
+            cache.replace(&key(i), new.clone());
+        }
+        assert_eq!(cache.len(), SESSION_CACHE_CAPACITY);
+        cache.replace(&key(1), old.clone());
+        assert_eq!(cache.len(), SESSION_CACHE_CAPACITY);
+        assert!(cache.get(&bytes).is_some());
+        cache.replace(&key(SESSION_CACHE_CAPACITY), new);
+        assert_eq!(cache.len(), SESSION_CACHE_CAPACITY);
+        assert!(cache.get(&key(2)).is_none(), "LRU entry must be evicted");
     }
 
     #[test]

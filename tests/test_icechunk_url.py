@@ -27,7 +27,15 @@ import numpy as np
 import pytest
 import xarray as xr
 from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, handle_of, rustytree_requests, s3_endpoint, s3_options, same_value
+from conftest import (
+    S3Stub,
+    backend_array_of,
+    handle_of,
+    rustytree_requests,
+    s3_endpoint,
+    s3_options,
+    same_value,
+)
 
 #: Where the repository sits in the bucket.
 PREFIX = "data/repo"
@@ -59,14 +67,24 @@ class Repo(NamedTuple):
     dev: str
 
 
+#: Values that do not compress, so that their chunks are not inlined.
+_BIG = np.random.default_rng(289).random(2000)
+
+
 def _tree(scale: float) -> xr.DataTree:
     """Three groups, each with its own dimension coordinate; a chunked
     variable, a time coordinate and a string variable among them."""
     root = xr.Dataset(
-        {"temp": (("x", "y"), scale * np.arange(12.0).reshape(4, 3))},
+        {
+            "temp": (("x", "y"), scale * np.arange(12.0).reshape(4, 3)),
+            # Too large for icechunk to keep in a manifest (its inline limit
+            # is 512 bytes): each of its two chunks is an object under
+            # `chunks/`.
+            "big": ("w", scale * _BIG),
+        },
         coords={"x": np.arange(4), "y": [10.0, 20.0, 30.0]},
         attrs={"title": "root", "scale": scale},
-    ).chunk(x=2)
+    ).chunk(x=2, w=1000)
     a = xr.Dataset(
         {"v": ("t", scale * np.arange(6, dtype="float32"))},
         coords={"t": np.arange("2026-01-01", "2026-01-07", dtype="datetime64[D]")},
@@ -575,8 +593,16 @@ def test_static_keys_with_lazy_indexes_refuse_to_pickle(s3: S3Stub, repo: Repo) 
     _assert_no_marker(_chain(excinfo.value))
 
 
-def test_no_error_of_a_read_with_static_keys_holds_a_key(s3: S3Stub, repo: Repo) -> None:
-    """A read the server refuses after the open, echoing the credentials."""
+@pytest.mark.parametrize("kind", ["manifests", "chunks"])
+def test_no_error_of_a_read_with_static_keys_holds_a_key(s3: S3Stub, repo: Repo, kind: str) -> None:
+    """A read the server refuses after the open, echoing the credentials: of
+    a manifest, or of a chunk object."""
+    # Refused from the start, so that icechunk's manifest preload cannot
+    # have fetched a manifest the read then would not ask for.
+    s3.echo_credentials = True
+    refused = [key for key in s3.objects if key.startswith(f"{PREFIX}/{kind}/")]
+    assert refused
+    s3.refused.update(dict.fromkeys(refused, 403))
     tree = xr.open_datatree(
         URL,
         engine="rustytree",
@@ -584,12 +610,10 @@ def test_no_error_of_a_read_with_static_keys_holds_a_key(s3: S3Stub, repo: Repo)
         storage_options=_static_options(s3),
         lazy_indexes=True,
     )
-    s3.echo_credentials = True
-    for key in s3.objects:
-        if key.startswith((f"{PREFIX}/manifests/", f"{PREFIX}/chunks/")):
-            s3.refused[key] = 403
+    s3.reads.clear()
     with pytest.raises(Exception) as excinfo:  # noqa: PT011 (any error; its text is the point)
-        tree["temp"].values
+        tree["big"].values
+    assert {read.key for read in s3.reads} & set(refused), s3.reads
     _assert_no_marker(_chain(excinfo.value))
 
 
@@ -598,14 +622,10 @@ def test_static_key_array_copies(s3: S3Stub, repo: Repo) -> None:
     `copy` also makes through `__reduce_ex__`, still works."""
     import copy
 
-    from rustytree._array import RustyBackendArray
-
     tree = xr.open_datatree(
         URL, engine="rustytree", branch="main", storage_options=_static_options(s3)
     )
-    array = tree["temp"].variable._data
-    while not isinstance(array, RustyBackendArray):
-        array = array.array
+    array = backend_array_of(tree["temp"])
     copied = copy.copy(array)
     assert copied._handle is array._handle
     with pytest.raises(ValueError, match="static keys"):
@@ -686,6 +706,98 @@ def test_no_log_line_or_timing_line_holds_a_secret(s3: S3Stub, repo: Repo, level
     if level != "debug":
         assert "icechunk" in result.stderr
     _assert_no_marker(result.stdout + result.stderr)
+
+
+# ---- Environment credentials, and versions under dask ---------------------------
+
+
+def _chunk_signers(s3: S3Stub) -> set[str | None]:
+    """The access key ids that signed the chunk object requests so far."""
+    return {signer for key, signer in s3.signers if key.startswith(f"{PREFIX}/chunks/")}
+
+
+def test_reopen_with_new_environment_credentials_reads_with_them(
+    s3: S3Stub, repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session's bytes say `from_env`, not which keys: a second open
+    after the environment changed must not read through the first open's
+    cached session, which would sign with the old keys."""
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    options = {"endpoint": s3_endpoint(s3), "allow_http": True, "region": "us-east-1"}
+
+    def read_big(key_id: str) -> np.ndarray:
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", key_id)
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET)
+        s3.signers.clear()
+        tree = xr.open_datatree(
+            URL, engine="rustytree", branch="main", storage_options=options, lazy_indexes=True
+        )
+        return tree["big"].values
+
+    np.testing.assert_array_equal(read_big("OLDKEYID289"), 2.0 * _BIG)
+    assert _chunk_signers(s3) == {"OLDKEYID289"}
+    np.testing.assert_array_equal(read_big("NEWKEYID289"), 2.0 * _BIG)
+    assert _chunk_signers(s3) == {"NEWKEYID289"}
+    assert {signer for _, signer in s3.signers} == {"NEWKEYID289"}
+
+
+def _move_main(s3: S3Stub, repo: Repo, scale: float) -> str:
+    """Commit a new tree to `main` and upload the repository again."""
+    repository = icechunk.Repository.open(icechunk.local_filesystem_storage(str(repo.path)))
+    snapshot = _commit(repository, "main", scale, "w")
+    s3.put_tree(repo.path, PREFIX)
+    return snapshot
+
+
+def test_dask_names_do_not_tell_two_tips_of_a_branch_apart(s3: S3Stub, repo: Repo) -> None:
+    """Pinned, because it is documented: with `chunks=`, xarray names the
+    dask arrays from the URL and the keywords, not from the snapshot a
+    branch resolved to. Two opens of one branch around a commit share their
+    names, so one graph holding both computes one version for both;
+    `snapshot_id=` (a keyword) gives each its own."""
+    options = s3_options(s3)
+
+    def open_(**version: str) -> xr.DataArray:
+        return xr.open_datatree(
+            URL, engine="rustytree", storage_options=options, chunks={}, **version
+        )["temp"]
+
+    before = open_(branch="main")
+    moved = _move_main(s3, repo, 5.0)
+    after = open_(branch="main")
+    expected = np.arange(12.0).reshape(4, 3)
+    # Each alone reads its own version.
+    np.testing.assert_array_equal(before.values, 2.0 * expected)
+    np.testing.assert_array_equal(after.values, 5.0 * expected)
+    assert before.data.name == after.data.name
+
+    pinned_before = open_(snapshot_id=repo.main)
+    pinned_after = open_(snapshot_id=moved)
+    assert pinned_before.data.name != pinned_after.data.name
+    np.testing.assert_array_equal((pinned_after - pinned_before).values, 3.0 * expected)
+    assert open_(tag="v1").data.name != pinned_before.data.name
+
+
+def test_missing_snapshot_of_a_version_1_repository_is_a_key_error(
+    s3: S3Stub, tmp_path: Path
+) -> None:
+    """A version-1 repository has no list of snapshots: icechunk fetches the
+    one asked for, and the missing object is the missing snapshot."""
+    path = tmp_path / "v1"
+    repository = icechunk.Repository.create(
+        icechunk.local_filesystem_storage(str(path)), spec_version=1
+    )
+    first = _commit(repository, "main", 1.0, "w")
+    s3.put_tree(path, "data/v1")
+    url, options = f"s3://{BUCKET}/data/v1", s3_options(s3)
+    assert xr.open_dataset(url, engine="rustytree", snapshot_id=first, storage_options=options)
+    for version, message in (
+        ({"snapshot_id": "0000000000000000000G"}, "snapshot 0000000000000000000G not found"),
+        ({"branch": "nope"}, "branch .*nope.* not found"),
+        ({"tag": "v9"}, "tag .*v9.* not found"),
+    ):
+        with pytest.raises(KeyError, match=message):
+            xr.open_dataset(url, engine="rustytree", storage_options=options, **version)
 
 
 # ---- No import of icechunk ---------------------------------------------------

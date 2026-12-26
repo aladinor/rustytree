@@ -293,16 +293,12 @@ class RustyBackendArray(BackendArray):
         # not know why it carries no way to reopen its store. This only
         # words the error: the handle refuses on its own, so no secret
         # depends on this method.
-        if self._pickle_refusal is not None:
-            raise ValueError(self._pickle_refusal)
+        # (`getattr`: an array revived from a pickle an older rustytree
+        # made has no such slot.)
+        refusal = getattr(self, "_pickle_refusal", None)
+        if refusal is not None:
+            raise ValueError(refusal)
         return super().__reduce_ex__(protocol)
-
-    def __setstate__(self, state: Any) -> None:
-        # The default for a class with slots, plus the slot a pickle made
-        # by an older rustytree does not hold.
-        self._pickle_refusal = None
-        for name, value in state[1].items():
-            setattr(self, name, value)
 
     def __copy__(self) -> RustyBackendArray:
         # `copy.copy` would otherwise go through `__reduce_ex__` and take a
@@ -312,7 +308,7 @@ class RustyBackendArray(BackendArray):
             shape=self.shape,
             dtype=self.dtype,
             read_dtype=self._read_dtype,
-            pickle_refusal=self._pickle_refusal,
+            pickle_refusal=getattr(self, "_pickle_refusal", None),
         )
 
     def __getitem__(self, key: indexing.ExplicitIndexer) -> np.ndarray:
