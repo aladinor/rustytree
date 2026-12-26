@@ -98,6 +98,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   that is not a repository) keep their type.
 - The "Lazy reads and indexes" page (`docs/usage/lazy.md`) has shorter sentences and
   paragraphs, lists for its enumerations, and no issue numbers ([#298], #272).
+- The "Dask and clusters" page (`docs/usage/dask.md`) has shorter sentences and
+  paragraphs, more lists, and no issue numbers or commit hashes ([#303], #272).
 
 - `branch=` on an `s3://` URL now opens the URL as an icechunk repository at
   that branch ([#293], #289). It was silently ignored there, and the URL read
@@ -3538,3 +3540,4 @@ below.
 [#298]: https://github.com/AtmoScale/rustytree/pull/298
 [#299]: https://github.com/AtmoScale/rustytree/pull/299
 [#300]: https://github.com/AtmoScale/rustytree/pull/300
+[#303]: https://github.com/AtmoScale/rustytree/pull/303
