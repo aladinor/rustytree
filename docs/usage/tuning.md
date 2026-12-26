@@ -187,3 +187,30 @@ open still succeeds. When neither variable is set (or both are empty),
 nothing is installed and nothing is printed. A log line that cannot be
 written (stderr closed or a broken pipe) is dropped. rustytree adds no
 fields to the lines it prints. `RUSTYTREE_TIMING` is separate and unchanged.
+
+## Faster first open
+
+`engine="rustytree"` is the normal way to open. To find a plugin engine such as
+`rustytree` by its name, xarray imports every engine plugin that other packages
+install, so with others installed, such as rioxarray's, the first open of a
+process is slower. Passing the backend class skips those imports:
+
+```python
+import xarray as xr
+from rustytree import RustytreeBackendEntrypoint
+
+tree = xr.open_datatree("/path/to/store.zarr", engine=RustytreeBackendEntrypoint)
+```
+
+| Installed with rustytree | First open, `engine="rustytree"` | First open, backend class |
+| --- | --- | --- |
+| zarr, dask, netCDF4, h5netcdf, scipy | 0.17 s | 0.16 s |
+| the same and rioxarray | 0.62 s | 0.16 s |
+
+Medians of 15 new processes each, timed after `import xarray` and including the
+import of rustytree: the released rustytree 0.8.0 wheel (a release build),
+xarray 2026.12.0, Python 3.13, a Linux laptop, a store of 10 groups on local
+disk.
+
+The cost is paid once per process, and both forms give the same result (with
+`chunks=`, the names of the Dask arrays differ).
