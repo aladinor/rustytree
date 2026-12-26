@@ -324,6 +324,7 @@ rustytree/
 │   ├── dtype_dispatch.rs     # for_each_supported_dtype! macro
 │   ├── error.rs              # RustytreeError (thiserror) + impl From → PyErr
 │   ├── fixed_scale_offset.rs # numcodecs.fixedscaleoffset of integer dtypes, as numcodecs decodes it
+│   ├── transpose.rs          # transpose codec of fixed-size dtypes, decoded in tiles
 │   └── test_support.rs       # Helpers shared by the unit tests
 ├── python/rustytree/         # Python package
 │   ├── __init__.py
@@ -1447,6 +1448,17 @@ store does.
   converts it on x86-64, except one past the upper end of a `uint32` (or
   below -2^31): rustytree takes the low 32 bits, where NumPy's vector loop
   gives 0 (or 2^31). A float dtype keeps zarrs's codec.
+
+  *`transpose`* (#288). `src/transpose.rs` is registered in the same way and
+  replaces zarrs's decode of a fixed-size dtype. zarrs 0.23.15 copies a chunk
+  through ndarray's iterator over a dynamic number of dimensions, one element
+  at a time (timings in #292). rustytree drops the axes of length 1, joins
+  neighbours that stay neighbours, and hands the bytes over without a copy if
+  nothing is left to move. Else it copies elements, or the runs of elements
+  that stay together: those of 1, 2, 4, 8, 12 or 16 bytes in tiles as long
+  as a cache line, and those of another size one at a time. Encoding, partial
+  decoders, and dtypes of a variable size or optional ones are zarrs's. To be
+  removed once zarrs decodes as fast (zarrs/zarrs#529).
 
   *Sharded arrays* (#160). An array whose only codec is `sharding_indexed`
   is read shard by shard, as zarr-python 3.4 reads it (`src/shards.rs`). A
