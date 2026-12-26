@@ -84,7 +84,7 @@ def test_explicit_main_branch_is_default(tiny_icechunk_repo: Path) -> None:
 
 
 def test_unknown_branch_raises(tiny_icechunk_repo: Path) -> None:
-    with pytest.raises(RuntimeError):
+    with pytest.raises(KeyError, match="does-not-exist"):
         open_datatree(str(tiny_icechunk_repo), branch="does-not-exist")
 
 

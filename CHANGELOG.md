@@ -27,7 +27,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     three, also for a local repository path. Two together, or `tag` or
     `snapshot_id` with a session or a plain local store, raise `ValueError`.
     On an `s3://` URL a repository, branch, tag or snapshot that is not there
-    raises `KeyError` (on a local path, `RuntimeError`, as before).
+    raises `KeyError`, and on a local path too (see Changed, #297).
   - Nothing is detected (the detection removed in [#16] is not back): the URL
     is an icechunk repository when one of the three keywords is given, and a
     plain Zarr store otherwise, with the requests it sent before.
@@ -85,6 +85,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- A missing icechunk repository, branch, tag or snapshot on a local path
+  raises `KeyError`, with the message an `s3://` URL gives ([#299], #297).
+  Code that catches the old error must now catch `KeyError`:
+  - a branch, tag or snapshot the repository does not have raised
+    `RuntimeError`;
+  - a path that does not exist raised `OSError` with `branch=` and
+    `ValueError` with `tag=` or `snapshot_id=`. Without these keywords it is
+    still `OSError`.
+
+  Other failures (permission, a corrupt repository, `tag=` on a directory
+  that is not a repository) keep their type.
 - The "Lazy reads and indexes" page (`docs/usage/lazy.md`) has shorter sentences and
   paragraphs, lists for its enumerations, and no issue numbers ([#298], #272).
 
@@ -3525,4 +3536,5 @@ below.
 [#292]: https://github.com/AtmoScale/rustytree/pull/292
 [#296]: https://github.com/AtmoScale/rustytree/pull/296
 [#298]: https://github.com/AtmoScale/rustytree/pull/298
+[#299]: https://github.com/AtmoScale/rustytree/pull/299
 [#300]: https://github.com/AtmoScale/rustytree/pull/300
