@@ -85,6 +85,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- The "Lazy reads and indexes" page (`docs/usage/lazy.md`) has shorter sentences and
+  paragraphs, lists for its enumerations, and no issue numbers ([#298], #272).
+
 - `branch=` on an `s3://` URL now opens the URL as an icechunk repository at
   that branch ([#293], #289). It was silently ignored there, and the URL read
   as a plain Zarr store. An open of a plain `s3://` store that passes
@@ -3509,3 +3512,4 @@ below.
 [#293]: https://github.com/AtmoScale/rustytree/pull/293
 [#292]: https://github.com/AtmoScale/rustytree/pull/292
 [#296]: https://github.com/AtmoScale/rustytree/pull/296
+[#298]: https://github.com/AtmoScale/rustytree/pull/298
