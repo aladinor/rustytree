@@ -38,6 +38,7 @@ mod shards;
 mod store;
 #[cfg(test)]
 mod test_support;
+mod transpose;
 mod url;
 mod walk;
 
@@ -475,6 +476,7 @@ fn rustytree(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // when neither is set and never fails the import.
     logging::init_from_env();
     fixed_scale_offset::register();
+    transpose::register();
     m.add("ICECHUNK_VERSION", ICECHUNK_VERSION)?;
     m.add_function(wrap_pyfunction!(open_datatree, m)?)?;
     m.add_function(wrap_pyfunction!(clear_session_cache, m)?)?;

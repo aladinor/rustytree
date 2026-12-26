@@ -73,6 +73,20 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   ranges overlap). With 1 KiB inner chunks, or `zstd` shards of shards, the
   median went down.
 
+- Arrays with a `transpose` codec read several times faster, and for 1, 2 and
+  4-byte dtypes with the transpose in the inner chunks about as fast as
+  without it ([#292], #288). `float64` stays about 5 ms a sweep slower, and so
+  does a transpose around the shards (8.0 against 3.5 ms for `float32`).
+  rustytree now decodes that codec itself for dtypes of a fixed size, with a
+  copy of whole elements in tiles; zarrs copies element by element, and still
+  does the rest (encoding, `string` arrays). One sweep of 720 x 1832 read from
+  a shard takes 2.9 ms instead of 36.1 for `uint8`, 3.8 instead of 44.0 for
+  `uint16`, 7.0 instead of 45.6 for `float32` and 13.8 instead of 58.5 for
+  `float64`, against 3.2, 3.8, 5.9 and 8.9 ms without the codec; one element of
+  it takes 2.7 ms instead of 36.8 for `uint8` (medians of 20 fresh processes,
+  release builds, 12-thread laptop, local disk, blosc zstd,
+  `RAYON_NUM_THREADS=4`). Peak memory and reads of other arrays are unchanged.
+
 - Docs: the Errors page is laid out by exception type, the Performance page
   starts with the KLOT table, and session cache, timing and logging are on a new
   "Tuning and debugging" page. The measurements of the Dask and Lazy reads pages
@@ -3440,4 +3454,5 @@ below.
 [#283]: https://github.com/AtmoScale/rustytree/pull/283
 [#287]: https://github.com/AtmoScale/rustytree/pull/287
 [#291]: https://github.com/AtmoScale/rustytree/pull/291
+[#292]: https://github.com/AtmoScale/rustytree/pull/292
 [#296]: https://github.com/AtmoScale/rustytree/pull/296
