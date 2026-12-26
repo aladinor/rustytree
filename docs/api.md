@@ -32,6 +32,9 @@ Pass `engine="rustytree"` to one of xarray's functions. Each calls one method of
 | {py:func}`xr.open_groups <xarray.open_groups>` | a `dict` of one {py:class}`Dataset <xarray.Dataset>` per group | `open_groups_as_dict` |
 | {py:func}`xr.open_dataset <xarray.open_dataset>` | one group, as a {py:class}`Dataset <xarray.Dataset>` | `open_dataset` |
 
+`engine=RustytreeBackendEntrypoint`, the class itself, works too and can make
+the [first open faster](usage/tuning.md#faster-first-open).
+
 They take these keywords. xarray handles its own, such as `chunks`, before or
 after it calls the engine (see [Dask and `chunks`](usage/dask.md#dask-and-chunks)).
 

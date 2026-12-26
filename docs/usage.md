@@ -15,6 +15,7 @@ Find your task below. New to rustytree? Start with
 - <a id="install"></a>Install rustytree: [Install](getting-started.md#install)
 - <a id="inputs"></a>Pass a path, a URL or an Icechunk session: [Inputs](getting-started.md#inputs)
 - <a id="data-types"></a>Check which data types are read: [Data types](getting-started.md#data-types)
+- <a id="faster-first-open"></a>Make the first open of a process faster: [Faster first open](usage/tuning.md#faster-first-open)
 
 ## Choose groups
 

@@ -1,5 +1,42 @@
 # Tuning and debugging
 
+## Faster first open
+
+Pass the backend class as `engine`, not the name, and the first open of a
+process does not import the other installed engine plugins:
+
+```python
+import xarray as xr
+from rustytree import RustytreeBackendEntrypoint
+
+tree = xr.open_datatree("/path/to/store.zarr", engine=RustytreeBackendEntrypoint)
+```
+
+It works the same way in `open_datatree`, `open_groups` and `open_dataset`,
+takes the same keywords and gives the same result.
+
+To find an engine by its name, xarray imports every engine plugin that other
+packages install, such as the ones of rioxarray and cfgrib. xarray's own
+engines, `zarr`, `netcdf4`, `h5netcdf` and `scipy` among them, are not
+plugins: with no other plugin installed, both forms take the same time.
+
+| Installed with rustytree | First open, `engine="rustytree"` | First open, backend class |
+| --- | --- | --- |
+| zarr, dask, netCDF4, h5netcdf, scipy | 0.17 s | 0.16 s |
+| the same and rioxarray | 0.62 s | 0.16 s |
+
+Medians of 15 new processes each, timed after `import xarray` and including the
+import of rustytree: rustytree 0.8.0, xarray 2026.12.0, Python 3.13, a Linux
+laptop, a store of 10 groups on local disk. The saving depends on which
+plugins you have.
+
+- The cost is paid once per process. Later opens take the same time with either
+  form.
+- The plugins are imported anyway once something in the process needs the list
+  of engines: an open without `engine=`, an open that names another plugin, or
+  `xr.backends.list_engines()`.
+- With `chunks=`, the names of the Dask arrays differ between the two forms.
+
 ## Session cache
 
 Opening an icechunk `session.store` (or a `Session`) hands rustytree the
