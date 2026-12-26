@@ -323,7 +323,7 @@ rustytree/
 │   ├── glob.rs               # group_filter= glob predicate (pre-discovery prune)
 │   ├── dtype_dispatch.rs     # for_each_supported_dtype! macro
 │   ├── error.rs              # RustytreeError (thiserror) + impl From → PyErr
-│   ├── fixed_scale_offset.rs # numcodecs.fixedscaleoffset of integer dtypes, as numcodecs decodes it
+│   ├── fixed_scale_offset.rs # numcodecs.fixedscaleoffset, as numcodecs decodes it
 │   ├── transpose.rs          # transpose codec of fixed-size dtypes, decoded in tiles
 │   └── test_support.rs       # Helpers shared by the unit tests
 ├── python/rustytree/         # Python package
@@ -1439,15 +1439,30 @@ store does.
   covering range holds a selected position and the same chunks are fetched
   as for the covering range.
 
-  *`numcodecs.fixedscaleoffset`* (#281). An array of an integer dtype with
-  this filter is decoded by `src/fixed_scale_offset.rs`, a codec that
-  rustytree registers at import and that zarrs then prefers to its own:
-  numcodecs truncates `stored / scale + offset`, where zarrs 0.23.15 rounds
-  it, and zarr-python does not apply the filter to the fill value, where
-  zarrs does. A value that does not fit the dtype is converted as NumPy
-  converts it on x86-64, except one past the upper end of a `uint32` (or
+  *`numcodecs.fixedscaleoffset`* (#281, #284, #285). An array with this
+  filter is decoded by `src/fixed_scale_offset.rs`, a codec that rustytree
+  registers at import and that zarrs then prefers to its own; encoding stays
+  zarrs's. It differs from zarrs 0.23.15 in three ways. For an integer dtype
+  numcodecs truncates `stored / scale + offset`, where zarrs rounds it.
+  zarr-python does not apply the filter to the fill value, where zarrs does:
+  with the filter before a sharding codec, an inner chunk that was left out is
+  decoded from the fill value, converted to the stored type. And zarrs appends
+  the decoded elements to a `Vec` one at a time, which is not vectorized. As
+  in NumPy, `float32` stored values are computed in `float32` and all others
+  in `float64`. A value that does not fit an integer dtype is converted as
+  NumPy converts it on x86-64, except one past the upper end of a `uint32` (or
   below -2^31): rustytree takes the low 32 bits, where NumPy's vector loop
-  gives 0 (or 2^31). A float dtype keeps zarrs's codec.
+  gives 0 (or 2^31). That conversion checks the range of each element and is
+  not vectorized either, so integer dtypes decode more slowly than float ones.
+  A float fill value that the stored type cannot hold is converted in the same
+  way, which gives what zarr-python reads for an unsigned stored type (300 is
+  44 as `uint8`) and for a float one (1e300 is infinity as `float32`). For a
+  signed one (NaN, or 300 for `int8`) zarr-python fails to read an inner chunk
+  that was left out, and rustytree reads it from the converted value; with one
+  filter, zarr-python never leaves out such a chunk. All this is for one
+  filter: a chain of several before a sharding codec is not covered, see #301.
+  There an inner chunk that was left out reads wrong where a stored type
+  between two filters cannot hold the fill value.
 
   *`transpose`* (#288). `src/transpose.rs` is registered in the same way and
   replaces zarrs's decode of a fixed-size dtype. zarrs 0.23.15 copies a chunk
