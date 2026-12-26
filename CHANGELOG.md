@@ -212,30 +212,40 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- A float array whose `numcodecs.fixedscaleoffset` filter comes before a
+  sharding codec reads the values `engine="zarr"` reads ([#300], #284). An
+  inner chunk that zarr-python left out, because its stored values equal the
+  fill value, read as the fill value: wrong numbers without an error.
+  rustytree now decodes the filter for float dtypes itself, as it did for
+  integer ones, and does not apply it to the fill value.
+  Reads of float arrays with this filter, which `zarrs` 0.23.15 had made
+  slower, are again as fast as with 0.23.14 ([#300], #285). Of a `float32`
+  array stored as `int16`, one uncompressed chunk of 256 x 256 takes 0.14 ms
+  instead of 0.24 (0.14 with 0.23.14), a stepped read 7.7 ms instead of 12.8
+  (8.0), and the whole array of 4 x 2048 x 2048 19.7 ms instead of 23.6
+  (21.9). Medians of 20 fresh processes per build, each the median of 9 reads;
+  release builds, local disk, warm page cache, `RAYON_NUM_THREADS=4`, Intel
+  i7-9750H.
 - An array with the `numcodecs.fixedscaleoffset` filter reads the values
-  `engine="zarr"` reads, with the two exceptions below ([#281]). The offset
+  `engine="zarr"` reads, with the exception below ([#281]). The offset
   and scale were held as 32-bit floats, so a `float64` array with an offset of
   273.15 read 280.1299939 for 280.13, and an `int32` one could read one off. A
   filter stored as a one-byte type (`|u1`), which failed to open, now opens.
-  Float dtypes are fixed in zarrs 0.23.15. That version also rounds the
-  decoded value of an integer dtype, where numcodecs truncates it, so
-  rustytree now decodes integer dtypes itself. For them it also mirrors
-  zarr-python where the filter comes before a sharding codec: an inner chunk
-  that zarr-python left out because its stored values equal the fill value
-  read as the fill value, and now reads as written. The exceptions: a float
-  dtype still has that last difference, and a value past the upper end of a
-  `uint32` (or below -2^31) reads as its low 32 bits, where NumPy mostly gives
-  0 (or 2^31).
-  Some reads with this filter take longer than before. Of a `float32` array
-  stored as `int16`, in zarrs's codec: most of them, the most a read of one
-  chunk of 256 x 256 (0.14 to 0.26 ms, 1.83 times) and stepped reads (1.32 to
-  1.72 times; 6.6 to 11.4 ms for an unsharded, uncompressed array). Of an
+  zarrs 0.23.15 fixes both, but rounds the decoded value of an integer dtype,
+  where numcodecs truncates it, so rustytree now decodes integer dtypes
+  itself. For them it also mirrors zarr-python where the filter comes before a
+  sharding codec: an inner chunk that zarr-python left out because its stored
+  values equal the fill value read as the fill value, and now reads as
+  written. The exception: a value past the upper end of a `uint32` (or below
+  -2^31) reads as its low 32 bits, where NumPy mostly gives 0 (or 2^31).
+  Some reads of integer arrays with this filter take longer than before. Of an
   integer array stored in its own dtype, the filter's default, the most is a
   read of one uncompressed chunk of 2048 x 4096: `int16` 14.6 to 17.8 ms (1.22
   times; it is now computed in `float64`, as numcodecs does, where it was
   `float32`), `int32` 30.5 to 32.7 ms (1.07 times) and `int64` 47.2 to 52.9 ms
-  (1.12 times), whose cause was not isolated. Medians of 20 fresh processes
-  per build, each the median of 9 reads; release builds, local disk, warm page
+  (1.12 times). Measured again for [#300], `int16` still takes 1.24 times as
+  long, and `int32` and `int64` no longer do. Medians of 20 fresh processes per
+  build, each the median of 9 reads; release builds, local disk, warm page
   cache, `RAYON_NUM_THREADS=4`, Intel i7-9750H.
 - The error for an icechunk session that cannot be read no longer shows what
   it quotes from the session, which could be a credential ([#262], #259). It
@@ -3509,3 +3519,4 @@ below.
 [#293]: https://github.com/AtmoScale/rustytree/pull/293
 [#292]: https://github.com/AtmoScale/rustytree/pull/292
 [#296]: https://github.com/AtmoScale/rustytree/pull/296
+[#300]: https://github.com/AtmoScale/rustytree/pull/300
