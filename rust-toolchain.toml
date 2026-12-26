@@ -10,6 +10,6 @@
 # This is not the minimum supported Rust version: that is `rust-version` in
 # Cargo.toml.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]
 profile = "minimal"

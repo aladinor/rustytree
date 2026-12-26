@@ -23,7 +23,7 @@ model*), one FFI crossing with the GIL released, and `try_join_all` over async
 store operations under the hood. The recursive multi-node walk, lazy
 chunk reads via `RustyBackendArray`, the icechunk snapshot fast-path,
 glob `group_filter=` filtering with pre-discovery prune, and non-recursive
-single-Dataset opens are all shipped — see [`CHANGELOG.md`](https://github.com/aladinor/rustytree/blob/main/CHANGELOG.md)
+single-Dataset opens are all shipped — see [`CHANGELOG.md`](https://github.com/AtmoScale/rustytree/blob/main/CHANGELOG.md)
 for the per-PR breakdown.
 
 ## Primary target: icechunk-backed Zarr v3

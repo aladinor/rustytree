@@ -1,19 +1,19 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/aladinor/rustytree/main/assets/logo-banner-dark.png">
-  <img src="https://raw.githubusercontent.com/aladinor/rustytree/main/assets/logo-banner-light.png" alt="rustytree: Rust-backed xarray DataTree backend" width="720">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AtmoScale/rustytree/main/assets/logo-banner-dark.png">
+  <img src="https://raw.githubusercontent.com/AtmoScale/rustytree/main/assets/logo-banner-light.png" alt="rustytree: Rust-backed xarray DataTree backend" width="720">
 </picture>
 
-[![CI](https://github.com/aladinor/rustytree/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aladinor/rustytree/actions/workflows/ci.yml)
+[![CI](https://github.com/AtmoScale/rustytree/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AtmoScale/rustytree/actions/workflows/ci.yml)
 [![PyPI version](https://img.shields.io/pypi/v/rustytree-xarray.svg)](https://pypi.org/project/rustytree-xarray/)
 [![Python versions](https://img.shields.io/pypi/pyversions/rustytree-xarray.svg)](https://pypi.org/project/rustytree-xarray/)
-[![License](https://img.shields.io/pypi/l/rustytree-xarray.svg)](https://github.com/aladinor/rustytree/blob/main/LICENSE)
+[![License](https://img.shields.io/pypi/l/rustytree-xarray.svg)](https://github.com/AtmoScale/rustytree/blob/main/LICENSE)
 
 `rustytree` is a read-only xarray engine, written in Rust, that opens Zarr v3
 and [Icechunk](https://icechunk.io) stores with many groups. You call xarray
 as usual and pass `engine="rustytree"` instead of `engine="zarr"`.
 
 The project is in alpha: behaviour can still change between releases. The
-[changelog](https://github.com/aladinor/rustytree/blob/main/CHANGELOG.md)
+[changelog](https://github.com/AtmoScale/rustytree/blob/main/CHANGELOG.md)
 lists every change.
 
 ## Install
@@ -126,14 +126,14 @@ platforms.
   inputs, groups, lazy reads, Dask, errors.
 - [Architecture](https://rustytree.readthedocs.io/en/latest/architecture.html):
   how it works inside.
-- [Demo notebook](https://github.com/aladinor/rustytree/blob/main/notebooks/klot_demo.ipynb):
+- [Demo notebook](https://github.com/AtmoScale/rustytree/blob/main/notebooks/klot_demo.ipynb):
   the radar archive opened with both engines.
 - [Contributing](https://rustytree.readthedocs.io/en/latest/contributing.html):
   build from source, run the tests, open a pull request.
 
 ## License
 
-[Apache License 2.0](https://github.com/aladinor/rustytree/blob/main/LICENSE).
+[Apache License 2.0](https://github.com/AtmoScale/rustytree/blob/main/LICENSE).
 
 ## Acknowledgements
 

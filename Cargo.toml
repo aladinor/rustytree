@@ -6,7 +6,7 @@ rust-version = "1.95"
 license = "Apache-2.0"
 authors = ["Alfonso Ladino <alfonso@atmoscale.ai>"]
 description = "Rust-backed xarray DataTree backend for fast Zarr access from object storage"
-repository = "https://github.com/aladinor/rustytree"
+repository = "https://github.com/AtmoScale/rustytree"
 
 [lib]
 name = "_rustytree"
