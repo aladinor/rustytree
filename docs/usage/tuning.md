@@ -15,10 +15,11 @@ tree = xr.open_datatree("/path/to/store.zarr", engine=RustytreeBackendEntrypoint
 It works the same way in `open_datatree`, `open_groups` and `open_dataset`,
 takes the same keywords and gives the same result.
 
-To find an engine by its name, xarray imports every engine plugin that other
-packages install, such as the ones of rioxarray and cfgrib. xarray's own
-engines, `zarr`, `netcdf4`, `h5netcdf` and `scipy` among them, are not
-plugins: with no other plugin installed, both forms take the same time.
+To find a plugin engine such as `rustytree` by its name, xarray imports every
+engine plugin that other packages install, such as the ones of rioxarray and
+cfgrib. xarray's own engines, `zarr`, `netcdf4`, `h5netcdf` and `scipy` among
+them, are not plugins: with no other plugin installed, both forms take the same
+time.
 
 | Installed with rustytree | First open, `engine="rustytree"` | First open, backend class |
 | --- | --- | --- |
@@ -26,9 +27,9 @@ plugins: with no other plugin installed, both forms take the same time.
 | the same and rioxarray | 0.62 s | 0.16 s |
 
 Medians of 15 new processes each, timed after `import xarray` and including the
-import of rustytree: rustytree 0.8.0, xarray 2026.12.0, Python 3.13, a Linux
-laptop, a store of 10 groups on local disk. The saving depends on which
-plugins you have.
+import of rustytree: the released rustytree 0.8.0 wheel (a release build),
+xarray 2026.12.0, Python 3.13, a Linux laptop, a store of 10 groups on local
+disk. The saving depends on which plugins you have.
 
 - The cost is paid once per process. Later opens take the same time with either
   form.
