@@ -13,6 +13,39 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Added
 
+- An icechunk repository on S3 opens from its URL, with no session and no
+  import of the Icechunk Python package ([#NNN], #289):
+  `xr.open_datatree("s3://bucket/prefix", engine="rustytree", branch="main",
+  storage_options={"region": "us-east-1", "anon": True})`. rustytree opens it
+  with icechunk's own `Repository::open` and `readonly_session`, so a first
+  open uses one client and downloads the snapshot once, where a session open
+  uses two and downloads it twice (once in the Python package's preload). It
+  works with `xr.open_datatree`, `xr.open_groups` and `xr.open_dataset`, with
+  and without `group=`, and returns the tree a session open of the same
+  snapshot returns. The repository file `repo` is still read twice.
+  - New keywords `tag` and `snapshot_id`, beside `branch`: at most one of the
+    three, also for a local repository path. Two together, or `tag` or
+    `snapshot_id` with a session or a plain local store, raise `ValueError`.
+    On an `s3://` URL a repository, branch, tag or snapshot that is not there
+    raises `KeyError` (on a local path, `RuntimeError`, as before).
+  - Nothing is detected (the detection removed in [#16] is not back): the URL
+    is an icechunk repository when one of the three keywords is given, and a
+    plain Zarr store otherwise, with the requests it sent before.
+  - `storage_options` takes the keys of a plain `s3://` store. With an
+    `endpoint`, requests use path-style addressing. Without keys and without
+    `anon`, credentials come from the AWS SDK's default chain (icechunk's
+    `from_env`), which also reads `AWS_PROFILE` and the `~/.aws` files; a
+    plain store reads the environment variables only. Give `region` (or
+    set `AWS_REGION`): the AWS SDK needs one and has no default, so without
+    it the open fails off AWS, with an error that says so.
+  - Lazy arrays pickle (for `dask.distributed`) with anonymous or environment
+    credentials, through icechunk's own session bytes. With `access_key_id`
+    and `secret_access_key` in `storage_options` the open and the reads work,
+    but pickling a lazy array raises `ValueError`: rustytree writes no secret
+    into a pickle. (A session built with static keys still pickles them, as
+    icechunk does; that is unchanged.)
+  - Virtual chunks, refreshable credentials and a repository configuration of
+    your own still need a session.
 - Docs: `docs/` now builds as a website with Sphinx, with an API page that
   lists every keyword of the three open functions ([#256], #250). The build
   command is in `docs/contributing.md`, and CI runs it with warnings as
@@ -30,6 +63,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Changed
 
+- `branch=` on an `s3://` URL now opens the URL as an icechunk repository at
+  that branch ([#NNN], #289). It was silently ignored there, and the URL read
+  as a plain Zarr store. An open of a plain `s3://` store that passes
+  `branch=` now raises `KeyError: no icechunk repository at s3://...`: drop
+  the keyword. An open of an `s3://` URL without `branch=`, `tag=` or
+  `snapshot_id=` is unchanged, except that the `KeyError` for a missing
+  `zarr.json` now ends with a hint at these keywords.
+- A string or path input no longer imports the Icechunk Python package
+  ([#NNN], #289); only a session does, and that process has imported it
+  already.
+- The `ValueError` for a `storage_options` value that is not a boolean no
+  longer quotes the value ([#NNN], #289).
 - Bump the locked `zarrs` from 0.23.14 to 0.23.15 and `zarrs_storage` from
   0.4.5 to 0.4.6, with the crates that move with them ([#281]):
   `zarrs_chunk_grid`, `zarrs_chunk_key_encoding`, `zarrs_codec`,

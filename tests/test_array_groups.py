@@ -17,7 +17,7 @@ import pytest
 import xarray as xr
 import zarr
 from conftest import S3_BUCKET as BUCKET
-from conftest import S3Stub, s3_options, write_store
+from conftest import ICECHUNK_URL_HINT, S3Stub, s3_options, write_store
 
 ARRAY: dict[str, Any] = {"shape": (2,), "dtype": "i4", "dimension_names": ["x"]}
 
@@ -101,7 +101,7 @@ def test_a_missing_group_stays_a_key_error(
             {
                 "vanilla": f"not found: group {group} not found in store",
                 "s3": f"not found: group {group} not found in store {url}: "
-                f"no object {url}{group}/zarr.json",
+                f"no object {url}{group}/zarr.json{ICECHUNK_URL_HINT}",
                 "icechunk": f"rustytree.{open_.__name__}: group {group!r} not found in store",
             }[kind],
         )

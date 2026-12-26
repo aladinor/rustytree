@@ -7,16 +7,16 @@
 //! byte range with one ranged `GET`, a whole value with one `GET`, and
 //! everything else through `zarrs_object_store::AsyncObjectStore`).
 //!
-//! `s3://` URLs go through `AmazonS3Builder` for **vanilla Zarr v3 only**,
-//! with the same [`RangedReads`] wrapper.
+//! `s3://` URLs go through `AmazonS3Builder` for a vanilla Zarr v3 store,
+//! with the same [`RangedReads`] wrapper. Given with a `branch`, `tag` or
+//! `snapshot_id`, an `s3://` URL is an icechunk repository instead
+//! ([`build_icechunk_s3`], #289); nothing is detected.
 //!
 //! Each source is a [`WalkSource`], whose [`StoreContents`] says whether it
 //! can change while it is read: icechunk cannot (outside its virtual chunks
 //! whose references pin nothing), a plain store can.
-//! icechunk-on-S3 used to live here as URL dispatch; Phase 7 dropped that
-//! path — users construct the icechunk Session via `icechunk-python` and
-//! pass `session.store` to `xr.open_datatree`. Other remote schemes
-//! (`gs://`, `az://`, `http(s)://`) are not yet supported.
+//! Other remote schemes (`gs://`, `az://`, `http(s)://`) are not yet
+//! supported.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::stream::{self, BoxStream, StreamExt};
 use icechunk::format::manifest::{Checksum, ChunkPayload, SecondsSinceEpoch, VirtualChunkRef};
 use icechunk::format::{ChunkIndices, Path as IcechunkPath};
+use icechunk::repository::VersionInfo;
 use icechunk::session::Session;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -45,16 +46,19 @@ use zarrs_storage::{
 
 use crate::error::{Result, RustytreeError};
 use crate::icechunk_store::{
-    IcechunkBundle, cached_bundle_from_session_bytes, looks_like_icechunk_repo, open_local_icechunk,
+    IcechunkBundle, cached_bundle_from_session_bytes, looks_like_icechunk_repo,
+    open_local_icechunk, open_s3_icechunk, s3_bool_option,
 };
 
 /// A serializable recipe for reopening a store on a fresh process — the state
 /// a [`crate::array::ZarrsArrayHandle`] carries so it can survive a pickle
 /// round-trip and reopen on a `dask.distributed` worker (see issue #44).
 ///
-/// v1 covers only the icechunk-session path, and does so as a **pure mirror of
-/// icechunk's own serialization**: we retain the msgpack bytes produced by
-/// `icechunk-python`'s `PySession.as_bytes()` and reopen through the session
+/// v1 covers only icechunk sessions, and does so as a **pure mirror of
+/// icechunk's own serialization**: we retain the msgpack bytes icechunk makes
+/// of a session (`icechunk-python`'s `PySession.as_bytes()` for a session the
+/// user passed; the same `Session::as_bytes` for a repository rustytree
+/// opened from an `s3://` URL, #289) and reopen through the session
 /// cache ([`crate::icechunk_store::cached_bundle_from_session_bytes`]), which
 /// reuses a cached live session for equal bytes and runs `Session::from_bytes`
 /// on a miss or when the cache is bypassed. rustytree adds
@@ -67,6 +71,11 @@ use crate::icechunk_store::{
 /// embedded in these bytes and so travel to every worker in the pickled graph —
 /// identical to distributing an icechunk `Session` directly. For distributed use
 /// prefer `from_env` / `anonymous` / `refreshable` credentials.
+///
+/// That holds for a session the user built. Where rustytree builds the session
+/// itself, from an `s3://` URL and `storage_options`, static keys never get
+/// into a spec: such handles carry none ([`Pickling::StaticKeys`]) and refuse
+/// to pickle.
 ///
 /// Vanilla `s3://` / local stores have no icechunk `Session` to reuse and are a
 /// deliberate follow-up (a non-icechunk credential mechanism would not be a
@@ -82,6 +91,50 @@ pub(crate) enum ReopenSpec {
     // the other wire-size work (per-array duplication) — see issue #44.
     IcechunkSession { bytes: Vec<u8> },
 }
+
+/// What the array handles of an open carry to be pickled with.
+pub(crate) enum Pickling {
+    /// The recipe to reopen the store in another process.
+    Reopen(Arc<ReopenSpec>),
+    /// Nothing: the store is an icechunk repository opened from an `s3://`
+    /// URL with static keys in `storage_options` (#289). The session's
+    /// bytes would hold the keys, and rustytree writes no secret into a
+    /// pickle, so the handles get no spec and refuse to pickle; the Python
+    /// arrays refuse first, with [`STATIC_KEYS_REFUSAL`].
+    StaticKeys,
+    /// Nothing: a local or vanilla `s3://` store, which has no icechunk
+    /// session to mirror. The handles refuse to pickle.
+    Unsupported,
+}
+
+impl Pickling {
+    /// The reopen spec the handles carry, if any.
+    pub(crate) fn spec(&self) -> Option<&Arc<ReopenSpec>> {
+        match self {
+            Pickling::Reopen(spec) => Some(spec),
+            Pickling::StaticKeys | Pickling::Unsupported => None,
+        }
+    }
+
+    /// Why the arrays are not pickled, when the reason is one the Python
+    /// arrays give themselves.
+    pub(crate) fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Pickling::StaticKeys => Some(STATIC_KEYS_REFUSAL),
+            Pickling::Reopen(_) | Pickling::Unsupported => None,
+        }
+    }
+}
+
+/// Why an array of an icechunk repository opened from an `s3://` URL with
+/// static keys is not pickled, and what to do instead.
+pub(crate) const STATIC_KEYS_REFUSAL: &str = "rustytree: this array is not picklable: its store \
+     was opened from an s3:// URL with static keys in `storage_options` (`access_key_id`, \
+     `secret_access_key`, `session_token`), and rustytree does not write a secret into a \
+     pickle. To pickle it (for dask.distributed, say), leave the keys out of `storage_options` \
+     and give the credentials through the environment of every process (the AWS environment \
+     variables, a shared profile or a role), or open the store through an icechunk session. \
+     The threaded scheduler (`dask.config.set(scheduler=\"threads\")`) needs no pickle.";
 
 /// Build a [`WalkSource`] from a [`ReopenSpec`]. The single entry point shared
 /// by the initial open and the per-worker reopen, so both reconstruct the store
@@ -99,6 +152,26 @@ pub(crate) fn build_store_from_spec(spec: &ReopenSpec) -> Result<WalkSource> {
             cached_bundle_from_session_bytes(bytes)?,
         )),
     }
+}
+
+/// Open the icechunk repository at `s3://bucket/prefix` on `version` (#289):
+/// the source to walk, and what its array handles carry to be pickled with.
+///
+/// See [`open_s3_icechunk`] for the open. With anonymous or environment
+/// credentials the handles carry the session's bytes, as for a session the
+/// user passed; with static keys they carry nothing and refuse to pickle.
+pub(crate) async fn build_icechunk_s3(
+    bucket: &str,
+    prefix: &str,
+    version: &VersionInfo,
+    options: &HashMap<String, String>,
+) -> Result<(WalkSource, Pickling)> {
+    let (bundle, session_bytes) = open_s3_icechunk(bucket, prefix, version, options).await?;
+    let pickling = match session_bytes {
+        Some(bytes) => Pickling::Reopen(Arc::new(ReopenSpec::IcechunkSession { bytes })),
+        None => Pickling::StaticKeys,
+    };
+    Ok((WalkSource::Icechunk(bundle), pickling))
 }
 
 /// What kind of store the walk should consume.
@@ -309,13 +382,28 @@ impl WalkSource {
 /// Build a [`WalkSource`] for a local-filesystem path.
 ///
 /// Detects icechunk repositories automatically and opens them at the given
-/// `branch` (defaulting to `"main"` when `None`); other directories are
-/// opened as vanilla Zarr v3 stores. The `branch` parameter is silently
-/// ignored on the vanilla path — branches are an icechunk concept.
-pub(crate) async fn build_local_store(path: &Path, branch: Option<&str>) -> Result<WalkSource> {
+/// `version` (the tip of `main` when `None`); other directories are
+/// opened as vanilla Zarr v3 stores. A branch is silently ignored on the
+/// vanilla path, as it always was; a tag or a snapshot id, which no plain
+/// store has, is refused there.
+pub(crate) async fn build_local_store(
+    path: &Path,
+    version: Option<&VersionInfo>,
+) -> Result<WalkSource> {
     if looks_like_icechunk_repo(path) {
-        let bundle = open_local_icechunk(path, branch.unwrap_or("main")).await?;
+        let main = VersionInfo::BranchTipRef("main".to_string());
+        let bundle = open_local_icechunk(path, version.unwrap_or(&main)).await?;
         return Ok(WalkSource::Icechunk(bundle));
+    }
+    if matches!(
+        version,
+        Some(VersionInfo::TagRef(_) | VersionInfo::SnapshotId(_))
+    ) {
+        return Err(RustytreeError::InvalidInput(format!(
+            "`tag` and `snapshot_id` select a version of an icechunk repository, and {} is \
+             not one",
+            path.display()
+        )));
     }
     Ok(WalkSource::Vanilla(build_vanilla_local(path)?))
 }
@@ -577,7 +665,7 @@ pub(crate) fn build_vanilla_s3(
 }
 
 /// The `s3://` URL of a store, as the user would write it.
-fn s3_url(bucket: &str, prefix: &str) -> String {
+pub(crate) fn s3_url(bucket: &str, prefix: &str) -> String {
     if prefix.is_empty() {
         format!("s3://{bucket}")
     } else {
@@ -976,20 +1064,21 @@ pub(crate) fn name_s3_not_found(
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("/");
-    RustytreeError::NotFound(format!("{message} {url}: no object s3://{bucket}/{key}"))
+    RustytreeError::NotFound(format!(
+        "{message} {url}: no object s3://{bucket}/{key}. {ICECHUNK_URL_HINT}"
+    ))
 }
+
+/// What the "not found" error of a plain `s3://` open adds when the group it
+/// starts at is missing: an `s3://` URL is read as a plain Zarr store unless
+/// a version of an icechunk repository is asked for (#289), and an icechunk
+/// repository has no `zarr.json` objects.
+const ICECHUNK_URL_HINT: &str = "If this is an icechunk repository, pass `branch=`, `tag=` or \
+     `snapshot_id=` to open it as one";
 
 /// Apply one fsspec/xarray-style S3 option to the builder.
 fn apply_s3_option(builder: AmazonS3Builder, key: &str, value: &str) -> Result<AmazonS3Builder> {
-    let bool_opt = || -> Result<bool> {
-        match value {
-            "true" | "True" | "1" | "yes" => Ok(true),
-            "false" | "False" | "0" | "no" => Ok(false),
-            other => Err(RustytreeError::InvalidInput(format!(
-                "s3 storage option `{key}` expects a boolean, got {other:?}"
-            ))),
-        }
-    };
+    let bool_opt = || s3_bool_option(key, value);
     match key {
         "region" => Ok(builder.with_region(value)),
         "endpoint" => Ok(builder.with_endpoint(value)),
@@ -1027,6 +1116,61 @@ mod tests {
             rmp_serde::from_slice(&encoded).expect("deserialize pickle state");
         assert_eq!(bytes, vec![1, 2, 3, 4, 250, 128, 0]);
         assert_eq!(path, "/volume_a/sweep_0/dbz");
+    }
+
+    /// Only a reopen spec reaches the handles, and only the static-keys
+    /// case has a refusal of its own, which names both ways out.
+    #[test]
+    fn pickling_gives_a_spec_or_a_refusal() {
+        let spec = Arc::new(ReopenSpec::IcechunkSession { bytes: vec![1] });
+        let reopen = Pickling::Reopen(Arc::clone(&spec));
+        assert!(reopen.spec().is_some_and(|held| Arc::ptr_eq(held, &spec)));
+        assert_eq!(reopen.refusal(), None);
+        assert!(Pickling::Unsupported.spec().is_none());
+        assert_eq!(Pickling::Unsupported.refusal(), None);
+        assert!(Pickling::StaticKeys.spec().is_none());
+        let refusal = Pickling::StaticKeys.refusal().expect("a refusal");
+        assert!(refusal.contains("environment") && refusal.contains("icechunk session"));
+    }
+
+    /// The hint of a plain `s3://` open that finds no group to start at: the
+    /// URL may be an icechunk repository, which is never detected (#289).
+    #[test]
+    fn missing_start_group_of_a_plain_s3_open_hints_at_icechunk() {
+        let missing = RustytreeError::NotFound(crate::walk::group_not_found_message("/"));
+        let RustytreeError::NotFound(msg) = name_s3_not_found(missing, "bucket", "prefix", "/")
+        else {
+            panic!("expected NotFound");
+        };
+        assert!(
+            msg.contains("no object s3://bucket/prefix/zarr.json. If this is an icechunk"),
+            "{msg}"
+        );
+        assert!(msg.contains("`branch=`, `tag=` or `snapshot_id=`"), "{msg}");
+    }
+
+    /// A plain directory has no versions: a branch is ignored there, as it
+    /// always was, and a tag or a snapshot id is refused.
+    #[test]
+    fn plain_directory_ignores_a_branch_and_refuses_a_tag_or_snapshot() {
+        let plain = crate::test_support::unique_temp_dir("plain-version");
+        std::fs::create_dir_all(&plain).expect("create directory");
+        let runtime = crate::runtime::handle();
+        let branch = VersionInfo::BranchTipRef("dev".to_string());
+        assert!(
+            runtime
+                .block_on(build_local_store(&plain, Some(&branch)))
+                .is_ok()
+        );
+        for version in [
+            VersionInfo::TagRef("v1".to_string()),
+            VersionInfo::SnapshotId(icechunk::format::SnapshotId::random()),
+        ] {
+            assert!(matches!(
+                runtime.block_on(build_local_store(&plain, Some(&version))),
+                Err(RustytreeError::InvalidInput(_))
+            ));
+        }
     }
 
     /// Whether `source` is a snapshot whose lookups go to the very session
@@ -1626,12 +1770,17 @@ mod tests {
         let message = |err: RustytreeError| err.to_string();
         assert_eq!(
             message(name_s3_not_found(not_found("/"), "b", "a/s.zarr", "/")),
-            "not found: group / not found in store s3://b/a/s.zarr: \
-             no object s3://b/a/s.zarr/zarr.json"
+            format!(
+                "not found: group / not found in store s3://b/a/s.zarr: \
+                 no object s3://b/a/s.zarr/zarr.json. {ICECHUNK_URL_HINT}"
+            )
         );
         assert_eq!(
             message(name_s3_not_found(not_found("/g/é"), "b", "", "/g/é")),
-            "not found: group /g/é not found in store s3://b: no object s3://b/g/é/zarr.json"
+            format!(
+                "not found: group /g/é not found in store s3://b: \
+                 no object s3://b/g/é/zarr.json. {ICECHUNK_URL_HINT}"
+            )
         );
         // A descendant that went missing during the walk: the store, no key.
         assert_eq!(

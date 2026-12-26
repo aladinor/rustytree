@@ -23,7 +23,13 @@ A Zarr v2 array at a literal `group=` path is a `KeyError`: see
 
 **Condition:** `s3://bucket/prefix` with no Zarr group at `prefix` (or at `group=` below it).
 
-**Error:** `KeyError` naming the missing object, `s3://bucket/prefix/zarr.json`.
+**Error:** `KeyError` naming the missing object, `s3://bucket/prefix/zarr.json`. An icechunk repository has no such object, and its URL is read as a plain store unless a version is named, so the message ends with the way to open one: pass `branch=`, `tag=` or `snapshot_id=`.
+
+### No icechunk repository, branch, tag or snapshot
+
+**Condition:** An `s3://` URL opened as an icechunk repository (with `branch=`, `tag=` or `snapshot_id=`) where there is no repository, or the repository has no such branch, tag or snapshot (#289).
+
+**Error:** `KeyError: no icechunk repository at s3://bucket/prefix`, or `KeyError` naming the version, such as `branch "dev" not found in the icechunk repository at s3://bucket/prefix`. For a local repository path the same condition is a `RuntimeError` with that text, as before.
 
 ## `ValueError`
 
@@ -55,7 +61,25 @@ A Zarr v2 array at a literal `group=` path is a `KeyError`: see
 
 **Condition:** `s3://` URL with malformed `storage_options` (unknown key).
 
-**Error:** `ValueError`.
+**Error:** `ValueError`. It names the key and never quotes a value.
+
+### More than one of `branch`, `tag` and `snapshot_id`
+
+**Condition:** Two or three of them in one open, with any input; or `tag=` or `snapshot_id=` with an icechunk session (which already reads one version) or a plain local store; or a `snapshot_id` that is not an icechunk snapshot id (#289).
+
+**Error:** `ValueError`, before any request.
+
+### Static keys of an icechunk URL open, and half a pair of keys
+
+**Condition:** An `s3://` URL opened as an icechunk repository with only one of `access_key_id` and `secret_access_key`, or a `session_token` without both; or an `http://` `endpoint` without `allow_http` (#289).
+
+**Error:** `ValueError`, before any request.
+
+### Pickling a lazy array opened with static keys
+
+**Condition:** Pickling a lazy array, or a tree that holds one, of an icechunk repository opened from an `s3://` URL with `access_key_id` and `secret_access_key` in `storage_options` (#289).
+
+**Error:** `ValueError` saying that rustytree does not write a secret into a pickle, and what to do: give the credentials through the environment, or open through an icechunk session. See [Credentials](dask.md#credentials--dont-ship-secrets-to-workers).
 
 ### Too many chunks in one array
 

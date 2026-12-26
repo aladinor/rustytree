@@ -68,7 +68,9 @@ The last one has some limits: see
 A plain Zarr v3 store needs no session: pass its local path or `s3://` URL in
 place of `session.store`. See
 [Inputs](https://rustytree.readthedocs.io/en/latest/getting-started.html#inputs)
-for the `storage_options` keys.
+for the `storage_options` keys. An icechunk repository on S3 needs none
+either when you name the version to read:
+`xr.open_datatree("s3://bucket/prefix", engine="rustytree", branch="main")`.
 
 ## When to use it
 
