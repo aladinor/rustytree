@@ -27,6 +27,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   install commands (pip or uv) and the plain Zarr store variants (local path,
   `s3://`, `file://`) are in tabs (new docs dependency: `sphinx-design`). The
   old anchors still work ([#280], #271).
+- Docs: passing `RustytreeBackendEntrypoint` as `engine`, instead of the name,
+  is shown as the faster first open of a process, with what it saves where
+  other xarray engine plugins are installed ([#291], #290). No code change.
 
 ### Changed
 
@@ -3414,3 +3417,4 @@ below.
 [#281]: https://github.com/aladinor/rustytree/pull/281
 [#282]: https://github.com/aladinor/rustytree/pull/282
 [#283]: https://github.com/aladinor/rustytree/pull/283
+[#291]: https://github.com/aladinor/rustytree/pull/291
