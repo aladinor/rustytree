@@ -344,26 +344,27 @@ def test_two_versions_together_are_refused(
     assert not s3.requests
 
 
-@pytest.mark.parametrize(
-    ("version", "message"),
-    [
-        (
-            {"branch": "nope"},
-            r"branch \\*\"nope\\*\" not found in the icechunk repository at s3://",
-        ),
-        ({"tag": "v9"}, r"tag \\*\"v9\\*\" not found in the icechunk repository at s3://"),
-        (
-            {"snapshot_id": "0000000000000000000G"},
-            r"snapshot 0000000000000000000G not found in the icechunk repository at s3://",
-        ),
-    ],
-    ids=["branch", "tag", "snapshot"],
-)
+#: Versions the repository of `repo` does not have, and how an error names each.
+_MISSING_VERSIONS = [
+    pytest.param({"branch": "nope"}, 'branch "nope"', id="branch"),
+    pytest.param({"tag": "v9"}, 'tag "v9"', id="tag"),
+    pytest.param({"snapshot_id": "0" * 19 + "G"}, f"snapshot {'0' * 19}G", id="snapshot"),
+]
+
+
+def _key_error_of(source: str, **kwargs: Any) -> str:
+    """The message of the `KeyError` that opening `source` raises."""
+    with pytest.raises(KeyError) as excinfo:
+        xr.open_datatree(source, engine="rustytree", **kwargs)
+    return excinfo.value.args[0]
+
+
+@pytest.mark.parametrize(("version", "name"), _MISSING_VERSIONS)
 def test_missing_version_is_a_key_error_that_names_it(
-    s3: S3Stub, repo: Repo, version: dict[str, str], message: str
+    s3: S3Stub, repo: Repo, version: dict[str, str], name: str
 ) -> None:
-    with pytest.raises(KeyError, match=message):
-        xr.open_datatree(URL, engine="rustytree", storage_options=s3_options(s3), **version)
+    message = _key_error_of(URL, storage_options=s3_options(s3), **version)
+    assert f"{name} not found in the icechunk repository at {URL}" in message
 
 
 def test_malformed_snapshot_id_is_refused_before_any_request(s3: S3Stub, repo: Repo) -> None:
@@ -470,21 +471,6 @@ def test_local_paths_take_the_version_keywords(repo: Repo, tmp_path: Path) -> No
             xr.open_dataset(str(plain), engine="rustytree", **version)
 
 
-#: Versions the repository of `repo` does not have, and how an error names each.
-_MISSING_VERSIONS = [
-    pytest.param({"branch": "nope"}, 'branch "nope"', id="branch"),
-    pytest.param({"tag": "v9"}, 'tag "v9"', id="tag"),
-    pytest.param({"snapshot_id": "0" * 19 + "G"}, f"snapshot {'0' * 19}G", id="snapshot_id"),
-]
-
-
-def _key_error_of(source: str, **kwargs: Any) -> str:
-    """The message of the `KeyError` that opening `source` raises."""
-    with pytest.raises(KeyError) as excinfo:
-        xr.open_datatree(source, engine="rustytree", **kwargs)
-    return excinfo.value.args[0]
-
-
 @pytest.mark.parametrize(("version", "name"), _MISSING_VERSIONS)
 def test_missing_version_or_repository_is_one_key_error_on_s3_and_on_a_local_path(
     s3: S3Stub, repo: Repo, tmp_path: Path, version: dict[str, str], name: str
@@ -514,6 +500,14 @@ def test_other_failures_of_a_local_path_keep_their_type(repo: Repo, tmp_path: Pa
     empty.mkdir()
     with pytest.raises(ValueError, match="select a version of an icechunk repository"):
         xr.open_datatree(str(empty), engine="rustytree", tag="v1")
+    # A path that cannot be checked (here, below a regular file) is not known
+    # to be absent.
+    file = tmp_path / "file"
+    file.write_text("x")
+    with pytest.raises(OSError, match="failed to open local filesystem"):
+        xr.open_datatree(str(file / "repo"), engine="rustytree", branch="main")
+    with pytest.raises(ValueError, match="select a version of an icechunk repository"):
+        xr.open_datatree(str(file / "repo"), engine="rustytree", tag="v1")
     # A repository that cannot be read.
     (repo.path / "repo").write_bytes(b"junk")
     with pytest.raises(RuntimeError, match="failed to open repository at"):
