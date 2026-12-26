@@ -14,7 +14,7 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Added
 
 - An icechunk repository on S3 opens from its URL, with no session and no
-  import of the Icechunk Python package ([#NNN], #289):
+  import of the Icechunk Python package ([#293], #289):
   `xr.open_datatree("s3://bucket/prefix", engine="rustytree", branch="main",
   storage_options={"region": "us-east-1", "anon": True})`. rustytree opens it
   with icechunk's own `Repository::open` and `readonly_session`, so a first
@@ -68,17 +68,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 ### Changed
 
 - `branch=` on an `s3://` URL now opens the URL as an icechunk repository at
-  that branch ([#NNN], #289). It was silently ignored there, and the URL read
+  that branch ([#293], #289). It was silently ignored there, and the URL read
   as a plain Zarr store. An open of a plain `s3://` store that passes
   `branch=` now raises `KeyError: no icechunk repository at s3://...`: drop
   the keyword. An open of an `s3://` URL without `branch=`, `tag=` or
   `snapshot_id=` is unchanged, except that the `KeyError` for a missing
   `zarr.json` now ends with a hint at these keywords.
 - A string or path input no longer imports the Icechunk Python package
-  ([#NNN], #289); only a session does, and that process has imported it
+  ([#293], #289); only a session does, and that process has imported it
   already.
 - The `ValueError` for a `storage_options` value that is not a boolean no
-  longer quotes the value ([#NNN], #289).
+  longer quotes the value ([#293], #289).
 - Bump the locked `zarrs` from 0.23.14 to 0.23.15 and `zarrs_storage` from
   0.4.5 to 0.4.6, with the crates that move with them ([#281]):
   `zarrs_chunk_grid`, `zarrs_chunk_key_encoding`, `zarrs_codec`,
@@ -3464,3 +3464,4 @@ below.
 [#282]: https://github.com/aladinor/rustytree/pull/282
 [#283]: https://github.com/aladinor/rustytree/pull/283
 [#291]: https://github.com/aladinor/rustytree/pull/291
+[#293]: https://github.com/aladinor/rustytree/pull/293
