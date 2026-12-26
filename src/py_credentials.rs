@@ -48,7 +48,7 @@
 //! `icechunk-python`. If a future `icechunk-python` renames the type, the tag no
 //! longer resolves and the friendly error in `python/rustytree/backend.py`
 //! explains the version mismatch. See
-//! <https://github.com/aladinor/rustytree/issues/40>.
+//! <https://github.com/AtmoScale/rustytree/issues/40>.
 //!
 //! The module has no direct callers: the `#[typetag::serde]` impls register
 //! themselves into `inventory` at link time, and icechunk's `Session`

@@ -74,8 +74,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/aladinor/rustytree"
-Repository = "https://github.com/aladinor/rustytree"
+Homepage = "https://github.com/AtmoScale/rustytree"
+Repository = "https://github.com/AtmoScale/rustytree"
 Documentation = "https://rustytree.readthedocs.io/"
 
 # xarray plugin discovery hook. With this, `xr.open_datatree(url, engine="rustytree")`
