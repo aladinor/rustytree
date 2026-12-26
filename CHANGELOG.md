@@ -27,9 +27,10 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   install commands (pip or uv) and the plain Zarr store variants (local path,
   `s3://`, `file://`) are in tabs (new docs dependency: `sphinx-design`). The
   old anchors still work ([#280], #271).
-- Docs: passing `RustytreeBackendEntrypoint` as `engine`, instead of the name,
-  is shown as the faster first open of a process, with what it saves where
-  other xarray engine plugins are installed ([#291], #290). No code change.
+- Docs: a short note in *Tuning and debugging* on the first open of a process
+  where other xarray engine plugins are installed: passing
+  `RustytreeBackendEntrypoint` as `engine` skips their imports ([#291], #290).
+  No code change.
 
 ### Changed
 

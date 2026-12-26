@@ -102,10 +102,6 @@ Group: /
 
 Data variables are read only when you use them.
 
-Where other xarray engine plugins are installed, passing the backend class
-instead of the name makes the first open faster: see
-[Faster first open](usage/tuning.md#faster-first-open).
-
 ## Open one group
 
 `group=` makes one group the root of the tree:

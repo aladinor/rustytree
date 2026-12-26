@@ -14,9 +14,6 @@ tree = xr.open_datatree(session.store, engine="rustytree",
                         lazy_indexes=True, create_default_indexes=False)
 ```
 
-The first open of a process can be made shorter too: see
-[Faster first open](tuning.md#faster-first-open).
-
 ## Lazy reads
 
 Variables come back as `LazilyIndexedArray(RustyBackendArray)` —

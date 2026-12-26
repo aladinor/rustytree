@@ -58,10 +58,6 @@ sweeps = xr.open_datatree(session.store, engine="rustytree", group_filter="/*/sw
 # A dict with one Dataset per group, for groups that do not fit in one tree
 groups = xr.open_groups(session.store, engine="rustytree")
 
-# Pass the class, not the name: a faster first open where other engine plugins are installed
-from rustytree import RustytreeBackendEntrypoint
-fast = xr.open_datatree(session.store, engine=RustytreeBackendEntrypoint)
-
 # Read most dimension coordinates on first use, not at open
 lazy = xr.open_datatree(session.store, engine="rustytree", lazy_indexes=True)
 ```
