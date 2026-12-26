@@ -1281,7 +1281,7 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
     """xarray backend that opens Zarr DataTrees via the rustytree Rust core."""
 
     description = "Open Zarr DataTrees concurrently using the rustytree Rust backend"
-    url = "https://github.com/aladinor/rustytree"
+    url = "https://github.com/AtmoScale/rustytree"
 
     supports_groups = True
 

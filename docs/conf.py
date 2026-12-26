@@ -75,7 +75,7 @@ html_favicon = "../assets/favicon.png"
 html_context = {
     "edit_page_provider_name": "GitHub",
     "edit_page_url_template": (
-        "https://github.com/aladinor/rustytree/edit/main/"
+        "https://github.com/AtmoScale/rustytree/edit/main/"
         "{{ 'CHANGELOG.md' if file_name == 'changelog.md' else doc_path ~ file_name }}"
     ),
     "doc_path": "docs",
@@ -102,7 +102,7 @@ html_theme_options = {
         "image_dark": "../assets/logo-banner-dark.png",
         "alt_text": "rustytree",
     },
-    "github_url": "https://github.com/aladinor/rustytree",
+    "github_url": "https://github.com/AtmoScale/rustytree",
     "use_edit_page_button": True,
     # The top bar holds the first pages of index.md's toctrees; the rest go under "More".
     "header_links_before_dropdown": 4,
