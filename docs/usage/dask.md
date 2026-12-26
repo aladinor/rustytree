@@ -108,10 +108,8 @@ chunks of every variable to choose them.
 It also fails on variable-length strings. When `"auto"` applies to a dimension
 of a string variable that is still lazy after the open, dask raises
 `NotImplementedError: Can not use auto rechunking with object dtype`, with
-`engine="zarr"` too. The string variables still lazy after the open are:
-
-- any but an index coordinate;
-- with `lazy_indexes=True`, an index coordinate too.
+`engine="zarr"` too. Those still lazy after the open are all string variables
+except index coordinates; with `lazy_indexes=True`, index coordinates too.
 
 Prefer an explicit N.
 
@@ -137,7 +135,7 @@ credential handling of its own. That is so in both cases:
 - for a repository rustytree opens from an `s3://` URL (`branch=`, `tag=` or
   `snapshot_id=`) with anonymous or environment credentials.
 
-These lazy arrays are not picklable:
+The following lazy arrays are not picklable:
 
 - those of a vanilla local or `s3://` store (pickling one raises a `ValueError`
   that says so);
