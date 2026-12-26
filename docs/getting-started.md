@@ -318,19 +318,36 @@ differences from a plain store:
 
 | | Plain `s3://` store | Icechunk repository by URL |
 |---|---|---|
-| No key and no `anon` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` from the environment; the `~/.aws` files are not read | the AWS SDK's default chain, as `icechunk.s3_storage(from_env=True)`: the environment variables, `AWS_PROFILE` and the `~/.aws` files, web identity, container and instance roles |
-| `region` | `AWS_REGION` or `AWS_DEFAULT_REGION` when left out, else `us-east-1` | the same variables, then the profile, then the instance metadata service; none found is an error |
-| `endpoint` | used as given | used with path-style addressing (`https://host/bucket/key`), which S3-compatible services expect; `AWS_ENDPOINT_URL` is read when it is left out |
-| `allow_http` | needed for an `http://` endpoint | the same |
+| No key and no `anon` | the environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), then web identity, container and instance roles; `AWS_PROFILE` and the `~/.aws` files are not read | the AWS SDK's default chain, as `icechunk.s3_storage(from_env=True)`: the same, and also `AWS_PROFILE` and the `~/.aws` files |
+| `region` | `AWS_REGION` or `AWS_DEFAULT_REGION` when left out, else `us-east-1` | needed when no `endpoint` option is given: from the same variables, then the profile, then the instance metadata service; none found is an error. With an `endpoint` option it may be left out |
+| `endpoint` | used as given | used with path-style addressing (`https://host/bucket/key`), which S3-compatible services expect. `AWS_ENDPOINT_URL` is read when the option is left out, but then requests are not path-style: for an S3-compatible service give `endpoint` in `storage_options` |
+| `allow_http` | needed for an `http://` endpoint | the same, for the `endpoint` option; an `http://` URL in `AWS_ENDPOINT_URL` is not checked |
 
-Give `region` (or set `AWS_REGION`). The AWS SDK needs one: when it finds
-none in `storage_options`, the environment or the profile, it asks the
-instance metadata service, and on a machine that is not in AWS the open then
-fails with `RuntimeError: ... dispatch failure`, after about 2 s of waiting
-(measured; at once with `AWS_EC2_METADATA_DISABLED=true`). The error says
-that no `region` was given. A plain `s3://` store defaults to `us-east-1`
-instead. With neither keys nor `anon`, the search for credentials can end at
-the same service; for a public bucket pass `anon: True`.
+Without an `endpoint` option, give `region` (or set `AWS_REGION`). The AWS
+SDK needs one: when it finds none in `storage_options`, the environment or
+the profile, it asks the instance metadata service, and on a machine that is
+not in AWS the open then fails with `RuntimeError: ... dispatch failure`,
+after about 2 s of waiting (measured; at once with
+`AWS_EC2_METADATA_DISABLED=true`). The error says that no `region` was
+given. A plain `s3://` store defaults to `us-east-1` instead. With neither
+keys nor `anon`, the search for credentials can end at the same service; for
+a public bucket pass `anon: True`.
+
+:::{warning}
+With `chunks=`, do not put two versions opened by `branch=` in one dask
+graph. xarray names the dask arrays from the URL, the engine, `chunks` and
+the keywords, not from the snapshot a branch pointed at. Two opens of the
+same URL and `branch=`, one before and one after a commit, give their arrays
+the same names, so computing them together (`after - before`, or
+`dask.compute(a, b)`), or on one `dask.distributed` cluster that still holds
+the first, returns one version's values for both, with no error. Each one
+computed alone, with the default scheduler, is right. To compare or
+combine versions, or to reopen a branch that moved, pass `snapshot_id=`
+(or `tag=`): the keyword is part of the name, so each version gets its
+own. Or open through a session, or open without `chunks` and call
+`.chunk()` afterwards. A plain `s3://` store that is rewritten between two
+opens has the same limit, with every engine (`engine="zarr"` included).
+:::
 
 What needs a session instead ([`session.store`](#sessionstore), below):
 

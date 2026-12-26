@@ -103,6 +103,15 @@ coordinate too), dask raises `NotImplementedError: Can not use auto
 rechunking with object dtype`, with `engine="zarr"` too. Prefer an explicit
 N.
 
+:::{warning}
+xarray names dask arrays from the path or URL, the engine, `chunks` and the
+keywords of the open. Two opens of an icechunk repository by the same
+`s3://` URL and `branch=`, before and after a commit, therefore share their
+dask names, and one graph (or one cluster) holding both returns one
+version's values for both. Pass `snapshot_id=` to tell versions apart; see
+[Icechunk repository on S3, by URL](../getting-started.md#icechunk-repository-on-s3-by-url).
+:::
+
 ## Distributed compute (`dask.distributed` / Coiled)
 
 rustytree-backed arrays are picklable, so they compute under a

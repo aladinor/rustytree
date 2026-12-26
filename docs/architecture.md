@@ -66,7 +66,7 @@ find out what it holds.
 | `icechunk.IcechunkStore` (i.e. `session.store`) | `PySession.as_bytes()` → session cache (equal bytes reuse a live session; `Session::from_bytes` on a miss or when bypassed) → `AsyncIcechunkStore` |
 | `icechunk.Session` directly | same path; `session._session.as_bytes()` |
 | Local path to an icechunk repo (auto-detected) | `Repository::open` → `readonly_session` → `AsyncIcechunkStore` |
-| `s3://` URL with `branch=`, `tag=` or `snapshot_id=` | `icechunk::storage::new_s3_storage` → `Repository::open` → `readonly_session` → `AsyncIcechunkStore`: one client, and one asset manager shared by the walk and icechunk's manifest preload, so one snapshot download. Handles carry `Session::as_bytes` of that session, except with static keys (`ReopenSpec::StaticKeys`, which refuses to serialize) |
+| `s3://` URL with `branch=`, `tag=` or `snapshot_id=` | `icechunk::storage::new_s3_storage` → `Repository::open` → `readonly_session` → `AsyncIcechunkStore`: one client, and one asset manager shared by the walk and icechunk's manifest preload, so one snapshot download. Handles carry `Session::as_bytes` of that session, except with static keys (`Pickling::StaticKeys`): those handles carry no `ReopenSpec` and refuse to pickle |
 | Local path to a plain Zarr v3 store | `RangedReads` over `LocalFileSystem` wrapped in `LiteralNames` (`zarrs_object_store::AsyncObjectStore` for every read but one of a whole value or of a single byte range) |
 | `s3://` URL to a plain Zarr v3 store | `RangedReads` over `AmazonS3` wrapped in `LiteralKeys` and, under a prefix, `object_store::prefix::PrefixStore` (as above) |
 
@@ -1523,8 +1523,8 @@ store does.
     life, so a time series read one slot at a time through one handle reads
     each index once (zarr-python reads it on every read). rustytree's
     session reads one snapshot: it opens its own (a read-only session at
-    the branch tip for a path, `Session::from_bytes` of the session's bytes
-    otherwise) and never writes through it, and icechunk writes every chunk
+    the requested branch tip, tag or snapshot for a local path or an
+    `s3://` URL, `Session::from_bytes` of the session's bytes otherwise) and never writes through it, and icechunk writes every chunk
     to a new object, never over an old one, so a commit made since leaves
     what the handle reads, indexes included, as it was. A session's bytes,
     taken when the dataset is opened, carry its uncommitted writes as they

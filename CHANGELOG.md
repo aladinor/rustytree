@@ -32,12 +32,19 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
     is an icechunk repository when one of the three keywords is given, and a
     plain Zarr store otherwise, with the requests it sent before.
   - `storage_options` takes the keys of a plain `s3://` store. With an
-    `endpoint`, requests use path-style addressing. Without keys and without
-    `anon`, credentials come from the AWS SDK's default chain (icechunk's
-    `from_env`), which also reads `AWS_PROFILE` and the `~/.aws` files; a
-    plain store reads the environment variables only. Give `region` (or
-    set `AWS_REGION`): the AWS SDK needs one and has no default, so without
-    it the open fails off AWS, with an error that says so.
+    `endpoint` option, requests use path-style addressing. Without keys and
+    without `anon`, credentials come from the AWS SDK's default chain
+    (icechunk's `from_env`), which also reads `AWS_PROFILE` and the `~/.aws`
+    files; a plain store reads neither. Without an `endpoint` option, give
+    `region` (or set `AWS_REGION`): the AWS SDK needs one and has no
+    default, so without it the open fails off AWS, with an error that says
+    so.
+  - With `chunks=`, two opens of the same URL and `branch=` before and after
+    a commit get the same dask names (xarray names them from the URL and the
+    keywords), so one graph holding both returns one version for both. Pass
+    `snapshot_id=` to compare versions. Documented with a warning.
+  - With environment credentials each URL open resolves the environment
+    again, and its session replaces the one cached under the same bytes.
   - Lazy arrays pickle (for `dask.distributed`) with anonymous or environment
     credentials, through icechunk's own session bytes. With `access_key_id`
     and `secret_access_key` in `storage_options` the open and the reads work,

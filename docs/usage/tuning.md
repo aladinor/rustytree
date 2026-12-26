@@ -37,9 +37,20 @@ sessions it builds in a process-wide cache keyed by those exact bytes:
   tree2 = xr.open_datatree(repo.readonly_session("main").store, engine="rustytree")
   ```
 - A different snapshot, branch tip or credentials configuration is a different
-  entry, so a session opened with new credentials is never served from an old
-  one. Refreshable credentials keep refreshing inside a cached session.
-  rustytree only reads through cached sessions.
+  entry: another kind of credentials, or other static keys, never reads
+  through an old session. Refreshable credentials keep refreshing inside a
+  cached session. rustytree only reads through cached sessions.
+- Environment credentials (`from_env`) are the exception: the session's bytes
+  say `from_env`, not which keys the environment held. For a repository
+  opened from its `s3://` URL, each open resolves the environment again and
+  its session replaces the cached one. For a session you pass
+  (`session.store`), a second session with equal bytes, built after you
+  changed `AWS_*` in the environment, still reuses the first one's live
+  session and signs with the keys that one resolved, until they expire. A
+  lazy array revived from a pickle in the same process reads through
+  whichever session is cached under its bytes. Call
+  `rustytree.clear_session_cache()` after changing the environment, or set
+  `RUSTYTREE_NO_SESSION_CACHE`.
 - Set the environment variable `RUSTYTREE_NO_SESSION_CACHE` (to any value) to
   bypass the cache: every open then builds a fresh session.
 - Call `rustytree.clear_session_cache()` to drop every cached session. Arrays
@@ -76,7 +87,7 @@ RUSTYTREE_TIMING=1 python my_open_script.py
 
 | Span | What it covers |
 | --- | --- |
-| `session build` | Looking up the session in rustytree's session cache and, on a miss (or with `RUSTYTREE_NO_SESSION_CACHE` set), building a new one with `Session::from_bytes` (only for an icechunk `Session` or `session.store` input; no network I/O) |
+| `session build` | For an icechunk `Session` or `session.store` input: looking up the session in rustytree's session cache and, on a miss (or with `RUSTYTREE_NO_SESSION_CACHE` set), building a new one with `Session::from_bytes` (no network I/O). For an `s3://` URL opened as an icechunk repository: connecting, opening the repository and resolving the branch, tag or snapshot, network included (the reads of `repo`) |
 | `walk (metadata)` | The metadata walk over the groups and arrays being opened; on a new session it includes fetching the snapshot (see [Session cache](#session-cache)) |
 | `eager phase` | The parallel pre-fetch of the small values xarray reads at open (self-named 1-D coordinates, unless `lazy_indexes=True`) |
 | `marshal` | Converting the walk result into Python objects |
