@@ -27,9 +27,9 @@ A Zarr v2 array at a literal `group=` path is a `KeyError`: see
 
 ### No icechunk repository, branch, tag or snapshot
 
-**Condition:** An `s3://` URL opened as an icechunk repository (with `branch=`, `tag=` or `snapshot_id=`) where there is no repository, or the repository has no such branch, tag or snapshot (#289).
+**Condition:** An `s3://` URL or a local path opened with `branch=`, `tag=` or `snapshot_id=`, where there is no repository (on a local path: the path does not exist), or the repository has no such branch, tag or snapshot (#289, #297).
 
-**Error:** `KeyError: no icechunk repository at s3://bucket/prefix`, or `KeyError` naming the version, such as `branch "dev" not found in the icechunk repository at s3://bucket/prefix`. For a local repository path the same condition is a `RuntimeError` with that text, as before.
+**Error:** `KeyError: no icechunk repository at s3://bucket/prefix`, or `KeyError` naming the version, such as `branch "dev" not found in the icechunk repository at s3://bucket/prefix`. On a local path the message is the same, with the path in place of the URL. A local directory that exists but is not an icechunk repository is read as a plain Zarr store, where `tag=` and `snapshot_id=` are a `ValueError`; a local path that does not exist, opened without these keywords, is an `OSError`. A repository that is there but cannot be read (permission, corrupt file) is a `RuntimeError`.
 
 ## `ValueError`
 

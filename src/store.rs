@@ -47,7 +47,7 @@ use zarrs_storage::{
 use crate::error::{Result, RustytreeError};
 use crate::icechunk_store::{
     IcechunkBundle, cached_bundle_from_session_bytes, looks_like_icechunk_repo,
-    open_local_icechunk, open_s3_icechunk, s3_bool_option,
+    open_local_icechunk, open_s3_icechunk, repository_not_found, s3_bool_option,
 };
 
 /// A serializable recipe for reopening a store on a fresh process — the state
@@ -385,7 +385,8 @@ impl WalkSource {
 /// `version` (the tip of `main` when `None`); other directories are
 /// opened as vanilla Zarr v3 stores. A branch is silently ignored on the
 /// vanilla path, as it always was; a tag or a snapshot id, which no plain
-/// store has, is refused there.
+/// store has, is refused there. With a `version`, a path that does not exist
+/// is a missing repository, as on `s3://` (#297).
 pub(crate) async fn build_local_store(
     path: &Path,
     version: Option<&VersionInfo>,
@@ -394,6 +395,11 @@ pub(crate) async fn build_local_store(
         let main = VersionInfo::BranchTipRef("main".to_string());
         let bundle = open_local_icechunk(path, version.unwrap_or(&main)).await?;
         return Ok(WalkSource::Icechunk(bundle));
+    }
+    // Only a path known to be absent: one that cannot be checked (permission)
+    // keeps the error it gets below.
+    if version.is_some() && matches!(path.try_exists(), Ok(false)) {
+        return Err(repository_not_found(&path.display().to_string()));
     }
     if matches!(
         version,
