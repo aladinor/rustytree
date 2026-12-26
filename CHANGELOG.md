@@ -54,6 +54,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   ranges overlap). With 1 KiB inner chunks, or `zstd` shards of shards, the
   median went down.
 
+- Arrays with a `transpose` codec read about as fast as those without it
+  ([#292], #288). rustytree now decodes that codec itself for dtypes of a
+  fixed size, with a copy of whole elements in tiles; zarrs copies element by
+  element at 24 to 36 ns each, and still does the rest (encoding, `string`
+  arrays). One sweep of 720 x 1832 read from a shard takes 2.9 ms instead of
+  36.1 for `uint8`, 3.8 instead of 44.1 for `uint16`, 7.0 instead of 45.6 for
+  `float32` and 13.8 instead of 58.5 for `float64`, against 3.2, 3.8, 5.9 and
+  8.9 ms without the codec; one element of it takes 2.7 ms instead of 36.8 for
+  `uint8` (medians of 20 fresh processes, release builds, local disk, blosc
+  zstd, `RAYON_NUM_THREADS=4`). Peak memory and reads of other arrays are
+  unchanged.
+
 - Docs: the Errors page is laid out by exception type, the Performance page
   starts with the KLOT table, and session cache, timing and logging are on a new
   "Tuning and debugging" page. The measurements of the Dask and Lazy reads pages
@@ -3414,3 +3426,4 @@ below.
 [#281]: https://github.com/aladinor/rustytree/pull/281
 [#282]: https://github.com/aladinor/rustytree/pull/282
 [#283]: https://github.com/aladinor/rustytree/pull/283
+[#292]: https://github.com/aladinor/rustytree/pull/292
