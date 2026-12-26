@@ -226,6 +226,18 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
 
 ### Fixed
 
+- An array whose `numcodecs.fixedscaleoffset` filter names its types, such as
+  `float32` or `int16`, opens ([#304], #302). zarr-python writes the name for a
+  filter made without `dtype`, and writes `astype` as it was given. rustytree
+  knew only type strings such as `<f4`, so the array, and with it the whole
+  group, failed to open with `fixedscaleoffset cannot interpret Zarr V2 data
+  type as V3 equivalent`. The names and one-letter codes that `numpy.dtype`
+  accepts for the supported types now read as with `engine="zarr"`, except
+  `long` and `ulong`, whose size depends on the platform, and a letter with a
+  byte order (`>h`): these still fail to open. A filter that names a type it
+  does not support here (`float16`, `bool`, `complex64`, `complex128`) no
+  longer keeps the group from opening: only a read of that array fails, as it
+  did with the type string.
 - A float array whose `numcodecs.fixedscaleoffset` filter comes before a
   sharding codec reads the values `engine="zarr"` reads ([#300], #284). An
   inner chunk that zarr-python left out, because its stored values equal the
@@ -3538,3 +3550,4 @@ below.
 [#298]: https://github.com/AtmoScale/rustytree/pull/298
 [#299]: https://github.com/AtmoScale/rustytree/pull/299
 [#300]: https://github.com/AtmoScale/rustytree/pull/300
+[#304]: https://github.com/AtmoScale/rustytree/pull/304

@@ -1,5 +1,5 @@
 //! The `numcodecs.fixedscaleoffset` filter, decoded as numcodecs decodes it
-//! (#281, #284, #285).
+//! (#281, #284, #285, #302).
 //!
 //! An element is stored as `round((x - offset) * scale)` and decoded as
 //! `stored / scale + offset`, converted to the array's dtype. [`register`]
@@ -12,6 +12,8 @@
 //!   ([`NativeFixedScaleOffset::encoded_fill_value`]).
 //! - Elements are written by index. zarrs 0.23.15 appends them to a `Vec` one
 //!   at a time, which the compiler does not vectorize: about twice the time.
+//!
+//! It also takes the dtypes that zarr-python writes by name ([`type_string`]).
 //!
 //! Encoding is zarrs's. Re-check on every zarrs bump whether these still hold.
 
@@ -51,8 +53,17 @@ pub(crate) fn register() {
 /// [`NativeFixedScaleOffset`], or zarrs's codec for a dtype that
 /// [`numpy_type`] does not know, which zarrs refuses.
 fn create(metadata: &MetadataV3) -> Result<Codec, PluginCreateError> {
-    let configuration: FixedScaleOffsetCodecConfigurationNumcodecsF64 =
+    let written: FixedScaleOffsetCodecConfigurationNumcodecsF64 =
         metadata.to_typed_configuration()?;
+    let configuration = FixedScaleOffsetCodecConfigurationNumcodecsF64 {
+        dtype: type_string(&written.dtype).to_owned(),
+        astype: written
+            .astype
+            .as_deref()
+            .map(type_string)
+            .map(str::to_owned),
+        ..written
+    };
     let (offset, scale) = (configuration.offset, configuration.scale);
     let decoded = numpy_type(&configuration.dtype);
     let zarrs = FixedScaleOffsetCodec::new_with_configuration(&configuration.into())?;
@@ -65,6 +76,38 @@ fn create(metadata: &MetadataV3) -> Result<Codec, PluginCreateError> {
         }),
         None => Arc::new(zarrs),
     }))
+}
+
+/// The type string of a dtype as `numpy.dtype` accepts it, which zarrs asks for
+/// (#302). zarr-python writes `dtype` and `astype` as they were given, and for
+/// a `dtype` left out the name: `float32`.
+///
+/// A name, or `=`, means the native byte order: the result then has none. `<`
+/// and `>` are kept, but for a one-byte type, which has no order. Any other
+/// string is returned as it is, for zarrs to refuse if it does not know it.
+/// Among those are spellings `NumPy` accepts: `long`, `ulong` and their
+/// letters, whose size depends on the platform, and a letter with a byte order
+/// (`>h`). `int` and `uint` have 64 bits, as in `NumPy` 2.
+fn type_string(dtype: &str) -> &str {
+    match dtype {
+        "int8" | "byte" | "b" | "<i1" | ">i1" => "i1",
+        "int16" | "short" | "h" => "i2",
+        "int32" | "intc" | "i" => "i4",
+        "int64" | "int" | "int_" | "intp" | "longlong" | "q" | "p" | "n" => "i8",
+        "uint8" | "ubyte" | "B" | "<u1" | ">u1" => "u1",
+        "uint16" | "ushort" | "H" => "u2",
+        "uint32" | "uintc" | "I" => "u4",
+        "uint64" | "uint" | "uintp" | "ulonglong" | "Q" | "P" | "N" => "u8",
+        "float32" | "single" | "f" => "f4",
+        "float64" | "double" | "float" | "d" => "f8",
+        // zarrs does not have this filter for these. By type string, as here,
+        // only a read of the array fails, not the open of its group.
+        "bool" => "b1",
+        "float16" => "f2",
+        "complex64" => "c8",
+        "complex128" => "c16",
+        _ => dtype.strip_prefix(['=', '|']).unwrap_or(dtype),
+    }
 }
 
 /// The element type a `NumPy` type string names, with or without its byte
@@ -405,13 +448,20 @@ mod tests {
 
     /// The codec zarrs creates for a filter from `dtype` to `<i2`.
     fn codec(dtype: &str) -> Arc<dyn ArrayToArrayCodecTraits> {
+        codec_of(dtype, "<i2").expect("a supported codec")
+    }
+
+    fn codec_of(
+        dtype: &str,
+        astype: &str,
+    ) -> Result<Arc<dyn ArrayToArrayCodecTraits>, PluginCreateError> {
         let metadata = format!(
             r#"{{"name": "{NAME}", "configuration":
-                {{"offset": 0, "scale": 0.4, "dtype": "{dtype}", "astype": "<i2"}}}}"#
+                {{"offset": 0, "scale": 0.4, "dtype": "{dtype}", "astype": "{astype}"}}}}"#
         );
         let metadata: MetadataV3 = serde_json::from_str(&metadata).expect("valid metadata");
-        match Codec::from_metadata(&metadata).expect("a supported codec") {
-            Codec::ArrayToArray(codec) => codec,
+        match Codec::from_metadata(&metadata)? {
+            Codec::ArrayToArray(codec) => Ok(codec),
             other => panic!("not an array to array codec: {other:?}"),
         }
     }
@@ -426,6 +476,46 @@ mod tests {
             let codec = codec(dtype);
             assert!(codec.as_any().is::<NativeFixedScaleOffset>(), "{dtype}");
         }
+    }
+
+    #[test]
+    fn a_dtype_becomes_its_type_string() {
+        for (expected, spellings) in [
+            ("i1", "int8 byte b i1 =i1 |i1 <i1 >i1"),
+            ("i2", "int16 short h i2 =i2 |i2"),
+            ("i4", "int32 intc i i4 =i4 |i4"),
+            ("i8", "int64 int int_ intp longlong q p n i8 =i8 |i8"),
+            ("u1", "uint8 ubyte B u1 =u1 |u1 <u1 >u1"),
+            ("u2", "uint16 ushort H u2 =u2 |u2"),
+            ("u4", "uint32 uintc I u4 =u4 |u4"),
+            ("u8", "uint64 uint uintp ulonglong Q P N u8 =u8 |u8"),
+            ("f4", "float32 single f f4 =f4 |f4"),
+            ("f8", "float64 double float d f8 =f8 |f8"),
+        ] {
+            for spelling in spellings.split(' ') {
+                assert_eq!(type_string(spelling), expected, "{spelling}");
+            }
+            assert!(numpy_type(expected).is_some(), "{expected}");
+        }
+        // With a byte order that says something, or unknown: as it is.
+        for kept in [
+            "<i2", ">i2", "<u8", ">u8", "<f4", ">f4", ">f8", "long", "L", ">h", "<int16", "Int16",
+            "",
+        ] {
+            assert_eq!(type_string(kept), kept);
+        }
+    }
+
+    /// Both types of the filter, as zarr-python writes them.
+    #[test]
+    fn names_are_read_as_type_strings() {
+        register();
+        let codec = codec_of("float32", "int16").expect("a supported codec");
+        let float32 = zarrs::array::data_type::float32();
+        let encoded = codec.encoded_data_type(&float32).expect("supported");
+        assert_eq!(encoded, zarrs::array::data_type::int16());
+        assert!(codec_of("float32", "long").is_err());
+        assert!(codec_of("Float32", "int16").is_err());
     }
 
     /// `stored` decoded with `offset` 0 and `scale` 1, which keep its value.

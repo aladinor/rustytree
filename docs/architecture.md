@@ -1439,7 +1439,7 @@ store does.
   covering range holds a selected position and the same chunks are fetched
   as for the covering range.
 
-  *`numcodecs.fixedscaleoffset`* (#281, #284, #285). An array with this
+  *`numcodecs.fixedscaleoffset`* (#281, #284, #285, #302). An array with this
   filter is decoded by `src/fixed_scale_offset.rs`, a codec that rustytree
   registers at import and that zarrs then prefers to its own; encoding stays
   zarrs's. It differs from zarrs 0.23.15 in three ways. For an integer dtype
@@ -1447,7 +1447,13 @@ store does.
   zarr-python does not apply the filter to the fill value, where zarrs does:
   with the filter before a sharding codec, an inner chunk that was left out is
   decoded from the fill value, converted to the stored type. And zarrs appends
-  the decoded elements to a `Vec` one at a time, which is not vectorized. As
+  the decoded elements to a `Vec` one at a time, which is not vectorized. The
+  filter's `dtype` and `astype` may also be spelled as names (#302): zarr-python
+  writes `float32` where `dtype` was left out, and zarrs knows only type
+  strings such as `<f4`. rustytree takes the names and one-letter codes of
+  `numpy.dtype` for the types this filter supports, except `long` and `ulong`
+  (platform-dependent) and a letter with a byte order (`>h`); a filter spelled
+  so fails to open. As
   in NumPy, `float32` stored values are computed in `float32` and all others
   in `float64`. A value that does not fit an integer dtype is converted as
   NumPy converts it on x86-64, except one past the upper end of a `uint32` (or

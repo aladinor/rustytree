@@ -153,11 +153,13 @@ def _filtered(
     astype: str | None,
     layout: str,
     fill_value: float = 0,
+    **config: str | None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """``values`` stored with a ``fixedscaleoffset`` filter, ``written`` only,
     as rustytree and as ``engine="zarr"`` open it, not masked. Without an
-    ``astype`` the filter keeps the dtype."""
-    config = {"offset": offset, "scale": scale, "dtype": values.dtype.str}
+    ``astype`` the filter keeps the dtype. ``config`` may give another ``dtype``
+    than the type string, or None to leave it to zarr-python."""
+    config = {"offset": offset, "scale": scale, "dtype": values.dtype.str} | config
     if astype is not None:
         config["astype"] = astype
     array = zarr.create_group(store=str(path), zarr_format=3).create_array(
@@ -230,6 +232,84 @@ def test_fixedscaleoffset_reads_every_stored_type(tmp_path: Path, astype: str) -
         tmp_path / "s.zarr", values, offset=0.5, scale=0.3, astype=astype, layout="chunked"
     )
     _assert_equal_reads(actual, expected)
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize("astype", ["int16", "<i2", "float32", None])
+@pytest.mark.parametrize("left_out", [False, True], ids=["type_string", "left_out"])
+@pytest.mark.parametrize("dtype", ["<f4", "<f8", "<i4"])
+def test_fixedscaleoffset_dtype_names(
+    tmp_path: Path, dtype: str, left_out: bool, astype: str | None, layout: str
+) -> None:
+    """A filter without ``dtype``, for which zarr-python writes the name
+    (``float32``), and an ``astype`` given by name (#302). As in
+    ``test_fixedscaleoffset_fill_values``, one inner chunk is left out."""
+    values = np.full(80, 1050, dtype=dtype)
+    values[20:50] = np.arange(1030, 1060)
+    config = {"dtype": None} if left_out else {}
+    actual, expected = _filtered(
+        tmp_path / "s.zarr",
+        values,
+        slice(45),
+        offset=1000,
+        scale=0.1,
+        astype=astype,
+        layout=layout,
+        fill_value=5,
+        **config,
+    )
+    written = f'"dtype": "{np.dtype(dtype).name if left_out else dtype}"'
+    assert written in (tmp_path / "s.zarr/v/zarr.json").read_text()
+    _assert_equal_reads(actual, expected)
+    if layout == "before_shards":
+        one_inner_chunk = 20 * np.dtype(astype or dtype).itemsize + 2 * 16 + 4
+        assert (tmp_path / "s.zarr/v/c/0").stat().st_size == one_inner_chunk
+
+
+# fmt: off
+_SPELLINGS = [
+    "int8", "byte", "b", "i1", "=i1", "<i1", ">i1", "int16", "short", "h", "i2", "=i2", "|i2",
+    "int32", "intc", "i", "i4", "=i4", "int64", "int", "int_", "intp", "longlong", "q", "p", "n", "=i8",
+    "uint8", "ubyte", "B", "u1", "=u1", "<u1", ">u1", "uint16", "ushort", "H", "=u2",
+    "uint32", "uintc", "I", "=u4", "uint64", "uint", "uintp", "ulonglong", "Q", "P", "N", "=u8",
+    "float32", "single", "f", "f4", "=f4", "|f4", "float64", "double", "float", "d", "=f8",
+]
+# fmt: on
+
+
+@pytest.mark.parametrize("spelling", _SPELLINGS)
+def test_fixedscaleoffset_reads_every_spelling(tmp_path: Path, spelling: str) -> None:
+    """As ``dtype`` and as ``astype``: zarr-python writes what it is given."""
+    values = np.arange(20, 100).astype(spelling)
+    actual, expected = _filtered(
+        tmp_path / "s.zarr",
+        values,
+        offset=0.5,
+        scale=0.3,
+        astype=spelling,
+        layout="chunked",
+        dtype=spelling,
+    )
+    assert f'"dtype": "{spelling}"' in (tmp_path / "s.zarr/v/zarr.json").read_text()
+    _assert_equal_reads(actual, expected)
+
+
+@pytest.mark.parametrize("astype", ["float16", "<f2", "bool", "|b1", "complex64", "complex128"])
+def test_fixedscaleoffset_refuses_a_read_of_other_types(tmp_path: Path, astype: str) -> None:
+    """zarrs has no such filter for them. The group still opens."""
+    values = np.arange(80, dtype="<f4")
+    actual, _ = _filtered(
+        tmp_path / "s.zarr", values, offset=0, scale=1, astype=astype, layout="chunked"
+    )
+    with pytest.raises(ValueError, match="does not support the FixedScaleOffset codec"):
+        _ = actual.values
+
+
+@pytest.mark.parametrize("astype", ["long", ">h", "datetime64[ns]"])
+def test_fixedscaleoffset_refuses_to_open_other_spellings(tmp_path: Path, astype: str) -> None:
+    values = np.arange(80, dtype="<f4")
+    with pytest.raises(RuntimeError, match="open array /v: fixedscaleoffset cannot interpret"):
+        _filtered(tmp_path / "s.zarr", values, offset=0, scale=1, astype=astype, layout="chunked")
 
 
 @pytest.mark.parametrize("stored", ["<f4", "<f8"])
