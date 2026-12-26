@@ -1725,6 +1725,47 @@ def test_open_attaches_each_node_without_copying_it(
     xr.testing.assert_identical(opened, expected)
 
 
+def test_backend_class_as_engine_opens_the_same(
+    multilevel_zarr_store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`engine=RustytreeBackendEntrypoint` gives what the name gives, without
+    asking xarray for the list of engines, which imports every installed
+    engine plugin (#290): the docs show it as the faster first open.
+    """
+    from rustytree import RustytreeBackendEntrypoint
+
+    store = str(multilevel_zarr_store)
+    by_name: dict[str, Any] = {"engine": "rustytree"}
+    named = (
+        xr.open_datatree(store, **by_name),
+        xr.open_groups(store, **by_name),
+        xr.open_dataset(store, group="/volume_a", **by_name),
+    )
+
+    def no_list_engines() -> None:
+        raise AssertionError("xarray listed every engine")
+
+    monkeypatch.setattr("xarray.backends.plugins.list_engines", no_list_engines)
+    by_class: dict[str, Any] = {"engine": RustytreeBackendEntrypoint}
+    tree = xr.open_datatree(store, **by_class)
+    groups = xr.open_groups(store, **by_class)
+    dataset = xr.open_dataset(store, group="/volume_a", **by_class)
+
+    assert [node.path for node in tree.subtree] == [node.path for node in named[0].subtree]
+    assert list(groups) == list(named[1])
+    pairs = [(dataset, named[2])]
+    pairs += [(groups[path], named[1][path]) for path in groups]
+    pairs += [
+        (node.to_dataset(inherit=False), named[0][node.path].to_dataset(inherit=False))
+        for node in tree.subtree
+    ]
+    for actual, expected in pairs:
+        xr.testing.assert_identical(actual, expected)
+        assert actual.encoding == expected.encoding
+        for name, variable in actual.variables.items():
+            assert variable.encoding == expected[name].encoding
+
+
 # ---- KTWX smoke (network-free) ----
 
 
