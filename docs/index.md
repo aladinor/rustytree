@@ -120,7 +120,7 @@ Why the backend is in Rust, and how it works.
 
 ## About
 
-The [README](https://github.com/aladinor/rustytree/blob/main/README.md) says when to use it
+The [README](https://github.com/AtmoScale/rustytree/blob/main/README.md) says when to use it
 and when to use `engine="zarr"` instead.
 
 The `latest` version of this site is built from `main`, which can be ahead of
