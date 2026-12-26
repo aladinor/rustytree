@@ -103,6 +103,15 @@ coordinate too), dask raises `NotImplementedError: Can not use auto
 rechunking with object dtype`, with `engine="zarr"` too. Prefer an explicit
 N.
 
+:::{warning}
+xarray names dask arrays from the path or URL, the engine, `chunks` and the
+keywords of the open. Two opens of an icechunk repository by the same
+`s3://` URL and `branch=`, before and after a commit, therefore share their
+dask names, and one graph (or one cluster) holding both returns one
+version's values for both. Pass `snapshot_id=` to tell versions apart; see
+[Icechunk repository on S3, by URL](../getting-started.md#icechunk-repository-on-s3-by-url).
+:::
+
 ## Distributed compute (`dask.distributed` / Coiled)
 
 rustytree-backed arrays are picklable, so they compute under a
@@ -110,11 +119,16 @@ rustytree-backed arrays are picklable, so they compute under a
 scheduler. When distributed serialises the task graph, each lazy chunk carries
 the icechunk **session** it was opened from and re-opens the store on the worker.
 rustytree stores icechunk's own `Session` bytes verbatim and adds **no**
-credential handling of its own.
+credential handling of its own. That is so for a session you pass and for a
+repository rustytree opens from an `s3://` URL (`branch=`, `tag=` or
+`snapshot_id=`) with anonymous or environment credentials.
 
 Lazy arrays of a vanilla local or `s3://` store are not picklable (pickling
-one raises a `ValueError` that says so). A tree whose values are all in
-memory, after `.load()`, pickles from any store, as with `engine="zarr"`.
+one raises a `ValueError` that says so), and neither are those of an
+icechunk repository opened from an `s3://` URL with static keys in
+`storage_options` ([below](#credentials--dont-ship-secrets-to-workers)). A
+tree whose values are all in memory, after `.load()`, pickles from any
+store, as with `engine="zarr"`.
 
 Two requirements for a remote cluster:
 
@@ -145,6 +159,26 @@ so the guidance is icechunk's own:
 | `s3_refreshable_credentials(fn)` | no — the picklable `fn` runs on each worker | yes |
 | `s3_anonymous_credentials()` | no — public store | yes |
 | `s3_static_credentials(key, secret)` | **yes — the secret is embedded** | no (avoid) |
+
+The table is about a session you build with icechunk and pass as
+`session.store`. For a repository opened from its `s3://` URL (`branch=`,
+`tag=` or `snapshot_id=`), where rustytree builds the session from
+`storage_options`, the rule is stricter:
+
+| `storage_options` of the URL open | Secret in the task graph? | Lazy arrays pickle? |
+|---|---|---|
+| `anon: True` | no | yes |
+| no key (credentials from the environment, as `from_env=True`) | no: each worker reads its own environment or role | yes |
+| `access_key_id` and `secret_access_key` (and `session_token`) | no: nothing is written | **no**: pickling raises `ValueError` |
+
+With static keys in `storage_options` the open and the reads work, with the
+threaded scheduler too, but rustytree never writes those keys into a pickle,
+so a `dask.distributed` cluster cannot be used. To use one, leave the keys
+out and give the credentials through the environment of every process, or
+open through a session. The two ways differ on purpose: with a session,
+static keys are in the pickle because icechunk puts them in the session's
+bytes, which rustytree carries as they are; with a URL it would be rustytree
+writing them, and it does not.
 
 For a remote cluster, open the session with `from_env` (and make sure the
 workers have credentials — forwarded env vars, an instance role, or a

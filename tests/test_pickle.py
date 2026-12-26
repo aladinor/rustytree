@@ -18,7 +18,8 @@ import icechunk
 import numpy as np
 import pytest
 import xarray as xr
-from conftest import handle_of, write_icechunk
+from xarray.core import indexing
+from conftest import backend_array_of, handle_of, write_icechunk
 
 # These tests open with `chunks={}`, which routes through xarray's dask chunk
 # manager — so they need dask. dask is optional for rustytree (a runtime dep of
@@ -32,6 +33,29 @@ def _readonly_store(repo_path: Path):
     storage = icechunk.local_filesystem_storage(str(repo_path))
     repo = icechunk.Repository.open(storage)
     return repo.readonly_session("main").store
+
+
+def test_array_from_an_older_pickle_still_pickles_and_copies(tiny_icechunk_repo: Path) -> None:
+    """A backend array revived from a pickle an older rustytree made has no
+    `_pickle_refusal` slot (#289 added it): it must pickle, pickle again and
+    copy as before."""
+    import copy
+
+    tree = xr.open_datatree(_readonly_store(tiny_icechunk_repo), engine="rustytree")
+    array = backend_array_of(tree["temp"])
+    expected = tree["temp"].values
+    del array._pickle_refusal  # the state of an array from an older pickle
+    assert not hasattr(array, "_pickle_refusal")
+
+    def values(backend_array: object) -> np.ndarray:
+        return np.asarray(backend_array[indexing.BasicIndexer((slice(None),) * expected.ndim)])
+
+    once = pickle.loads(pickle.dumps(array))
+    assert not hasattr(once, "_pickle_refusal")
+    twice = pickle.loads(pickle.dumps(once))
+    copied = copy.copy(once)
+    for revived in (once, twice, copied):
+        np.testing.assert_array_equal(values(revived), expected)
 
 
 def test_raw_handle_pickles_and_reads_identically(tiny_icechunk_repo: Path) -> None:

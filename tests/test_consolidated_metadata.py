@@ -40,6 +40,7 @@ import xarray as xr
 import zarr
 from conftest import S3_BUCKET as BUCKET
 from conftest import (
+    ICECHUNK_URL_HINT,
     S3Stub,
     deep_tree,
     group_dataset,
@@ -451,7 +452,7 @@ def test_a_group_missing_from_the_map_is_named_so(s3: S3Stub, tmp_path: Path) ->
         )
     assert raised.value.args == (
         f"not found: group /g3 not found in store s3://{BUCKET}/plain.zarr: "
-        f"no object s3://{BUCKET}/plain.zarr/g3/zarr.json",
+        f"no object s3://{BUCKET}/plain.zarr/g3/zarr.json{ICECHUNK_URL_HINT}",
     )
 
 

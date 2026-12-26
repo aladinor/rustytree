@@ -249,7 +249,7 @@ class RustyBackendArray(BackendArray):
     along each axis and pick the points from it in memory.
     """
 
-    __slots__ = ("_handle", "shape", "dtype", "_read_dtype")
+    __slots__ = ("_handle", "shape", "dtype", "_read_dtype", "_pickle_refusal")
 
     def __init__(
         self,
@@ -258,6 +258,7 @@ class RustyBackendArray(BackendArray):
         shape: tuple[int, ...] | None = None,
         dtype: np.dtype | None = None,
         read_dtype: np.dtype | None = None,
+        pickle_refusal: str | None = None,
     ) -> None:
         """Wrap ``handle``.
 
@@ -269,8 +270,15 @@ class RustyBackendArray(BackendArray):
             The handle's shape and its two dtypes as `numpy.dtype`, when the
             caller has them already (each one asked of the handle is a call
             into Rust); taken from the handle when None.
+        pickle_refusal : str, optional
+            Why this array must not be pickled, when the Rust core gave a
+            reason of its own with the handle (an icechunk repository opened
+            from an ``s3://`` URL with static keys, #289): pickling the
+            array raises ``ValueError`` with this text. The handle of such
+            an array refuses to pickle too; this says why.
         """
         self._handle = handle
+        self._pickle_refusal = pickle_refusal
         self.shape = tuple(handle.shape) if shape is None else shape
         # `dtype` is what the Variable declares; `_read_dtype` is what the read
         # materialises, the same dtype for every array. Variable-length `string`
@@ -279,6 +287,29 @@ class RustyBackendArray(BackendArray):
         # CF decoding keeps it instead of converting it to `object`.
         self.dtype = np.dtype(handle.dtype) if dtype is None else dtype
         self._read_dtype = np.dtype(handle.read_dtype) if read_dtype is None else read_dtype
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        # Refused before pickle reaches the handle, whose own refusal does
+        # not know why it carries no way to reopen its store. This only
+        # words the error: the handle refuses on its own, so no secret
+        # depends on this method.
+        # (`getattr`: an array revived from a pickle an older rustytree
+        # made has no such slot.)
+        refusal = getattr(self, "_pickle_refusal", None)
+        if refusal is not None:
+            raise ValueError(refusal)
+        return super().__reduce_ex__(protocol)
+
+    def __copy__(self) -> RustyBackendArray:
+        # `copy.copy` would otherwise go through `__reduce_ex__` and take a
+        # refusal to pickle for a refusal to copy.
+        return type(self)(
+            self._handle,
+            shape=self.shape,
+            dtype=self.dtype,
+            read_dtype=self._read_dtype,
+            pickle_refusal=getattr(self, "_pickle_refusal", None),
+        )
 
     def __getitem__(self, key: indexing.ExplicitIndexer) -> np.ndarray:
         # A vectorized (pointwise) key is read here, point by point, as

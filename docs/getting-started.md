@@ -206,7 +206,9 @@ named None) reads as the variable None.
 A plain (non-icechunk) Zarr store opens only from a local path (bare or
 `file://`) or an `s3://` URL. Other schemes, such as `gs://`, `az://` and
 `https://`, raise `ValueError: unsupported URL scheme`. An icechunk
-repository on another cloud opens through [`session.store`](#sessionstore).
+repository on S3 opens from its URL too, when you name the version to read
+([Icechunk repository on S3, by URL](#icechunk-repository-on-s3-by-url)); on
+another cloud it opens through [`session.store`](#sessionstore).
 
 ::::{tab-set}
 :::{tab-item} Local path
@@ -229,6 +231,10 @@ import xarray as xr
 
 tree = xr.open_datatree("/path/to/repo", engine="rustytree", branch="main")
 ```
+
+`tag="v1"` or `snapshot_id="..."` in place of `branch` opens that version
+(at most one of the three; none is the tip of `main`). On a plain store a
+`branch` is ignored and the other two raise `ValueError`.
 :::
 
 :::{tab-item} `s3://` URL
@@ -273,7 +279,97 @@ Other s3fs names, such as `key`, `secret` and `client_kwargs`, raise
 can also come from the environment (`AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` or
 `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`); `storage_options` overrides
-them. `AWS_PROFILE` and the `~/.aws` files are not read.
+them. `AWS_PROFILE` and the `~/.aws` files are not read. This paragraph is
+about a plain store; an icechunk repository opened by its URL reads the
+environment differently (next section).
+
+### Icechunk repository on S3, by URL
+
+An `s3://` URL given with `branch=`, `tag=` or `snapshot_id=` is an icechunk
+repository. rustytree opens it itself, with icechunk's own
+`Repository::open` and `readonly_session`, so the Icechunk Python package is
+not imported and the snapshot is downloaded once (through a session it is
+downloaded twice, once by each package).
+
+```python
+import xarray as xr
+
+tree = xr.open_datatree(
+    "s3://nexrad-arco/KLOT",
+    engine="rustytree",
+    branch="main",
+    storage_options={"region": "us-east-1", "anon": True},
+)
+```
+
+- Pass at most one of `branch`, `tag` and `snapshot_id`; two together raise
+  `ValueError`. A branch, tag, snapshot or repository that is not there
+  raises `KeyError`.
+- Nothing is detected. Without one of the three keywords the URL is read as
+  a plain Zarr store, and for a repository that open raises a `KeyError`
+  that names the missing `zarr.json` and these keywords. (Before this
+  form existed, `branch=` on an `s3://` URL was ignored.)
+- It works with `xr.open_datatree`, `xr.open_groups` and `xr.open_dataset`,
+  with and without `group=`, and gives the tree a session open of the same
+  snapshot gives.
+
+`storage_options` takes the keys of the table above, with these
+differences from a plain store:
+
+| | Plain `s3://` store | Icechunk repository by URL |
+|---|---|---|
+| No key and no `anon` | the environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), then web identity, container and instance roles; `AWS_PROFILE` and the `~/.aws` files are not read | the AWS SDK's default chain, as `icechunk.s3_storage(from_env=True)`: the same, and also `AWS_PROFILE` and the `~/.aws` files |
+| `region` | `AWS_REGION` or `AWS_DEFAULT_REGION` when left out, else `us-east-1` | needed when no `endpoint` option is given: from the same variables, then the profile, then the instance metadata service; none found is an error. With an `endpoint` option it may be left out, but give one anyway (see below) |
+| `endpoint` | used as given | used with path-style addressing (`https://host/bucket/key`), which S3-compatible services expect. `AWS_ENDPOINT_URL` is read when the option is left out, but then requests are not path-style: for an S3-compatible service give `endpoint` in `storage_options` |
+| `allow_http` | needed for an `http://` endpoint | the same, for the `endpoint` option; an `http://` URL in `AWS_ENDPOINT_URL` is not checked |
+
+Without an `endpoint` option, give `region` (or set `AWS_REGION`). The AWS
+SDK needs one: when it finds none in `storage_options`, the environment or
+the profile, it asks the instance metadata service, and on a machine that is
+not in AWS the open then fails with `RuntimeError: ... dispatch failure`,
+after about 2 s of waiting (measured; at once with
+`AWS_EC2_METADATA_DISABLED=true`). The error says that no `region` was
+given. A plain `s3://` store defaults to `us-east-1` instead. With an
+`endpoint` option the open works without a region, but the SDK still looks
+for one in the same places first, the instance metadata service last, so
+outside AWS the open may wait for that service before it goes on. Giving any
+`region` (or `AWS_REGION`, or `AWS_EC2_METADATA_DISABLED=true`) avoids the
+lookup. With neither
+keys nor `anon`, the search for credentials can end at the same service; for
+a public bucket pass `anon: True`.
+
+:::{warning}
+With `chunks=`, do not put two versions opened by `branch=` in one dask
+graph. xarray names the dask arrays from the URL, the engine, `chunks` and
+the keywords, not from the snapshot a branch pointed at. Two opens of the
+same URL and `branch=`, one before and one after a commit, give their arrays
+the same names, so computing them together (`after - before`, or
+`dask.compute(a, b)`), or on one `dask.distributed` cluster that still holds
+the first, returns one version's values for both, with no error. Each one
+computed alone, with the default scheduler, is right. To compare or
+combine versions, or to reopen a branch that moved, pass `snapshot_id=`
+(or `tag=`): the keyword is part of the name, so each version gets its
+own. Or open through a session, or open without `chunks` and call
+`.chunk()` afterwards. A plain `s3://` store that is rewritten between two
+opens has the same limit, with every engine (`engine="zarr"` included).
+:::
+
+What needs a session instead ([`session.store`](#sessionstore), below):
+
+- **Virtual chunks.** The repository opens, but its virtual chunks cannot
+  be read: reading them takes credentials for their containers, which only
+  `icechunk.Repository.open(..., authorize_virtual_chunk_access=...)` gives.
+- **Refreshable credentials** (a function that returns new keys).
+- **A repository configuration of your own** (cache sizes, manifest
+  preload, storage settings): the URL open uses the stored one.
+- **Other clouds** (GCS, Azure) and other S3 services icechunk has a
+  constructor of its own for (R2, Tigris).
+
+Lazy arrays of a repository opened this way pickle (for `dask.distributed`)
+when the credentials are anonymous or come from the environment. With
+`access_key_id` and `secret_access_key` in `storage_options` the open and
+every read work, but pickling a lazy array raises `ValueError`: see
+[Credentials](usage/dask.md#credentials--dont-ship-secrets-to-workers).
 
 ### `session.store`
 
@@ -293,11 +389,14 @@ session = repo.readonly_session("main")
 tree = xr.open_datatree(session.store, engine="rustytree")
 ```
 
-For remote icechunk repos (S3, GCS, Azure), construct the
-`icechunk.Repository` and `Session` yourself and pass `session.store`
-as above. rustytree does **not** auto-detect remote icechunk URLs —
-the user controls the credentials, branch, and cache config via
-icechunk's own API.
+A session works for every remote icechunk repository (S3, GCS, Azure) and
+gives you all of icechunk's own API: credentials of any kind, virtual chunk
+containers, cache and repository configuration. rustytree does **not**
+auto-detect remote icechunk URLs; a repository on S3 also opens from its
+URL when you name the version
+([Icechunk repository on S3, by URL](#icechunk-repository-on-s3-by-url)).
+`tag=` and `snapshot_id=` raise `ValueError` with a session, which already
+reads one version; `branch=` is ignored there.
 
 ### Session bytes
 

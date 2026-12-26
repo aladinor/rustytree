@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import warnings
 from collections.abc import Collection, Hashable, Iterable, Mapping
 from pathlib import PurePosixPath
@@ -386,6 +387,8 @@ def _build_rust_kwargs(
     *,
     group: str | None,
     branch: str | None,
+    tag: str | None,
+    snapshot_id: str | None,
     storage_options: dict[str, Any] | None,
     max_concurrency: int | None,
     recursive: bool | None = None,
@@ -398,6 +401,11 @@ def _build_rust_kwargs(
     """Forward only the kwargs the user actually set, so the Rust side
     sees its own defaults (e.g. `max_concurrency=32`, `recursive=true`)
     rather than a sea of `None`s.
+
+    ``branch``, ``tag`` and ``snapshot_id`` select the version of an
+    icechunk repository given as a path or URL; the Rust side refuses more
+    than one, and reads an ``s3://`` URL as an icechunk repository when any
+    is given (#289).
 
     ``eager_coords`` is internal: the entrypoints set it to False only for
     ``lazy_indexes=True`` and leave it None (not forwarded) otherwise.
@@ -419,6 +427,10 @@ def _build_rust_kwargs(
         kwargs["group"] = group
     if branch is not None:
         kwargs["branch"] = branch
+    if tag is not None:
+        kwargs["tag"] = tag
+    if snapshot_id is not None:
+        kwargs["snapshot_id"] = snapshot_id
     if storage_options is not None:
         kwargs["storage_options"] = storage_options
     if max_concurrency is not None:
@@ -553,7 +565,9 @@ def _to_rust_source(filename_or_obj: Any) -> Any:
         the documented-but-underscored attribute path; the parity tests
         catch any breakage when icechunk-python refactors.
       - `str` / `pathlib.Path` -> return `str(...)` unchanged. Treated
-        as a URL or local path on the Rust side.
+        as a URL or local path on the Rust side. icechunk is not imported
+        for one (#289): the Rust core opens icechunk repositories given
+        as a path or URL itself.
 
     The cross-extension `bytes` handoff exists because PyO3 type
     extraction can't reach across cdylib boundaries: rustytree's
@@ -567,14 +581,14 @@ def _to_rust_source(filename_or_obj: Any) -> Any:
     """
     if isinstance(filename_or_obj, bytes):
         return filename_or_obj
+    if isinstance(filename_or_obj, (str, os.PathLike)):
+        return str(filename_or_obj)
 
-    # Deferred import: only pulls in icechunk at the boundary, not at
-    # plugin discovery, so users who never use icechunk don't pay for
-    # it. Optional dependency from rustytree's POV.
-    try:
-        import icechunk
-    except ImportError:
-        icechunk = None  # type: ignore[assignment]
+    # Never imported here: an icechunk Session or IcechunkStore can only be
+    # passed by a process that has imported icechunk already, so an open
+    # of anything else does not pay for the import. Optional dependency
+    # from rustytree's POV (`None` also when an import of it failed).
+    icechunk = sys.modules.get("icechunk")
 
     if icechunk is not None:
         # An icechunk Session has `._session` (a PySession with as_bytes).
@@ -614,8 +628,9 @@ def _rust_source_and_options(
     """The source the Rust walk takes (`_to_rust_source`) and the
     ``storage_options`` it is given with it.
 
-    ``storage_options`` is meaningful only for vanilla S3 URLs; for an
-    icechunk source (bytes) the user already encoded credentials into the
+    ``storage_options`` is meaningful only for ``s3://`` URLs (a vanilla
+    store, or an icechunk repository the Rust core opens itself); for an
+    icechunk session (bytes) the user already encoded credentials into the
     session before serialising, so it is dropped rather than pretending to
     honour it."""
     source = _to_rust_source(filename_or_obj)
@@ -932,6 +947,9 @@ class _RustyDataStore(AbstractDataStore):
         setups = self._plans.setups if self._plans is not None else None
         layout: list[tuple[Any, ...]] | None = [] if setups is not None else None
         out: dict[str, Variable] = {}
+        # Set by the Rust core when the lazy arrays of this open must not be
+        # pickled for a reason of their own (static keys, #289).
+        pickle_refusal = self._node.get("pickle_refusal")
         for var in self._node["vars"]:
             dims = tuple(var["dims"])
             # Phase C may have pre-fetched the variable's full contents
@@ -976,6 +994,7 @@ class _RustyDataStore(AbstractDataStore):
                         shape=tuple(var["shape"]),
                         dtype=setup.dtype,
                         read_dtype=setup.read_dtype,
+                        pickle_refusal=pickle_refusal,
                     )
                 )
             # The stored chunks (shards): a `regular` grid's chunk shape, or
@@ -1171,6 +1190,8 @@ def _walk_groups(
     group: str | None,
     group_filter: str | None,
     branch: str | None,
+    tag: str | None,
+    snapshot_id: str | None,
     storage_options: dict[str, Any] | None,
     max_concurrency: int | None,
     decode_times: _DecodeTimes,
@@ -1218,6 +1239,8 @@ def _walk_groups(
         **_build_rust_kwargs(
             group=group,
             branch=branch,
+            tag=tag,
+            snapshot_id=snapshot_id,
             storage_options=storage_options_arg,
             max_concurrency=max_concurrency,
             consolidated=consolidated,
@@ -1292,7 +1315,13 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         "drop_variables",
         "group",
         "group_filter",
+        # The version of an icechunk repository given as a path or URL: at
+        # most one. Any of them makes an `s3://` URL an icechunk repository,
+        # which the Rust core opens itself (#289); without one it is a
+        # plain Zarr store.
         "branch",
+        "tag",
+        "snapshot_id",
         "storage_options",
         "max_concurrency",
         "mask_and_scale",
@@ -1319,6 +1348,8 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         group: str | None = None,
         group_filter: str | None = None,
         branch: str | None = None,
+        tag: str | None = None,
+        snapshot_id: str | None = None,
         storage_options: dict[str, Any] | None = None,
         max_concurrency: int | None = None,
         mask_and_scale: bool = True,
@@ -1341,6 +1372,8 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             group=group,
             group_filter=group_filter,
             branch=branch,
+            tag=tag,
+            snapshot_id=snapshot_id,
             storage_options=storage_options,
             max_concurrency=max_concurrency,
             decode_times=decode_times,
@@ -1430,6 +1463,8 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         group: str | None = None,
         group_filter: str | None = None,
         branch: str | None = None,
+        tag: str | None = None,
+        snapshot_id: str | None = None,
         storage_options: dict[str, Any] | None = None,
         max_concurrency: int | None = None,
         mask_and_scale: bool = True,
@@ -1460,6 +1495,8 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             group=group,
             group_filter=group_filter,
             branch=branch,
+            tag=tag,
+            snapshot_id=snapshot_id,
             storage_options=storage_options,
             max_concurrency=max_concurrency,
             decode_times=decode_times,
@@ -1494,6 +1531,8 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
         group: str | None = None,
         group_filter: str | None = None,
         branch: str | None = None,
+        tag: str | None = None,
+        snapshot_id: str | None = None,
         storage_options: dict[str, Any] | None = None,
         max_concurrency: int | None = None,
         mask_and_scale: bool = True,
@@ -1541,6 +1580,8 @@ class RustytreeBackendEntrypoint(BackendEntrypoint):
             **_build_rust_kwargs(
                 group=group,
                 branch=branch,
+                tag=tag,
+                snapshot_id=snapshot_id,
                 storage_options=storage_options_arg,
                 max_concurrency=max_concurrency,
                 recursive=False,

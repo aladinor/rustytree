@@ -55,19 +55,22 @@ icechunk reframes the bottleneck profile:
 polymorphically at the store boundary, the same way `engine="zarr"` does
 today. The input contract is **symmetric with
 xarray's stock `engine="zarr"`**: users construct an icechunk
-`Session` themselves and pass `session.store`. URL dispatch for
-*remote* icechunk has been removed — users have full control over
-branch / credentials / cache via the icechunk Python API.
+`Session` themselves and pass `session.store`, with full control over
+branch / credentials / cache via the icechunk Python API. An icechunk
+repository on S3 also opens from its URL when the caller names the version
+(`branch=`, `tag=` or `snapshot_id=`, #289); no remote URL is ever probed to
+find out what it holds.
 
 | `filename_or_obj` | Rust store impl |
 | --- | --- |
 | `icechunk.IcechunkStore` (i.e. `session.store`) | `PySession.as_bytes()` → session cache (equal bytes reuse a live session; `Session::from_bytes` on a miss or when bypassed) → `AsyncIcechunkStore` |
 | `icechunk.Session` directly | same path; `session._session.as_bytes()` |
 | Local path to an icechunk repo (auto-detected) | `Repository::open` → `readonly_session` → `AsyncIcechunkStore` |
+| `s3://` URL with `branch=`, `tag=` or `snapshot_id=` | `icechunk::storage::new_s3_storage` → `Repository::open` → `readonly_session` → `AsyncIcechunkStore`: one client, and one asset manager shared by the walk and icechunk's manifest preload, so one snapshot download. Handles carry `Session::as_bytes` of that session, except with static keys (`Pickling::StaticKeys`): those handles carry no `ReopenSpec` and refuse to pickle |
 | Local path to a plain Zarr v3 store | `RangedReads` over `LocalFileSystem` wrapped in `LiteralNames` (`zarrs_object_store::AsyncObjectStore` for every read but one of a whole value or of a single byte range) |
 | `s3://` URL to a plain Zarr v3 store | `RangedReads` over `AmazonS3` wrapped in `LiteralKeys` and, under a prefix, `object_store::prefix::PrefixStore` (as above) |
 
-The three icechunk rows read one snapshot and the two plain rows a store
+The four icechunk rows read one snapshot and the two plain rows a store
 another process can rewrite: that is the store's `StoreContents`
 (`src/store.rs`), decided where it is built (`WalkSource::contents`) and
 carried to every array handle, and it decides how long a handle keeps the
@@ -78,7 +81,7 @@ the virtual ones that can still change (#166).
 Detection cues:
 - **Python object**: `isinstance(obj, icechunk.{Session,IcechunkStore})` → bytes-roundtrip path.
 - **Local string**: `<root>/repo` file + `<root>/snapshots/` directory → icechunk; otherwise vanilla Zarr v3.
-- **`s3://` string**: vanilla Zarr v3 only. Remote icechunk requires an explicit `Session`.
+- **`s3://` string**: an icechunk repository when `branch=`, `tag=` or `snapshot_id=` is given, vanilla Zarr v3 otherwise. Decided by the keywords alone, with no request.
 - **GCS / Azure / HTTP**: not yet supported.
 
 Vanilla stores are Zarr v3 only, and Zarr v2 metadata the walk reaches is
@@ -573,8 +576,14 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   the same `bytes` source and every per-array reopen after unpickling share one
   `Arc<RwLock<Session>>`: a new session (`Session::from_bytes` on a miss or
   when the cache is bypassed) fetches the snapshot on its first `list_nodes`,
-  and a reused one already holds it. Sessions with equal bytes share one live
-  session. Separate `Repository.open` calls of the same snapshot usually
+  and a reused one already holds it. An `s3://` URL opened as an icechunk
+  repository with anonymous or environment credentials also puts the session
+  it opened in the cache, under that session's bytes, for the handles revived
+  from its pickles: an anonymous open reuses an entry with equal bytes, and an
+  environment one replaces it (`SessionCache::replace`), because the bytes say
+  `from_env` and not which keys were resolved. So sessions with equal bytes
+  share one live session, except that a URL open with environment credentials
+  reads through its own. Separate `Repository.open` calls of the same snapshot usually
   serialize to equal bytes, but can differ (for example for a repository with
   several virtual chunk containers, whose containers and credentials icechunk
   serializes from `HashMap`s); such sessions each get their own entry and gain
@@ -603,9 +612,10 @@ RustytreeBackendEntrypoint.open_datatree           [python/rustytree/backend.py]
    │    PySession.as_bytes() — cross-extension handoff
    │
    ▼  (one PyO3 call, GIL released around `Python::detach` + block_on)
-_rustytree.open_datatree(source, *, group, branch, storage_options,
-                         max_concurrency, recursive, glob, eager_coords,
-                         drop_variables, consolidated, _ancestors)
+_rustytree.open_datatree(source, *, group, branch, tag, snapshot_id,
+                         storage_options, max_concurrency, recursive, glob,
+                         eager_coords, drop_variables, consolidated,
+                         _ancestors)
    │  • _ancestors: private, open_datatree(group=) with
    │    include_ancestor_coords only: walk each ancestor of `group`
    │    too (recursive=False), in the same call
@@ -615,7 +625,9 @@ _rustytree.open_datatree(source, *, group, branch, storage_options,
      • bytes      → cached_bundle_from_session_bytes (session cache,
                     else Session::from_bytes)
      • local path → auto-detect icechunk vs vanilla
-     • s3:// URL  → vanilla S3 (icechunk-on-S3 requires a Session)
+     • s3:// URL  → with branch / tag / snapshot_id: icechunk
+                    (Repository::open + readonly_session);
+                    otherwise vanilla S3
 2. walk::walk_recursive(source, root, max_concurrency, recursive,
                          consolidated, ancestors, glob, eager_coords,
                          drop_variables)
@@ -1529,8 +1541,8 @@ store does.
     life, so a time series read one slot at a time through one handle reads
     each index once (zarr-python reads it on every read). rustytree's
     session reads one snapshot: it opens its own (a read-only session at
-    the branch tip for a path, `Session::from_bytes` of the session's bytes
-    otherwise) and never writes through it, and icechunk writes every chunk
+    the requested branch tip, tag or snapshot for a local path or an
+    `s3://` URL, `Session::from_bytes` of the session's bytes otherwise) and never writes through it, and icechunk writes every chunk
     to a new object, never over an old one, so a commit made since leaves
     what the handle reads, indexes included, as it was. A session's bytes,
     taken when the dataset is opened, carry its uncommitted writes as they

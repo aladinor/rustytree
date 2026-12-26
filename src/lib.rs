@@ -1,9 +1,10 @@
 //! rustytree — Rust-backed xarray `DataTree` backend.
 //!
 //! `xr.open_datatree(engine="rustytree")` resolves through this module's
-//! `open_datatree` `PyO3` function. Supported inputs today: local-filesystem
-//! paths (icechunk + vanilla Zarr v3) and `s3://` URLs (icechunk + vanilla,
-//! auto-detected via a HEAD probe on `<prefix>/repo`). The walk is
+//! `open_datatree` `PyO3` function. Supported inputs today: icechunk session
+//! bytes, local-filesystem paths (icechunk + vanilla Zarr v3, told apart by
+//! the directory's layout) and `s3://` URLs (vanilla Zarr v3, or an icechunk
+//! repository when a `branch`, `tag` or `snapshot_id` is given). The walk is
 //! recursive and parallel; each variable carries a `ZarrsArrayHandle`
 //! that defers chunk reads until xarray asks for them.
 
@@ -48,7 +49,7 @@ use std::time::Instant;
 use crate::array::{ZarrsArrayHandle, strings_to_pyobject_array};
 use crate::error::Result;
 use crate::node::{EagerElements, NodeData, VarMeta};
-use crate::store::{ReopenSpec, StoreContents};
+use crate::store::{Pickling, StoreContents};
 use crate::url::StoreSpec;
 
 /// The version of the icechunk crate linked into this extension, which
@@ -73,19 +74,30 @@ pub(crate) const ICECHUNK_VERSION: &str = icechunk::format::format_constants::IC
 ///   - **`str`**: a local-filesystem path, `file://` URL, or `s3://`
 ///     URL pointing at a **vanilla Zarr v3** store, OR a local-fs path
 ///     pointing at an icechunk repository (auto-detected via the
-///     `<root>/repo` + `<root>/snapshots/` heuristic). Remote icechunk
-///     URL dispatch (the old `s3://...icechunk_repo` path) is no
-///     longer supported — pass session bytes instead.
+///     `<root>/repo` + `<root>/snapshots/` heuristic), OR an `s3://` URL
+///     pointing at an icechunk repository, which is never detected: the
+///     URL is one when `branch`, `tag` or `snapshot_id` is given (#289).
 ///
-/// `branch` selects the icechunk branch on local-fs icechunk paths
-/// (default `"main"`); silently ignored on every other input.
+/// `branch`, `tag` and `snapshot_id` (at most one) select the version of
+/// an icechunk repository given as a `str`: the tip of a branch, a tag or
+/// a snapshot. On an `s3://` URL any of them makes the URL an icechunk
+/// repository, opened here with one client (`Repository::open` and
+/// `readonly_session`); without one the URL is a vanilla store. On a
+/// local path they select the version of a detected repository (default:
+/// the tip of `main`); on a plain local directory a branch is silently
+/// ignored and the other two are refused. Refused for `bytes` inputs,
+/// `tag` and `snapshot_id` (the session already is one version); a
+/// `branch` is silently ignored there.
 ///
 /// `storage_options` accepts the fsspec/xarray-style keys for `s3://`
-/// vanilla Zarr v3 inputs (`region`, `endpoint`, `access_key_id`,
+/// inputs (`region`, `endpoint`, `access_key_id`,
 /// `secret_access_key`, `session_token`, `allow_http`,
 /// `skip_signature` / alias `anon`). Unknown keys are rejected.
 /// Ignored for `bytes` inputs (icechunk owns its own credentials via
-/// the user's session).
+/// the user's session). For an icechunk `s3://` URL, array handles can
+/// be pickled when the credentials are anonymous or come from the
+/// environment, and refuse when static keys are given here
+/// (`store::Pickling`).
 ///
 /// `max_concurrency` caps the number of concurrent group-discovery I/O
 /// operations (default 32). Per-array fan-out within each group is
@@ -150,7 +162,7 @@ pub(crate) const ICECHUNK_VERSION: &str = icechunk::format::format_constants::IC
 /// }
 /// ```
 #[pyfunction]
-#[pyo3(signature = (source, *, group = None, branch = None, storage_options = None, max_concurrency = None, recursive = None, consolidated = None, glob = None, eager_coords = None, drop_variables = None, _ancestors = None))]
+#[pyo3(signature = (source, *, group = None, branch = None, tag = None, snapshot_id = None, storage_options = None, max_concurrency = None, recursive = None, consolidated = None, glob = None, eager_coords = None, drop_variables = None, _ancestors = None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "PyO3 kwargs surface; bundling would change the user-facing signature."
@@ -164,6 +176,8 @@ fn open_datatree<'py>(
     source: &Bound<'_, PyAny>,
     group: Option<&str>,
     branch: Option<&str>,
+    tag: Option<&str>,
+    snapshot_id: Option<&str>,
     storage_options: Option<&Bound<'_, PyDict>>,
     max_concurrency: Option<usize>,
     recursive: Option<bool>,
@@ -181,10 +195,18 @@ fn open_datatree<'py>(
     let drop_variables: BTreeSet<String> = drop_variables.unwrap_or_default().into_iter().collect();
     let glob_predicate = glob.map(crate::glob::GlobPredicate::parse);
     let ancestors = _ancestors.unwrap_or(false);
+    let version = icechunk_store::requested_version(branch, tag, snapshot_id)?;
 
     // Branch on input type: `bytes` = icechunk session handoff;
-    // `str`/`Path` = local path or vanilla Zarr v3 URL.
+    // `str`/`Path` = local path or `s3://` URL (vanilla, or icechunk when a
+    // version is given).
     if let Ok(bytes) = source.cast::<PyBytes>() {
+        if tag.is_some() || snapshot_id.is_some() {
+            return Err(PyValueError::new_err(
+                "`tag` and `snapshot_id` cannot be given with an icechunk session: the session \
+                 already reads one version of its repository",
+            ));
+        }
         // Reopen spec = a pure mirror of icechunk's own serialization: retain the
         // `PySession.as_bytes()` msgpack and reopen through the session cache
         // (a cached live session for equal bytes, else `Session::from_bytes`).
@@ -216,7 +238,7 @@ fn open_datatree<'py>(
                 Ok((nodes, contents))
             })
         })?;
-        return nodes_to_pydict(py, &nodes, Some(&spec), &contents);
+        return nodes_to_pydict(py, &nodes, &Pickling::Reopen(spec), &contents);
     }
 
     // Fall through: string-shaped input (URL or path).
@@ -231,19 +253,30 @@ fn open_datatree<'py>(
         .map(parse_storage_options)
         .transpose()?
         .unwrap_or_default();
-    let branch = branch.map(str::to_string);
 
-    let (nodes, contents) = py.detach(move || -> Result<_> {
+    let (nodes, contents, pickling) = py.detach(move || -> Result<_> {
         runtime::handle().block_on(async {
-            let walk_source = match &spec {
-                StoreSpec::Local(p) => store::build_local_store(p, branch.as_deref()).await?,
-                StoreSpec::S3 { bucket, prefix } => {
-                    // Vanilla Zarr v3 only. icechunk-on-S3 used to live
-                    // here as an auto-detected URL dispatch; Phase 7
-                    // dropped it — users construct the icechunk Session
-                    // themselves and pass the session bytes instead.
-                    store::WalkSource::Vanilla(store::build_vanilla_s3(bucket, prefix, &options)?)
+            // The source, and what its handles carry to be pickled with:
+            // nothing for a local or vanilla `s3://` store (no icechunk
+            // session to mirror), so those refuse to pickle.
+            let (walk_source, pickling) = match (&spec, &version) {
+                (StoreSpec::Local(p), version) => (
+                    store::build_local_store(p, version.as_ref()).await?,
+                    Pickling::Unsupported,
+                ),
+                // An icechunk repository, because a version of one is asked
+                // for (#289). Nothing is detected.
+                (StoreSpec::S3 { bucket, prefix }, Some(version)) => {
+                    let session_start = Instant::now();
+                    let opened =
+                        store::build_icechunk_s3(bucket, prefix, version, &options).await?;
+                    runtime::timing("session build", session_start);
+                    opened
                 }
+                (StoreSpec::S3 { bucket, prefix }, None) => (
+                    store::WalkSource::Vanilla(store::build_vanilla_s3(bucket, prefix, &options)?),
+                    Pickling::Unsupported,
+                ),
             };
             let contents = walk_source.contents();
             let nodes = walk::walk_recursive(
@@ -258,20 +291,19 @@ fn open_datatree<'py>(
                 &drop_variables,
             )
             .await
-            .map_err(|err| match &spec {
-                StoreSpec::S3 { bucket, prefix } => {
+            .map_err(|err| match (&spec, &version) {
+                // A vanilla store: name the missing object.
+                (StoreSpec::S3 { bucket, prefix }, None) => {
                     let group = walk::failed_walk(&err, &group_path, ancestors);
                     store::name_s3_not_found(err, bucket, prefix, &group)
                 }
-                StoreSpec::Local(_) => err,
+                _ => err,
             })?;
-            Ok((nodes, contents))
+            Ok((nodes, contents, pickling))
         })
     })?;
 
-    // Vanilla `s3://` / local stores are not picklable yet (no icechunk Session
-    // to mirror) — hand the handles no reopen spec, so they refuse to pickle.
-    nodes_to_pydict(py, &nodes, None, &contents)
+    nodes_to_pydict(py, &nodes, &pickling, &contents)
 }
 
 /// Convert a Python dict of `storage_options` into an owned
@@ -294,10 +326,13 @@ fn parse_storage_options(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, S
 
 /// Marshal a list of `NodeData` into a Python dict keyed by absolute path.
 ///
-/// `spec` is the reopen recipe for this tree's store (issue #44): its `Arc` is
-/// cloned onto every array's `ZarrsArrayHandle` so it can pickle onto a dask
-/// worker, all sharing one copy of the (possibly large) session bytes. `None`
-/// for store types not yet picklable — those handles refuse to pickle.
+/// `pickling` holds the reopen recipe for this tree's store (issue #44): its
+/// `Arc` is cloned onto every array's `ZarrsArrayHandle` so it can pickle onto
+/// a dask worker, all sharing one copy of the (possibly large) session bytes.
+/// It holds none for store types not yet picklable, and for an icechunk URL
+/// open with static keys (#289) — those handles refuse to pickle, and in the
+/// second case each node's dict says why under `"pickle_refusal"`, for the
+/// Python arrays to raise.
 /// `contents` is whether the store can change while the handles read it,
 /// which decides how long each handle keeps the shard indexes it reads
 /// ([`StoreContents`]).
@@ -307,13 +342,13 @@ fn parse_storage_options(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, S
 fn nodes_to_pydict<'py>(
     py: Python<'py>,
     nodes: &[NodeData],
-    spec: Option<&Arc<ReopenSpec>>,
+    pickling: &Pickling,
     contents: &StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let start = Instant::now();
     let dict = PyDict::new(py);
     for node in nodes {
-        dict.set_item(&node.path, node_to_pydict(py, node, spec, contents)?)?;
+        dict.set_item(&node.path, node_to_pydict(py, node, pickling, contents)?)?;
     }
     runtime::timing("marshal", start);
     Ok(dict)
@@ -323,16 +358,19 @@ fn nodes_to_pydict<'py>(
 fn node_to_pydict<'py>(
     py: Python<'py>,
     node: &NodeData,
-    spec: Option<&Arc<ReopenSpec>>,
+    pickling: &Pickling,
     contents: &StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("path", &node.path)?;
     dict.set_item("attrs", attrs_to_pydict(py, &node.attrs)?)?;
+    if let Some(refusal) = pickling.refusal() {
+        dict.set_item("pickle_refusal", refusal)?;
+    }
 
     let vars = PyList::empty(py);
     for var in &node.vars {
-        vars.append(var_to_pydict(py, var, spec, contents)?)?;
+        vars.append(var_to_pydict(py, var, pickling, contents)?)?;
     }
     dict.set_item("vars", vars)?;
     Ok(dict)
@@ -341,7 +379,7 @@ fn node_to_pydict<'py>(
 fn var_to_pydict<'py>(
     py: Python<'py>,
     var: &VarMeta,
-    spec: Option<&Arc<ReopenSpec>>,
+    pickling: &Pickling,
     contents: &StoreContents,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
@@ -360,7 +398,7 @@ fn var_to_pydict<'py>(
         var.array.clone(),
         var.path.clone(),
         runtime::handle().handle().clone(),
-        spec.map(Arc::clone),
+        pickling.spec().map(Arc::clone),
         contents.clone(),
     );
     dict.set_item("handle", Py::new(py, handle)?)?;

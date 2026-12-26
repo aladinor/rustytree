@@ -151,13 +151,12 @@ def vars_by_name(tree: dict, group: str = "/") -> dict[str, dict]:
     return {var["name"]: var for var in tree[group]["vars"]}
 
 
-def handle_of(da: xr.DataArray) -> Any:
-    """The `ZarrsArrayHandle` under a lazily read variable.
+def backend_array_of(da: xr.DataArray) -> Any:
+    """The `RustyBackendArray` under a lazily read variable.
 
     xarray wraps the backend array in lazy adapters (`LazilyIndexedArray`
     inside `MemoryCachedArray` and `CopyOnWriteArray`), each holding the next
-    in `.array`; the chain must end in a `RustyBackendArray`, which holds the
-    handle. Lives here because three modules were carrying their own copy.
+    in `.array`; the chain must end in a `RustyBackendArray`.
     """
     from rustytree._array import RustyBackendArray
 
@@ -168,7 +167,14 @@ def handle_of(da: xr.DataArray) -> Any:
             f"got {type(data).__name__} with no .array"
         )
         data = data.array
-    return data._handle
+    return data
+
+
+def handle_of(da: xr.DataArray) -> Any:
+    """The `ZarrsArrayHandle` under a lazily read variable (the handle its
+    `backend_array_of` holds). Lives here because three modules were carrying
+    their own copy."""
+    return backend_array_of(da)._handle
 
 
 # ---- Process environment ---------------------------------------------
@@ -404,7 +410,9 @@ class S3Stub(ThreadingHTTPServer):
     with its range; ``errors``, each request it could not serve (the `s3`
     fixture fails the test on any). ``refused`` maps a key to the HTTP status
     its requests are answered with instead (a 403 for a key the credentials
-    may not read). An error is answered with a 400 rather
+    may not read); with ``echo_credentials``, that answer repeats the
+    credentials the request carried, as S3 names the access key id of a
+    request it refuses. An error is answered with a 400 rather
     than raised in the server thread, which would drop the connection and
     leave the client retrying.
     """
@@ -418,6 +426,10 @@ class S3Stub(ThreadingHTTPServer):
         self.reads: list[S3Read] = []
         self.errors: list[str] = []
         self.refused: dict[str, int] = {}
+        self.echo_credentials = False
+        #: The access key id that signed each object request, with its key
+        #: (`None` for an unsigned request).
+        self.signers: list[tuple[str, str | None]] = []
 
     def put_tree(self, directory: Path, prefix: str) -> None:
         """Upload every file under `directory` with its relative path as the
@@ -427,6 +439,9 @@ class S3Stub(ThreadingHTTPServer):
                 key = file.relative_to(directory).as_posix()
                 self.objects[f"{prefix}/{key}" if prefix else key] = file.read_bytes()
 
+
+#: The access key id in the `Authorization` header of a signed request.
+_CREDENTIAL = re.compile(r"Credential=([^/]+)/")
 
 #: A `Range` header of one byte range: `bytes=a-b`, `bytes=a-` or `bytes=-n`.
 _RANGE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -459,10 +474,17 @@ class _S3Handler(BaseHTTPRequestHandler):
             return self._list(urllib.parse.parse_qs(raw_query), body)
         requested = self.headers.get("Range")
         self.server.reads.append(S3Read(self.command, key, requested))
+        signed = _CREDENTIAL.search(self.headers.get("Authorization") or "")
+        self.server.signers.append((key, signed.group(1) if signed else None))
         if key in self.server.refused:
-            return self._reply(
-                self.server.refused[key], b"<Error><Code>Refused</Code></Error>", body
-            )
+            error = "<Code>Refused</Code>"
+            if self.server.echo_credentials:
+                sent = escape(
+                    f"{self.headers.get('Authorization')} "
+                    f"{self.headers.get('x-amz-security-token')}"
+                )
+                error += f"<Message>refused: {sent}</Message>"
+            return self._reply(self.server.refused[key], f"<Error>{error}</Error>".encode(), body)
         data = self.server.objects.get(key)
         if data is None:
             return self._reply(404, b"<Error><Code>NoSuchKey</Code></Error>", body)
@@ -549,10 +571,23 @@ def s3(monkeypatch: pytest.MonkeyPatch) -> Iterator[S3Stub]:
     assert not server.errors, server.errors
 
 
+#: How the "not found" error of a plain `s3://` open ends when the group it
+#: starts at is missing (#289): the URL may be an icechunk repository.
+ICECHUNK_URL_HINT = (
+    ". If this is an icechunk repository, pass `branch=`, `tag=` or `snapshot_id=` "
+    "to open it as one"
+)
+
+
+def s3_endpoint(server: S3Stub) -> str:
+    """The URL `server` listens at."""
+    host, port = server.server_address[:2]
+    return f"http://{host}:{port}"
+
+
 def s3_options(server: S3Stub) -> dict[str, object]:
     """The `storage_options` that point rustytree at `server`."""
-    host, port = server.server_address[:2]
-    return {"endpoint": f"http://{host}:{port}", "allow_http": True, "anon": True}
+    return {"endpoint": s3_endpoint(server), "allow_http": True, "anon": True}
 
 
 def sent_requests(server: S3Stub, prefix: str) -> Counter[str]:
