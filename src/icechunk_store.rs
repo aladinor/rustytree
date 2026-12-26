@@ -150,6 +150,12 @@ impl OpenStep {
     }
 }
 
+/// The "not found" error of an open at `location` (a path or URL) where
+/// there is no repository.
+pub(crate) fn repository_not_found(location: &str) -> RustytreeError {
+    RustytreeError::NotFound(format!("no icechunk repository at {location}"))
+}
+
 /// The "not found" error of a `version` the repository at `location` lacks.
 fn version_not_found(version: &VersionInfo, location: &str) -> RustytreeError {
     RustytreeError::NotFound(format!(
@@ -174,9 +180,7 @@ fn open_error(
     secrets: &[String],
 ) -> RustytreeError {
     match &err.kind {
-        RepositoryErrorKind::RepositoryDoesntExist => {
-            RustytreeError::NotFound(format!("no icechunk repository at {location}"))
-        }
+        RepositoryErrorKind::RepositoryDoesntExist => repository_not_found(location),
         // A version-2 repository looks a version up in its `repo` file (a
         // format error when it is not there), a version-1 one looks a branch
         // or tag up in its ref objects.
@@ -246,17 +250,7 @@ pub(crate) async fn open_local_icechunk(
             "icechunk: failed to open local-filesystem storage at {location}: {err}"
         ))
     })?;
-    let session = open_session(storage, version, &location, &[])
-        .await
-        // A missing repository, branch, tag or snapshot of a local path
-        // stays the `RuntimeError` it always was; only an `s3://` open
-        // raises `KeyError` for it (#289).
-        .map_err(|err| match err {
-            RustytreeError::NotFound(message) => {
-                RustytreeError::Other(format!("icechunk: {message}"))
-            }
-            err => err,
-        })?;
+    let session = open_session(storage, version, &location, &[]).await?;
     Ok(bundle(session))
 }
 
@@ -725,21 +719,21 @@ mod tests {
         for (version, expected) in [
             (
                 VersionInfo::BranchTipRef("nope".to_string()),
-                "icechunk: branch \"nope\" not found".to_string(),
+                "branch \"nope\" not found".to_string(),
             ),
             (
                 VersionInfo::TagRef("v1".to_string()),
-                "icechunk: tag \"v1\" not found".to_string(),
+                "tag \"v1\" not found".to_string(),
             ),
             (
                 VersionInfo::SnapshotId(id.clone()),
-                format!("icechunk: snapshot {id} not found"),
+                format!("snapshot {id} not found"),
             ),
         ] {
             let err =
                 error_of(crate::runtime::handle().block_on(open_local_icechunk(&tmp, &version)));
-            let RustytreeError::Other(msg) = &err else {
-                panic!("expected Other for {expected}, got {err:?}");
+            let RustytreeError::NotFound(msg) = &err else {
+                panic!("expected NotFound for {expected}, got {err:?}");
             };
             assert!(msg.starts_with(&expected), "{msg}");
         }
@@ -1045,11 +1039,11 @@ mod tests {
         let tmp = unique_temp_dir("icechunk-open-missing");
         std::fs::create_dir_all(&tmp).expect("create tmp dir");
         let result = crate::runtime::handle().block_on(open_local_icechunk(&tmp, &main()));
-        let Err(RustytreeError::Other(msg)) = result else {
-            panic!("expected RustytreeError::Other for a dir with no repo");
+        let Err(RustytreeError::NotFound(msg)) = result else {
+            panic!("expected RustytreeError::NotFound for a dir with no repo");
         };
         assert!(
-            msg.starts_with("icechunk: no icechunk repository at "),
+            msg.starts_with("no icechunk repository at "),
             "unexpected message: {msg}"
         );
     }

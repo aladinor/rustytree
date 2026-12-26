@@ -233,8 +233,10 @@ tree = xr.open_datatree("/path/to/repo", engine="rustytree", branch="main")
 ```
 
 `tag="v1"` or `snapshot_id="..."` in place of `branch` opens that version
-(at most one of the three; none is the tip of `main`). On a plain store a
-`branch` is ignored and the other two raise `ValueError`.
+(at most one of the three; none is the tip of `main`). A branch, tag or
+snapshot that is not there raises `KeyError`, and so does a path that does
+not exist when one of the three is given. On a plain store a `branch` is
+ignored and the other two raise `ValueError`.
 :::
 
 :::{tab-item} `s3://` URL
