@@ -575,8 +575,14 @@ repeats those steps itself (see *Decode plans* and *Lazy indexes*).
   the same `bytes` source and every per-array reopen after unpickling share one
   `Arc<RwLock<Session>>`: a new session (`Session::from_bytes` on a miss or
   when the cache is bypassed) fetches the snapshot on its first `list_nodes`,
-  and a reused one already holds it. Sessions with equal bytes share one live
-  session. Separate `Repository.open` calls of the same snapshot usually
+  and a reused one already holds it. An `s3://` URL opened as an icechunk
+  repository with anonymous or environment credentials also puts the session
+  it opened in the cache, under that session's bytes, for the handles revived
+  from its pickles: an anonymous open reuses an entry with equal bytes, and an
+  environment one replaces it (`SessionCache::replace`), because the bytes say
+  `from_env` and not which keys were resolved. So sessions with equal bytes
+  share one live session, except that a URL open with environment credentials
+  reads through its own. Separate `Repository.open` calls of the same snapshot usually
   serialize to equal bytes, but can differ (for example for a repository with
   several virtual chunk containers, whose containers and credentials icechunk
   serializes from `HashMap`s); such sessions each get their own entry and gain

@@ -319,7 +319,7 @@ differences from a plain store:
 | | Plain `s3://` store | Icechunk repository by URL |
 |---|---|---|
 | No key and no `anon` | the environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), then web identity, container and instance roles; `AWS_PROFILE` and the `~/.aws` files are not read | the AWS SDK's default chain, as `icechunk.s3_storage(from_env=True)`: the same, and also `AWS_PROFILE` and the `~/.aws` files |
-| `region` | `AWS_REGION` or `AWS_DEFAULT_REGION` when left out, else `us-east-1` | needed when no `endpoint` option is given: from the same variables, then the profile, then the instance metadata service; none found is an error. With an `endpoint` option it may be left out |
+| `region` | `AWS_REGION` or `AWS_DEFAULT_REGION` when left out, else `us-east-1` | needed when no `endpoint` option is given: from the same variables, then the profile, then the instance metadata service; none found is an error. With an `endpoint` option it may be left out, but give one anyway (see below) |
 | `endpoint` | used as given | used with path-style addressing (`https://host/bucket/key`), which S3-compatible services expect. `AWS_ENDPOINT_URL` is read when the option is left out, but then requests are not path-style: for an S3-compatible service give `endpoint` in `storage_options` |
 | `allow_http` | needed for an `http://` endpoint | the same, for the `endpoint` option; an `http://` URL in `AWS_ENDPOINT_URL` is not checked |
 
@@ -329,7 +329,12 @@ the profile, it asks the instance metadata service, and on a machine that is
 not in AWS the open then fails with `RuntimeError: ... dispatch failure`,
 after about 2 s of waiting (measured; at once with
 `AWS_EC2_METADATA_DISABLED=true`). The error says that no `region` was
-given. A plain `s3://` store defaults to `us-east-1` instead. With neither
+given. A plain `s3://` store defaults to `us-east-1` instead. With an
+`endpoint` option the open works without a region, but the SDK still looks
+for one in the same places first, the instance metadata service last, so
+outside AWS the open may wait for that service before it goes on. Giving any
+`region` (or `AWS_REGION`, or `AWS_EC2_METADATA_DISABLED=true`) avoids the
+lookup. With neither
 keys nor `anon`, the search for credentials can end at the same service; for
 a public bucket pass `anon: True`.
 
