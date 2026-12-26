@@ -220,7 +220,8 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   inner chunk that zarr-python left out, because its stored values equal the
   fill value, read as the fill value: wrong numbers without an error.
   rustytree now decodes the filter for float dtypes itself, as it did for
-  integer ones, and does not apply it to the fill value.
+  integer ones, and does not apply it to the fill value. This is for one
+  filter; a chain of several before a sharding codec is not covered, see #301.
   Reads of float arrays with this filter, which `zarrs` 0.23.15 had made
   slower, are again as fast as with 0.23.14 ([#300], #285). Of a `float32`
   array stored as `int16`, one uncompressed chunk of 256 x 256 takes 0.14 ms
@@ -239,8 +240,9 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   itself. For them it also mirrors zarr-python where the filter comes before a
   sharding codec: an inner chunk that zarr-python left out because its stored
   values equal the fill value read as the fill value, and now reads as
-  written. The exception: a value past the upper end of a `uint32` (or below
-  -2^31) reads as its low 32 bits, where NumPy mostly gives 0 (or 2^31).
+  written. The exception, beside a chain of these filters (#301): a value past
+  the upper end of a `uint32` (or below -2^31) reads as its low 32 bits, where
+  NumPy mostly gives 0 (or 2^31).
   Some reads of integer arrays with this filter take longer than before. Of an
   integer array stored in its own dtype, the filter's default, the most is a
   read of one uncompressed chunk of 2048 x 4096: `int16` 14.6 to 17.8 ms (1.22

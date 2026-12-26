@@ -343,10 +343,15 @@ fn to_u64(value: f64) -> u64 {
 /// The fill value of type `from` in `bytes` as one of type `to`, converted as
 /// `NumPy` does, or `None` if `bytes` are not a `from`.
 ///
-/// zarr-python refuses to read an inner chunk from a float fill value that an
-/// integer type cannot hold (NaN, or 300 for `int8`), and never leaves one out
-/// for it. A fill value is needed here even if no inner chunk is left out, so
-/// it is converted as an element is.
+/// A float fill value that `to` cannot hold is converted as an element is,
+/// which gives what zarr-python reads for an unsigned type (300 is 44 as
+/// `uint8`) and a float one (1e300 is infinity as `float32`). For a signed
+/// type (NaN, or 300 for `int8`) zarr-python fails to read an inner chunk that
+/// was left out. This does not fail: zarrs asks for the fill value even if no
+/// inner chunk is left out.
+///
+/// With a chain of these filters zarrs converts the fill value once for each,
+/// where zarr-python converts it once, to the last stored type (#301).
 fn fill_value_as(to: ElementType, from: ElementType, bytes: &[u8]) -> Option<FillValue> {
     let value: f64 = match from {
         ElementType::F32 => f32::from_ne_bytes(bytes.try_into().ok()?).into(),
@@ -495,7 +500,8 @@ mod tests {
             fill_value_as(F64, F32, &0.1f32.to_ne_bytes()),
             Some(FillValue::from(f64::from(0.1f32)))
         );
-        // Out of range, as an element is converted; zarr-python refuses these.
+        // Out of range, as an element is converted. zarr-python gives the same
+        // for the unsigned types, and fails for the signed ones.
         assert_eq!(from_f64(I8, 300.0), Some(FillValue::from(44i8)));
         assert_eq!(from_f64(U8, -1.0), Some(FillValue::from(255u8)));
         assert_eq!(from_f64(U32, -1.0), Some(FillValue::from(u32::MAX)));

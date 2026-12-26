@@ -1454,9 +1454,15 @@ store does.
   below -2^31): rustytree takes the low 32 bits, where NumPy's vector loop
   gives 0 (or 2^31). That conversion checks the range of each element and is
   not vectorized either, so integer dtypes decode more slowly than float ones.
-  A float fill value that the stored type cannot hold (NaN, or 300 for `int8`)
-  makes zarr-python refuse to read an inner chunk that was left out, which it
-  never leaves out itself; rustytree reads it as the converted value.
+  A float fill value that the stored type cannot hold is converted in the same
+  way, which gives what zarr-python reads for an unsigned stored type (300 is
+  44 as `uint8`) and for a float one (1e300 is infinity as `float32`). For a
+  signed one (NaN, or 300 for `int8`) zarr-python fails to read an inner chunk
+  that was left out, and rustytree reads it from the converted value; with one
+  filter, zarr-python never leaves out such a chunk. All this is for one
+  filter: a chain of several before a sharding codec is not covered, see #301.
+  There an inner chunk that was left out reads wrong where a stored type
+  between two filters cannot hold the fill value.
 
   *`transpose`* (#288). `src/transpose.rs` is registered in the same way and
   replaces zarrs's decode of a fixed-size dtype. zarrs 0.23.15 copies a chunk

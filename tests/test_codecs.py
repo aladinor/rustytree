@@ -310,13 +310,14 @@ def _stored(
     scale: float,
     fill_value: float = 0,
     left_out: float = 0,
+    layout: str = "before_shards",
 ) -> tuple[xr.DataArray, xr.DataArray]:
-    """An array of ``dtype`` whose filter, before the shards, has encoded to
-    ``stored``, whatever ``encode`` would give. An inner chunk of only
-    ``left_out`` is not stored."""
+    """An array of ``dtype`` whose filter has encoded to ``stored``, whatever
+    ``encode`` would give. An (inner) chunk of only ``left_out`` is not
+    stored."""
     config = {"offset": offset, "scale": scale, "dtype": dtype, "astype": stored.dtype.str}
     options: dict = {"shape": stored.shape, "dimension_names": ("x",), "compressors": None}
-    options |= _LAYOUTS["before_shards"]
+    options |= _LAYOUTS[layout]
     root = zarr.create_group(store=str(path), zarr_format=3)
     root.create_array("raw", dtype=stored.dtype, fill_value=left_out, **options)[:] = stored
     root.create_array(
@@ -355,6 +356,38 @@ def test_fixedscaleoffset_converts_the_fill_value_of_floats(
     np.testing.assert_allclose(expected[20:40].values, filled, rtol=1e-6)
 
 
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="#301: the fill value is converted to the stored type of each filter in turn",
+)
+@pytest.mark.parametrize("dtype", ["<f4", "<f8", "<i4"])
+def test_fixedscaleoffset_chain_before_shards_fill_value(tmp_path: Path, dtype: str) -> None:
+    """Two filters before the shards, where the stored type of the first
+    cannot hold the fill value: 300 is 44 as ``uint8``."""
+    path = tmp_path / "s.zarr"
+    values = np.full(40, 120, dtype=dtype)
+    values[20:] = np.arange(1, 21)
+    zarr.create_group(store=str(path), zarr_format=3).create_array(
+        "v",
+        shape=values.shape,
+        dtype=dtype,
+        filters=[
+            _numcodecs.FixedScaleOffset(offset=0, scale=1, dtype=dtype, astype="|u1"),
+            _numcodecs.FixedScaleOffset(offset=0, scale=2.5, dtype="|u1", astype="<i2"),
+        ],
+        fill_value=300,
+        dimension_names=("x",),
+        compressors=None,
+        **_LAYOUTS["before_shards"],
+    )[:] = values
+    actual, expected = _open_both(path)
+    one_inner_chunk = 20 * 2 + 2 * 16 + 4
+    if (path / "v/c/0").stat().st_size != one_inner_chunk or (expected[:20] != 120).any():
+        raise RuntimeError("not the store of #301")  # so that it cannot pass as the xfail
+    _assert_equal_reads(actual, expected)
+
+
 @pytest.mark.parametrize(("offset", "scale"), [(0, 1), (273.15, 0.3), (-0.0, -1e-30), (0, 1e30)])
 @pytest.mark.parametrize("astype", [*_INTEGERS, "<f4", "<f8"])
 @pytest.mark.parametrize("dtype", ["<f4", "<f8"])
@@ -388,15 +421,10 @@ def test_fixedscaleoffset_out_of_range_integers(tmp_path: Path, dtype: str, stor
     if dtype != "<u4":  # past 2**32 NumPy's own result depends on the array's length
         values += [-(2.0**31) - 1, 2.0**32 + 5, -(2.0**32) - 5, 2.0**40 + 7, 2.0**63, -(2.0**63)]
         values += [2.0**63 + 4096, 2.0**64, 1e20, -1e20, np.nan, np.inf, -np.inf]
-    path = tmp_path / "s.zarr"
     floats = np.resize(np.array(values, dtype=stored), 80)
-    _filtered(
-        path, np.zeros(80, dtype), slice(0), offset=0, scale=1, astype=stored, layout="chunked"
+    actual, expected = _stored(
+        tmp_path / "s.zarr", floats, dtype, offset=0, scale=1, layout="chunked"
     )
-    (path / "v/c").mkdir()
-    for i in range(4):
-        (path / f"v/c/{i}").write_bytes(floats[20 * i : 20 * (i + 1)].tobytes())
-    actual, expected = _open_both(path)
     _assert_equal_reads(actual, expected)
     assert expected.values.any()
 
