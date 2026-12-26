@@ -144,6 +144,9 @@ The Workflow tool loads a script only from the session's working directory,
 so start the session in a checkout that holds the script (any checkout of
 `main`), and run `git fetch origin` there first: reviewers read the PR with
 `git show origin/<branch>:<path>`, and `guide` must be readable from there.
+Before and after each launch, run `tools/review/launch.py`, which checks the
+commit and records the launch ("Launching a review" in
+[`REVIEW.md`](https://github.com/AtmoScale/rustytree/blob/main/REVIEW.md)).
 Pass `scriptPath` as the script's absolute path in that checkout, and args
 like these (the args are documented at the top of the script):
 
@@ -158,6 +161,8 @@ like these (the args are documented at the top of the script):
   "prs": [{
     "number": 123,
     "branch": "fix/stepped-reads",
+    "head": "<head commit of the PR, 40 characters>",
+    "author": "<author of the PR>",
     "intent": "fix: read stepped slices of sharded arrays as engine=\"zarr\" does",
     "files": ["CHANGELOG.md", "src/shards.rs", "tests/test_stepped_reads.py"],
     "unsafeFiles": [],
@@ -172,6 +177,8 @@ like these (the args are documented at the top of the script):
   [`tools/review/models.json`](https://github.com/AtmoScale/rustytree/blob/main/tools/review/models.json), as is, or its
   `profiles.light` object for a Markdown-only PR (see "Choosing models" in
   [`REVIEW.md`](https://github.com/AtmoScale/rustytree/blob/main/REVIEW.md)).
+- `head`: `gh pr view N --json headRefOid --jq .headRefOid`. `author` is only
+  for the record.
 - `files`: `gh pr diff N --name-only`; with `unsafeFiles` it sets the tier.
 - `unsafeFiles`: `git grep -l -w unsafe origin/<branch> -- '*.rs'` (the
   workflow keeps the files in `files`, and accepts git grep's
@@ -185,7 +192,9 @@ like these (the args are documented at the top of the script):
   `files` and `unsafeFiles` for those commits only
   (`git diff --name-only <last reviewed sha> origin/<branch>`); and
   `prFiles`, the PR's whole list (`gh pr diff N --name-only`), which the
-  verifiers judge scope against.
+  verifiers judge scope against. After a redesign, `scope: "full"` reviews the
+  whole PR again: `files` and `unsafeFiles` are then the PR's whole lists, as
+  in round 1.
 
 The workflow returns a report per PR and posts nothing to GitHub.
 

@@ -31,6 +31,17 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   where other xarray engine plugins are installed: passing
   `RustytreeBackendEntrypoint` as `engine` skips their imports ([#291], #290).
   No code change.
+- Reviews: every launch of the multi-agent PR review now leaves a record in the
+  review-metrics format shared with other projects ([#287], #286).
+  `tools/review/launch.py` writes a start marker, refuses a launch when the
+  reviewed copy is not at the expected commit, and records the result, also of
+  a launch that failed or was killed. A corrected record cancels the rows it
+  replaces. It calls the shared writer from a checkout of the AtmoScale Handbook
+  and uploads nothing unless asked. The review
+  workflow also returns the severity a finder first gave (`raised_severity`) and
+  the finder's name, can review a whole PR again in a later round
+  (`scope: "full"`, which needs the PR's whole file list), and has a `replay` argument that tells reviewers to read no
+  PR page and no later commit.
 
 ### Changed
 
@@ -127,6 +138,11 @@ release, that section is renamed to `[x.y.z] - YYYY-MM-DD` and a fresh
   and images are absolute, so they work on PyPI. The source build moves from
   the README and `docs/usage.md` to `docs/contributing.md`. `docs/usage.md`
   now lists the data types that rustytree reads.
+- Reviews: `REVIEW.md` holds the steps of a launch, the rules for the machine
+  that were pasted into each launch by hand, the `Follows #<pr>` line of
+  follow-ups, and the question which PR let a bug in ([#287], #286).
+  `src/fixed_scale_offset.rs` is now reviewed as read-path code, on the deep
+  tier.
 
 ### Fixed
 
@@ -3422,5 +3438,6 @@ below.
 [#281]: https://github.com/AtmoScale/rustytree/pull/281
 [#282]: https://github.com/AtmoScale/rustytree/pull/282
 [#283]: https://github.com/AtmoScale/rustytree/pull/283
+[#287]: https://github.com/AtmoScale/rustytree/pull/287
 [#291]: https://github.com/AtmoScale/rustytree/pull/291
 [#296]: https://github.com/AtmoScale/rustytree/pull/296
